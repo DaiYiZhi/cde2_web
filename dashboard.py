@@ -1,0 +1,202 @@
+#!/usr/bin/env python3
+"""CDE2 Dashboard — real-time orbital physics viewer.
+
+Usage:
+  # Replay a JSONL file
+  python dashboard.py --replay path/to/file.jsonl
+
+  # Replay at 2x speed
+  python dashboard.py --replay path/to/file.jsonl --speed 2.0
+
+  # Connect to a TCP JSONL stream
+  python dashboard.py --connect 127.0.0.1:7777
+
+  # Listen for rebound_to_jolt.py --mode tcp
+  python dashboard.py --listen 127.0.0.1:7777
+
+  # Custom web server port
+  python dashboard.py --replay file.jsonl --port 9000
+"""
+
+from __future__ import annotations
+
+import argparse
+import math
+import time
+
+from server import DashboardServer
+from data_feed import replay_jsonl, tcp_client, tcp_server
+from grouping import classify_body
+
+
+def _as_float(value, default: float = 0.0) -> float:
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return default
+
+
+def _compute_gravity_acceleration(
+    bodies: list[dict],
+    gravity_constant: float,
+    softening: float = 0.0,
+) -> dict[int, tuple[float, float, float]]:
+    """Compute Newtonian gravity acceleration from positive-mass source bodies."""
+    sources = [b for b in bodies if _as_float(b.get("m")) > 0.0]
+    eps2 = max(0.0, softening) ** 2
+    out: dict[int, tuple[float, float, float]] = {}
+
+    for body in bodies:
+        idx = int(body.get("idx", 0))
+        x1 = _as_float(body.get("x"))
+        y1 = _as_float(body.get("y"))
+        z1 = _as_float(body.get("z"))
+        gx = gy = gz = 0.0
+
+        for source in sources:
+            if int(source.get("idx", 0)) == idx:
+                continue
+            dx = _as_float(source.get("x")) - x1
+            dy = _as_float(source.get("y")) - y1
+            dz = _as_float(source.get("z")) - z1
+            r2 = dx * dx + dy * dy + dz * dz + eps2
+            if r2 <= 0.0:
+                continue
+            inv_r3 = 1.0 / (r2 * math.sqrt(r2))
+            scale = gravity_constant * _as_float(source.get("m")) * inv_r3
+            gx += scale * dx
+            gy += scale * dy
+            gz += scale * dz
+
+        out[idx] = (gx, gy, gz)
+
+    return out
+
+
+def _broadcast_with_grouping(server: DashboardServer, gravity_constant: float):
+    """Return a broadcast callback that enriches frames with group info."""
+    body_meta = {}
+    prev_velocities: dict[int, tuple[float, float, float]] = {}
+    prev_t: float | None = None
+
+    def _handle(data: dict):
+        nonlocal prev_t, prev_velocities
+
+        if data["type"] == "init":
+            data["G"] = gravity_constant
+            prev_t = None
+            prev_velocities = {}
+            for b in data.get("bodies", []):
+                g = classify_body(b.get("m", 0.0), b.get("id", ""))
+                b["group"] = g
+                body_meta[b["idx"]] = b
+            server.broadcast(data)
+
+        elif data["type"] == "state":
+            bodies_list = sorted(data["bodies"], key=lambda b: b["idx"])
+            cur_t = _as_float(data.get("t"))
+            dt = cur_t - prev_t if prev_t is not None else 0.0
+
+            for b in bodies_list:
+                meta = body_meta.get(b["idx"])
+                if meta and "m" not in b:
+                    b["m"] = meta.get("m", 0.0)
+
+                idx = int(b["idx"])
+                velocity = (
+                    _as_float(b.get("vx")),
+                    _as_float(b.get("vy")),
+                    _as_float(b.get("vz")),
+                )
+                if not all(axis in b for axis in ("ax", "ay", "az")):
+                    previous = prev_velocities.get(idx)
+                    if previous is not None and dt > 0.0:
+                        b["ax"] = (velocity[0] - previous[0]) / dt
+                        b["ay"] = (velocity[1] - previous[1]) / dt
+                        b["az"] = (velocity[2] - previous[2]) / dt
+                    else:
+                        b["ax"] = b["ay"] = b["az"] = 0.0
+
+            gravity = _compute_gravity_acceleration(bodies_list, gravity_constant)
+            for b in bodies_list:
+                gx, gy, gz = gravity.get(int(b["idx"]), (0.0, 0.0, 0.0))
+                b["gax"] = gx
+                b["gay"] = gy
+                b["gaz"] = gz
+                b["ngax"] = _as_float(b.get("ax")) - gx
+                b["ngay"] = _as_float(b.get("ay")) - gy
+                b["ngaz"] = _as_float(b.get("az")) - gz
+
+            # try to compute orbital elements
+            try:
+                from orbital import compute_orbital_elements
+                orbits = compute_orbital_elements(gravity_constant, bodies_list, primary_index=0)
+                for b, orb in zip(bodies_list, orbits):
+                    b["orbit"] = orb
+            except Exception:
+                pass
+
+            # attach group from metadata
+            for b in data["bodies"]:
+                meta = body_meta.get(b["idx"])
+                if meta:
+                    b["group"] = meta.get("group", "unknown")
+            server.broadcast(data)
+            prev_t = cur_t
+            prev_velocities = {
+                int(b["idx"]): (
+                    _as_float(b.get("vx")),
+                    _as_float(b.get("vy")),
+                    _as_float(b.get("vz")),
+                )
+                for b in bodies_list
+            }
+
+        else:
+            server.broadcast(data)
+
+    return _handle
+
+
+def main():
+    parser = argparse.ArgumentParser(description="CDE2 Dashboard")
+    mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--replay", type=str, help="Path to JSONL file to replay")
+    mode.add_argument("--connect", type=str, help="host:port of TCP JSONL stream")
+    mode.add_argument("--listen", type=str, help="host:port to receive CDE2 TCP JSONL streams")
+
+    parser.add_argument("--port", type=int, default=8765, help="Dashboard web server port (default: 8765)")
+    parser.add_argument("--speed", type=float, default=1.0, help="Replay speed multiplier (default: 1.0)")
+    parser.add_argument(
+        "--gravity-constant",
+        type=float,
+        default=1.0,
+        help="G used for orbit and gravity-only acceleration estimates (default: 1.0)",
+    )
+
+    args = parser.parse_args()
+
+    server = DashboardServer(port=args.port)
+    server.start()
+    broadcast = _broadcast_with_grouping(server, args.gravity_constant)
+
+    if args.replay:
+        replay_jsonl(args.replay, broadcast, speed=args.speed)
+    elif args.connect:
+        host, _, port = args.connect.partition(":")
+        tcp_client(host, int(port), broadcast)
+    elif args.listen:
+        host, _, port = args.listen.partition(":")
+        tcp_server(host, int(port), broadcast)
+
+    # Keep server alive after replay/TCP ends
+    print("[dashboard] server running (Ctrl+C to quit)")
+    try:
+        while True:
+            time.sleep(1)
+    except KeyboardInterrupt:
+        pass
+
+
+if __name__ == "__main__":
+    main()

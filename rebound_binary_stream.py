@@ -1,0 +1,241 @@
+#!/usr/bin/env python3
+"""
+REBOUND → Jolt 二进制桥接流。
+
+以紧凑二进制协议将 REBOUND 粒子轨迹流式输出到 Jolt 消费者（C++ 应用）。
+协议: rebound.jolt.kinematic.binary.v1
+
+帧类型:
+  create_bodies (0x4A4F4C42)  — 初始化刚体（名称、半径、质量）
+  snapshot      (0x4A4F4C53)  — 每帧运动状态（索引、位置、速度）
+  end           (0x4A4F4C45)  — 仿真结束标记
+
+用法:
+  python rebound_binary_stream.py --mode tcp --host 127.0.0.1 --port 7777
+  python rebound_binary_stream.py --mode file --output trajectory.bin
+"""
+
+from __future__ import annotations
+
+import argparse
+import io
+import socket
+import struct
+import sys
+import time
+from contextlib import AbstractContextManager
+from pathlib import Path
+from typing import Any, Iterable
+
+ROOT = Path(__file__).resolve().parent
+LOCAL_REBOUND = ROOT / "rebound-main"
+DEFAULT_OUTPUT = ROOT / "temp" / "streams" / "trajectory.bin"
+rebound = None
+
+# ─── 二进制协议 ──────────────────────────────────────────────
+MAGIC_CREATE_BODIES = 0x4A4F4C42
+MAGIC_SNAPSHOT      = 0x4A4F4C53
+MAGIC_END           = 0x4A4F4C45
+
+# struct 格式 (little-endian)
+FMT_CREATE_HDR  = "<II"       # magic(u32) + n_bodies(u32)
+FMT_BODY_ENTRY  = "<Hff"      # name_len(u16) + radius(f32) + mass(f32)
+FMT_SNAPSHOT_HDR = "<IdI"     # magic(u32) + time(f64) + n_bodies(u32)
+FMT_PARTICLE     = "<Iffffff"  # index(u32) + x,y,z,vx,vy,vz (6×f32)
+FMT_END          = "<Id"       # magic(u32) + time(f64)
+
+
+# ─── REBOUND 模块加载 ────────────────────────────────────────
+
+def load_rebound_module() -> Any:
+    global rebound
+    if rebound is not None:
+        return rebound
+    try:
+        import rebound as rebound_module
+    except Exception as first_exc:
+        if LOCAL_REBOUND.exists():
+            sys.path.insert(0, str(LOCAL_REBOUND))
+            try:
+                import rebound as rebound_module
+            except Exception as second_exc:
+                raise SystemExit(
+                    "Could not import rebound. Install it with `pip install rebound` "
+                    "or build the local rebound-main Python package first."
+                ) from second_exc
+        else:
+            raise SystemExit("Could not import rebound.") from first_exc
+    rebound = rebound_module
+    return rebound_module
+
+
+# ─── 输出目标 (BinarySink) ───────────────────────────────────
+
+class BinarySink(AbstractContextManager):
+    def write_bytes(self, data: bytes) -> None:
+        raise NotImplementedError
+
+    def close(self) -> None:
+        pass
+
+    def __exit__(self, exc_type, exc, tb) -> None:
+        self.close()
+
+
+class BinaryTCPSink(BinarySink):
+    def __init__(self, host: str, port: int):
+        self._socket = socket.create_connection((host, port))
+
+    def write_bytes(self, data: bytes) -> None:
+        self._socket.sendall(data)
+
+    def close(self) -> None:
+        self._socket.close()
+
+
+class BinaryFileSink(BinarySink):
+    def __init__(self, path: Path):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        self._file = path.open("wb")
+
+    def write_bytes(self, data: bytes) -> None:
+        self._file.write(data)
+        self._file.flush()
+
+    def close(self) -> None:
+        self._file.close()
+
+
+def make_binary_sink(args: argparse.Namespace) -> BinarySink:
+    if args.mode == "tcp":
+        return BinaryTCPSink(args.host, args.port)
+    if args.mode == "file":
+        return BinaryFileSink(Path(args.output))
+    raise ValueError(f"Unsupported binary sink mode: {args.mode}")
+
+
+# ─── 帧构建函数 ─────────────────────────────────────────────
+
+def particle_name(index: int, particle: Any) -> str:
+    try:
+        hash_val = int(particle.hash.value)
+    except AttributeError:
+        hash_val = int(particle.hash)
+    return f"rebound_{index}_{hash_val}"
+
+
+def particle_radius(particle: Any, fallback: float) -> float:
+    r = float(getattr(particle, "r", 0.0))
+    return r if r > 0.0 else fallback
+
+
+def build_create_frame(sim: Any, args: argparse.Namespace) -> bytes:
+    particles = list(sim.particles)
+    buf = io.BytesIO()
+    buf.write(struct.pack(FMT_CREATE_HDR, MAGIC_CREATE_BODIES, len(particles)))
+    for i, p in enumerate(particles):
+        name = particle_name(i, p).encode("utf-8")
+        radius = particle_radius(p, args.default_radius) * args.radius_scale
+        mass = float(p.m)
+        buf.write(struct.pack(FMT_BODY_ENTRY, len(name), radius, mass))
+        buf.write(name)
+    return buf.getvalue()
+
+
+def build_snapshot_frame(sim: Any, args: argparse.Namespace) -> bytes:
+    scale = args.position_scale
+    particles = list(sim.particles)
+    n = len(particles)
+    header = struct.pack(FMT_SNAPSHOT_HDR, MAGIC_SNAPSHOT, float(sim.t), n)
+    buf = bytearray(n * 28)
+    offset = 0
+    for i, p in enumerate(particles):
+        struct.pack_into(FMT_PARTICLE, buf, offset,
+            i,
+            float(p.x) * scale, float(p.y) * scale, float(p.z) * scale,
+            float(p.vx) * scale, float(p.vy) * scale, float(p.vz) * scale,
+        )
+        offset += 28
+    return header + bytes(buf)
+
+
+def build_end_frame(sim: Any) -> bytes:
+    return struct.pack(FMT_END, MAGIC_END, float(sim.t))
+
+
+# ─── 仿真构建 ────────────────────────────────────────────────
+
+def build_default_simulation() -> Any:
+    sim = load_rebound_module().Simulation()
+    sim.G = 1.0
+    sim.integrator = "ias15"
+    sim.add(m=1.0, hash="star", r=0.08)
+    sim.add(m=1.0e-3, a=1.0, e=0.03, hash="planet", r=0.025)
+    sim.add(m=0.0, a=1.45, e=0.15, f=0.8, hash="test_0", r=0.012)
+    sim.add(m=0.0, a=1.75, e=0.08, f=2.1, hash="test_1", r=0.012)
+    sim.move_to_com()
+    return sim
+
+
+def load_simulation(path: Path, snapshot: int) -> Any:
+    return load_rebound_module().Simulation(str(path), snapshot=snapshot)
+
+
+def stream_times(t_start: float, t_end: float, dt_out: float) -> Iterable[float]:
+    n_steps = int((t_end - t_start) / dt_out)
+    for i in range(1, n_steps + 1):
+        yield t_start + i * dt_out
+
+
+# ─── 主循环 ──────────────────────────────────────────────────
+
+def run(args: argparse.Namespace) -> None:
+    sim = load_simulation(Path(args.input), args.snapshot) if args.input else build_default_simulation()
+    if args.integrator:
+        sim.integrator = args.integrator
+
+    with make_binary_sink(args) as sink:
+        sink.write_bytes(build_create_frame(sim, args))
+        sink.write_bytes(build_snapshot_frame(sim, args))
+
+        wall_start = time.perf_counter()
+        sim_start = float(sim.t)
+
+        for target_t in stream_times(float(sim.t), args.t_end, args.dt_out):
+            sim.integrate(target_t)
+            sink.write_bytes(build_snapshot_frame(sim, args))
+
+            if args.realtime:
+                desired = (float(sim.t) - sim_start) / args.time_scale
+                delay = desired - (time.perf_counter() - wall_start)
+                if delay > 0.0:
+                    time.sleep(delay)
+
+        sink.write_bytes(build_end_frame(sim))
+
+
+# ─── 命令行参数 ──────────────────────────────────────────────
+
+def parse_args() -> argparse.Namespace:
+    p = argparse.ArgumentParser(
+        description="Stream REBOUND particles as binary kinematic frames for a Jolt receiver."
+    )
+    p.add_argument("--input", help="REBOUND SimulationArchive/bin 输入文件。")
+    p.add_argument("--snapshot", type=int, default=-1, help="输入文件快照索引。")
+    p.add_argument("--integrator", help="覆盖积分器类型（如 ias15, leapfrog）。")
+    p.add_argument("--t-end", type=float, default=20.0, help="仿真结束时间。")
+    p.add_argument("--dt-out", type=float, default=1.0 / 60.0, help="输出步长（默认 60 FPS）。")
+    p.add_argument("--position-scale", type=float, default=1.0, help="坐标缩放系数。")
+    p.add_argument("--radius-scale", type=float, default=1.0, help="半径缩放系数。")
+    p.add_argument("--default-radius", type=float, default=0.02, help="默认球体半径。")
+    p.add_argument("--realtime", action="store_true", help="实时模式。")
+    p.add_argument("--time-scale", type=float, default=1.0, help="实时模式时间倍率。")
+    p.add_argument("--mode", choices=("tcp", "file"), default="tcp", help="输出模式。")
+    p.add_argument("--output", default=str(DEFAULT_OUTPUT), help="file 模式输出路径。")
+    p.add_argument("--host", default="127.0.0.1", help="tcp 模式目标主机。")
+    p.add_argument("--port", type=int, default=7777, help="tcp 模式目标端口。")
+    return p.parse_args()
+
+
+if __name__ == "__main__":
+    run(parse_args())

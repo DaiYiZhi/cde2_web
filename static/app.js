@@ -1,0 +1,568 @@
+/* CDE2 Dashboard frontend — app.js */
+
+(function () {
+  "use strict";
+
+  // ---- State ----
+  const state = {
+    bodies: [],         // body metadata from init
+    bodyState: {},      // idx -> current state
+    bodyOrbit: {},      // idx -> current orbital elements
+    simTime: 0,
+    G: 1.0,
+    projection: "xy",
+    trails: {},         // idx -> [{x,y,z}]
+    maxTrail: 300,
+    energyHistory: [],  // [{t, energy}]
+    events: [],
+    groupCollapsed: {},
+    sortCol: null,
+    sortAsc: true,
+    filterText: "",
+    ws: null,
+  };
+
+  const GROUP_COLORS = {
+    star: "#ffd700", planet: "#58a6ff", moon: "#a5d6ff",
+    ship: "#f778ba", probe: "#7ee787", debris: "#d2a8ff", unknown: "#8b949e",
+  };
+
+  // ---- DOM refs ----
+  const $status = document.getElementById("ws-status");
+  const $simTime = document.getElementById("sim-time");
+  const $simInfo = document.getElementById("sim-info");
+  const $search = document.getElementById("search");
+  const $tablePanel = document.getElementById("table-panel");
+  const $tables = document.getElementById("body-tables");
+  const $eventLog = document.getElementById("event-log");
+
+  // ---- Charts ----
+  const orbitCanvas = document.getElementById("orbit-chart");
+  const orbitCtx = orbitCanvas.getContext("2d");
+  const energyCtx = document.getElementById("energy-chart").getContext("2d");
+
+  const orbitCamera = {
+    yaw: 0,
+    pitch: 0,
+    zoom: 100,
+    dragging: false,
+    lastX: 0,
+    lastY: 0,
+  };
+
+  const energyChart = new Chart(energyCtx, {
+    type: "line",
+    data: { datasets: [{ label: "Energy", data: [], borderColor: "#f0883e", pointRadius: 0, borderWidth: 1 }] },
+    options: {
+      responsive: true, maintainAspectRatio: false,
+      animation: false,
+      plugins: { legend: { display: false } },
+      scales: {
+        x: { type: "linear", grid: { color: "#30363d" }, ticks: { color: "#8b949e", font: { size: 10 } } },
+        y: { grid: { color: "#30363d" }, ticks: { color: "#8b949e", font: { size: 10 } } },
+      },
+    },
+  });
+
+  // ---- Projection toggle ----
+  document.querySelectorAll(".proj-toggle button").forEach(function (btn) {
+    btn.addEventListener("click", function () {
+      document.querySelectorAll(".proj-toggle button").forEach(function (b) { b.classList.remove("active"); });
+      btn.classList.add("active");
+      state.projection = btn.dataset.proj;
+      setOrbitPreset(state.projection);
+      updateOrbitChart();
+    });
+  });
+
+  orbitCanvas.addEventListener("pointerdown", function (e) {
+    orbitCamera.dragging = true;
+    orbitCamera.lastX = e.clientX;
+    orbitCamera.lastY = e.clientY;
+    orbitCanvas.classList.add("dragging");
+    orbitCanvas.setPointerCapture(e.pointerId);
+  });
+
+  orbitCanvas.addEventListener("pointermove", function (e) {
+    if (!orbitCamera.dragging) return;
+    var dx = e.clientX - orbitCamera.lastX;
+    var dy = e.clientY - orbitCamera.lastY;
+    orbitCamera.lastX = e.clientX;
+    orbitCamera.lastY = e.clientY;
+    orbitCamera.yaw += dx * 0.008;
+    orbitCamera.pitch = clamp(orbitCamera.pitch + dy * 0.008, -1.48, 1.48);
+    updateOrbitChart();
+  });
+
+  function endOrbitDrag(e) {
+    orbitCamera.dragging = false;
+    orbitCanvas.classList.remove("dragging");
+    if (e && orbitCanvas.hasPointerCapture(e.pointerId)) {
+      orbitCanvas.releasePointerCapture(e.pointerId);
+    }
+  }
+
+  orbitCanvas.addEventListener("pointerup", endOrbitDrag);
+  orbitCanvas.addEventListener("pointercancel", endOrbitDrag);
+  orbitCanvas.addEventListener("wheel", function (e) {
+    e.preventDefault();
+    orbitCamera.zoom = clamp(orbitCamera.zoom * Math.exp(-e.deltaY * 0.001), 20, 600);
+    updateOrbitChart();
+  }, { passive: false });
+
+  window.addEventListener("resize", updateOrbitChart);
+
+  // ---- Search ----
+  $search.addEventListener("input", function () {
+    state.filterText = $search.value.toLowerCase();
+    renderTables();
+  });
+
+  // ---- WebSocket ----
+  function connect() {
+    var ws = new WebSocket("ws://" + location.host + "/ws");
+    ws.onopen = function () {
+      $status.textContent = "connected";
+      $status.className = "status connected";
+    };
+    ws.onclose = function () {
+      $status.textContent = "disconnected";
+      $status.className = "status disconnected";
+      setTimeout(connect, 2000);
+    };
+    ws.onmessage = function (e) {
+      var msg = JSON.parse(e.data);
+      handleMessage(msg);
+    };
+    state.ws = ws;
+  }
+
+  // ---- Message handler ----
+  function handleMessage(msg) {
+    if (msg.type === "init") {
+      state.bodies = msg.bodies;
+      state.G = msg.G || 1.0;
+      state.trails = {};
+      state.energyHistory = [];
+      state.events = [];
+      msg.bodies.forEach(function (b) {
+        state.trails[b.idx] = [];
+      });
+      $simInfo.textContent = msg.bodies.length + " bodies | G=" + state.G;
+      renderTables();
+    } else if (msg.type === "state") {
+      state.simTime = msg.t;
+      $simTime.textContent = "t = " + msg.t.toExponential(4);
+      msg.bodies.forEach(function (b) {
+        state.bodyState[b.idx] = b;
+        if (b.orbit) {
+          state.bodyOrbit[b.idx] = b.orbit;
+        }
+        // trail
+        if (!state.trails[b.idx]) state.trails[b.idx] = [];
+        var trail = state.trails[b.idx];
+        trail.push(point3D(b));
+        if (trail.length > state.maxTrail) trail.shift();
+      });
+      if (msg.energy != null) {
+        state.energyHistory.push({ t: msg.t, energy: msg.energy });
+        if (state.energyHistory.length > 500) state.energyHistory.shift();
+      }
+      renderTables();
+      updateOrbitChart();
+      updateEnergyChart();
+    } else if (msg.type === "collision") {
+      state.events.push(msg);
+      renderEvents();
+    } else if (msg.type === "end") {
+      $simTime.textContent = "t = " + msg.t.toExponential(4) + " [END]";
+    }
+  }
+
+  function point3D(b) {
+    return { x: b.x || 0, y: b.y || 0, z: b.z || 0 };
+  }
+
+  // ---- Grouping (client-side mirror of Python grouping.py) ----
+  function classifyBody(m, tags) {
+    if (tags && tags.group) return tags.group;
+    if (m <= 0) return "probe";
+    if (m >= 1e28) return "star";
+    if (m >= 1e22) return "planet";
+    if (m >= 1e18) return "moon";
+    return "debris";
+  }
+
+  function getBodyGroups() {
+    var groups = {};
+    state.bodies.forEach(function (meta) {
+      var s = state.bodyState[meta.idx] || {};
+      var m = s.m != null ? s.m : (meta.m || 0);
+      var g = classifyBody(m, meta.tags);
+      if (!groups[g]) groups[g] = [];
+      groups[g].push(meta);
+    });
+    return groups;
+  }
+
+  // ---- Rendering tables ----
+  var GROUP_ORDER = ["star", "planet", "moon", "ship", "probe", "debris", "unknown"];
+  var GROUP_LABELS = {
+    star: "恒星 Star", planet: "行星 Planet", moon: "卫星 Moon",
+    ship: "飞船 Ship", probe: "探测器 Probe", debris: "碎片 Debris", unknown: "未知",
+  };
+
+  function fmt(v, digits) {
+    if (v == null || isNaN(v)) return "--";
+    if (Math.abs(v) < 1e-15) return "0";
+    if (Math.abs(v) >= 1e4 || (Math.abs(v) < 1e-2 && v !== 0)) return v.toExponential(digits || 3);
+    return v.toFixed(digits || 4);
+  }
+
+  var COLS = [
+    { key: "name", label: "Name", group: null, fmt: function (_v, m) { return m.id; } },
+    { key: "m", label: "Mass", group: "基础", fmt: function (v) { return fmt(v, 3); } },
+    { key: "r", label: "Radius", group: "基础", fmt: function (v) { return fmt(v, 4); } },
+    { key: "x", label: "x", group: "Pos", fmt: function (v) { return fmt(v, 4); } },
+    { key: "y", label: "y", group: "Pos", fmt: function (v) { return fmt(v, 4); } },
+    { key: "z", label: "z", group: "Pos", fmt: function (v) { return fmt(v, 4); } },
+    { key: "vx", label: "vx", group: "Vel", fmt: function (v) { return fmt(v, 4); } },
+    { key: "vy", label: "vy", group: "Vel", fmt: function (v) { return fmt(v, 4); } },
+    { key: "vz", label: "vz", group: "Vel", fmt: function (v) { return fmt(v, 4); } },
+    { key: "ax", label: "a.x", group: "Acceleration", fmt: function (v) { return fmt(v, 4); } },
+    { key: "ay", label: "a.y", group: "Acceleration", fmt: function (v) { return fmt(v, 4); } },
+    { key: "az", label: "a.z", group: "Acceleration", fmt: function (v) { return fmt(v, 4); } },
+    { key: "ngax", label: "a.x", group: "Non-Gravity Acc", fmt: function (v) { return fmt(v, 4); } },
+    { key: "ngay", label: "a.y", group: "Non-Gravity Acc", fmt: function (v) { return fmt(v, 4); } },
+    { key: "ngaz", label: "a.z", group: "Non-Gravity Acc", fmt: function (v) { return fmt(v, 4); } },
+    { key: "a", label: "a", group: "Orbit", fmt: function (v) { return fmt(v, 4); } },
+    { key: "e", label: "e", group: "Orbit", fmt: function (v) { return fmt(v, 4); } },
+    { key: "inc", label: "i", group: "Orbit", fmt: function (v) { return fmt(v, 4); } },
+    { key: "Omega", label: "Ω", group: "Orbit", fmt: function (v) { return fmt(v, 4); } },
+    { key: "omega", label: "ω", group: "Orbit", fmt: function (v) { return fmt(v, 4); } },
+    { key: "f", label: "ν", group: "Orbit", fmt: function (v) { return fmt(v, 4); } },
+    { key: "P", label: "Period", group: "Derived", fmt: function (v) { return fmt(v, 3); } },
+    { key: "h_orb", label: "h", group: "Derived", fmt: function (v) { return fmt(v, 4); } },
+    { key: "d", label: "d", group: "Derived", fmt: function (v) { return fmt(v, 4); } },
+    { key: "r_peri", label: "r_peri", group: "Apsis", fmt: function (v) { return fmt(v, 4); } },
+    { key: "r_apo", label: "r_apo", group: "Apsis", fmt: function (v) { return fmt(v, 4); } },
+    { key: "rhill", label: "r_Hill", group: "Apsis", fmt: function (v) { return fmt(v, 4); } },
+  ];
+
+  function renderTables() {
+    var panelScrollTop = $tablePanel.scrollTop;
+    var panelScrollLeft = $tablePanel.scrollLeft;
+    var horizontalScroll = {};
+    $tables.querySelectorAll(".body-table-wrap[data-group]").forEach(function (wrap) {
+      horizontalScroll[wrap.dataset.group] = wrap.scrollLeft;
+    });
+
+    var groups = getBodyGroups();
+    var html = "";
+    var filter = state.filterText;
+
+    GROUP_ORDER.forEach(function (g) {
+      var members = groups[g];
+      if (!members || members.length === 0) return;
+
+      // filter
+      var filtered = members.filter(function (m) {
+        if (!filter) return true;
+        return m.id.toLowerCase().indexOf(filter) >= 0;
+      });
+      if (filtered.length === 0) return;
+
+      var collapsed = state.groupCollapsed[g];
+      html += '<div class="group-section">';
+      html += '<div class="group-header' + (collapsed ? " collapsed" : "") + '" data-group="' + g + '">';
+      html += '<span class="arrow">&#9660;</span>';
+      html += '<span style="color:' + GROUP_COLORS[g] + '">' + GROUP_LABELS[g] + '</span>';
+      html += '<span class="count">(' + filtered.length + ')</span>';
+      html += '</div>';
+      html += '<div class="body-table-wrap' + (collapsed ? " hidden" : "") + '" data-group="' + g + '">';
+      html += buildTable(filtered);
+      html += '</div></div>';
+    });
+
+    $tables.innerHTML = html;
+    $tablePanel.scrollTop = panelScrollTop;
+    $tablePanel.scrollLeft = panelScrollLeft;
+    $tables.querySelectorAll(".body-table-wrap[data-group]").forEach(function (wrap) {
+      var saved = horizontalScroll[wrap.dataset.group];
+      if (saved != null) {
+        wrap.scrollLeft = saved;
+      }
+    });
+
+    // bind group collapse
+    $tables.querySelectorAll(".group-header").forEach(function (hdr) {
+      hdr.addEventListener("click", function () {
+        var g = hdr.dataset.group;
+        state.groupCollapsed[g] = !state.groupCollapsed[g];
+        hdr.classList.toggle("collapsed");
+        hdr.nextElementSibling.classList.toggle("hidden");
+      });
+    });
+  }
+
+  function buildTable(members) {
+    var html = '<table class="body-table"><thead><tr>';
+    html += '<th class="name-col">Name</th>';
+    var lastGroup = "";
+    COLS.forEach(function (c) {
+      if (c.key === "name") return;
+      if (c.group && c.group !== lastGroup) {
+        html += '<th class="th-group col-group" colspan="' + countGroupCols(c.group) + '">' + c.group + '</th>';
+        lastGroup = c.group;
+      }
+    });
+    html += '</tr><tr><th class="name-col"></th>';
+    COLS.forEach(function (c) {
+      if (c.key === "name") return;
+      var cls = c.group ? "col-group" : "";
+      html += '<th class="' + cls + '" data-sort="' + c.key + '">' + c.label + '</th>';
+    });
+    html += '</tr></thead><tbody>';
+
+    members.forEach(function (meta) {
+      var s = state.bodyState[meta.idx] || {};
+      var o = state.bodyOrbit[meta.idx] || {};
+      html += '<tr>';
+      html += '<td class="name-cell" style="color:' + GROUP_COLORS[meta.group || "unknown"] + '">' +
+        '<div>' + meta.id + '</div>' + accelSummary(s) + '</td>';
+      COLS.forEach(function (c) {
+        if (c.key === "name") return;
+        var v;
+        if (c.key === "h_orb") v = o.h;
+        else if (c.key === "r_peri") v = o.r_peri;
+        else if (c.key === "r_apo") v = o.r_apo;
+        else if (o.hasOwnProperty(c.key)) v = o[c.key];
+        else v = s[c.key];
+        html += '<td>' + c.fmt(v, meta) + '</td>';
+      });
+      html += '</tr>';
+    });
+
+    html += '</tbody></table>';
+    return html;
+  }
+
+  function countGroupCols(group) {
+    var n = 0;
+    COLS.forEach(function (c) { if (c.group === group) n++; });
+    return n;
+  }
+
+  function accelSummary(s) {
+    return '<div class="accel-lines">' +
+      '<div>a xyz: ' + fmt(s.ax, 3) + ' / ' + fmt(s.ay, 3) + ' / ' + fmt(s.az, 3) + '</div>' +
+      '<div>nonG xyz: ' + fmt(s.ngax, 3) + ' / ' + fmt(s.ngay, 3) + ' / ' + fmt(s.ngaz, 3) + '</div>' +
+      '</div>';
+  }
+
+  // ---- 3D orbit view ----
+  function clamp(v, min, max) {
+    return Math.max(min, Math.min(max, v));
+  }
+
+  function setOrbitPreset(proj) {
+    if (proj === "xz") {
+      orbitCamera.yaw = 0;
+      orbitCamera.pitch = Math.PI / 2;
+    } else if (proj === "yz") {
+      orbitCamera.yaw = -Math.PI / 2;
+      orbitCamera.pitch = Math.PI / 2;
+    } else {
+      orbitCamera.yaw = 0;
+      orbitCamera.pitch = 0;
+    }
+  }
+
+  function resizeOrbitCanvas() {
+    var rect = orbitCanvas.getBoundingClientRect();
+    var dpr = window.devicePixelRatio || 1;
+    var w = Math.max(1, Math.floor(rect.width * dpr));
+    var h = Math.max(1, Math.floor(rect.height * dpr));
+    if (orbitCanvas.width !== w || orbitCanvas.height !== h) {
+      orbitCanvas.width = w;
+      orbitCanvas.height = h;
+    }
+    orbitCtx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    return { width: rect.width, height: rect.height };
+  }
+
+  function rotatePoint(p) {
+    var cy = Math.cos(orbitCamera.yaw);
+    var sy = Math.sin(orbitCamera.yaw);
+    var cp = Math.cos(orbitCamera.pitch);
+    var sp = Math.sin(orbitCamera.pitch);
+    var x1 = cy * p.x - sy * p.y;
+    var y1 = sy * p.x + cy * p.y;
+    var z1 = p.z;
+    return {
+      x: x1,
+      y: cp * y1 - sp * z1,
+      z: sp * y1 + cp * z1,
+    };
+  }
+
+  function projectPoint(p, cx, cy, scale) {
+    var r = rotatePoint(p);
+    return {
+      x: cx + r.x * scale,
+      y: cy - r.y * scale,
+      z: r.z,
+    };
+  }
+
+  function bodyGroup(meta) {
+    var s = state.bodyState[meta.idx] || {};
+    var m = s.m != null ? s.m : (meta.m || 0);
+    return meta.group || classifyBody(m, meta.tags) || "unknown";
+  }
+
+  function getOrbitExtent() {
+    var extent = 1;
+    state.bodies.forEach(function (meta) {
+      var trail = state.trails[meta.idx] || [];
+      trail.forEach(function (p) {
+        extent = Math.max(extent, Math.abs(p.x), Math.abs(p.y), Math.abs(p.z));
+      });
+      var current = state.bodyState[meta.idx];
+      if (current) {
+        extent = Math.max(extent, Math.abs(current.x || 0), Math.abs(current.y || 0), Math.abs(current.z || 0));
+      }
+    });
+    return extent;
+  }
+
+  function drawOrbitGrid(cx, cy, scale, extent) {
+    var gridExtent = extent || 1;
+    var step = Math.pow(10, Math.floor(Math.log10(gridExtent)));
+    if (gridExtent / step < 3) step /= 2;
+    var lines = Math.min(8, Math.max(3, Math.ceil(gridExtent / step)));
+
+    orbitCtx.lineWidth = 1;
+    orbitCtx.strokeStyle = "rgba(139, 148, 158, 0.16)";
+    for (var i = -lines; i <= lines; i++) {
+      var v = i * step;
+      draw3DLine({ x: -lines * step, y: v, z: 0 }, { x: lines * step, y: v, z: 0 }, cx, cy, scale);
+      draw3DLine({ x: v, y: -lines * step, z: 0 }, { x: v, y: lines * step, z: 0 }, cx, cy, scale);
+    }
+
+    drawAxis("X", "#f85149", { x: -gridExtent, y: 0, z: 0 }, { x: gridExtent, y: 0, z: 0 }, cx, cy, scale);
+    drawAxis("Y", "#3fb950", { x: 0, y: -gridExtent, z: 0 }, { x: 0, y: gridExtent, z: 0 }, cx, cy, scale);
+    drawAxis("Z", "#58a6ff", { x: 0, y: 0, z: -gridExtent }, { x: 0, y: 0, z: gridExtent }, cx, cy, scale);
+  }
+
+  function draw3DLine(a, b, cx, cy, scale) {
+    var pa = projectPoint(a, cx, cy, scale);
+    var pb = projectPoint(b, cx, cy, scale);
+    orbitCtx.beginPath();
+    orbitCtx.moveTo(pa.x, pa.y);
+    orbitCtx.lineTo(pb.x, pb.y);
+    orbitCtx.stroke();
+  }
+
+  function drawAxis(label, color, a, b, cx, cy, scale) {
+    orbitCtx.strokeStyle = color;
+    orbitCtx.fillStyle = color;
+    orbitCtx.globalAlpha = 0.74;
+    draw3DLine(a, b, cx, cy, scale);
+    var p = projectPoint(b, cx, cy, scale);
+    orbitCtx.font = "11px Cascadia Code, monospace";
+    orbitCtx.fillText(label, p.x + 5, p.y - 5);
+    orbitCtx.globalAlpha = 1;
+  }
+
+  function updateOrbitChart() {
+    var size = resizeOrbitCanvas();
+    var width = size.width;
+    var height = size.height;
+    orbitCtx.clearRect(0, 0, width, height);
+    orbitCtx.fillStyle = "#0d1117";
+    orbitCtx.fillRect(0, 0, width, height);
+
+    var cx = width / 2;
+    var cy = height / 2;
+    var extent = getOrbitExtent();
+    var scale = (Math.min(width, height) * 0.42 / extent) * (orbitCamera.zoom / 100);
+
+    drawOrbitGrid(cx, cy, scale, extent);
+
+    var points = [];
+    state.bodies.forEach(function (meta) {
+      var trail = state.trails[meta.idx] || [];
+      if (trail.length === 0) return;
+      var g = bodyGroup(meta);
+      var color = GROUP_COLORS[g] || "#8b949e";
+      orbitCtx.strokeStyle = color;
+      orbitCtx.globalAlpha = 0.46;
+      orbitCtx.lineWidth = 1;
+      orbitCtx.beginPath();
+      trail.forEach(function (p, i) {
+        var pp = projectPoint(p, cx, cy, scale);
+        if (i === 0) orbitCtx.moveTo(pp.x, pp.y);
+        else orbitCtx.lineTo(pp.x, pp.y);
+      });
+      orbitCtx.stroke();
+      orbitCtx.globalAlpha = 1;
+
+      var current = state.bodyState[meta.idx] ? point3D(state.bodyState[meta.idx]) : trail[trail.length - 1];
+      var projected = projectPoint(current, cx, cy, scale);
+      points.push({
+        x: projected.x,
+        y: projected.y,
+        z: projected.z,
+        color: color,
+        radius: currentRadius(state.bodyState[meta.idx] || meta),
+      });
+    });
+
+    points.sort(function (a, b) { return a.z - b.z; });
+    points.forEach(function (p) {
+      orbitCtx.beginPath();
+      orbitCtx.fillStyle = p.color;
+      orbitCtx.strokeStyle = "rgba(230, 237, 243, 0.7)";
+      orbitCtx.lineWidth = 1;
+      orbitCtx.arc(p.x, p.y, p.radius, 0, Math.PI * 2);
+      orbitCtx.fill();
+      orbitCtx.stroke();
+    });
+
+    drawOrbitHud(width, height, extent);
+  }
+
+  function currentRadius(body) {
+    var mass = body && body.m != null ? Math.abs(body.m) : 0;
+    if (mass <= 0) return 3;
+    return clamp(2.5 + Math.log10(mass + 1) * 0.18, 3, 7);
+  }
+
+  function drawOrbitHud(width, height, extent) {
+    orbitCtx.fillStyle = "rgba(139, 148, 158, 0.86)";
+    orbitCtx.font = "11px Cascadia Code, monospace";
+    orbitCtx.fillText("drag rotate  |  wheel zoom  |  span " + fmt(extent, 3), 10, height - 12);
+  }
+
+  // ---- Energy chart ----
+  function updateEnergyChart() {
+    energyChart.data.datasets[0].data = state.energyHistory.map(function (e) {
+      return { x: e.t, y: e.energy };
+    });
+    energyChart.update("none");
+  }
+
+  // ---- Events ----
+  function renderEvents() {
+    var html = "";
+    state.events.slice(-50).forEach(function (evt) {
+      html += '<div class="evt"><span class="t">t=' + fmt(evt.t, 3) + '</span> <span class="detail">collision: body ' + evt.p1 + ' ↔ body ' + evt.p2 + '</span></div>';
+    });
+    $eventLog.innerHTML = html;
+    $eventLog.scrollTop = $eventLog.scrollHeight;
+  }
+
+  // ---- Init ----
+  connect();
+})();

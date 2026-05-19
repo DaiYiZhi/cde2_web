@@ -1,0 +1,184 @@
+"""CDE2 Dashboard data feed: JSONL replay plus TCP client/server streams."""
+
+from __future__ import annotations
+
+import json
+import socket
+import time
+from pathlib import Path
+from typing import Any, Callable
+
+
+def parse_jsonl_line(line: str) -> dict[str, Any] | None:
+    """Parse a single JSONL line into a packet dict. Returns None on failure."""
+    line = line.strip()
+    if not line:
+        return None
+    try:
+        return json.loads(line)
+    except json.JSONDecodeError:
+        return None
+
+
+def convert_create_bodies(packet: dict) -> dict:
+    """Convert rebound.jolt.kinematic.v1 create_bodies to dashboard init frame."""
+    bodies = []
+    for b in packet.get("bodies", []):
+        bodies.append(
+            {
+                "id": b.get("body_id", ""),
+                "idx": b.get("source_index", 0),
+                "m": b.get("mass", 0.0),
+                "r": b.get("shape", {}).get("radius", 0.0),
+            }
+        )
+    return {
+        "type": "init",
+        "schema": packet.get("schema", ""),
+        "bodies": bodies,
+    }
+
+
+def convert_snapshot(packet: dict) -> dict:
+    """Convert rebound.jolt.kinematic.v1 snapshot to dashboard state frame."""
+    bodies = []
+    for b in packet.get("bodies", []):
+        pos = b.get("position", [0, 0, 0])
+        vel = b.get("linear_velocity", [0, 0, 0])
+        body = {
+            "idx": b.get("source_index", 0),
+            "id": b.get("body_id", ""),
+            "x": pos[0],
+            "y": pos[1],
+            "z": pos[2],
+            "vx": vel[0],
+            "vy": vel[1],
+            "vz": vel[2],
+            "m": b.get("mass", 0.0),
+        }
+
+        accel = b.get("acceleration", b.get("acceleration_cm_s2"))
+        if isinstance(accel, (list, tuple)) and len(accel) == 3:
+            body["ax"] = accel[0]
+            body["ay"] = accel[1]
+            body["az"] = accel[2]
+
+        bodies.append(body)
+
+    return {
+        "type": "state",
+        "t": packet.get("time", 0.0),
+        "bodies": bodies,
+    }
+
+
+def dispatch_packet(packet: dict, broadcast: Callable[[dict], None]) -> bool:
+    """Convert one CDE2 JSONL packet and broadcast it.
+
+    Returns True when the packet marks the end of the current stream.
+    """
+    ptype = packet.get("type")
+    if ptype == "create_bodies":
+        broadcast(convert_create_bodies(packet))
+    elif ptype == "snapshot":
+        broadcast(convert_snapshot(packet))
+    elif ptype == "end":
+        broadcast({"type": "end", "t": packet.get("time", 0.0)})
+        return True
+    return False
+
+
+def replay_jsonl(
+    path: str | Path,
+    broadcast: Callable[[dict], None],
+    speed: float = 1.0,
+) -> None:
+    """Replay a JSONL file, calling broadcast() for each converted frame."""
+    prev_t: float | None = None
+    with open(path, "r", encoding="utf-8") as f:
+        for line in f:
+            packet = parse_jsonl_line(line)
+            if packet is None:
+                continue
+
+            if packet.get("type") == "snapshot":
+                cur_t = packet.get("time", 0.0)
+                if prev_t is not None and speed > 0:
+                    dt = (cur_t - prev_t) / speed
+                    if dt > 0:
+                        time.sleep(min(dt, 0.5))
+                prev_t = cur_t
+
+            if dispatch_packet(packet, broadcast):
+                break
+
+
+def _read_jsonl_socket(sock: socket.socket, broadcast: Callable[[dict], None]) -> None:
+    """Read newline-delimited CDE2 JSON packets from a connected socket."""
+    buf = b""
+    while True:
+        data = sock.recv(65536)
+        if not data:
+            break
+        buf += data
+        while b"\n" in buf:
+            line, buf = buf.split(b"\n", 1)
+            text = line.decode("utf-8", errors="replace").strip()
+            if not text:
+                continue
+            packet = parse_jsonl_line(text)
+            if packet is None:
+                continue
+            dispatch_packet(packet, broadcast)
+
+
+def tcp_client(
+    host: str,
+    port: int,
+    broadcast: Callable[[dict], None],
+) -> None:
+    """Connect to an existing TCP JSONL stream and broadcast each frame."""
+    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    print(f"[dashboard] connecting to {host}:{port} ...")
+    try:
+        sock.connect((host, port))
+        print(f"[dashboard] connected to {host}:{port}")
+        _read_jsonl_socket(sock, broadcast)
+    except ConnectionRefusedError:
+        print(f"[dashboard] connection refused: {host}:{port}")
+    except KeyboardInterrupt:
+        pass
+    finally:
+        sock.close()
+        print("[dashboard] disconnected")
+
+
+def tcp_server(
+    host: str,
+    port: int,
+    broadcast: Callable[[dict], None],
+) -> None:
+    """Listen for CDE2 JSONL streams, e.g. rebound_to_jolt.py --mode tcp."""
+    server_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    server_sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    try:
+        server_sock.bind((host, port))
+        server_sock.listen(4)
+        print(f"[dashboard] listening for CDE2 JSONL on {host}:{port}")
+        while True:
+            client, address = server_sock.accept()
+            peer = f"{address[0]}:{address[1]}"
+            print(f"[dashboard] CDE2 stream connected: {peer}")
+            try:
+                with client:
+                    _read_jsonl_socket(client, broadcast)
+            except KeyboardInterrupt:
+                raise
+            except Exception as exc:
+                print(f"[dashboard] CDE2 stream error from {peer}: {exc}")
+            finally:
+                print(f"[dashboard] CDE2 stream disconnected: {peer}")
+    except KeyboardInterrupt:
+        pass
+    finally:
+        server_sock.close()

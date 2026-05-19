@@ -1,0 +1,373 @@
+#!/usr/bin/env python3
+"""
+将 REBOUND 粒子轨迹流式输出为 Jolt 友好的运动体变换数据。
+
+本工作区中的 JoltPhysics 是一个 C++ 库，因此此脚本不直接调用 Jolt API。
+而是输出换行分隔的 JSON 数据包，由独立的 Jolt C++ 应用接收并用于驱动运动学刚体。
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import socket
+import sys
+import time
+from contextlib import AbstractContextManager
+from pathlib import Path
+from typing import Any, Iterable
+
+# ---------------- 路径与全局变量 ----------------
+
+ROOT = Path(__file__).resolve().parent          # 脚本所在目录（CDE2 根目录）
+LOCAL_REBOUND = ROOT / "rebound-main"           # 本地 REBOUND 源码树路径（备用）
+DEFAULT_OUTPUT = ROOT / "temp" / "streams" / "rebound_jolt_stream.jsonl"
+rebound = None                                   # 全局缓存：已加载的 rebound 模块
+
+SCHEMA = "rebound.jolt.kinematic.v1"             # JSON 数据包协议版本标识
+
+# ---------------- REBOUND 模块加载 ----------------
+
+def load_rebound_module() -> Any:
+    """
+    加载 REBOUND 模块。优先级：
+    1. 已 pip install 的系统级 rebound
+    2. 本地 rebound-main/ 源码树（fallback）
+
+    加载后缓存在全局变量 rebound 中，避免重复导入。
+    """
+    global rebound
+    if rebound is not None:
+        return rebound
+
+    try:
+        import rebound as rebound_module
+    except Exception as first_exc:  # pragma: no cover - depends on user environment
+        # 系统未安装，尝试从本地 rebound-main/ 目录加载
+        if LOCAL_REBOUND.exists():
+            sys.path.insert(0, str(LOCAL_REBOUND))
+            try:
+                import rebound as rebound_module
+            except Exception as second_exc:
+                raise SystemExit(
+                    "Could not import rebound. Install it with `pip install rebound` or build "
+                    "the local rebound-main Python package first. The local source tree exists "
+                    "but its compiled library was not loadable."
+                ) from second_exc
+        else:
+            raise SystemExit("Could not import rebound. Install it with `pip install rebound`.") from first_exc
+
+    rebound = rebound_module
+    return rebound_module
+
+# ---------------- 输出目标（Sink）抽象层 ----------------
+#
+# Sink 是策略模式的抽象基类。每个子类代表一种输出目标：
+#   - StdoutSink  → 标准输出（默认，管道给其他进程使用）
+#   - FileSink    → 写入文件
+#   - TCPSink     → 通过 TCP 流发送
+#   - UDPSink     → 通过 UDP 数据包发送
+#
+# 设计要点：
+#   - 继承 AbstractContextManager，支持 with 语句，确保资源清理
+#   - 每个 Sink 把 JSON 序列化细节封装在内部，上层只需传入 dict
+#   - UDP 有 65000 字节限制（防止分片），超出时抛出 RuntimeError
+
+class Sink(AbstractContextManager):
+    """输出目标抽象基类。子类必须实现 write() 方法。"""
+
+    def write(self, packet: dict[str, Any]) -> None:
+        """写入一个数据包（dict），由子类负责 JSON 序列化和传输。"""
+        raise NotImplementedError
+
+    def close(self) -> None:
+        """关闭资源（文件/套接字）。默认无操作。"""
+        pass
+
+    def __exit__(self, exc_type, exc, tb) -> None:
+        self.close()
+
+
+class StdoutSink(Sink):
+    """标准输出 Sink。每行一个 JSON 对象，立即 flush 以保证流式输出。"""
+
+    def write(self, packet: dict[str, Any]) -> None:
+        # separators=(",", ":") 去除 JSON 中的多余空格，最小化输出
+        print(json.dumps(packet, separators=(",", ":")), flush=True)
+
+
+class FileSink(Sink):
+    """文件输出 Sink。每行一个 JSON 对象，写入后立即 flush 以保证数据不丢失。"""
+
+    def __init__(self, path: Path):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        self._file = path.open("w", encoding="utf-8", newline="\n")
+
+    def write(self, packet: dict[str, Any]) -> None:
+        self._file.write(json.dumps(packet, separators=(",", ":")) + "\n")
+        self._file.flush()
+
+    def close(self) -> None:
+        self._file.close()
+
+
+class TCPSink(Sink):
+    """TCP 输出 Sink。建立 TCP 连接到远程接收端，以流方式发送 JSONL。"""
+
+    def __init__(self, host: str, port: int):
+        self._socket = socket.create_connection((host, port))
+
+    def write(self, packet: dict[str, Any]) -> None:
+        # JSONL 格式：每行一个 JSON + 换行符
+        payload = json.dumps(packet, separators=(",", ":")).encode("utf-8") + b"\n"
+        self._socket.sendall(payload)
+
+    def close(self) -> None:
+        self._socket.close()
+
+
+class UDPSink(Sink):
+    """UDP 输出 Sink。通过 UDP 数据报发送，适合低延迟但不可靠传输的场景。"""
+
+    def __init__(self, host: str, port: int):
+        self._socket = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self._address = (host, port)
+
+    def write(self, packet: dict[str, Any]) -> None:
+        payload = json.dumps(packet, separators=(",", ":")).encode("utf-8")
+        # UDP 数据报文通常不应超过 65000 字节（以太网 MTU 为 1500，IP 分片上限约 65535）
+        if len(payload) > 65000:
+            raise RuntimeError("UDP packet is too large; use --mode tcp or --mode file.")
+        self._socket.sendto(payload, self._address)
+
+    def close(self) -> None:
+        self._socket.close()
+
+
+# ---------------- Sink 工厂函数 ----------------
+
+def make_sink(args: argparse.Namespace) -> Sink:
+    """根据命令行参数 --mode 创建对应的输出目标实例。"""
+    if args.mode == "stdout":
+        return StdoutSink()
+    if args.mode == "file":
+        return FileSink(Path(args.output))
+    if args.mode == "tcp":
+        return TCPSink(args.host, args.port)
+    if args.mode == "udp":
+        return UDPSink(args.host, args.port)
+    raise ValueError(f"Unknown sink mode: {args.mode}")
+
+# ---------------- 粒子工具函数 ----------------
+
+def particle_name(index: int, particle: Any) -> str:
+    """
+    为粒子生成唯一 ID 字符串。
+    格式: rebound_<索引>_<hash值>
+    REBOUND 的 hash 是 uint32，索引用于保证跨快照的稳定排序。
+    """
+    try:
+        hash_value = int(particle.hash.value)   # REBOUND 版本 < 4.0 的 hash 为 struct
+    except AttributeError:
+        hash_value = int(particle.hash)          # REBOUND >= 4.0 hash 为 property
+    return f"rebound_{index}_{hash_value}"
+
+
+def particle_radius(particle: Any, fallback: float) -> float:
+    """
+    获取粒子半径。如果粒子设置了 r 属性且 > 0 则使用该值，
+    否则使用 fallback 默认半径（粒度为 0 的测试粒子通常 r=0）。
+    """
+    radius = float(getattr(particle, "r", 0.0))
+    return radius if radius > 0.0 else fallback
+
+# ---------------- 仿真构建 ----------------
+
+def build_default_simulation() -> Any:
+    """
+    构建默认的 N 体仿真场景（当 --input 未指定时使用）。
+    场景为一个类太阳系：
+      - 中心恒星 (m=1.0, r=0.08)
+      - 行星 (m=1e-3, a=1.0, e=0.03)
+      - 两个无质量测试粒子 (m=0)
+    使用 IAS15 高阶自适应积分器。
+    """
+    rebound_module = load_rebound_module()
+    sim = rebound_module.Simulation()
+    sim.G = 1.0                                      # 引力常数（归一化单位制）
+    sim.integrator = "ias15"                         # IAS15: 15阶自适应积分器，高精度
+
+    # 中心恒星：m=1, hash="star" 用于跨快照识别
+    sim.add(m=1.0, hash="star", r=0.08)
+    # 类地行星：半长轴 a=1, 偏心率 e=0.03
+    sim.add(m=1.0e-3, a=1.0, e=0.03, hash="planet", r=0.025)
+    # 两个无质量测试粒子，轨道参数稍有不同
+    sim.add(m=0.0, a=1.45, e=0.15, f=0.8, hash="test_0", r=0.012)
+    sim.add(m=0.0, a=1.75, e=0.08, f=2.1, hash="test_1", r=0.012)
+    sim.move_to_com()                                # 将坐标原点移到质心
+    return sim
+
+
+def load_simulation(path: Path, snapshot: int) -> Any:
+    """从 REBOUND SimulationArchive 或二进制文件加载仿真。"""
+    rebound_module = load_rebound_module()
+    return rebound_module.Simulation(str(path), snapshot=snapshot)
+
+# ---------------- 数据包构建 ----------------
+#
+# 输出协议（rebound.jolt.kinematic.v1）包含三种包类型：
+#   1. "create_bodies" — 首次发送，声明所有 Jolt 刚体的属性和形状
+#   2. "snapshot"      — 每个时间步发送，包含所有刚体的位置/速度/质量
+#   3. "end"           — 仿真结束标记
+
+def create_packet(sim: Any, args: argparse.Namespace) -> dict[str, Any]:
+    """
+    构建 'create_bodies' 包——告知 Jolt 端需要创建哪些运动学刚体。
+    每个粒子映射为一个球体形状的 kinematic 刚体。
+    默认不包含粒子0（中心恒星），除非 --include-static-source 为真。
+    """
+    bodies = []
+    for i, p in enumerate(sim.particles):
+        # 默认跳过中心质量（索引0），除非用户显式要求包含
+        if not args.include_static_source and i == 0:
+            continue
+        radius = particle_radius(p, args.default_radius) * args.radius_scale
+        bodies.append(
+            {
+                "body_id": particle_name(i, p),       # Jolt 端唯一标识
+                "source_index": i,                     # REBOUND 粒子索引（调试用）
+                "motion_type": "kinematic",            # 运动学类型：位置由外部驱动
+                "object_layer": args.object_layer,     # 碰撞层
+                "shape": {"type": "sphere", "radius": radius},  # 球体碰撞形状
+                "mass": float(p.m),                    # 质量
+                "user_data": i,                        # 用户自定义数据（索引）
+            }
+        )
+    return {"type": "create_bodies", "schema": SCHEMA, "bodies": bodies}
+
+
+def body_state(index: int, particle: Any, args: argparse.Namespace) -> dict[str, Any]:
+    """
+    构建单个粒子的运动状态 dict。
+    位置和速度乘以 position_scale，将 REBOUND 无量纲坐标转换为 Jolt 米制坐标。
+    rotation 固定为单位四元数（无旋转），angular_velocity 固定为零。
+    """
+    scale = args.position_scale
+    return {
+        "body_id": particle_name(index, particle),
+        "source_index": index,
+        "position": [float(particle.x) * scale, float(particle.y) * scale, float(particle.z) * scale],
+        "rotation_xyzw": [0.0, 0.0, 0.0, 1.0],    # 单位四元数：无旋转
+        "linear_velocity": [float(particle.vx) * scale, float(particle.vy) * scale, float(particle.vz) * scale],
+        "angular_velocity": [0.0, 0.0, 0.0],       # 无角速度（粒子是点质量）
+        "mass": float(particle.m),
+    }
+
+
+def snapshot_packet(sim: Any, args: argparse.Namespace) -> dict[str, Any]:
+    """
+    构建 'snapshot' 包——包含当前时间步所有粒子的运动状态。
+    这是流中的高频数据包，每个 dt_out 间隔产生一个。
+    """
+    bodies = []
+    for i, p in enumerate(sim.particles):
+        if not args.include_static_source and i == 0:
+            continue
+        bodies.append(body_state(i, p, args))
+    return {
+        "type": "snapshot",
+        "schema": SCHEMA,
+        "time": float(sim.t),                        # 当前仿真时间
+        "bodies": bodies,
+    }
+
+
+def stream_times(t_start: float, t_end: float, dt_out: float) -> Iterable[float]:
+    """
+    生成输出时间序列的生成器。
+    从 t_start 到 t_end，每隔 dt_out 产生一个时间点。
+    使用 range(n_steps) 避免二进制浮点累积误差。
+    """
+    n_steps = int((t_end - t_start) / dt_out)
+    for i in range(1, n_steps + 1):
+        yield t_start + i * dt_out
+
+# ---------------- 主循环 ----------------
+
+def run(args: argparse.Namespace) -> None:
+    """
+    仿真主循环：
+    1. 加载或构建仿真
+    2. 发送 create_bodies 包（一次性）
+    3. 发送初始 snapshot 包
+    4. 循环推进仿真时间，每个 dt_out 间隔发送 snapshot
+    5. 发送 end 标记包
+    6. 如果 --realtime 模式，通过 sleep 同步墙钟时间
+    """
+    # 加载仿真：指定输入文件则从文件加载，否则构建默认场景
+    if args.input:
+        sim = load_simulation(Path(args.input), args.snapshot)
+    else:
+        sim = build_default_simulation()
+    if args.integrator:
+        sim.integrator = args.integrator              # 覆盖默认积分器
+
+    with make_sink(args) as sink:
+        # 初始握手：先声明刚体属性，再发送初始状态
+        sink.write(create_packet(sim, args))
+        sink.write(snapshot_packet(sim, args))
+
+        wall_start = time.perf_counter()              # 实时模式用的墙钟起点
+        sim_start = float(sim.t)                       # 仿真起始时间
+
+        # 以固定 cadence 推进仿真
+        for target_t in stream_times(float(sim.t), args.t_end, args.dt_out):
+            sim.integrate(target_t)                   # REBOUND 积分到目标时间
+            sink.write(snapshot_packet(sim, args))    # 输出该时间步状态
+
+            # 实时模式：根据 time_scale 计算应消耗的墙钟时间，必要时 sleep
+            if args.realtime:
+                desired = (float(sim.t) - sim_start) / args.time_scale
+                delay = desired - (time.perf_counter() - wall_start)
+                if delay > 0.0:
+                    time.sleep(delay)
+
+        # 仿真结束标记
+        sink.write({"type": "end", "schema": SCHEMA, "time": float(sim.t)})
+
+# ---------------- 命令行参数解析 ----------------
+
+def parse_args() -> argparse.Namespace:
+    """解析命令行参数，返回 argparse.Namespace 对象。"""
+    parser = argparse.ArgumentParser(
+        description="Stream REBOUND particles as kinematic body transforms for a Jolt receiver."
+    )
+    # --- 仿真输入 ---
+    parser.add_argument("--input", help="可选的 REBOUND SimulationArchive/bin 输入文件。")
+    parser.add_argument("--snapshot", type=int, default=-1, help="使用 --input 时指定快照索引。")
+    parser.add_argument("--integrator", help="覆盖 REBOUND 积分器，如 ias15 或 whfast。")
+    # --- 时间控制 ---
+    parser.add_argument("--t-end", type=float, default=20.0, help="仿真结束时间（REBOUND 时间单位）。")
+    parser.add_argument("--dt-out", type=float, default=1.0 / 60.0, help="输出步长（仿真时间单位，默认约 60 FPS）。")
+    # --- 空间缩放 ---
+    parser.add_argument("--position-scale", type=float, default=1.0, help="REBOUND 坐标到 Jolt 米制坐标的缩放系数。")
+    parser.add_argument("--radius-scale", type=float, default=1.0, help="粒子半径缩放系数。")
+    parser.add_argument("--default-radius", type=float, default=0.02, help="当粒子 r<=0 时使用的默认球体半径。")
+    # --- Jolt 刚体属性 ---
+    parser.add_argument("--object-layer", default="MOVING", help="创建的 Jolt 刚体所属的碰撞层名称/ID。")
+    parser.add_argument("--include-static-source", action="store_true", help="是否也流式输出粒子0（通常是中心质量）。")
+    # --- 实时模式 ---
+    parser.add_argument("--realtime", action="store_true", help="开启实时模式，通过 sleep 同步墙钟时间。")
+    parser.add_argument("--time-scale", type=float, default=1.0, help="实时模式下，每秒墙钟时间对应的仿真时间。")
+    # --- 输出模式 ---
+    parser.add_argument("--mode", choices=("stdout", "file", "tcp", "udp"), default="stdout",
+                        help="输出模式：stdout（默认）、file、tcp、udp。")
+    parser.add_argument("--output", default=str(DEFAULT_OUTPUT), help="--mode file 时的输出路径。")
+    parser.add_argument("--host", default="127.0.0.1", help="--mode tcp/udp 时的目标主机。")
+    parser.add_argument("--port", type=int, default=7777, help="--mode tcp/udp 时的目标端口。")
+    return parser.parse_args()
+
+# ---------------- 入口点 ----------------
+
+if __name__ == "__main__":
+    run(parse_args())

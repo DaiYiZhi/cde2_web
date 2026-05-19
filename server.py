@@ -1,0 +1,91 @@
+"""CDE2 Dashboard WebSocket server."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import threading
+from pathlib import Path
+from typing import Any
+
+from aiohttp import web, WSMsgType
+
+STATIC_DIR = Path(__file__).resolve().parent / "static"
+
+
+class DashboardServer:
+    def __init__(self, port: int = 8765):
+        self.port = port
+        self.clients: set[web.WebSocketResponse] = set()
+        self._last_init: str | None = None
+        self._last_state: str | None = None
+        self._app: web.Application | None = None
+        self._runner: web.AppRunner | None = None
+        self._loop: asyncio.AbstractEventLoop | None = None
+        self._thread: threading.Thread | None = None
+
+    # ---- public API (called from data-feed thread) ----
+
+    def start(self) -> None:
+        self._thread = threading.Thread(target=self._run, daemon=True)
+        self._thread.start()
+
+    def broadcast(self, data: dict[str, Any]) -> None:
+        text = json.dumps(data, ensure_ascii=False)
+        if data.get("type") == "init":
+            self._last_init = text
+        elif data.get("type") == "state":
+            self._last_state = text
+        if self._loop is None:
+            return
+        if not self.clients:
+            return
+        asyncio.run_coroutine_threadsafe(self._do_broadcast(text), self._loop)
+
+    # ---- internals ----
+
+    async def _do_broadcast(self, text: str) -> None:
+        dead: list[web.WebSocketResponse] = []
+        for ws in self.clients:
+            try:
+                await ws.send_str(text)
+            except Exception:
+                dead.append(ws)
+        for ws in dead:
+            self.clients.discard(ws)
+
+    async def _ws_handler(self, request: web.Request) -> web.WebSocketResponse:
+        ws = web.WebSocketResponse()
+        await ws.prepare(request)
+        self.clients.add(ws)
+        # Send cached state to new client
+        if self._last_init:
+            await ws.send_str(self._last_init)
+        if self._last_state:
+            await ws.send_str(self._last_state)
+        try:
+            async for msg in ws:
+                if msg.type == WSMsgType.ERROR:
+                    break
+        finally:
+            self.clients.discard(ws)
+        return ws
+
+    def _run(self) -> None:
+        self._loop = asyncio.new_event_loop()
+        asyncio.set_event_loop(self._loop)
+
+        self._app = web.Application()
+        self._app.router.add_get("/", self._index)
+        self._app.router.add_static("/static", STATIC_DIR)
+        self._app.router.add_get("/ws", self._ws_handler)
+
+        self._runner = web.AppRunner(self._app)
+        self._loop.run_until_complete(self._runner.setup())
+        site = web.TCPSite(self._runner, "0.0.0.0", self.port)
+        self._loop.run_until_complete(site.start())
+        print(f"[dashboard] http://localhost:{self.port}")
+        self._loop.run_forever()
+
+    async def _index(self, request: web.Request) -> web.FileResponse:
+        return web.FileResponse(STATIC_DIR / "index.html")

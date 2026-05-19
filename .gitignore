@@ -1,0 +1,45 @@
+__pycache__/
+*.py[cod]
+
+# Centralized local scratch space. Keep docs and reusable input fixtures tracked.
+temp/*
+!temp/.gitignore
+!temp/README.md
+!temp/inputs/
+!temp/inputs/**
+
+# Common generated outputs that should be written under temp/.
+# These patterns catch files written to CWD when scripts are run without --output.
+collision_test_*.jsonl
+collision_test_*.bin
+gravity_mixed_test_*.jsonl
+gravity_mixed_test_*.bin
+rebound_jolt_stream.jsonl
+trajectory.bin
+*.eph
+
+# Package staging residual from package_source.ps1 interruption.
+CDE2_SourceBuild/
+
+# Native scratch artifacts from ad hoc Windows builds.
+*.obj
+*.exp
+*.ilk
+
+# Source-build local products.
+.venv/
+.conda/
+dist/
+build/
+!JoltPhysics-master/Build/
+!JoltPhysics-master/Build/**
+out/
+*.pyd
+*.dll
+*.exe
+*.lib
+*.pdb
+*.idb
+*.tlog
+*.lastbuildstate
+.pytest_cache/

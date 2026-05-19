@@ -1,0 +1,3 @@
+# All files in temp/ are build artifacts, except:
+!.gitignore
+!README.md

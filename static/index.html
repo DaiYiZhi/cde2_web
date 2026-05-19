@@ -1,0 +1,51 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>CDE2 Dashboard</title>
+<link rel="stylesheet" href="/static/style.css?v=orbit-3d-1">
+<script src="/static/chart.umd.min.js"></script>
+</head>
+<body>
+  <header>
+    <h1>CDE2 Dashboard</h1>
+    <div id="status-bar">
+      <span id="ws-status" class="status disconnected">disconnected</span>
+      <span id="sim-time">t = --</span>
+      <span id="sim-info">--</span>
+      <input id="search" type="text" placeholder="Filter bodies...">
+    </div>
+  </header>
+
+  <main>
+    <section id="table-panel">
+      <div id="body-tables"></div>
+    </section>
+
+    <aside id="charts-panel">
+      <div id="orbit-container">
+        <div class="chart-header">
+          <span>Orbit View</span>
+          <div class="proj-toggle">
+            <button data-proj="xy" class="active">XY</button>
+            <button data-proj="xz">XZ</button>
+            <button data-proj="yz">YZ</button>
+          </div>
+        </div>
+        <canvas id="orbit-chart"></canvas>
+      </div>
+      <div id="energy-container">
+        <div class="chart-header"><span>Energy Drift</span></div>
+        <canvas id="energy-chart"></canvas>
+      </div>
+      <div id="event-log-container">
+        <div class="chart-header"><span>Events</span></div>
+        <div id="event-log"></div>
+      </div>
+    </aside>
+  </main>
+
+  <script src="/static/app.js?v=orbit-3d-1"></script>
+</body>
+</html>
