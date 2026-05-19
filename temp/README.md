@@ -1,29 +1,40 @@
-# temp/ ¡ª ¹¹½¨ºÍ²âÊÔ²úÎï
+ï»¿# temp/
 
-´ËÄ¿Â¼°üº¬ËùÓĞ¹¹½¨Êä³öºÍ²âÊÔÁÙÊ±ÎÄ¼ş¡£
-Ä¿Â¼½á¹¹ÓÉ¸÷¹¹½¨½Å±¾ºÍ²âÊÔ½Å±¾×Ô¶¯¹ÜÀí¡£
+This directory is the local scratch area for cde2_web.
 
-## Ä¿Â¼½á¹¹
+Most files under `temp/` are generated outputs and are ignored by git. The exception is `temp/inputs/`, which stores small reusable REBOUND input fixtures used by the web dashboard and tests.
 
-```
+## Layout
+
+```text
 temp/
-©À©¤©¤ build/                  # CMake ¹¹½¨Ê÷
-©¦   ©À©¤©¤ jolt-consumer/      # JoltConsumer.exe ¹¹½¨
-©¦   ©À©¤©¤ rebound-icx/        # REBOUND icx ¹¹½¨¶ÔÏóÎÄ¼ş
-©¦   ©¸©¤©¤ jolt-ue5/           # UE5 Jolt ¿â¹¹½¨
-©À©¤©¤ streams/                # ¶ş½øÖÆÁ÷ÎÄ¼şÊä³ö
-©À©¤©¤ test-output/            # ²âÊÔÊı¾İÊä³ö (JSONL + Binary)
-©À©¤©¤ binary-protocol/        # test_binary_protocol.py ÁÙÊ±ÎÄ¼ş
-©À©¤©¤ native-link-artifacts/  # Á´½Ó²úÉúµÄ .lib/.exp
-©À©¤©¤ logs/                   # ¹¹½¨ÈÕÖ¾
-©À©¤©¤ ue-build-plugin/        # UE5 ²å¼ş±àÒë°ü
-©¸©¤©¤ ue-adapter-host/        # UE5 ÊÊÅäÆ÷ÁÙÊ±ÏîÄ¿
+  inputs/          tracked reusable input fixtures
+  streams/         ignored JSONL/binary stream outputs
+  test-output/     ignored test outputs
+  build/           ignored CMake/native build trees
+  logs/            ignored runtime/build logs
 ```
 
-## ÇåÀí
+## Tracked Inputs
 
-´ËÄ¿Â¼ÖĞ³ı `.gitignore` ºÍ `README.md` ÍâµÄËùÓĞÄÚÈİ¾ù±» Git ºöÂÔ¡£
-ÒªÍêÈ«ÇåÀí£º
+The main demo input is:
+
+```text
+temp/inputs/many_body_100.bin
+```
+
+Regenerate it from the repo root:
+
 ```powershell
-Get-ChildItem temp -Exclude .gitignore,README.md | Remove-Item -Recurse -Force
+.\.conda\python.exe scripts\create_many_body_input.py `
+  --output temp\inputs\many_body_100.bin `
+  --n-bodies 100
+```
+
+## Cleanup
+
+To clean generated outputs while keeping docs and tracked inputs:
+
+```powershell
+Remove-Item -LiteralPath temp\streams,temp\test-output,temp\build,temp\logs -Recurse -Force -ErrorAction SilentlyContinue
 ```

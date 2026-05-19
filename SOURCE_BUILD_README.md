@@ -1,64 +1,110 @@
-# CDE2 Source Build
+# Source Build Notes
 
-This directory is a source-distribution layout for CDE2.
+This file records how cde2_web relates to source builds after the workspace split.
 
-## Quick Build
+## Workspace Split
 
-From PowerShell:
+The old combined CDE2 workspace has been split into:
 
-```powershell
-.\scripts\build_all.ps1
-```
+| Workspace | Purpose |
+|---|---|
+| `cde2_web` | Web dashboard, REBOUND runtime, JSONL/binary streamers, reusable tests |
+| `cde2_unreal` | Unreal plugins, Unreal bridge services, UnrealJolt integration |
+| `CDE2_SourceBuild` | Separate source-build staging workspace |
 
-Default behavior:
+cde2_web should not grow new Unreal-specific files. If a change mentions UE, Unreal, Actor components, or UnrealJolt plugins, it belongs in `cde2_unreal`.
 
-- creates `.venv`
-- installs REBOUND from `rebound-main`
-- builds `JoltConsumer`
-- runs the quick Python bridge tests
-- writes `temp/logs/source_build_report.json`
+## What "Source Build" Means Here
 
-## UE Plugin Validation
+For cde2_web, source build work means:
 
-To also compile a temporary Unreal host project with `UnrealJolt` and
-`CDE2ReboundUnrealJolt`:
+- building/installing local REBOUND from `rebound-main/`
+- optionally building REBOUNDx from `reboundx-main/`
+- building JoltConsumer from `JoltPhysics-master/Build` for collision/event runtime work
+- validating the JSONL and binary stream protocols
+- running the web dashboard against live REBOUND output
 
-```powershell
-.\scripts\build_all.ps1 -WithUE -UnrealRoot "D:\UnrealEngine\UE_5.7"
-```
+It does not mean building an Unreal host project.
 
-If `-UnrealRoot` is omitted, the script checks `UE_ROOT`, `UNREAL_ROOT`, and
-common Epic/Unreal install paths.
-
-## Full Test And Package
+## Minimal Local Build
 
 ```powershell
-.\scripts\build_all.ps1 -FullTests -Package
+cd C:\Users\29863\OneDrive\Desktop\cde2_web
+.\.conda\python.exe -m pip install -r requirements.txt
+.\.conda\python.exe -m pip install -e rebound-main
 ```
 
-The source zip is written under `dist/`.
-
-## Optional REBOUNDx
-
-REBOUNDx is optional in this source package:
+Validate:
 
 ```powershell
-.\scripts\build_all.ps1 -WithReboundX
+.\.conda\python.exe -c "import rebound; print(rebound.__version__, rebound.__file__)"
+.\.conda\python.exe -m py_compile dashboard.py data_feed.py orbital.py rebound_to_jolt.py
 ```
 
-On Windows/MSVC, REBOUNDx may need extra compiler work for C99 features, so it
-is not part of the default acceptance path.
+## JoltConsumer Build
 
-## Runtime
-
-Start the UE bridge:
+JoltConsumer is required for the intended collision/event runtime. It receives REBOUND trajectories, drives Jolt bodies, and must be extended/validated to emit collision or proximity events for the dashboard and future encounter/docking scene.
 
 ```powershell
-.\.venv\Scripts\python.exe rebound_unreal_bridge.py --engine rebound
+.\scripts\build_jolt_consumer.ps1 -Config Debug
 ```
 
-Or use a precomputed massive-body ephemeris:
+Then run a binary stream:
 
 ```powershell
-.\.venv\Scripts\python.exe rebound_unreal_bridge.py --engine ephemeris --ephemeris-cache path\to\sources.eph
+.\.conda\python.exe rebound_binary_stream.py `
+  --input temp\inputs\many_body_100.bin `
+  --mode tcp `
+  --host 127.0.0.1 `
+  --port 7777 `
+  --include-static-source `
+  --realtime
 ```
+
+## Web Runtime Smoke Test
+
+Terminal 1:
+
+```powershell
+.\.conda\python.exe dashboard.py --listen 127.0.0.1:7777 --port 8766
+```
+
+Terminal 2:
+
+```powershell
+.\.conda\python.exe rebound_to_jolt.py `
+  --input temp\inputs\many_body_100.bin `
+  --mode tcp `
+  --host 127.0.0.1 `
+  --port 7777 `
+  --include-static-source `
+  --realtime `
+  --dt-out 0.1 `
+  --t-end 60
+```
+
+Open:
+
+```text
+http://localhost:8766
+```
+
+Expected:
+
+- WebSocket status is connected
+- body count is 100
+- table updates continuously
+- Orbit View draws 3D trajectories
+
+## Files To Avoid In This Repo
+
+Do not add these to cde2_web:
+
+- `UE5Plugin/`
+- `UnrealJolt/`
+- `rebound_unreal_bridge.py`
+- `test_rebound_unreal_bridge*.py`
+- Unreal packaging/deployment scripts
+- generated Unreal project files
+
+Those belong in `cde2_unreal`.

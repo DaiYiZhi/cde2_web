@@ -1,60 +1,153 @@
-# AGENTS.md — CDE2 workspace
+# AGENTS.md - cde2_web workspace
 
-Web dashboard plus local physics/streaming runtime for CDE2. The root **is** an independent git repository. The copied upstream engine trees under `rebound-main/`, `reboundx-main/`, and `JoltPhysics-master/` are vendored source trees, not separate git repos in this workspace.
+cde2_web is the web dashboard and local physics runtime repo for CDE2. The repository root is a normal git repository.
 
-## Project layout
+Unreal-specific code is intentionally out of scope here. Keep UE plugins, Unreal bridge services, and UnrealJolt integration work in `cde2_unreal`.
 
-| Directory | What | Lang | Build |
-|---|---|---|---|
-| `dashboard.py`, `server.py`, `data_feed.py`, `static/` | Web dashboard and realtime JSONL receiver | Python + JS | `python dashboard.py --listen 127.0.0.1:7777` |
-| `rebound-main/` | N-body gravity integrator (v4.6.0) | C99 + Python | `python setup.py install` or `pip install rebound` |
-| `reboundx-main/` | Extra forces for REBOUND (v4.6.1) | C99 + Python | `python setup.py install` (requires REBOUND installed first) |
-| `JoltPhysics-master/` | Rigid body physics engine | C++17 + CMake | `cmake` via `Build/` directory; see `Build/README.md` |
-| `.conda/` | conda Python 3.11 environment | — | Ignored by ripgrep (`.gitignore` contains `*`) |
-| `rebound_to_jolt.py` | **Bridge script (JSONL)** — streams REBOUND trajectories as JSON | Python 3 | No build needed |
-| `rebound_binary_stream.py` | **Bridge script (binary)** — high-perf binary protocol streamer | Python 3 | No build needed |
-| `tests/test_collision.py` | Collision test — random ICs, dual JSONL+Binary output | Python 3 | No build needed |
-| `tests/test_binary_protocol.py` | Binary protocol validator (673 tests) | Python 3 | No build needed |
-| `tests/test_e2e_tcp.py` | End-to-end TCP integration test (6 tests) | Python 3 | `temp/build/jolt-consumer/{Config}/JoltConsumer.exe` |
-| `build/Debug/JoltConsumer.exe` | C++ TCP consumer — drives Jolt kinematic bodies | C++17 | `cmake --build build --target JoltConsumer` |
-| `JoltPhysics-master/JoltConsumer/` | Source for C++ consumer | C++17 | Via `Build/CMakeLists.txt` |
+## Project Layout
 
-## The bridge: binary protocol (`rebound_binary_stream.py` + `JoltConsumer`)
+| Path | Purpose |
+|---|---|
+| `dashboard.py` | Dashboard entry point; starts HTTP/WebSocket server and data feed |
+| `server.py` | aiohttp static file and WebSocket server |
+| `data_feed.py` | JSONL replay, TCP client, and TCP listener adapters |
+| `orbital.py` | Pure-Python orbital element calculation |
+| `grouping.py` | Body display classification |
+| `static/` | Frontend UI, table, charts, and 3D Orbit View |
+| `rebound_to_jolt.py` | JSONL REBOUND trajectory streamer used by the current dashboard path |
+| `rebound_binary_stream.py` | Binary trajectory streamer used by the JoltConsumer runtime path |
+| `JoltPhysics-master/JoltConsumer/` | Required collision/event runtime consumer; receives trajectories and runs Jolt bodies |
+| `scripts/create_many_body_input.py` | Generates reusable REBOUND input fixtures |
+| `temp/inputs/` | Tracked reusable input fixtures |
+| `test_*.py` | Root-level tests and protocol probes |
+| `rebound-main/` | Vendored REBOUND source tree |
+| `reboundx-main/` | Vendored REBOUNDx source tree |
+| `JoltPhysics-master/` | Vendored JoltPhysics source tree |
+| `.conda/` | Local Python runtime; ignored by git |
 
-Ownership: this is **the primary bridge** — a high-efficiency binary pipeline from REBOUND to JoltPhysics.
+## Main Runtime
 
-- **Protocol**: `rebound.jolt.kinematic.binary.v1` — 3 frame types (create_bodies, snapshot, end) on TCP or file.
-- **Frame size**: 1000 particles → ~28 KB/frame (vs ~300 KB JSON). C++ side does zero-copy `reinterpret_cast` parsing.
-- **C++ consumer**: `JoltConsumer.exe` listens on TCP, creates `EMotionType::Kinematic` bodies, calls `MoveKinematic()` each frame.
-- **Key args**: Same as `rebound_to_jolt.py` (t-end, dt-out, position-scale, etc). Binary-specific: `--mode tcp|file`.
-- **See `README.md`** for full protocol spec, build instructions, and usage examples.
-
-The original `rebound_to_jolt.py` (JSONL) is preserved as reference.
-
-## Install / build order (critical)
-
-1. `cd rebound-main; pip install -e .`
-2. `cd reboundx-main; pip install -e .`  *(depends on step 1)*
-3. JoltPhysics is C++ only. Build with CMake (see `JoltPhysics-master/Build/README.md`). `.vscode/settings.json` points cmake at `JoltPhysics-master/Build`.
-
-## Running tests
+Start the web dashboard:
 
 ```powershell
-# REBOUND
-Set-Location -LiteralPath "rebound-main"
-python -m pytest rebound\tests\
-
-# REBOUNDx
-Set-Location -LiteralPath "reboundx-main"
-python -m pytest reboundx\test\
+.\.conda\python.exe dashboard.py --listen 127.0.0.1:7777 --port 8766
 ```
 
-Jolt tests are built via CMake — run the `UnitTests` target after a successful build.
+Start realtime REBOUND streaming:
 
-## Environment quirks
+```powershell
+.\.conda\python.exe rebound_to_jolt.py `
+  --input temp\inputs\many_body_100.bin `
+  --mode tcp `
+  --host 127.0.0.1 `
+  --port 7777 `
+  --include-static-source `
+  --realtime `
+  --dt-out 0.1 `
+  --t-end 3600
+```
 
-- **Windows + conda**: Python comes from `.conda/` (conda env). Use `conda activate` if needed, or rely on the conda python.exe directly.
-- **C99 compilation**: REBOUND/REBOUNDx use `-std=c99` (gcc/clang) or MSVC on Windows. On win32 the setup.py sets `'-DLIBREBOUND', '-D_GNU_SOURCE', '-DSERVER'`.
-- **Jolt C++17**: Requires Visual Studio 2019+ on Windows, Clang 10+ or GCC 9+. No RTTI, no exceptions.
-- **`.conda/.gitignore` = `*`**: The entire conda environment is invisible to ripgrep (used by OpenCode's `glob`/`grep`). Don't try to search it — it's just Python runtime files.
-- **Sub-project `.gitignore` files**: Block compiled artifacts (`.o`, `.so`, `.pyc`, `.dll`) — source files (`.py`, `.c`, `.h`, `.cpp`, `.h`) are not blocked. `reboundx-main/.gitignore` also blocks `.vscode/*` and `*.txt`.
+Open:
+
+```text
+http://localhost:8766
+```
+
+## JoltConsumer Role
+
+JoltConsumer is a required runtime component for the project's intended collision/event architecture.
+
+Current state:
+
+- The dashboard can still connect directly to `rebound_to_jolt.py` JSONL for visualization and debugging.
+- The future production event path must run through JoltConsumer or a successor Jolt-backed consumer.
+- JoltConsumer currently receives trajectory frames and drives Jolt bodies; it will need to be extended to emit collision/proximity/encounter events back to the dashboard/event stream.
+
+Intended architecture:
+
+```text
+REBOUND trajectory stream
+  -> JoltConsumer
+  -> Jolt sphere bodies / trigger volumes
+  -> collision or proximity event
+  -> dashboard event stream
+  -> encounter/docking scene
+```
+
+## Event And Collision Policy
+
+All future event triggering that depends on physical contact must use Jolt collision output as the authoritative source.
+
+Rules:
+
+- REBOUND is responsible for orbital integration and trajectory generation.
+- Jolt is responsible for contact/collision detection that triggers gameplay or dashboard events.
+- Dashboard event panels should display collision/event packets that originate from Jolt or a Jolt-derived consumer.
+- Do not infer collision events in the dashboard by distance thresholds, orbit crossings, or table state.
+- Do not treat REBOUND-only collision callbacks or `test_collision.py` collision logs as authoritative event triggers for production behavior.
+- Test/replay fixtures may include synthetic collision packets, but document them as fixtures.
+
+## Protocols
+
+The current dashboard visualization path is JSONL:
+
+```text
+rebound_to_jolt.py -> TCP JSONL -> dashboard.py -> browser WebSocket
+```
+
+The required collision/event runtime path uses JoltConsumer:
+
+```text
+rebound_binary_stream.py -> JoltConsumer.exe
+```
+
+## Build And Test
+
+Use the local `.conda` interpreter by default:
+
+```powershell
+.\.conda\python.exe -m py_compile dashboard.py data_feed.py orbital.py rebound_to_jolt.py rebound_binary_stream.py
+.\.conda\python.exe test_binary_protocol.py
+.\.conda\python.exe test_collision.py --scenario two_groups --n 10 --t-end 1 --dt-out 0.2
+```
+
+If REBOUND import fails:
+
+```powershell
+.\.conda\python.exe -m pip install -e rebound-main
+```
+
+Required JoltConsumer build for collision/event work:
+
+```powershell
+.\scripts\build_jolt_consumer.ps1 -Config Debug
+```
+
+## Git Rules
+
+Tracked:
+
+- source files
+- docs
+- static web assets
+- vendored source trees
+- `temp/inputs/`
+
+Ignored:
+
+- `.conda/`
+- `temp/streams/`
+- `temp/test-output/`
+- build products
+- Python caches
+- native binary outputs
+
+## Do Not Add Here
+
+- Unreal plugins
+- Unreal host projects
+- `rebound_unreal_bridge.py`
+- `test_rebound_unreal_bridge*.py`
+- Unreal packaging/deployment scripts
+
+Those files belong in `cde2_unreal`.

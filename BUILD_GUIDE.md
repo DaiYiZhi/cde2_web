@@ -1,6 +1,6 @@
 # cde2_web Build Guide
 
-This guide covers the local Python runtime, REBOUND installation, optional JoltConsumer builds, and validation commands for cde2_web.
+This guide covers the local Python runtime, REBOUND installation, required JoltConsumer build path for collision/event work, and validation commands for cde2_web.
 
 ## 1. Repository Scope
 
@@ -83,9 +83,11 @@ Validate that `rebound_to_jolt.py` can produce JSONL:
 
 Expected result: a JSONL file containing `create_bodies`, two `snapshot` frames, and `end`.
 
-## 5. Optional JoltConsumer Build
+## 5. JoltConsumer Build
 
-The web dashboard does not require JoltConsumer. Build it only when you want to test the binary protocol or native Jolt kinematic-body consumer.
+JoltConsumer is required for the intended collision/event runtime. The dashboard can currently connect directly to JSONL for visualization, but encounter, proximity, collision, and docking-scene events must come from Jolt collision output through JoltConsumer or a successor Jolt-backed consumer.
+
+The current JoltConsumer may still need event-output work; build it before modifying or validating that runtime path.
 
 Recommended script:
 
@@ -145,6 +147,8 @@ Quick protocol and script checks:
 .\.conda\python.exe test_binary_protocol.py
 .\.conda\python.exe test_collision.py --scenario two_groups --n 10 --t-end 1 --dt-out 0.2
 ```
+
+`test_collision.py` is a fixture/protocol test. Production physical-contact events must be triggered by Jolt collision output, not REBOUND-only collision callbacks.
 
 REBOUND upstream tests:
 
