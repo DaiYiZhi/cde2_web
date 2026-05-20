@@ -72,6 +72,20 @@ main { display: flex; height: calc(100vh - 45px); overflow: hidden; }
 .body-table th.name-col { text-align: left; }
 .body-table td { padding: 3px 8px; text-align: right; white-space: nowrap; }
 .body-table td.name-cell { text-align: left; font-weight: 500; }
+.body-table tr.body-row { cursor: context-menu; }
+.body-table tr.is-reference { background: rgba(88,166,255,.10); }
+.body-table tr.is-focused { outline: 1px solid rgba(126,231,135,.45); outline-offset: -1px; }
+.row-badge {
+  display: inline-block;
+  margin-left: 6px;
+  padding: 1px 4px;
+  border: 1px solid var(--border);
+  border-radius: 3px;
+  color: var(--text-dim);
+  font-size: 9px;
+  line-height: 1.2;
+  vertical-align: middle;
+}
 .body-table .accel-lines {
   margin-top: 3px;
   color: var(--text-dim);
@@ -80,9 +94,39 @@ main { display: flex; height: calc(100vh - 45px); overflow: hidden; }
   font-weight: 400;
 }
 .body-table tr:hover { background: rgba(88,166,255,.06); }
+.body-table tr.is-reference:hover { background: rgba(88,166,255,.14); }
 
 .col-group { border-left: 1px solid var(--border); }
 .th-group { font-size: 10px; text-transform: uppercase; letter-spacing: .5px; color: var(--accent); text-align: center; }
+
+#body-context-menu {
+  position: fixed;
+  z-index: 1000;
+  display: none;
+  min-width: 148px;
+  padding: 4px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  box-shadow: 0 12px 28px rgba(0,0,0,.32);
+}
+#body-context-menu.open { display: block; }
+#body-context-menu button {
+  display: block;
+  width: 100%;
+  padding: 7px 9px;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--text);
+  font: 12px var(--font-sans);
+  text-align: left;
+  cursor: pointer;
+}
+#body-context-menu button:hover {
+  background: rgba(88,166,255,.14);
+  color: #fff;
+}
 
 /* ---- Charts ---- */
 #orbit-container, #energy-container, #event-log-container {

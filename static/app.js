@@ -16,6 +16,8 @@
     energyHistory: [],  // [{t, energy}]
     events: [],
     groupCollapsed: {},
+    focusBodyIdx: null,
+    referenceBodyIdx: null,
     sortCol: null,
     sortAsc: true,
     filterText: "",
@@ -35,6 +37,13 @@
   const $tablePanel = document.getElementById("table-panel");
   const $tables = document.getElementById("body-tables");
   const $eventLog = document.getElementById("event-log");
+  const $bodyMenu = document.createElement("div");
+  $bodyMenu.id = "body-context-menu";
+  $bodyMenu.innerHTML =
+    '<button type="button" data-action="focus">聚焦视角</button>' +
+    '<button type="button" data-action="reference">设置为参考系</button>';
+  document.body.appendChild($bodyMenu);
+  let menuBodyIdx = null;
 
   // ---- Charts ----
   const orbitCanvas = document.getElementById("orbit-chart");
@@ -118,6 +127,35 @@
     renderTables();
   });
 
+  $tables.addEventListener("contextmenu", function (e) {
+    var row = e.target.closest(".body-row");
+    if (!row) return;
+    e.preventDefault();
+    menuBodyIdx = Number(row.dataset.bodyIdx);
+    showBodyMenu(e.clientX, e.clientY);
+  });
+
+  $bodyMenu.addEventListener("click", function (e) {
+    var button = e.target.closest("button[data-action]");
+    if (!button || menuBodyIdx == null) return;
+    if (button.dataset.action === "focus") {
+      state.focusBodyIdx = menuBodyIdx;
+    } else if (button.dataset.action === "reference") {
+      state.referenceBodyIdx = menuBodyIdx;
+      state.focusBodyIdx = null;
+    }
+    hideBodyMenu();
+    renderTables();
+    updateOrbitChart();
+  });
+
+  document.addEventListener("click", hideBodyMenu);
+  document.addEventListener("keydown", function (e) {
+    if (e.key === "Escape") hideBodyMenu();
+  });
+  window.addEventListener("resize", hideBodyMenu);
+  $tablePanel.addEventListener("scroll", hideBodyMenu);
+
   // ---- WebSocket ----
   function connect() {
     var ws = new WebSocket("ws://" + location.host + "/ws");
@@ -145,6 +183,8 @@
       state.trails = {};
       state.energyHistory = [];
       state.events = [];
+      state.focusBodyIdx = null;
+      state.referenceBodyIdx = null;
       msg.bodies.forEach(function (b) {
         state.trails[b.idx] = [];
       });
@@ -161,7 +201,9 @@
         // trail
         if (!state.trails[b.idx]) state.trails[b.idx] = [];
         var trail = state.trails[b.idx];
-        trail.push(point3D(b));
+        var trailPoint = point3D(b);
+        trailPoint.t = msg.t;
+        trail.push(trailPoint);
         if (trail.length > state.maxTrail) trail.shift();
       });
       if (msg.energy != null) {
@@ -181,6 +223,34 @@
 
   function point3D(b) {
     return { x: b.x || 0, y: b.y || 0, z: b.z || 0 };
+  }
+
+  function escapeHtml(value) {
+    return String(value)
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;")
+      .replace(/'/g, "&#39;");
+  }
+
+  function bodyName(idx) {
+    var found = state.bodies.find(function (body) { return body.idx === idx; });
+    return found ? found.id : "body " + idx;
+  }
+
+  function showBodyMenu(x, y) {
+    $bodyMenu.classList.add("open");
+    var rect = $bodyMenu.getBoundingClientRect();
+    var left = Math.min(x, window.innerWidth - rect.width - 8);
+    var top = Math.min(y, window.innerHeight - rect.height - 8);
+    $bodyMenu.style.left = Math.max(8, left) + "px";
+    $bodyMenu.style.top = Math.max(8, top) + "px";
+  }
+
+  function hideBodyMenu() {
+    $bodyMenu.classList.remove("open");
+    menuBodyIdx = null;
   }
 
   // ---- Grouping (client-side mirror of Python grouping.py) ----
@@ -327,9 +397,13 @@
     members.forEach(function (meta) {
       var s = state.bodyState[meta.idx] || {};
       var o = state.bodyOrbit[meta.idx] || {};
-      html += '<tr>';
-      html += '<td class="name-cell" style="color:' + GROUP_COLORS[meta.group || "unknown"] + '">' +
-        '<div>' + meta.id + '</div>' + accelSummary(s) + '</td>';
+      var rowClasses = ["body-row"];
+      if (meta.idx === state.focusBodyIdx) rowClasses.push("is-focused");
+      if (meta.idx === state.referenceBodyIdx) rowClasses.push("is-reference");
+      var group = bodyGroup(meta);
+      html += '<tr class="' + rowClasses.join(" ") + '" data-body-idx="' + meta.idx + '">';
+      html += '<td class="name-cell" style="color:' + GROUP_COLORS[group] + '">' +
+        '<div>' + escapeHtml(meta.id) + statusBadges(meta.idx) + '</div>' + accelSummary(s) + '</td>';
       COLS.forEach(function (c) {
         if (c.key === "name") return;
         var v;
@@ -358,6 +432,13 @@
       '<div>a xyz: ' + fmt(s.ax, 3) + ' / ' + fmt(s.ay, 3) + ' / ' + fmt(s.az, 3) + '</div>' +
       '<div>nonG xyz: ' + fmt(s.ngax, 3) + ' / ' + fmt(s.ngay, 3) + ' / ' + fmt(s.ngaz, 3) + '</div>' +
       '</div>';
+  }
+
+  function statusBadges(idx) {
+    var html = "";
+    if (idx === state.referenceBodyIdx) html += '<span class="row-badge">REF</span>';
+    if (idx === state.focusBodyIdx) html += '<span class="row-badge">FOCUS</span>';
+    return html;
   }
 
   // ---- 3D orbit view ----
@@ -415,6 +496,62 @@
     };
   }
 
+  function subtractPoint(a, b) {
+    return {
+      x: (a && a.x || 0) - (b && b.x || 0),
+      y: (a && a.y || 0) - (b && b.y || 0),
+      z: (a && a.z || 0) - (b && b.z || 0),
+    };
+  }
+
+  function currentBodyPoint(idx) {
+    var body = state.bodyState[idx];
+    return body ? point3D(body) : null;
+  }
+
+  function currentReferencePoint() {
+    if (state.referenceBodyIdx == null) return null;
+    return currentBodyPoint(state.referenceBodyIdx);
+  }
+
+  function referencePointForTrail(trail, i) {
+    if (state.referenceBodyIdx == null) return null;
+    var refTrail = state.trails[state.referenceBodyIdx] || [];
+    var point = trail && trail[i];
+    if (point && point.t != null) {
+      for (var j = refTrail.length - 1; j >= 0; j--) {
+        if (refTrail[j].t === point.t) return refTrail[j];
+      }
+    }
+    var alignedIndex = refTrail.length - (trail ? trail.length : 0) + i;
+    if (alignedIndex >= 0 && alignedIndex < refTrail.length) return refTrail[alignedIndex];
+    return currentReferencePoint();
+  }
+
+  function toReferencePoint(p, trail, i) {
+    var ref = trail ? referencePointForTrail(trail, i) : currentReferencePoint();
+    return subtractPoint(p, ref);
+  }
+
+  function focusCenterPoint() {
+    if (state.focusBodyIdx == null) return { x: 0, y: 0, z: 0 };
+    var focus = currentBodyPoint(state.focusBodyIdx);
+    if (!focus) return { x: 0, y: 0, z: 0 };
+    return subtractPoint(focus, currentReferencePoint());
+  }
+
+  function toViewPoint(p, trail, i) {
+    return subtractPoint(toReferencePoint(p, trail, i), focusCenterPoint());
+  }
+
+  function referenceCoordToViewPoint(p) {
+    return subtractPoint(p, focusCenterPoint());
+  }
+
+  function projectReferencePoint(p, cx, cy, scale) {
+    return projectPoint(referenceCoordToViewPoint(p), cx, cy, scale);
+  }
+
   function bodyGroup(meta) {
     var s = state.bodyState[meta.idx] || {};
     var m = s.m != null ? s.m : (meta.m || 0);
@@ -425,12 +562,14 @@
     var extent = 1;
     state.bodies.forEach(function (meta) {
       var trail = state.trails[meta.idx] || [];
-      trail.forEach(function (p) {
-        extent = Math.max(extent, Math.abs(p.x), Math.abs(p.y), Math.abs(p.z));
+      trail.forEach(function (p, i) {
+        var viewPoint = toViewPoint(p, trail, i);
+        extent = Math.max(extent, Math.abs(viewPoint.x), Math.abs(viewPoint.y), Math.abs(viewPoint.z));
       });
       var current = state.bodyState[meta.idx];
       if (current) {
-        extent = Math.max(extent, Math.abs(current.x || 0), Math.abs(current.y || 0), Math.abs(current.z || 0));
+        var currentViewPoint = toViewPoint(point3D(current));
+        extent = Math.max(extent, Math.abs(currentViewPoint.x), Math.abs(currentViewPoint.y), Math.abs(currentViewPoint.z));
       }
     });
     return extent;
@@ -446,8 +585,8 @@
     orbitCtx.strokeStyle = "rgba(139, 148, 158, 0.16)";
     for (var i = -lines; i <= lines; i++) {
       var v = i * step;
-      draw3DLine({ x: -lines * step, y: v, z: 0 }, { x: lines * step, y: v, z: 0 }, cx, cy, scale);
-      draw3DLine({ x: v, y: -lines * step, z: 0 }, { x: v, y: lines * step, z: 0 }, cx, cy, scale);
+      drawReferenceLine({ x: -lines * step, y: v, z: 0 }, { x: lines * step, y: v, z: 0 }, cx, cy, scale);
+      drawReferenceLine({ x: v, y: -lines * step, z: 0 }, { x: v, y: lines * step, z: 0 }, cx, cy, scale);
     }
 
     drawAxis("X", "#f85149", { x: -gridExtent, y: 0, z: 0 }, { x: gridExtent, y: 0, z: 0 }, cx, cy, scale);
@@ -455,9 +594,9 @@
     drawAxis("Z", "#58a6ff", { x: 0, y: 0, z: -gridExtent }, { x: 0, y: 0, z: gridExtent }, cx, cy, scale);
   }
 
-  function draw3DLine(a, b, cx, cy, scale) {
-    var pa = projectPoint(a, cx, cy, scale);
-    var pb = projectPoint(b, cx, cy, scale);
+  function drawReferenceLine(a, b, cx, cy, scale) {
+    var pa = projectReferencePoint(a, cx, cy, scale);
+    var pb = projectReferencePoint(b, cx, cy, scale);
     orbitCtx.beginPath();
     orbitCtx.moveTo(pa.x, pa.y);
     orbitCtx.lineTo(pb.x, pb.y);
@@ -468,8 +607,8 @@
     orbitCtx.strokeStyle = color;
     orbitCtx.fillStyle = color;
     orbitCtx.globalAlpha = 0.74;
-    draw3DLine(a, b, cx, cy, scale);
-    var p = projectPoint(b, cx, cy, scale);
+    drawReferenceLine(a, b, cx, cy, scale);
+    var p = projectReferencePoint(b, cx, cy, scale);
     orbitCtx.font = "11px Cascadia Code, monospace";
     orbitCtx.fillText(label, p.x + 5, p.y - 5);
     orbitCtx.globalAlpha = 1;
@@ -501,7 +640,7 @@
       orbitCtx.lineWidth = 1;
       orbitCtx.beginPath();
       trail.forEach(function (p, i) {
-        var pp = projectPoint(p, cx, cy, scale);
+        var pp = projectPoint(toViewPoint(p, trail, i), cx, cy, scale);
         if (i === 0) orbitCtx.moveTo(pp.x, pp.y);
         else orbitCtx.lineTo(pp.x, pp.y);
       });
@@ -509,7 +648,7 @@
       orbitCtx.globalAlpha = 1;
 
       var current = state.bodyState[meta.idx] ? point3D(state.bodyState[meta.idx]) : trail[trail.length - 1];
-      var projected = projectPoint(current, cx, cy, scale);
+      var projected = projectPoint(toViewPoint(current), cx, cy, scale);
       points.push({
         x: projected.x,
         y: projected.y,
@@ -542,7 +681,9 @@
   function drawOrbitHud(width, height, extent) {
     orbitCtx.fillStyle = "rgba(139, 148, 158, 0.86)";
     orbitCtx.font = "11px Cascadia Code, monospace";
-    orbitCtx.fillText("drag rotate  |  wheel zoom  |  span " + fmt(extent, 3), 10, height - 12);
+    var ref = state.referenceBodyIdx == null ? "inertial" : bodyName(state.referenceBodyIdx);
+    var focus = state.focusBodyIdx == null ? "none" : bodyName(state.focusBodyIdx);
+    orbitCtx.fillText("ref " + ref + "  |  focus " + focus + "  |  span " + fmt(extent, 3), 10, height - 12);
   }
 
   // ---- Energy chart ----
