@@ -1,0 +1,415 @@
+"""Tkinter GUI launcher for the CDE2 web dashboard and REBOUND streamer."""
+
+from __future__ import annotations
+
+import os
+import queue
+import subprocess
+import sys
+import threading
+import time
+import webbrowser
+from pathlib import Path
+from tkinter import filedialog, messagebox
+import tkinter as tk
+from tkinter import ttk
+
+
+ROOT = Path(__file__).resolve().parent
+PYTHON = Path(sys.executable).resolve()
+DEFAULT_INPUT = ROOT / "temp" / "inputs" / "many_body_100.bin"
+DEFAULT_STREAM_OUTPUT = ROOT / "temp" / "streams" / "rebound_jolt.jsonl"
+
+
+class ManagedProcess:
+    """Small process wrapper that streams child output into a queue."""
+
+    def __init__(self, name: str, log_queue: queue.Queue[str]) -> None:
+        self.name = name
+        self.log_queue = log_queue
+        self.proc: subprocess.Popen[str] | None = None
+
+    def is_running(self) -> bool:
+        return self.proc is not None and self.proc.poll() is None
+
+    def start(self, command: list[str]) -> None:
+        if self.is_running():
+            raise RuntimeError(f"{self.name} is already running")
+
+        startupinfo = None
+        creationflags = 0
+        if os.name == "nt":
+            startupinfo = subprocess.STARTUPINFO()
+            startupinfo.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+            creationflags = subprocess.CREATE_NEW_PROCESS_GROUP
+
+        self.log(f"$ {format_command(command)}")
+        self.proc = subprocess.Popen(
+            command,
+            cwd=ROOT,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            stdin=subprocess.DEVNULL,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            bufsize=1,
+            startupinfo=startupinfo,
+            creationflags=creationflags,
+        )
+        threading.Thread(target=self._read_output, daemon=True).start()
+        self.log(f"{self.name} started, pid={self.proc.pid}")
+
+    def stop(self) -> None:
+        if not self.is_running():
+            return
+        assert self.proc is not None
+        self.log(f"Stopping {self.name}...")
+        self.proc.terminate()
+        threading.Thread(target=self._wait_or_kill, daemon=True).start()
+
+    def _wait_or_kill(self) -> None:
+        assert self.proc is not None
+        try:
+            self.proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            self.log(f"{self.name} did not exit; killing it")
+            self.proc.kill()
+            self.proc.wait(timeout=5)
+        self.log(f"{self.name} exited with code {self.proc.returncode}")
+
+    def _read_output(self) -> None:
+        proc = self.proc
+        if proc is None or proc.stdout is None:
+            return
+        for line in proc.stdout:
+            self.log(line.rstrip())
+        code = proc.wait()
+        self.log(f"{self.name} exited with code {code}")
+
+    def log(self, message: str) -> None:
+        self.log_queue.put(f"[{self.name}] {message}")
+
+
+class Launcher(tk.Tk):
+    def __init__(self) -> None:
+        super().__init__()
+        self.title("CDE2 Web Launcher")
+        self.geometry("980x720")
+        self.minsize(860, 620)
+
+        self.log_queue: queue.Queue[str] = queue.Queue()
+        self.dashboard = ManagedProcess("dashboard", self.log_queue)
+        self.streamer = ManagedProcess("streamer", self.log_queue)
+
+        self.vars: dict[str, tk.Variable] = {}
+        self._build_vars()
+        self._build_ui()
+        self.after(120, self._pump_logs)
+        self.after(600, self._refresh_status)
+        self.protocol("WM_DELETE_WINDOW", self._on_close)
+
+    def _build_vars(self) -> None:
+        self.vars = {
+            "dash_source": tk.StringVar(value="listen"),
+            "dash_listen_host": tk.StringVar(value="127.0.0.1"),
+            "dash_listen_port": tk.StringVar(value="7777"),
+            "dash_connect": tk.StringVar(value="127.0.0.1:7777"),
+            "dash_replay": tk.StringVar(value=str(ROOT / "test_data.jsonl")),
+            "dash_web_port": tk.StringVar(value="8766"),
+            "dash_speed": tk.StringVar(value="1"),
+            "dash_g": tk.StringVar(value="1.0"),
+            "stream_input": tk.StringVar(value=str(DEFAULT_INPUT)),
+            "stream_snapshot": tk.StringVar(value="-1"),
+            "stream_integrator": tk.StringVar(value=""),
+            "stream_t_end": tk.StringVar(value="3600"),
+            "stream_dt_out": tk.StringVar(value="0.1"),
+            "stream_position_scale": tk.StringVar(value="1.0"),
+            "stream_radius_scale": tk.StringVar(value="1.0"),
+            "stream_default_radius": tk.StringVar(value="0.02"),
+            "stream_object_layer": tk.StringVar(value="MOVING"),
+            "stream_include_static": tk.BooleanVar(value=True),
+            "stream_realtime": tk.BooleanVar(value=True),
+            "stream_time_scale": tk.StringVar(value="1.0"),
+            "stream_mode": tk.StringVar(value="tcp"),
+            "stream_output": tk.StringVar(value=str(DEFAULT_STREAM_OUTPUT)),
+            "stream_host": tk.StringVar(value="127.0.0.1"),
+            "stream_port": tk.StringVar(value="7777"),
+        }
+
+    def _build_ui(self) -> None:
+        self.columnconfigure(0, weight=1)
+        self.rowconfigure(1, weight=1)
+
+        toolbar = ttk.Frame(self, padding=(10, 8, 10, 4))
+        toolbar.grid(row=0, column=0, sticky="ew")
+        toolbar.columnconfigure(8, weight=1)
+        ttk.Button(toolbar, text="启动实时组合", command=self.start_realtime_combo).grid(row=0, column=0, padx=(0, 6))
+        ttk.Button(toolbar, text="启动 Dashboard", command=self.start_dashboard).grid(row=0, column=1, padx=6)
+        ttk.Button(toolbar, text="停止 Dashboard", command=self.stop_dashboard).grid(row=0, column=2, padx=6)
+        ttk.Button(toolbar, text="启动 Streamer", command=self.start_streamer).grid(row=0, column=3, padx=6)
+        ttk.Button(toolbar, text="停止 Streamer", command=self.stop_streamer).grid(row=0, column=4, padx=6)
+        ttk.Button(toolbar, text="打开网页", command=self.open_dashboard).grid(row=0, column=5, padx=6)
+        ttk.Button(toolbar, text="停止全部", command=self.stop_all).grid(row=0, column=6, padx=6)
+        self.status_label = ttk.Label(toolbar, text="Dashboard: stopped | Streamer: stopped")
+        self.status_label.grid(row=0, column=8, sticky="e")
+
+        pane = ttk.PanedWindow(self, orient=tk.VERTICAL)
+        pane.grid(row=1, column=0, sticky="nsew", padx=10, pady=(0, 10))
+
+        config_frame = ttk.Frame(pane)
+        config_frame.columnconfigure(0, weight=1)
+        pane.add(config_frame, weight=3)
+
+        notebook = ttk.Notebook(config_frame)
+        notebook.grid(row=0, column=0, sticky="nsew")
+        config_frame.rowconfigure(0, weight=1)
+
+        dash_tab = ttk.Frame(notebook, padding=10)
+        stream_tab = ttk.Frame(notebook, padding=10)
+        notebook.add(dash_tab, text="Dashboard")
+        notebook.add(stream_tab, text="REBOUND Streamer")
+        self._build_dashboard_tab(dash_tab)
+        self._build_streamer_tab(stream_tab)
+
+        log_frame = ttk.Frame(pane, padding=(0, 8, 0, 0))
+        log_frame.columnconfigure(0, weight=1)
+        log_frame.rowconfigure(1, weight=1)
+        pane.add(log_frame, weight=2)
+        log_header = ttk.Frame(log_frame)
+        log_header.grid(row=0, column=0, sticky="ew", padx=0, pady=(0, 4))
+        log_header.columnconfigure(0, weight=1)
+        ttk.Label(log_header, text="日志").grid(row=0, column=0, sticky="w")
+        ttk.Button(log_header, text="清空", command=self.clear_log).grid(row=0, column=1, sticky="e")
+        self.log_text = tk.Text(log_frame, height=12, wrap="word", font=("Cascadia Code", 10))
+        self.log_text.grid(row=1, column=0, sticky="nsew")
+        scroll = ttk.Scrollbar(log_frame, orient=tk.VERTICAL, command=self.log_text.yview)
+        scroll.grid(row=1, column=1, sticky="ns")
+        self.log_text.configure(yscrollcommand=scroll.set)
+
+    def _build_dashboard_tab(self, tab: ttk.Frame) -> None:
+        tab.columnconfigure(1, weight=1)
+        source_box = ttk.LabelFrame(tab, text="数据源", padding=10)
+        source_box.grid(row=0, column=0, columnspan=3, sticky="ew", pady=(0, 10))
+        source_box.columnconfigure(2, weight=1)
+        ttk.Radiobutton(source_box, text="监听 TCP", variable=self.vars["dash_source"], value="listen").grid(row=0, column=0, sticky="w")
+        labeled_entry(source_box, 0, 1, "Host", self.vars["dash_listen_host"], width=18)
+        labeled_entry(source_box, 0, 3, "Port", self.vars["dash_listen_port"], width=10)
+        ttk.Radiobutton(source_box, text="连接 TCP", variable=self.vars["dash_source"], value="connect").grid(row=1, column=0, sticky="w", pady=4)
+        labeled_entry(source_box, 1, 1, "Endpoint", self.vars["dash_connect"], width=28)
+        ttk.Radiobutton(source_box, text="回放 JSONL", variable=self.vars["dash_source"], value="replay").grid(row=2, column=0, sticky="w")
+        labeled_entry(source_box, 2, 1, "File", self.vars["dash_replay"], width=50)
+        ttk.Button(source_box, text="浏览", command=lambda: self.pick_file("dash_replay", [("JSONL", "*.jsonl"), ("All files", "*.*")])).grid(row=2, column=4, padx=6)
+
+        options = ttk.LabelFrame(tab, text="Dashboard 参数", padding=10)
+        options.grid(row=1, column=0, columnspan=3, sticky="ew")
+        labeled_entry(options, 0, 0, "Web port", self.vars["dash_web_port"], width=12)
+        labeled_entry(options, 0, 2, "Replay speed", self.vars["dash_speed"], width=12)
+        labeled_entry(options, 0, 4, "Gravity G", self.vars["dash_g"], width=12)
+
+        preview = ttk.LabelFrame(tab, text="命令预览", padding=10)
+        preview.grid(row=2, column=0, columnspan=3, sticky="nsew", pady=(10, 0))
+        preview.columnconfigure(0, weight=1)
+        self.dashboard_cmd = tk.Text(preview, height=4, wrap="word", font=("Cascadia Code", 9))
+        self.dashboard_cmd.grid(row=0, column=0, sticky="ew")
+        ttk.Button(preview, text="刷新预览", command=self.refresh_command_preview).grid(row=0, column=1, padx=(8, 0), sticky="n")
+
+    def _build_streamer_tab(self, tab: ttk.Frame) -> None:
+        for column in range(6):
+            tab.columnconfigure(column, weight=1 if column in (1, 3, 5) else 0)
+
+        input_box = ttk.LabelFrame(tab, text="输入与积分", padding=10)
+        input_box.grid(row=0, column=0, columnspan=6, sticky="ew", pady=(0, 10))
+        input_box.columnconfigure(1, weight=1)
+        labeled_entry(input_box, 0, 0, "Input", self.vars["stream_input"], width=56)
+        ttk.Button(input_box, text="浏览", command=lambda: self.pick_file("stream_input", [("REBOUND input", "*.bin"), ("All files", "*.*")])).grid(row=0, column=2, padx=6)
+        labeled_entry(input_box, 1, 0, "Snapshot", self.vars["stream_snapshot"], width=10)
+        labeled_entry(input_box, 1, 2, "Integrator", self.vars["stream_integrator"], width=14)
+
+        sim_box = ttk.LabelFrame(tab, text="时间与缩放", padding=10)
+        sim_box.grid(row=1, column=0, columnspan=6, sticky="ew", pady=(0, 10))
+        labeled_entry(sim_box, 0, 0, "t-end", self.vars["stream_t_end"], width=12)
+        labeled_entry(sim_box, 0, 2, "dt-out", self.vars["stream_dt_out"], width=12)
+        labeled_entry(sim_box, 0, 4, "time-scale", self.vars["stream_time_scale"], width=12)
+        ttk.Checkbutton(sim_box, text="realtime", variable=self.vars["stream_realtime"]).grid(row=0, column=6, padx=8, sticky="w")
+        labeled_entry(sim_box, 1, 0, "position-scale", self.vars["stream_position_scale"], width=12)
+        labeled_entry(sim_box, 1, 2, "radius-scale", self.vars["stream_radius_scale"], width=12)
+        labeled_entry(sim_box, 1, 4, "default-radius", self.vars["stream_default_radius"], width=12)
+        labeled_entry(sim_box, 2, 0, "object-layer", self.vars["stream_object_layer"], width=14)
+        ttk.Checkbutton(sim_box, text="include-static-source", variable=self.vars["stream_include_static"]).grid(row=2, column=2, columnspan=2, padx=8, sticky="w")
+
+        output_box = ttk.LabelFrame(tab, text="输出", padding=10)
+        output_box.grid(row=2, column=0, columnspan=6, sticky="ew", pady=(0, 10))
+        ttk.Label(output_box, text="Mode").grid(row=0, column=0, sticky="w", padx=(0, 6))
+        ttk.Combobox(output_box, textvariable=self.vars["stream_mode"], values=("stdout", "file", "tcp", "udp"), width=10, state="readonly").grid(row=0, column=1, sticky="w")
+        labeled_entry(output_box, 0, 2, "Host", self.vars["stream_host"], width=18)
+        labeled_entry(output_box, 0, 4, "Port", self.vars["stream_port"], width=10)
+        labeled_entry(output_box, 1, 0, "Output", self.vars["stream_output"], width=56)
+        ttk.Button(output_box, text="浏览", command=lambda: self.pick_save_file("stream_output", ".jsonl")).grid(row=1, column=2, padx=6)
+
+        preview = ttk.LabelFrame(tab, text="命令预览", padding=10)
+        preview.grid(row=3, column=0, columnspan=6, sticky="nsew")
+        preview.columnconfigure(0, weight=1)
+        self.streamer_cmd = tk.Text(preview, height=5, wrap="word", font=("Cascadia Code", 9))
+        self.streamer_cmd.grid(row=0, column=0, sticky="ew")
+        ttk.Button(preview, text="刷新预览", command=self.refresh_command_preview).grid(row=0, column=1, padx=(8, 0), sticky="n")
+
+    def build_dashboard_command(self) -> list[str]:
+        command = [str(PYTHON), "dashboard.py"]
+        source = self.get("dash_source")
+        if source == "listen":
+            command += ["--listen", f"{self.get('dash_listen_host')}:{self.get('dash_listen_port')}"]
+        elif source == "connect":
+            command += ["--connect", self.get("dash_connect")]
+        else:
+            command += ["--replay", self.get("dash_replay"), "--speed", self.get("dash_speed")]
+        command += ["--port", self.get("dash_web_port")]
+        if self.get("dash_g"):
+            command += ["--gravity-constant", self.get("dash_g")]
+        return command
+
+    def build_streamer_command(self) -> list[str]:
+        command = [str(PYTHON), "rebound_to_jolt.py"]
+        if self.get("stream_input"):
+            command += ["--input", self.get("stream_input")]
+        if self.get("stream_snapshot"):
+            command += ["--snapshot", self.get("stream_snapshot")]
+        if self.get("stream_integrator"):
+            command += ["--integrator", self.get("stream_integrator")]
+        command += [
+            "--t-end", self.get("stream_t_end"),
+            "--dt-out", self.get("stream_dt_out"),
+            "--position-scale", self.get("stream_position_scale"),
+            "--radius-scale", self.get("stream_radius_scale"),
+            "--default-radius", self.get("stream_default_radius"),
+            "--object-layer", self.get("stream_object_layer"),
+            "--time-scale", self.get("stream_time_scale"),
+            "--mode", self.get("stream_mode"),
+        ]
+        if bool(self.vars["stream_include_static"].get()):
+            command.append("--include-static-source")
+        if bool(self.vars["stream_realtime"].get()):
+            command.append("--realtime")
+        if self.get("stream_mode") == "file":
+            command += ["--output", self.get("stream_output")]
+        if self.get("stream_mode") in ("tcp", "udp"):
+            command += ["--host", self.get("stream_host"), "--port", self.get("stream_port")]
+        return command
+
+    def start_realtime_combo(self) -> None:
+        self.vars["dash_source"].set("listen")
+        self.vars["stream_mode"].set("tcp")
+        self.vars["stream_host"].set(self.get("dash_listen_host"))
+        self.vars["stream_port"].set(self.get("dash_listen_port"))
+        self.vars["stream_realtime"].set(True)
+        self.refresh_command_preview()
+        self.start_dashboard()
+        self.after(900, self.start_streamer)
+        self.after(1300, self.open_dashboard)
+
+    def start_dashboard(self) -> None:
+        try:
+            self.dashboard.start(self.build_dashboard_command())
+        except Exception as exc:
+            messagebox.showerror("Dashboard 启动失败", str(exc))
+
+    def stop_dashboard(self) -> None:
+        self.dashboard.stop()
+
+    def start_streamer(self) -> None:
+        try:
+            self.streamer.start(self.build_streamer_command())
+        except Exception as exc:
+            messagebox.showerror("Streamer 启动失败", str(exc))
+
+    def stop_streamer(self) -> None:
+        self.streamer.stop()
+
+    def stop_all(self) -> None:
+        self.stop_streamer()
+        self.stop_dashboard()
+
+    def open_dashboard(self) -> None:
+        webbrowser.open(f"http://localhost:{self.get('dash_web_port')}")
+
+    def refresh_command_preview(self) -> None:
+        self._set_text(self.dashboard_cmd, format_command(self.build_dashboard_command()))
+        self._set_text(self.streamer_cmd, format_command(self.build_streamer_command()))
+
+    def pick_file(self, var_name: str, filetypes: list[tuple[str, str]]) -> None:
+        path = filedialog.askopenfilename(initialdir=ROOT, filetypes=filetypes)
+        if path:
+            self.vars[var_name].set(path)
+            self.refresh_command_preview()
+
+    def pick_save_file(self, var_name: str, suffix: str) -> None:
+        path = filedialog.asksaveasfilename(initialdir=ROOT, defaultextension=suffix)
+        if path:
+            self.vars[var_name].set(path)
+            self.refresh_command_preview()
+
+    def get(self, var_name: str) -> str:
+        return str(self.vars[var_name].get()).strip()
+
+    def clear_log(self) -> None:
+        self.log_text.delete("1.0", tk.END)
+
+    def _pump_logs(self) -> None:
+        while True:
+            try:
+                line = self.log_queue.get_nowait()
+            except queue.Empty:
+                break
+            self.log_text.insert(tk.END, timestamp() + " " + line + "\n")
+            self.log_text.see(tk.END)
+        self.after(120, self._pump_logs)
+
+    def _refresh_status(self) -> None:
+        dash = "running" if self.dashboard.is_running() else "stopped"
+        stream = "running" if self.streamer.is_running() else "stopped"
+        self.status_label.configure(text=f"Dashboard: {dash} | Streamer: {stream}")
+        self.after(600, self._refresh_status)
+
+    def _set_text(self, widget: tk.Text, value: str) -> None:
+        widget.delete("1.0", tk.END)
+        widget.insert("1.0", value)
+
+    def _on_close(self) -> None:
+        if self.dashboard.is_running() or self.streamer.is_running():
+            if not messagebox.askyesno("退出启动器", "有进程仍在运行，是否停止它们并退出？"):
+                return
+        self.stop_all()
+        self.after(250, self.destroy)
+
+
+def labeled_entry(parent: ttk.Frame, row: int, column: int, label: str, variable: tk.Variable, width: int = 16) -> ttk.Entry:
+    ttk.Label(parent, text=label).grid(row=row, column=column, sticky="w", padx=(0, 6), pady=4)
+    entry = ttk.Entry(parent, textvariable=variable, width=width)
+    entry.grid(row=row, column=column + 1, sticky="ew", padx=(0, 12), pady=4)
+    return entry
+
+
+def format_command(command: list[str]) -> str:
+    if os.name == "nt":
+        return subprocess.list2cmdline(command)
+    return " ".join(shell_quote(part) for part in command)
+
+
+def shell_quote(value: str) -> str:
+    if not value or any(ch.isspace() or ch in "'\"$`" for ch in value):
+        return "'" + value.replace("'", "'\\''") + "'"
+    return value
+
+
+def timestamp() -> str:
+    return time.strftime("%H:%M:%S")
+
+
+def main() -> None:
+    app = Launcher()
+    app.refresh_command_preview()
+    app.mainloop()
+
+
+if __name__ == "__main__":
+    main()

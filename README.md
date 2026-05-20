@@ -9,6 +9,7 @@ Unreal-specific plugins and bridge code were split out of this repo. Keep Unreal
 ```text
 cde2_web/
   dashboard.py                  Web dashboard entry point
+  launcher.py                   Tkinter GUI launcher for dashboard and streamer
   server.py                     aiohttp static + WebSocket server
   data_feed.py                  JSONL replay/TCP receiver adapter
   orbital.py                    Orbital element calculation for the table
@@ -26,6 +27,25 @@ cde2_web/
 ```
 
 ## Quick Start: Realtime Web Dashboard
+
+### GUI Launcher
+
+Start the local launcher:
+
+```powershell
+.\.conda\python.exe launcher.py
+```
+
+Use `启动实时组合` to start the usual realtime path:
+
+```text
+dashboard.py --listen 127.0.0.1:7777 --port 8766
+rebound_to_jolt.py --input temp\inputs\many_body_100.bin --mode tcp --host 127.0.0.1 --port 7777 --include-static-source --realtime
+```
+
+The launcher also exposes individual Dashboard and REBOUND Streamer parameters, command previews, process logs, stop buttons, and a browser open button.
+
+### CLI
 
 Open two PowerShell terminals in this directory.
 
