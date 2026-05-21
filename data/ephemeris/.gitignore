@@ -1,0 +1,13 @@
+# Local NAIF/SPICE kernels are large or externally versioned.
+*.bsp
+*.tls
+*.tpc
+*.tm
+*.bc
+*.bpc
+*.tf
+*.ti
+
+!.gitignore
+!README.md
+!body_constants.json

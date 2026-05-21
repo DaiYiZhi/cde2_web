@@ -1,0 +1,111 @@
+{
+  "schema": "cde2.spice.body_constants.v1",
+  "source_note": "Masses and mean radii are local runtime constants. Positions and velocities come from the selected SPICE SPK kernel.",
+  "bodies": [
+    {
+      "body_id": "sun",
+      "display_name": "Sun",
+      "spice_target": "10",
+      "naif_id": 10,
+      "mass_kg": 1.98847e30,
+      "radius_km": 695700.0,
+      "group": "star"
+    },
+    {
+      "body_id": "mercury",
+      "display_name": "Mercury",
+      "spice_target": "199",
+      "naif_id": 199,
+      "mass_kg": 3.3011e23,
+      "radius_km": 2439.7,
+      "group": "planet"
+    },
+    {
+      "body_id": "venus",
+      "display_name": "Venus",
+      "spice_target": "299",
+      "naif_id": 299,
+      "mass_kg": 4.8675e24,
+      "radius_km": 6051.8,
+      "group": "planet"
+    },
+    {
+      "body_id": "earth",
+      "display_name": "Earth",
+      "spice_target": "399",
+      "naif_id": 399,
+      "mass_kg": 5.972168e24,
+      "radius_km": 6371.0,
+      "group": "planet"
+    },
+    {
+      "body_id": "moon",
+      "display_name": "Moon",
+      "spice_target": "301",
+      "naif_id": 301,
+      "mass_kg": 7.346e22,
+      "radius_km": 1737.4,
+      "group": "moon"
+    },
+    {
+      "body_id": "mars",
+      "display_name": "Mars Barycenter",
+      "spice_target": "4",
+      "naif_id": 4,
+      "mass_kg": 6.4171e23,
+      "radius_km": 3389.5,
+      "group": "planet",
+      "barycenter": true
+    },
+    {
+      "body_id": "jupiter_barycenter",
+      "display_name": "Jupiter Barycenter",
+      "spice_target": "5",
+      "naif_id": 5,
+      "mass_kg": 1.8982e27,
+      "radius_km": 69911.0,
+      "group": "planet",
+      "barycenter": true
+    },
+    {
+      "body_id": "saturn_barycenter",
+      "display_name": "Saturn Barycenter",
+      "spice_target": "6",
+      "naif_id": 6,
+      "mass_kg": 5.6834e26,
+      "radius_km": 58232.0,
+      "group": "planet",
+      "barycenter": true
+    },
+    {
+      "body_id": "uranus_barycenter",
+      "display_name": "Uranus Barycenter",
+      "spice_target": "7",
+      "naif_id": 7,
+      "mass_kg": 8.6810e25,
+      "radius_km": 25362.0,
+      "group": "planet",
+      "barycenter": true
+    },
+    {
+      "body_id": "neptune_barycenter",
+      "display_name": "Neptune Barycenter",
+      "spice_target": "8",
+      "naif_id": 8,
+      "mass_kg": 1.02413e26,
+      "radius_km": 24622.0,
+      "group": "planet",
+      "barycenter": true
+    },
+    {
+      "body_id": "pluto_barycenter",
+      "display_name": "Pluto Barycenter",
+      "spice_target": "9",
+      "naif_id": 9,
+      "mass_kg": 1.303e22,
+      "radius_km": 1188.3,
+      "group": "planet",
+      "barycenter": true
+    }
+  ]
+}

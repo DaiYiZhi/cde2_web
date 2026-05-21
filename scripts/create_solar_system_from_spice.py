@@ -1,0 +1,364 @@
+#!/usr/bin/env python3
+"""Convert local NAIF/SPICE planetary kernels into CDE2 runtime inputs.
+
+Outputs:
+- a JSON snapshot in cm / cm/s / kg,
+- an optional REBOUND SimulationArchive initial-state file,
+- an optional CDE2TRK1 binary trajectory rail cache for future Jolt runtime use.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import math
+import struct
+import sys
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+
+ROOT = Path(__file__).resolve().parents[1]
+LOCAL_REBOUND = ROOT / "rebound-main"
+DEFAULT_BODY_CONFIG = ROOT / "data" / "ephemeris" / "body_constants.json"
+DEFAULT_BSP = ROOT / "data" / "ephemeris" / "de440.bsp"
+DEFAULT_TLS = ROOT / "data" / "ephemeris" / "naif0012.tls"
+DEFAULT_SNAPSHOT_JSON = ROOT / "temp" / "inputs" / "solar_system_de440.json"
+DEFAULT_REBOUND_OUTPUT = ROOT / "temp" / "inputs" / "solar_system_de440.bin"
+DEFAULT_RAILS_OUTPUT = ROOT / "temp" / "rails" / "solar_system_de440.trk"
+
+SNAPSHOT_SCHEMA = "cde2.solar_system.snapshot.v1"
+RAILS_MAGIC = b"CDE2TRK1"
+RAILS_SCHEMA = "cde2.trajectory_rails.v1"
+SECONDS_PER_DAY = 86400.0
+CM_PER_KM = 100000.0
+G_CM3_KG_S2 = 6.67430e-5
+
+UNIT_SCALE_FROM_KM = {
+    "km": 1.0,
+    "m": 1000.0,
+    "cm": CM_PER_KM,
+}
+
+
+@dataclass(frozen=True)
+class BodyDef:
+    body_id: str
+    display_name: str
+    spice_target: str
+    mass_kg: float
+    radius_km: float
+    group: str
+    raw: dict[str, Any]
+
+
+@dataclass(frozen=True)
+class BodyState:
+    body: BodyDef
+    position_km: tuple[float, float, float]
+    velocity_km_s: tuple[float, float, float]
+
+
+def load_spice_module() -> Any:
+    try:
+        import spiceypy as spice
+    except Exception as exc:
+        raise SystemExit(
+            "Could not import spiceypy. Install dependencies with "
+            "`./.conda/python.exe -m pip install -r requirements.txt`."
+        ) from exc
+    return spice
+
+
+def load_rebound_module() -> Any:
+    try:
+        import rebound as rebound_module
+    except Exception as first_exc:
+        if LOCAL_REBOUND.exists():
+            sys.path.insert(0, str(LOCAL_REBOUND))
+            try:
+                import rebound as rebound_module
+            except Exception as second_exc:
+                raise SystemExit("Could not import rebound. Install or build rebound-main first.") from second_exc
+        else:
+            raise SystemExit("Could not import rebound.") from first_exc
+    return rebound_module
+
+
+def load_body_defs(path: Path, selected_ids: list[str] | None) -> list[BodyDef]:
+    packet = json.loads(path.read_text(encoding="utf-8"))
+    raw_bodies = packet.get("bodies", [])
+    wanted = {item.lower() for item in selected_ids} if selected_ids else None
+    bodies: list[BodyDef] = []
+    known_ids: list[str] = []
+
+    for item in raw_bodies:
+        body_id = str(item["body_id"])
+        known_ids.append(body_id)
+        if wanted is not None and body_id.lower() not in wanted:
+            continue
+        bodies.append(
+            BodyDef(
+                body_id=body_id,
+                display_name=str(item.get("display_name", body_id)),
+                spice_target=str(item.get("spice_target", item.get("naif_id", body_id))),
+                mass_kg=float(item["mass_kg"]),
+                radius_km=float(item["radius_km"]),
+                group=str(item.get("group", "unknown")),
+                raw=item,
+            )
+        )
+
+    if wanted is not None:
+        found = {body.body_id.lower() for body in bodies}
+        missing = sorted(wanted - found)
+        if missing:
+            raise SystemExit(f"Unknown body id(s): {', '.join(missing)}. Known ids: {', '.join(known_ids)}")
+    if not bodies:
+        raise SystemExit("No bodies selected.")
+    return bodies
+
+
+def normalize_epoch(epoch: str) -> str:
+    value = epoch.strip()
+    if value.upper().startswith("JD"):
+        return value
+    if "T" in value and " " not in value:
+        value = value.replace("T", " ")
+    if not any(token in value.upper().split() for token in ("UTC", "TDB", "ET")):
+        value += " UTC"
+    return value
+
+
+def sample_states(spice: Any, bodies: list[BodyDef], et: float, frame: str, observer: str, abcorr: str) -> list[BodyState]:
+    states: list[BodyState] = []
+    for body in bodies:
+        state, _light_time = spice.spkezr(body.spice_target, et, frame, abcorr, observer)
+        states.append(
+            BodyState(
+                body=body,
+                position_km=(float(state[0]), float(state[1]), float(state[2])),
+                velocity_km_s=(float(state[3]), float(state[4]), float(state[5])),
+            )
+        )
+    return states
+
+
+def to_snapshot_body(state: BodyState) -> dict[str, Any]:
+    body = state.body
+    return {
+        "body_id": body.body_id,
+        "display_name": body.display_name,
+        "spice_target": body.spice_target,
+        "mass_kg": body.mass_kg,
+        "radius_cm": body.radius_km * CM_PER_KM,
+        "position_cm": [component * CM_PER_KM for component in state.position_km],
+        "velocity_cm_s": [component * CM_PER_KM for component in state.velocity_km_s],
+        "tags": {
+            "group": body.group,
+            "source": "spice",
+            "barycenter": bool(body.raw.get("barycenter", False)),
+        },
+    }
+
+
+def write_snapshot_json(path: Path, args: argparse.Namespace, et_start: float, states: list[BodyState]) -> None:
+    packet = {
+        "schema": SNAPSHOT_SCHEMA,
+        "type": "post_jolt_state",
+        "source": {
+            "bsp": str(Path(args.bsp)),
+            "tls": str(Path(args.tls)),
+            "body_config": str(Path(args.body_config)),
+        },
+        "epoch": normalize_epoch(args.epoch),
+        "et_seconds_tdb": et_start,
+        "frame": args.frame,
+        "observer": args.observer,
+        "abcorr": args.abcorr,
+        "units": {"position": "cm", "velocity": "cm/s", "mass": "kg", "radius": "cm"},
+        "bodies": [to_snapshot_body(state) for state in states],
+    }
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(packet, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    print(f"[spice-convert] wrote snapshot JSON: {path}")
+
+
+def write_rebound_input(path: Path, args: argparse.Namespace, states: list[BodyState]) -> None:
+    rb = load_rebound_module()
+    sim = rb.Simulation()
+    sim.G = G_CM3_KG_S2
+    sim.integrator = args.integrator
+
+    for state in states:
+        snapshot_body = to_snapshot_body(state)
+        x, y, z = snapshot_body["position_cm"]
+        vx, vy, vz = snapshot_body["velocity_cm_s"]
+        sim.add(
+            m=snapshot_body["mass_kg"],
+            x=x,
+            y=y,
+            z=z,
+            vx=vx,
+            vy=vy,
+            vz=vz,
+            r=snapshot_body["radius_cm"],
+            hash=state.body.body_id,
+        )
+    if args.move_to_com:
+        sim.move_to_com()
+
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if path.exists():
+        path.unlink()
+    sim.save_to_file(str(path))
+
+    metadata_path = path.with_suffix(path.suffix + ".json")
+    metadata = {
+        "schema": "cde2.rebound_input.metadata.v1",
+        "source_schema": SNAPSHOT_SCHEMA,
+        "epoch": normalize_epoch(args.epoch),
+        "units": {"position": "cm", "velocity": "cm/s", "mass": "kg", "radius": "cm"},
+        "G": G_CM3_KG_S2,
+        "integrator": sim.integrator,
+        "move_to_com": bool(args.move_to_com),
+        "bodies": [to_snapshot_body(state) for state in states],
+    }
+    metadata_path.write_text(json.dumps(metadata, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    print(f"[spice-convert] wrote REBOUND input: {path}")
+    print(f"[spice-convert] wrote REBOUND metadata: {metadata_path}")
+
+
+def write_rails(path: Path, args: argparse.Namespace, spice: Any, bodies: list[BodyDef], et_start: float) -> None:
+    duration = args.duration_days * SECONDS_PER_DAY
+    sample_dt = args.sample_dt_hours * 3600.0
+    if duration < 0.0:
+        raise SystemExit("--duration-days must be >= 0")
+    if sample_dt <= 0.0:
+        raise SystemExit("--sample-dt-hours must be > 0")
+
+    frame_count = int(math.floor(duration / sample_dt)) + 1
+    if abs((frame_count - 1) * sample_dt - duration) > 1e-9:
+        frame_count += 1
+
+    scale = UNIT_SCALE_FROM_KM[args.rails_units]
+    header = {
+        "schema": RAILS_SCHEMA,
+        "version": 1,
+        "source": {
+            "bsp": str(Path(args.bsp)),
+            "tls": str(Path(args.tls)),
+            "body_config": str(Path(args.body_config)),
+        },
+        "epoch": normalize_epoch(args.epoch),
+        "et_start_seconds_tdb": et_start,
+        "duration_seconds": duration,
+        "sample_dt_seconds": sample_dt,
+        "frame_count": frame_count,
+        "body_count": len(bodies),
+        "frame": args.frame,
+        "observer": args.observer,
+        "abcorr": args.abcorr,
+        "units": {
+            "position": args.rails_units,
+            "velocity": f"{args.rails_units}/s",
+            "mass": "kg",
+            "radius": args.rails_units,
+        },
+        "state_components": ["x", "y", "z", "vx", "vy", "vz"],
+        "interpolation": "linear_or_hermite_runtime",
+        "bodies": [
+            {
+                "body_id": body.body_id,
+                "display_name": body.display_name,
+                "spice_target": body.spice_target,
+                "mass_kg": body.mass_kg,
+                "radius": body.radius_km * scale,
+                "group": body.group,
+                "barycenter": bool(body.raw.get("barycenter", False)),
+            }
+            for body in bodies
+        ],
+    }
+
+    header_bytes = json.dumps(header, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("wb") as f:
+        f.write(RAILS_MAGIC)
+        f.write(struct.pack("<I", len(header_bytes)))
+        f.write(header_bytes)
+        for frame in range(frame_count):
+            offset = min(frame * sample_dt, duration)
+            states = sample_states(spice, bodies, et_start + offset, args.frame, args.observer, args.abcorr)
+            for state in states:
+                values = (
+                    state.position_km[0] * scale,
+                    state.position_km[1] * scale,
+                    state.position_km[2] * scale,
+                    state.velocity_km_s[0] * scale,
+                    state.velocity_km_s[1] * scale,
+                    state.velocity_km_s[2] * scale,
+                )
+                f.write(struct.pack("<6d", *values))
+            if args.progress and (frame == 0 or frame == frame_count - 1 or frame % args.progress == 0):
+                print(f"[spice-convert] rail frame {frame + 1}/{frame_count}", flush=True)
+
+    mib = path.stat().st_size / (1024 * 1024)
+    print(f"[spice-convert] wrote CDE2TRK1 rails: {path} ({mib:.2f} MiB)")
+
+
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description="Convert local SPICE kernels into CDE2 solar-system inputs.")
+    parser.add_argument("--bsp", default=str(DEFAULT_BSP), help="Local planetary SPK .bsp kernel.")
+    parser.add_argument("--tls", default=str(DEFAULT_TLS), help="Local leap-seconds .tls kernel.")
+    parser.add_argument("--body-config", default=str(DEFAULT_BODY_CONFIG), help="Body constants JSON.")
+    parser.add_argument("--epoch", default="2026-05-21 00:00:00 UTC", help="Epoch accepted by SPICE, e.g. UTC date or JD.")
+    parser.add_argument("--bodies", nargs="*", help="Body ids from body_constants.json. Default: all.")
+    parser.add_argument("--frame", default="J2000", help="SPICE reference frame.")
+    parser.add_argument("--observer", default="SSB", help="SPICE observer, usually SSB or SOLAR SYSTEM BARYCENTER.")
+    parser.add_argument("--abcorr", default="NONE", help="SPICE aberration correction.")
+    parser.add_argument("--snapshot-json", default=str(DEFAULT_SNAPSHOT_JSON), help="Output snapshot JSON path. Use empty string to skip.")
+    parser.add_argument("--rebound-output", default=str(DEFAULT_REBOUND_OUTPUT), help="Output REBOUND .bin path. Use empty string to skip.")
+    parser.add_argument("--integrator", default="ias15", help="Integrator stored in the REBOUND input.")
+    parser.add_argument("--move-to-com", action="store_true", help="Shift the REBOUND snapshot to center-of-mass coordinates.")
+    parser.add_argument("--rails-output", default="", help="Optional CDE2TRK1 trajectory rail output path.")
+    parser.add_argument("--duration-days", type=float, default=365.0, help="Rail bake duration in days.")
+    parser.add_argument("--sample-dt-hours", type=float, default=1.0, help="Rail sample interval in hours.")
+    parser.add_argument("--rails-units", choices=sorted(UNIT_SCALE_FROM_KM), default="cm", help="Rail position/velocity units.")
+    parser.add_argument("--progress", type=int, default=24, help="Print rail progress every N frames; 0 disables periodic progress.")
+    return parser.parse_args()
+
+
+def main() -> None:
+    args = parse_args()
+    bsp = Path(args.bsp)
+    tls = Path(args.tls)
+    if not bsp.exists():
+        raise SystemExit(f"Missing BSP kernel: {bsp}. Run scripts/download_spice_kernels.py first.")
+    if not tls.exists():
+        raise SystemExit(f"Missing TLS kernel: {tls}. Run scripts/download_spice_kernels.py first.")
+
+    bodies = load_body_defs(Path(args.body_config), args.bodies)
+    spice = load_spice_module()
+    spice.furnsh(str(tls))
+    spice.furnsh(str(bsp))
+    try:
+        et_start = float(spice.str2et(normalize_epoch(args.epoch)))
+        states = sample_states(spice, bodies, et_start, args.frame, args.observer, args.abcorr)
+        print(
+            f"[spice-convert] sampled {len(states)} bodies at {normalize_epoch(args.epoch)} "
+            f"(ET={et_start:.6f})"
+        )
+        if args.snapshot_json:
+            write_snapshot_json(Path(args.snapshot_json), args, et_start, states)
+        if args.rebound_output:
+            write_rebound_input(Path(args.rebound_output), args, states)
+        if args.rails_output:
+            write_rails(Path(args.rails_output), args, spice, bodies, et_start)
+    finally:
+        spice.kclear()
+
+
+if __name__ == "__main__":
+    main()

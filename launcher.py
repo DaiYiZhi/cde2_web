@@ -19,6 +19,12 @@ ROOT = Path(__file__).resolve().parent
 PYTHON = Path(sys.executable).resolve()
 DEFAULT_INPUT = ROOT / "temp" / "inputs" / "many_body_100.bin"
 DEFAULT_STREAM_OUTPUT = ROOT / "temp" / "streams" / "rebound_jolt.jsonl"
+DEFAULT_BSP = ROOT / "data" / "ephemeris" / "de440.bsp"
+DEFAULT_TLS = ROOT / "data" / "ephemeris" / "naif0012.tls"
+DEFAULT_BODY_CONFIG = ROOT / "data" / "ephemeris" / "body_constants.json"
+DEFAULT_EPHEMERIS_JSON = ROOT / "temp" / "inputs" / "solar_system_de440.json"
+DEFAULT_EPHEMERIS_REBOUND = ROOT / "temp" / "inputs" / "solar_system_de440.bin"
+DEFAULT_EPHEMERIS_RAILS = ROOT / "temp" / "rails" / "solar_system_de440.trk"
 
 
 class ManagedProcess:
@@ -101,6 +107,7 @@ class Launcher(tk.Tk):
         self.log_queue: queue.Queue[str] = queue.Queue()
         self.dashboard = ManagedProcess("dashboard", self.log_queue)
         self.streamer = ManagedProcess("streamer", self.log_queue)
+        self.ephemeris = ManagedProcess("ephemeris", self.log_queue)
 
         self.vars: dict[str, tk.Variable] = {}
         self._build_vars()
@@ -135,6 +142,20 @@ class Launcher(tk.Tk):
             "stream_output": tk.StringVar(value=str(DEFAULT_STREAM_OUTPUT)),
             "stream_host": tk.StringVar(value="127.0.0.1"),
             "stream_port": tk.StringVar(value="7777"),
+            "eph_bsp": tk.StringVar(value=str(DEFAULT_BSP)),
+            "eph_tls": tk.StringVar(value=str(DEFAULT_TLS)),
+            "eph_body_config": tk.StringVar(value=str(DEFAULT_BODY_CONFIG)),
+            "eph_epoch": tk.StringVar(value="2026-05-21 00:00:00 UTC"),
+            "eph_bodies": tk.StringVar(value=""),
+            "eph_snapshot_json": tk.StringVar(value=str(DEFAULT_EPHEMERIS_JSON)),
+            "eph_rebound_output": tk.StringVar(value=str(DEFAULT_EPHEMERIS_REBOUND)),
+            "eph_write_rebound": tk.BooleanVar(value=True),
+            "eph_rails_output": tk.StringVar(value=str(DEFAULT_EPHEMERIS_RAILS)),
+            "eph_write_rails": tk.BooleanVar(value=True),
+            "eph_duration_days": tk.StringVar(value="365"),
+            "eph_sample_dt_hours": tk.StringVar(value="1"),
+            "eph_rails_units": tk.StringVar(value="cm"),
+            "eph_move_to_com": tk.BooleanVar(value=False),
         }
 
     def _build_ui(self) -> None:
@@ -167,10 +188,13 @@ class Launcher(tk.Tk):
 
         dash_tab = ttk.Frame(notebook, padding=10)
         stream_tab = ttk.Frame(notebook, padding=10)
+        ephemeris_tab = ttk.Frame(notebook, padding=10)
         notebook.add(dash_tab, text="Dashboard")
         notebook.add(stream_tab, text="REBOUND Streamer")
+        notebook.add(ephemeris_tab, text="Ephemeris Import")
         self._build_dashboard_tab(dash_tab)
         self._build_streamer_tab(stream_tab)
+        self._build_ephemeris_tab(ephemeris_tab)
 
         log_frame = ttk.Frame(pane, padding=(0, 8, 0, 0))
         log_frame.columnconfigure(0, weight=1)
@@ -254,6 +278,57 @@ class Launcher(tk.Tk):
         self.streamer_cmd.grid(row=0, column=0, sticky="ew")
         ttk.Button(preview, text="刷新预览", command=self.refresh_command_preview).grid(row=0, column=1, padx=(8, 0), sticky="n")
 
+    def _build_ephemeris_tab(self, tab: ttk.Frame) -> None:
+        for column in range(6):
+            tab.columnconfigure(column, weight=1 if column in (1, 3, 5) else 0)
+
+        kernels = ttk.LabelFrame(tab, text="Local SPICE kernels", padding=10)
+        kernels.grid(row=0, column=0, columnspan=6, sticky="ew", pady=(0, 10))
+        kernels.columnconfigure(1, weight=1)
+        labeled_entry(kernels, 0, 0, "BSP", self.vars["eph_bsp"], width=56)
+        ttk.Button(kernels, text="Browse", command=lambda: self.pick_file("eph_bsp", [("SPK/BSP", "*.bsp"), ("All files", "*.*")])).grid(row=0, column=2, padx=6)
+        labeled_entry(kernels, 1, 0, "TLS", self.vars["eph_tls"], width=56)
+        ttk.Button(kernels, text="Browse", command=lambda: self.pick_file("eph_tls", [("Leap seconds", "*.tls"), ("All files", "*.*")])).grid(row=1, column=2, padx=6)
+        labeled_entry(kernels, 2, 0, "Body config", self.vars["eph_body_config"], width=56)
+        ttk.Button(kernels, text="Browse", command=lambda: self.pick_file("eph_body_config", [("JSON", "*.json"), ("All files", "*.*")])).grid(row=2, column=2, padx=6)
+        ttk.Button(kernels, text="Download default kernels", command=self.download_spice_kernels).grid(row=3, column=0, columnspan=2, sticky="w", pady=(6, 0))
+
+        sampling = ttk.LabelFrame(tab, text="Sampling", padding=10)
+        sampling.grid(row=1, column=0, columnspan=6, sticky="ew", pady=(0, 10))
+        labeled_entry(sampling, 0, 0, "Epoch", self.vars["eph_epoch"], width=28)
+        labeled_entry(sampling, 0, 2, "Bodies", self.vars["eph_bodies"], width=38)
+        ttk.Label(sampling, text="blank = all; space separated body ids").grid(row=0, column=4, columnspan=2, sticky="w")
+        labeled_entry(sampling, 1, 0, "Duration days", self.vars["eph_duration_days"], width=12)
+        labeled_entry(sampling, 1, 2, "Sample dt hours", self.vars["eph_sample_dt_hours"], width=12)
+        ttk.Label(sampling, text="Rail units").grid(row=1, column=4, sticky="w", padx=(0, 6), pady=4)
+        ttk.Combobox(sampling, textvariable=self.vars["eph_rails_units"], values=("cm", "m", "km"), width=8, state="readonly").grid(row=1, column=5, sticky="w", pady=4)
+        ttk.Checkbutton(sampling, text="move REBOUND snapshot to COM", variable=self.vars["eph_move_to_com"]).grid(row=2, column=0, columnspan=3, sticky="w", pady=4)
+
+        outputs = ttk.LabelFrame(tab, text="Outputs", padding=10)
+        outputs.grid(row=2, column=0, columnspan=6, sticky="ew", pady=(0, 10))
+        outputs.columnconfigure(1, weight=1)
+        labeled_entry(outputs, 0, 0, "Snapshot JSON", self.vars["eph_snapshot_json"], width=56)
+        ttk.Button(outputs, text="Browse", command=lambda: self.pick_save_file("eph_snapshot_json", ".json")).grid(row=0, column=2, padx=6)
+        ttk.Checkbutton(outputs, text="Write REBOUND input", variable=self.vars["eph_write_rebound"]).grid(row=1, column=0, sticky="w", pady=4)
+        labeled_entry(outputs, 1, 1, "Path", self.vars["eph_rebound_output"], width=48)
+        ttk.Button(outputs, text="Browse", command=lambda: self.pick_save_file("eph_rebound_output", ".bin")).grid(row=1, column=3, padx=6)
+        ttk.Checkbutton(outputs, text="Write CDE2TRK1 rails", variable=self.vars["eph_write_rails"]).grid(row=2, column=0, sticky="w", pady=4)
+        labeled_entry(outputs, 2, 1, "Path", self.vars["eph_rails_output"], width=48)
+        ttk.Button(outputs, text="Browse", command=lambda: self.pick_save_file("eph_rails_output", ".trk")).grid(row=2, column=3, padx=6)
+
+        actions = ttk.Frame(tab)
+        actions.grid(row=3, column=0, columnspan=6, sticky="ew", pady=(0, 10))
+        ttk.Button(actions, text="Convert ephemeris", command=self.convert_ephemeris).grid(row=0, column=0, padx=(0, 8))
+        ttk.Button(actions, text="Stop import", command=self.stop_ephemeris).grid(row=0, column=1, padx=8)
+        ttk.Button(actions, text="Use generated REBOUND input", command=self.use_ephemeris_rebound_input).grid(row=0, column=2, padx=8)
+
+        preview = ttk.LabelFrame(tab, text="Command preview", padding=10)
+        preview.grid(row=4, column=0, columnspan=6, sticky="nsew")
+        preview.columnconfigure(0, weight=1)
+        self.ephemeris_cmd = tk.Text(preview, height=5, wrap="word", font=("Cascadia Code", 9))
+        self.ephemeris_cmd.grid(row=0, column=0, sticky="ew")
+        ttk.Button(preview, text="Refresh preview", command=self.refresh_command_preview).grid(row=0, column=1, padx=(8, 0), sticky="n")
+
     def build_dashboard_command(self) -> list[str]:
         command = [str(PYTHON), "dashboard.py"]
         source = self.get("dash_source")
@@ -296,6 +371,36 @@ class Launcher(tk.Tk):
             command += ["--host", self.get("stream_host"), "--port", self.get("stream_port")]
         return command
 
+    def build_download_kernels_command(self) -> list[str]:
+        return [str(PYTHON), "scripts/download_spice_kernels.py"]
+
+    def build_ephemeris_command(self) -> list[str]:
+        command = [
+            str(PYTHON),
+            "scripts/create_solar_system_from_spice.py",
+            "--bsp", self.get("eph_bsp"),
+            "--tls", self.get("eph_tls"),
+            "--body-config", self.get("eph_body_config"),
+            "--epoch", self.get("eph_epoch"),
+            "--snapshot-json", self.get("eph_snapshot_json"),
+            "--duration-days", self.get("eph_duration_days"),
+            "--sample-dt-hours", self.get("eph_sample_dt_hours"),
+            "--rails-units", self.get("eph_rails_units"),
+        ]
+        bodies = self.get("eph_bodies").split()
+        if bodies:
+            command.append("--bodies")
+            command.extend(bodies)
+        if bool(self.vars["eph_write_rebound"].get()):
+            command += ["--rebound-output", self.get("eph_rebound_output")]
+        else:
+            command += ["--rebound-output", ""]
+        if bool(self.vars["eph_write_rails"].get()):
+            command += ["--rails-output", self.get("eph_rails_output")]
+        if bool(self.vars["eph_move_to_com"].get()):
+            command.append("--move-to-com")
+        return command
+
     def start_realtime_combo(self) -> None:
         self.vars["dash_source"].set("listen")
         self.vars["stream_mode"].set("tcp")
@@ -325,7 +430,31 @@ class Launcher(tk.Tk):
     def stop_streamer(self) -> None:
         self.streamer.stop()
 
+    def download_spice_kernels(self) -> None:
+        try:
+            self.ephemeris.start(self.build_download_kernels_command())
+        except Exception as exc:
+            messagebox.showerror("SPICE download failed", str(exc))
+
+    def convert_ephemeris(self) -> None:
+        try:
+            self.ephemeris.start(self.build_ephemeris_command())
+        except Exception as exc:
+            messagebox.showerror("Ephemeris conversion failed", str(exc))
+
+    def stop_ephemeris(self) -> None:
+        self.ephemeris.stop()
+
+    def use_ephemeris_rebound_input(self) -> None:
+        path = self.get("eph_rebound_output")
+        self.vars["stream_input"].set(path)
+        self.vars["stream_snapshot"].set("-1")
+        self.refresh_command_preview()
+        if not Path(path).exists():
+            messagebox.showwarning("Input not found", f"REBOUND input does not exist yet:\n{path}")
+
     def stop_all(self) -> None:
+        self.stop_ephemeris()
         self.stop_streamer()
         self.stop_dashboard()
 
@@ -335,6 +464,7 @@ class Launcher(tk.Tk):
     def refresh_command_preview(self) -> None:
         self._set_text(self.dashboard_cmd, format_command(self.build_dashboard_command()))
         self._set_text(self.streamer_cmd, format_command(self.build_streamer_command()))
+        self._set_text(self.ephemeris_cmd, format_command(self.build_ephemeris_command()))
 
     def pick_file(self, var_name: str, filetypes: list[tuple[str, str]]) -> None:
         path = filedialog.askopenfilename(initialdir=ROOT, filetypes=filetypes)
@@ -367,7 +497,8 @@ class Launcher(tk.Tk):
     def _refresh_status(self) -> None:
         dash = "running" if self.dashboard.is_running() else "stopped"
         stream = "running" if self.streamer.is_running() else "stopped"
-        self.status_label.configure(text=f"Dashboard: {dash} | Streamer: {stream}")
+        eph = "running" if self.ephemeris.is_running() else "stopped"
+        self.status_label.configure(text=f"Dashboard: {dash} | Streamer: {stream} | Ephemeris: {eph}")
         self.after(600, self._refresh_status)
 
     def _set_text(self, widget: tk.Text, value: str) -> None:
@@ -375,7 +506,7 @@ class Launcher(tk.Tk):
         widget.insert("1.0", value)
 
     def _on_close(self) -> None:
-        if self.dashboard.is_running() or self.streamer.is_running():
+        if self.dashboard.is_running() or self.streamer.is_running() or self.ephemeris.is_running():
             if not messagebox.askyesno("退出启动器", "有进程仍在运行，是否停止它们并退出？"):
                 return
         self.stop_all()

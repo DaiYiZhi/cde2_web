@@ -1,2 +1,3 @@
 aiohttp>=3.9
 rebound>=4.0
+spiceypy>=6.0

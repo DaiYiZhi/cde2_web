@@ -88,6 +88,33 @@ The page should show `connected`, 100 bodies, realtime table updates, accelerati
 
 The generated file is a REBOUND binary/SimulationArchive input. It can be reused by `rebound_to_jolt.py --input`.
 
+## Build Solar-System Inputs From Local SPICE Kernels
+
+Download local NASA/JPL NAIF kernels. Kernel files are stored under
+`data/ephemeris/` and ignored by git.
+
+```powershell
+.\.conda\python.exe scripts\download_spice_kernels.py
+```
+
+Convert `de440.bsp` into a CDE2 snapshot, a REBOUND initial-state input, and an
+optional `CDE2TRK1` trajectory rail cache for future Jolt runtime sampling:
+
+```powershell
+.\.conda\python.exe scripts\create_solar_system_from_spice.py `
+  --epoch "2026-05-21 00:00:00 UTC" `
+  --snapshot-json temp\inputs\solar_system_de440.json `
+  --rebound-output temp\inputs\solar_system_de440.bin `
+  --rails-output temp\rails\solar_system_de440.trk `
+  --duration-days 365 `
+  --sample-dt-hours 1
+```
+
+The REBOUND output can be selected in `launcher.py` or passed to
+`rebound_to_jolt.py --input`. The rail cache is intended for the planned
+C++/Jolt path where large solar-system bodies are kinematic rails and dynamic
+entities are driven by game logic, REBOUND, Jolt, or custom forces.
+
 ## Replay A JSONL File Instead
 
 `test_collision.py` can generate JSONL streams compatible with the dashboard:
