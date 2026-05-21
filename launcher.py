@@ -126,9 +126,12 @@ class Launcher(tk.Tk):
             "dash_web_port": tk.StringVar(value="8766"),
             "dash_speed": tk.StringVar(value="1"),
             "dash_g": tk.StringVar(value="1.0"),
+            "stream_source": tk.StringVar(value="rebound"),
             "stream_input": tk.StringVar(value=str(DEFAULT_INPUT)),
+            "stream_rails_input": tk.StringVar(value=str(DEFAULT_EPHEMERIS_RAILS)),
             "stream_snapshot": tk.StringVar(value="-1"),
             "stream_integrator": tk.StringVar(value=""),
+            "stream_dt": tk.StringVar(value=""),
             "stream_t_end": tk.StringVar(value="3600"),
             "stream_dt_out": tk.StringVar(value="0.1"),
             "stream_position_scale": tk.StringVar(value="1.0"),
@@ -246,10 +249,15 @@ class Launcher(tk.Tk):
         input_box = ttk.LabelFrame(tab, text="输入与积分", padding=10)
         input_box.grid(row=0, column=0, columnspan=6, sticky="ew", pady=(0, 10))
         input_box.columnconfigure(1, weight=1)
-        labeled_entry(input_box, 0, 0, "Input", self.vars["stream_input"], width=56)
+        ttk.Radiobutton(input_box, text="REBOUND input", variable=self.vars["stream_source"], value="rebound").grid(row=0, column=0, sticky="w")
+        ttk.Entry(input_box, textvariable=self.vars["stream_input"], width=64).grid(row=0, column=1, sticky="ew", padx=(0, 12), pady=4)
         ttk.Button(input_box, text="浏览", command=lambda: self.pick_file("stream_input", [("REBOUND input", "*.bin"), ("All files", "*.*")])).grid(row=0, column=2, padx=6)
-        labeled_entry(input_box, 1, 0, "Snapshot", self.vars["stream_snapshot"], width=10)
-        labeled_entry(input_box, 1, 2, "Integrator", self.vars["stream_integrator"], width=14)
+        ttk.Radiobutton(input_box, text="Rail cache", variable=self.vars["stream_source"], value="rails").grid(row=1, column=0, sticky="w")
+        ttk.Entry(input_box, textvariable=self.vars["stream_rails_input"], width=64).grid(row=1, column=1, sticky="ew", padx=(0, 12), pady=4)
+        ttk.Button(input_box, text="Browse", command=lambda: self.pick_file("stream_rails_input", [("CDE2 rails", "*.trk"), ("All files", "*.*")])).grid(row=1, column=2, padx=6)
+        labeled_entry(input_box, 2, 0, "Snapshot", self.vars["stream_snapshot"], width=10)
+        labeled_entry(input_box, 2, 2, "Integrator", self.vars["stream_integrator"], width=14)
+        labeled_entry(input_box, 2, 4, "Internal dt", self.vars["stream_dt"], width=12)
 
         sim_box = ttk.LabelFrame(tab, text="时间与缩放", padding=10)
         sim_box.grid(row=1, column=0, columnspan=6, sticky="ew", pady=(0, 10))
@@ -323,6 +331,7 @@ class Launcher(tk.Tk):
         ttk.Button(actions, text="Convert ephemeris", command=self.convert_ephemeris).grid(row=0, column=0, padx=(0, 8))
         ttk.Button(actions, text="Stop import", command=self.stop_ephemeris).grid(row=0, column=1, padx=8)
         ttk.Button(actions, text="Use generated REBOUND input", command=self.use_ephemeris_rebound_input).grid(row=0, column=2, padx=8)
+        ttk.Button(actions, text="Use generated rail cache", command=self.use_ephemeris_rails_input).grid(row=0, column=3, padx=8)
 
         preview = ttk.LabelFrame(tab, text="Command preview", padding=10)
         preview.grid(row=4, column=0, columnspan=6, sticky="nsew")
@@ -346,6 +355,28 @@ class Launcher(tk.Tk):
         return command
 
     def build_streamer_command(self) -> list[str]:
+        if self.get("stream_source") == "rails":
+            command = [str(PYTHON), "rails_to_jolt.py"]
+            if self.get("stream_rails_input"):
+                command += ["--input", self.get("stream_rails_input")]
+            command += [
+                "--t-end", self.get("stream_t_end"),
+                "--dt-out", self.get("stream_dt_out"),
+                "--position-scale", self.get("stream_position_scale"),
+                "--radius-scale", self.get("stream_radius_scale"),
+                "--default-radius", self.get("stream_default_radius"),
+                "--object-layer", self.get("stream_object_layer"),
+                "--time-scale", self.get("stream_time_scale"),
+                "--mode", self.get("stream_mode"),
+            ]
+            if bool(self.vars["stream_realtime"].get()):
+                command.append("--realtime")
+            if self.get("stream_mode") == "file":
+                command += ["--output", self.get("stream_output")]
+            if self.get("stream_mode") in ("tcp", "udp"):
+                command += ["--host", self.get("stream_host"), "--port", self.get("stream_port")]
+            return command
+
         command = [str(PYTHON), "rebound_to_jolt.py"]
         if self.get("stream_input"):
             command += ["--input", self.get("stream_input")]
@@ -353,6 +384,8 @@ class Launcher(tk.Tk):
             command += ["--snapshot", self.get("stream_snapshot")]
         if self.get("stream_integrator"):
             command += ["--integrator", self.get("stream_integrator")]
+        if self.get("stream_dt"):
+            command += ["--dt", self.get("stream_dt")]
         command += [
             "--t-end", self.get("stream_t_end"),
             "--dt-out", self.get("stream_dt_out"),
@@ -407,6 +440,7 @@ class Launcher(tk.Tk):
     def start_realtime_combo(self) -> None:
         self.vars["dash_source"].set("listen")
         self.vars["stream_mode"].set("tcp")
+        self.vars["stream_source"].set("rebound")
         self.vars["stream_host"].set(self.get("dash_listen_host"))
         self.vars["stream_port"].set(self.get("dash_listen_port"))
         self.vars["stream_realtime"].set(True)
@@ -451,10 +485,21 @@ class Launcher(tk.Tk):
     def use_ephemeris_rebound_input(self) -> None:
         path = self.get("eph_rebound_output")
         self.vars["stream_input"].set(path)
+        self.vars["stream_source"].set("rebound")
         self.vars["stream_snapshot"].set("-1")
+        self.vars["stream_integrator"].set("whfast")
+        self.vars["stream_dt"].set("86400")
         self.refresh_command_preview()
         if not Path(path).exists():
             messagebox.showwarning("Input not found", f"REBOUND input does not exist yet:\n{path}")
+
+    def use_ephemeris_rails_input(self) -> None:
+        path = self.get("eph_rails_output")
+        self.vars["stream_rails_input"].set(path)
+        self.vars["stream_source"].set("rails")
+        self.refresh_command_preview()
+        if not Path(path).exists():
+            messagebox.showwarning("Input not found", f"Rail cache does not exist yet:\n{path}")
 
     def stop_all(self) -> None:
         self.stop_ephemeris()

@@ -352,6 +352,8 @@ def run(args: argparse.Namespace) -> None:
         sim = build_default_simulation()
     if args.integrator:
         sim.integrator = args.integrator              # 覆盖默认积分器
+    if args.dt is not None:
+        sim.dt = args.dt
 
     with make_sink(args) as sink:
         # 初始握手：先声明刚体属性，再发送初始状态
@@ -360,6 +362,7 @@ def run(args: argparse.Namespace) -> None:
 
         wall_start = time.perf_counter()              # 实时模式用的墙钟起点
         sim_start = float(sim.t)                       # 仿真起始时间
+        lag_warning_count = 0
 
         # 以固定 cadence 推进仿真
         for target_t in stream_times(float(sim.t), args.t_end, args.dt_out):
@@ -372,6 +375,13 @@ def run(args: argparse.Namespace) -> None:
                 delay = desired - (time.perf_counter() - wall_start)
                 if delay > 0.0:
                     time.sleep(delay)
+                elif lag_warning_count < 5 and -delay > 1.0:
+                    print(
+                        f"[rebound_to_jolt] realtime lag {-delay:.2f}s; "
+                        "integration/output is slower than requested time-scale",
+                        file=sys.stderr,
+                    )
+                    lag_warning_count += 1
 
         # 仿真结束标记
         sink.write({"type": "end", "schema": SCHEMA, "time": float(sim.t)})
@@ -387,6 +397,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--input", help="可选的 REBOUND SimulationArchive/bin 输入文件。")
     parser.add_argument("--snapshot", type=int, default=-1, help="使用 --input 时指定快照索引。")
     parser.add_argument("--integrator", help="覆盖 REBOUND 积分器，如 ias15 或 whfast。")
+    parser.add_argument("--dt", type=float, help="Fixed internal timestep for fixed-step integrators such as whfast.")
     # --- 时间控制 ---
     parser.add_argument("--t-end", type=float, default=20.0, help="仿真结束时间（REBOUND 时间单位）。")
     parser.add_argument("--dt-out", type=float, default=1.0 / 60.0, help="输出步长（仿真时间单位，默认约 60 FPS）。")

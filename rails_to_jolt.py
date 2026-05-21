@@ -1,0 +1,232 @@
+#!/usr/bin/env python3
+"""Stream a CDE2TRK1 trajectory rail cache as JSONL kinematic body frames."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import socket
+import struct
+import sys
+import time
+from contextlib import AbstractContextManager
+from pathlib import Path
+from typing import Any
+
+
+ROOT = Path(__file__).resolve().parent
+DEFAULT_INPUT = ROOT / "temp" / "rails" / "solar_system_de440.trk"
+DEFAULT_OUTPUT = ROOT / "temp" / "streams" / "rails_jolt_stream.jsonl"
+MAGIC = b"CDE2TRK1"
+SCHEMA = "rebound.jolt.kinematic.v1"
+
+
+class RailTable:
+    def __init__(self, path: Path) -> None:
+        self.path = path
+        with path.open("rb") as f:
+            magic = f.read(len(MAGIC))
+            if magic != MAGIC:
+                raise ValueError(f"Unsupported rail cache magic in {path}")
+            header_len = struct.unpack("<I", f.read(4))[0]
+            self.header = json.loads(f.read(header_len).decode("utf-8"))
+            self.data_offset = len(MAGIC) + 4 + header_len
+
+        self.frame_count = int(self.header["frame_count"])
+        self.body_count = int(self.header["body_count"])
+        self.sample_dt = float(self.header["sample_dt_seconds"])
+        self.bodies = list(self.header["bodies"])
+        expected = self.frame_count * self.body_count * 6 * 8
+        actual = path.stat().st_size - self.data_offset
+        if actual != expected:
+            raise ValueError(f"Rail data size mismatch: {actual} != {expected}")
+        self._file = path.open("rb")
+
+    def close(self) -> None:
+        self._file.close()
+
+    def _read_frame(self, frame_index: int) -> list[tuple[float, float, float, float, float, float]]:
+        frame_index = max(0, min(frame_index, self.frame_count - 1))
+        offset = self.data_offset + frame_index * self.body_count * 6 * 8
+        self._file.seek(offset)
+        raw = self._file.read(self.body_count * 6 * 8)
+        values = struct.unpack("<" + "6d" * self.body_count, raw)
+        return [tuple(values[i * 6:(i + 1) * 6]) for i in range(self.body_count)]
+
+    def sample(self, t_seconds: float) -> list[tuple[float, float, float, float, float, float]]:
+        if self.frame_count <= 1 or self.sample_dt <= 0:
+            return self._read_frame(0)
+        position = max(0.0, min(t_seconds / self.sample_dt, self.frame_count - 1))
+        left = int(position)
+        if left >= self.frame_count - 1:
+            return self._read_frame(self.frame_count - 1)
+        alpha = position - left
+        a = self._read_frame(left)
+        b = self._read_frame(left + 1)
+        out = []
+        for av, bv in zip(a, b):
+            out.append(tuple(av[i] + (bv[i] - av[i]) * alpha for i in range(6)))
+        return out
+
+
+class Sink(AbstractContextManager):
+    def write(self, packet: dict[str, Any]) -> None:
+        raise NotImplementedError
+
+    def close(self) -> None:
+        pass
+
+    def __exit__(self, exc_type, exc, tb) -> None:
+        self.close()
+
+
+class StdoutSink(Sink):
+    def write(self, packet: dict[str, Any]) -> None:
+        print(json.dumps(packet, separators=(",", ":")), flush=True)
+
+
+class FileSink(Sink):
+    def __init__(self, path: Path) -> None:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        self._file = path.open("w", encoding="utf-8", newline="\n")
+
+    def write(self, packet: dict[str, Any]) -> None:
+        self._file.write(json.dumps(packet, separators=(",", ":")) + "\n")
+        self._file.flush()
+
+    def close(self) -> None:
+        self._file.close()
+
+
+class TCPSink(Sink):
+    def __init__(self, host: str, port: int) -> None:
+        self._socket = socket.create_connection((host, port))
+
+    def write(self, packet: dict[str, Any]) -> None:
+        self._socket.sendall(json.dumps(packet, separators=(",", ":")).encode("utf-8") + b"\n")
+
+    def close(self) -> None:
+        self._socket.close()
+
+
+class UDPSink(Sink):
+    def __init__(self, host: str, port: int) -> None:
+        self._socket = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self._address = (host, port)
+
+    def write(self, packet: dict[str, Any]) -> None:
+        payload = json.dumps(packet, separators=(",", ":")).encode("utf-8")
+        if len(payload) > 65000:
+            raise RuntimeError("UDP packet is too large; use tcp or file")
+        self._socket.sendto(payload, self._address)
+
+    def close(self) -> None:
+        self._socket.close()
+
+
+def make_sink(args: argparse.Namespace) -> Sink:
+    if args.mode == "stdout":
+        return StdoutSink()
+    if args.mode == "file":
+        return FileSink(Path(args.output))
+    if args.mode == "tcp":
+        return TCPSink(args.host, args.port)
+    if args.mode == "udp":
+        return UDPSink(args.host, args.port)
+    raise ValueError(args.mode)
+
+
+def create_packet(table: RailTable, args: argparse.Namespace) -> dict[str, Any]:
+    bodies = []
+    for i, body in enumerate(table.bodies):
+        radius = float(body.get("radius", args.default_radius)) * args.radius_scale
+        bodies.append(
+            {
+                "body_id": body.get("body_id", f"rail_{i}"),
+                "source_index": i,
+                "motion_type": "kinematic",
+                "object_layer": args.object_layer,
+                "shape": {"type": "sphere", "radius": radius},
+                "mass": float(body.get("mass_kg", 0.0)),
+                "display_name": body.get("display_name"),
+                "tags": {
+                    "group": body.get("group", "unknown"),
+                    "source": "rail",
+                    "barycenter": bool(body.get("barycenter", False)),
+                },
+                "user_data": i,
+            }
+        )
+    return {"type": "create_bodies", "schema": SCHEMA, "bodies": bodies}
+
+
+def snapshot_packet(table: RailTable, states: list[tuple[float, float, float, float, float, float]], t: float, args: argparse.Namespace) -> dict[str, Any]:
+    scale = args.position_scale
+    bodies = []
+    for i, state in enumerate(states):
+        meta = table.bodies[i]
+        bodies.append(
+            {
+                "body_id": meta.get("body_id", f"rail_{i}"),
+                "source_index": i,
+                "position": [state[0] * scale, state[1] * scale, state[2] * scale],
+                "rotation_xyzw": [0.0, 0.0, 0.0, 1.0],
+                "linear_velocity": [state[3] * scale, state[4] * scale, state[5] * scale],
+                "angular_velocity": [0.0, 0.0, 0.0],
+                "mass": float(meta.get("mass_kg", 0.0)),
+            }
+        )
+    return {"type": "snapshot", "schema": SCHEMA, "time": t, "bodies": bodies}
+
+
+def iter_times(t_end: float, dt_out: float):
+    steps = int(t_end / dt_out)
+    yield 0.0
+    for i in range(1, steps + 1):
+        yield i * dt_out
+
+
+def run(args: argparse.Namespace) -> None:
+    table = RailTable(Path(args.input))
+    try:
+        t_end = args.t_end if args.t_end is not None else float(table.header["duration_seconds"])
+        dt_out = args.dt_out if args.dt_out is not None else table.sample_dt
+        with make_sink(args) as sink:
+            sink.write(create_packet(table, args))
+            wall_start = time.perf_counter()
+            lag_warning_count = 0
+            for t in iter_times(t_end, dt_out):
+                sink.write(snapshot_packet(table, table.sample(t), t, args))
+                if args.realtime:
+                    desired = t / args.time_scale
+                    delay = desired - (time.perf_counter() - wall_start)
+                    if delay > 0:
+                        time.sleep(delay)
+                    elif lag_warning_count < 5 and -delay > 1:
+                        print(f"[rails_to_jolt] realtime lag {-delay:.2f}s", file=sys.stderr)
+                        lag_warning_count += 1
+            sink.write({"type": "end", "schema": SCHEMA, "time": t_end})
+    finally:
+        table.close()
+
+
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description="Stream CDE2TRK1 rails as dashboard/Jolt JSONL.")
+    parser.add_argument("--input", default=str(DEFAULT_INPUT), help="CDE2TRK1 rail cache.")
+    parser.add_argument("--t-end", type=float, help="End time in rail seconds; default uses rail duration.")
+    parser.add_argument("--dt-out", type=float, help="Output interval in rail seconds; default uses rail sample dt.")
+    parser.add_argument("--position-scale", type=float, default=1.0, help="Position/velocity scale applied to rail units.")
+    parser.add_argument("--radius-scale", type=float, default=1.0, help="Radius scale.")
+    parser.add_argument("--default-radius", type=float, default=1.0, help="Fallback radius.")
+    parser.add_argument("--object-layer", default="MOVING", help="Jolt object layer.")
+    parser.add_argument("--realtime", action="store_true", help="Pace output by wall clock.")
+    parser.add_argument("--time-scale", type=float, default=1.0, help="Rail seconds per wall-clock second.")
+    parser.add_argument("--mode", choices=("stdout", "file", "tcp", "udp"), default="stdout")
+    parser.add_argument("--output", default=str(DEFAULT_OUTPUT), help="File output path.")
+    parser.add_argument("--host", default="127.0.0.1", help="TCP/UDP host.")
+    parser.add_argument("--port", type=int, default=7777, help="TCP/UDP port.")
+    return parser.parse_args()
+
+
+if __name__ == "__main__":
+    run(parse_args())

@@ -18,6 +18,7 @@
     groupCollapsed: {},
     focusBodyIdx: null,
     referenceBodyIdx: null,
+    viewExtentOverride: null,
     sortCol: null,
     sortAsc: true,
     filterText: "",
@@ -115,7 +116,7 @@
   orbitCanvas.addEventListener("pointercancel", endOrbitDrag);
   orbitCanvas.addEventListener("wheel", function (e) {
     e.preventDefault();
-    orbitCamera.zoom = clamp(orbitCamera.zoom * Math.exp(-e.deltaY * 0.001), 20, 600);
+    orbitCamera.zoom = clamp(orbitCamera.zoom * Math.exp(-e.deltaY * 0.001), 0.5, 200000);
     updateOrbitChart();
   }, { passive: false });
 
@@ -140,9 +141,11 @@
     if (!button || menuBodyIdx == null) return;
     if (button.dataset.action === "focus") {
       state.focusBodyIdx = menuBodyIdx;
+      fitOrbitToBody(menuBodyIdx);
     } else if (button.dataset.action === "reference") {
       state.referenceBodyIdx = menuBodyIdx;
       state.focusBodyIdx = null;
+      state.viewExtentOverride = null;
     }
     hideBodyMenu();
     renderTables();
@@ -185,6 +188,7 @@
       state.events = [];
       state.focusBodyIdx = null;
       state.referenceBodyIdx = null;
+      state.viewExtentOverride = null;
       msg.bodies.forEach(function (b) {
         state.trails[b.idx] = [];
       });
@@ -509,6 +513,30 @@
     return body ? point3D(body) : null;
   }
 
+  function distanceBetweenBodies(aIdx, bIdx) {
+    var a = currentBodyPoint(aIdx);
+    var b = currentBodyPoint(bIdx);
+    if (!a || !b) return null;
+    var dx = a.x - b.x;
+    var dy = a.y - b.y;
+    var dz = a.z - b.z;
+    return Math.sqrt(dx * dx + dy * dy + dz * dz);
+  }
+
+  function fitOrbitToBody(idx) {
+    var best = null;
+    state.bodies.forEach(function (meta) {
+      if (meta.idx === idx) return;
+      var d = distanceBetweenBodies(idx, meta.idx);
+      if (d == null || d <= 0) return;
+      if (best == null || d < best) best = d;
+    });
+    if (best != null) {
+      state.viewExtentOverride = best * 2.5;
+      orbitCamera.zoom = 120;
+    }
+  }
+
   function currentReferencePoint() {
     if (state.referenceBodyIdx == null) return null;
     return currentBodyPoint(state.referenceBodyIdx);
@@ -559,6 +587,9 @@
   }
 
   function getOrbitExtent() {
+    if (state.viewExtentOverride != null && state.viewExtentOverride > 0) {
+      return state.viewExtentOverride;
+    }
     var extent = 1;
     state.bodies.forEach(function (meta) {
       var trail = state.trails[meta.idx] || [];

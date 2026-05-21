@@ -232,6 +232,8 @@ def run(args: argparse.Namespace) -> None:
     sim = load_simulation(Path(args.input), args.snapshot) if args.input else build_default_simulation()
     if args.integrator:
         sim.integrator = args.integrator
+    if args.dt is not None:
+        sim.dt = args.dt
 
     with make_binary_sink(args) as sink:
         sink.write_bytes(build_create_frame(sim, args))
@@ -239,6 +241,7 @@ def run(args: argparse.Namespace) -> None:
 
         wall_start = time.perf_counter()
         sim_start = float(sim.t)
+        lag_warning_count = 0
 
         for target_t in stream_times(float(sim.t), args.t_end, args.dt_out):
             sim.integrate(target_t)
@@ -249,6 +252,13 @@ def run(args: argparse.Namespace) -> None:
                 delay = desired - (time.perf_counter() - wall_start)
                 if delay > 0.0:
                     time.sleep(delay)
+                elif lag_warning_count < 5 and -delay > 1.0:
+                    print(
+                        f"[rebound_binary_stream] realtime lag {-delay:.2f}s; "
+                        "integration/output is slower than requested time-scale",
+                        file=sys.stderr,
+                    )
+                    lag_warning_count += 1
 
         sink.write_bytes(build_end_frame(sim))
 
@@ -262,6 +272,7 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--input", help="REBOUND SimulationArchive/bin 输入文件。")
     p.add_argument("--snapshot", type=int, default=-1, help="输入文件快照索引。")
     p.add_argument("--integrator", help="覆盖积分器类型（如 ias15, leapfrog）。")
+    p.add_argument("--dt", type=float, help="Fixed internal timestep for fixed-step integrators such as whfast.")
     p.add_argument("--t-end", type=float, default=20.0, help="仿真结束时间。")
     p.add_argument("--dt-out", type=float, default=1.0 / 60.0, help="输出步长（默认 60 FPS）。")
     p.add_argument("--position-scale", type=float, default=1.0, help="坐标缩放系数。")
