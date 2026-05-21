@@ -122,7 +122,9 @@ class Launcher(tk.Tk):
         self.protocol("WM_DELETE_WINDOW", self._on_close)
 
     def _build_vars(self) -> None:
+        runtime_time_scale = tk.StringVar(value="1.0")
         self.vars = {
+            "runtime_time_scale": runtime_time_scale,
             "dash_source": tk.StringVar(value="listen"),
             "dash_listen_host": tk.StringVar(value="127.0.0.1"),
             "dash_listen_port": tk.StringVar(value="7777"),
@@ -145,7 +147,7 @@ class Launcher(tk.Tk):
             "stream_object_layer": tk.StringVar(value="MOVING"),
             "stream_include_static": tk.BooleanVar(value=True),
             "stream_realtime": tk.BooleanVar(value=True),
-            "stream_time_scale": tk.StringVar(value="1.0"),
+            "stream_time_scale": runtime_time_scale,
             "stream_mode": tk.StringVar(value="tcp"),
             "stream_output": tk.StringVar(value=str(DEFAULT_STREAM_OUTPUT)),
             "stream_host": tk.StringVar(value="127.0.0.1"),
@@ -158,7 +160,7 @@ class Launcher(tk.Tk):
             "jolt_stream_time_scale": tk.StringVar(value="1.0"),
             "jolt_duration": tk.StringVar(value="3600"),
             "jolt_physics_dt": tk.StringVar(value="0.0166667"),
-            "jolt_time_scale": tk.StringVar(value="3600"),
+            "jolt_time_scale": runtime_time_scale,
             "jolt_position_scale": tk.StringVar(value="1e-11"),
             "jolt_radius_scale": tk.StringVar(value="1e-11"),
             "jolt_origin_body": tk.StringVar(value="earth"),
@@ -184,7 +186,7 @@ class Launcher(tk.Tk):
 
     def _build_ui(self) -> None:
         self.columnconfigure(0, weight=1)
-        self.rowconfigure(1, weight=1)
+        self.rowconfigure(2, weight=1)
 
         toolbar = ttk.Frame(self, padding=(10, 8, 10, 4))
         toolbar.grid(row=0, column=0, sticky="ew")
@@ -201,8 +203,14 @@ class Launcher(tk.Tk):
         self.status_label = ttk.Label(toolbar, text="Dashboard: stopped | Streamer: stopped | Jolt: stopped")
         self.status_label.grid(row=0, column=10, sticky="e")
 
+        timing = ttk.Frame(self, padding=(10, 0, 10, 6))
+        timing.grid(row=1, column=0, sticky="ew")
+        timing.columnconfigure(6, weight=1)
+        labeled_entry(timing, 0, 0, "Runtime time-scale", self.vars["runtime_time_scale"], width=12)
+        ttk.Label(timing, text="sim seconds per wall-clock second").grid(row=0, column=2, sticky="w", padx=(0, 14))
+
         pane = ttk.PanedWindow(self, orient=tk.VERTICAL)
-        pane.grid(row=1, column=0, sticky="nsew", padx=10, pady=(0, 10))
+        pane.grid(row=2, column=0, sticky="nsew", padx=10, pady=(0, 10))
 
         config_frame = ttk.Frame(pane)
         config_frame.columnconfigure(0, weight=1)
@@ -288,8 +296,7 @@ class Launcher(tk.Tk):
         sim_box.grid(row=1, column=0, columnspan=6, sticky="ew", pady=(0, 10))
         labeled_entry(sim_box, 0, 0, "t-end", self.vars["stream_t_end"], width=12)
         labeled_entry(sim_box, 0, 2, "dt-out", self.vars["stream_dt_out"], width=12)
-        labeled_entry(sim_box, 0, 4, "time-scale", self.vars["stream_time_scale"], width=12)
-        ttk.Checkbutton(sim_box, text="realtime", variable=self.vars["stream_realtime"]).grid(row=0, column=6, padx=8, sticky="w")
+        ttk.Checkbutton(sim_box, text="realtime", variable=self.vars["stream_realtime"]).grid(row=0, column=4, padx=8, sticky="w")
         labeled_entry(sim_box, 1, 0, "position-scale", self.vars["stream_position_scale"], width=12)
         labeled_entry(sim_box, 1, 2, "radius-scale", self.vars["stream_radius_scale"], width=12)
         labeled_entry(sim_box, 1, 4, "default-radius", self.vars["stream_default_radius"], width=12)
@@ -333,13 +340,11 @@ class Launcher(tk.Tk):
         ttk.Button(mode_box, text="浏览", command=lambda: self.pick_file("jolt_rails_input", [("CDE2 rails", "*.trk"), ("All files", "*.*")])).grid(row=0, column=2, padx=6)
         ttk.Radiobutton(mode_box, text="Binary stream 监听", variable=self.vars["jolt_mode"], value="stream").grid(row=1, column=0, sticky="w")
         labeled_entry(mode_box, 1, 1, "Port", self.vars["jolt_stream_port"], width=12)
-        labeled_entry(mode_box, 1, 3, "Stream time-scale", self.vars["jolt_stream_time_scale"], width=14)
 
         rail_box = ttk.LabelFrame(tab, text="Rail 时间与坐标", padding=10)
         rail_box.grid(row=2, column=0, columnspan=6, sticky="ew", pady=(0, 10))
         labeled_entry(rail_box, 0, 0, "Duration", self.vars["jolt_duration"], width=12)
-        labeled_entry(rail_box, 0, 2, "Rail time-scale", self.vars["jolt_time_scale"], width=12)
-        labeled_entry(rail_box, 0, 4, "Origin body", self.vars["jolt_origin_body"], width=14)
+        labeled_entry(rail_box, 0, 2, "Origin body", self.vars["jolt_origin_body"], width=14)
         labeled_entry(rail_box, 1, 0, "Position scale", self.vars["jolt_position_scale"], width=12)
         labeled_entry(rail_box, 1, 2, "Radius scale", self.vars["jolt_radius_scale"], width=12)
         ttk.Checkbutton(rail_box, text="realtime", variable=self.vars["jolt_realtime"]).grid(row=1, column=4, columnspan=2, sticky="w", padx=8)
@@ -501,8 +506,9 @@ class Launcher(tk.Tk):
                 command.append("--no-realtime")
         else:
             command += ["--port", self.get("jolt_stream_port")]
-            if self.get("jolt_stream_time_scale"):
-                command += ["--time-scale", self.get("jolt_stream_time_scale")]
+            stream_scale = self.get("jolt_stream_time_scale")
+            if stream_scale and stream_scale != "1.0":
+                command += ["--time-scale", stream_scale]
 
         if self.get("jolt_physics_dt"):
             command += ["--physics-dt", self.get("jolt_physics_dt")]
@@ -558,7 +564,6 @@ class Launcher(tk.Tk):
     def start_realtime_combo(self) -> None:
         self.vars["dash_source"].set("listen")
         self.vars["stream_mode"].set("tcp")
-        self.vars["stream_source"].set("rebound")
         self.vars["stream_host"].set(self.get("dash_listen_host"))
         self.vars["stream_port"].set(self.get("dash_listen_port"))
         self.vars["stream_realtime"].set(True)
@@ -625,6 +630,7 @@ class Launcher(tk.Tk):
         self.vars["stream_snapshot"].set("-1")
         self.vars["stream_integrator"].set("whfast")
         self.vars["stream_dt"].set("86400")
+        self._apply_ephemeris_timing_preset()
         self.refresh_command_preview()
         if not Path(path).exists():
             messagebox.showwarning("Input not found", f"REBOUND input does not exist yet:\n{path}")
@@ -635,6 +641,7 @@ class Launcher(tk.Tk):
         self.vars["stream_source"].set("rails")
         self.vars["jolt_rails_input"].set(path)
         self.vars["jolt_mode"].set("rails")
+        self._apply_ephemeris_timing_preset()
         scale_by_unit = {"cm": "1e-11", "m": "1e-9", "km": "1e-6"}
         scale = scale_by_unit.get(self.get("eph_rails_units"), "")
         if scale:
@@ -643,6 +650,20 @@ class Launcher(tk.Tk):
         self.refresh_command_preview()
         if not Path(path).exists():
             messagebox.showwarning("Input not found", f"Rail cache does not exist yet:\n{path}")
+
+    def _apply_ephemeris_timing_preset(self) -> None:
+        duration_seconds = max(0.0, self._float_var("eph_duration_days", 365.0) * 86400.0)
+        sample_seconds = max(1.0, self._float_var("eph_sample_dt_hours", 1.0) * 3600.0)
+        self.vars["stream_t_end"].set(format_number(duration_seconds))
+        self.vars["stream_dt_out"].set(format_number(sample_seconds))
+        self.vars["jolt_duration"].set(format_number(duration_seconds))
+        self.vars["runtime_time_scale"].set(format_number(sample_seconds))
+
+    def _float_var(self, var_name: str, fallback: float) -> float:
+        try:
+            return float(self.get(var_name))
+        except ValueError:
+            return fallback
 
     def stop_all(self) -> None:
         self.stop_ephemeris()
@@ -724,6 +745,12 @@ def shell_quote(value: str) -> str:
     if not value or any(ch.isspace() or ch in "'\"$`" for ch in value):
         return "'" + value.replace("'", "'\\''") + "'"
     return value
+
+
+def format_number(value: float) -> str:
+    if value == int(value):
+        return str(int(value))
+    return f"{value:g}"
 
 
 def timestamp() -> str:
