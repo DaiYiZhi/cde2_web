@@ -127,7 +127,7 @@ temp\build\jolt-consumer\Debug\JoltConsumer.exe `
   --physics-dt 0.0166667 `
   --time-scale 3600 `
   --position-scale 1e-11 `
-  --radius-scale 1e-6 `
+  --radius-scale 1e-11 `
   --origin-body earth `
   --no-realtime
 ```

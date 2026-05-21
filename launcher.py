@@ -25,6 +25,10 @@ DEFAULT_BODY_CONFIG = ROOT / "data" / "ephemeris" / "body_constants.json"
 DEFAULT_EPHEMERIS_JSON = ROOT / "temp" / "inputs" / "solar_system_de440.json"
 DEFAULT_EPHEMERIS_REBOUND = ROOT / "temp" / "inputs" / "solar_system_de440.bin"
 DEFAULT_EPHEMERIS_RAILS = ROOT / "temp" / "rails" / "solar_system_de440.trk"
+DEFAULT_JOLT_RELEASE_EXE = ROOT / "temp" / "build" / "jolt-consumer" / "Release" / "JoltConsumer.exe"
+DEFAULT_JOLT_DEBUG_EXE = ROOT / "temp" / "build" / "jolt-consumer" / "Debug" / "JoltConsumer.exe"
+DEFAULT_JOLT_EXE = DEFAULT_JOLT_RELEASE_EXE if DEFAULT_JOLT_RELEASE_EXE.exists() else DEFAULT_JOLT_DEBUG_EXE
+POWERSHELL = "powershell.exe" if os.name == "nt" else "pwsh"
 
 
 class ManagedProcess:
@@ -107,6 +111,7 @@ class Launcher(tk.Tk):
         self.log_queue: queue.Queue[str] = queue.Queue()
         self.dashboard = ManagedProcess("dashboard", self.log_queue)
         self.streamer = ManagedProcess("streamer", self.log_queue)
+        self.jolt = ManagedProcess("jolt", self.log_queue)
         self.ephemeris = ManagedProcess("ephemeris", self.log_queue)
 
         self.vars: dict[str, tk.Variable] = {}
@@ -145,6 +150,21 @@ class Launcher(tk.Tk):
             "stream_output": tk.StringVar(value=str(DEFAULT_STREAM_OUTPUT)),
             "stream_host": tk.StringVar(value="127.0.0.1"),
             "stream_port": tk.StringVar(value="7777"),
+            "jolt_exe": tk.StringVar(value=str(DEFAULT_JOLT_EXE)),
+            "jolt_build_config": tk.StringVar(value="Release"),
+            "jolt_mode": tk.StringVar(value="rails"),
+            "jolt_rails_input": tk.StringVar(value=str(DEFAULT_EPHEMERIS_RAILS)),
+            "jolt_stream_port": tk.StringVar(value="7777"),
+            "jolt_stream_time_scale": tk.StringVar(value="1.0"),
+            "jolt_duration": tk.StringVar(value="3600"),
+            "jolt_physics_dt": tk.StringVar(value="0.0166667"),
+            "jolt_time_scale": tk.StringVar(value="3600"),
+            "jolt_position_scale": tk.StringVar(value="1e-11"),
+            "jolt_radius_scale": tk.StringVar(value="1e-11"),
+            "jolt_origin_body": tk.StringVar(value="earth"),
+            "jolt_threads": tk.StringVar(value=""),
+            "jolt_collision_steps": tk.StringVar(value="1"),
+            "jolt_realtime": tk.BooleanVar(value=True),
             "eph_bsp": tk.StringVar(value=str(DEFAULT_BSP)),
             "eph_tls": tk.StringVar(value=str(DEFAULT_TLS)),
             "eph_body_config": tk.StringVar(value=str(DEFAULT_BODY_CONFIG)),
@@ -168,16 +188,18 @@ class Launcher(tk.Tk):
 
         toolbar = ttk.Frame(self, padding=(10, 8, 10, 4))
         toolbar.grid(row=0, column=0, sticky="ew")
-        toolbar.columnconfigure(8, weight=1)
+        toolbar.columnconfigure(10, weight=1)
         ttk.Button(toolbar, text="启动实时组合", command=self.start_realtime_combo).grid(row=0, column=0, padx=(0, 6))
         ttk.Button(toolbar, text="启动 Dashboard", command=self.start_dashboard).grid(row=0, column=1, padx=6)
         ttk.Button(toolbar, text="停止 Dashboard", command=self.stop_dashboard).grid(row=0, column=2, padx=6)
         ttk.Button(toolbar, text="启动 Streamer", command=self.start_streamer).grid(row=0, column=3, padx=6)
         ttk.Button(toolbar, text="停止 Streamer", command=self.stop_streamer).grid(row=0, column=4, padx=6)
-        ttk.Button(toolbar, text="打开网页", command=self.open_dashboard).grid(row=0, column=5, padx=6)
-        ttk.Button(toolbar, text="停止全部", command=self.stop_all).grid(row=0, column=6, padx=6)
-        self.status_label = ttk.Label(toolbar, text="Dashboard: stopped | Streamer: stopped")
-        self.status_label.grid(row=0, column=8, sticky="e")
+        ttk.Button(toolbar, text="启动 Jolt", command=self.start_jolt).grid(row=0, column=5, padx=6)
+        ttk.Button(toolbar, text="停止 Jolt", command=self.stop_jolt).grid(row=0, column=6, padx=6)
+        ttk.Button(toolbar, text="打开网页", command=self.open_dashboard).grid(row=0, column=7, padx=6)
+        ttk.Button(toolbar, text="停止全部", command=self.stop_all).grid(row=0, column=8, padx=6)
+        self.status_label = ttk.Label(toolbar, text="Dashboard: stopped | Streamer: stopped | Jolt: stopped")
+        self.status_label.grid(row=0, column=10, sticky="e")
 
         pane = ttk.PanedWindow(self, orient=tk.VERTICAL)
         pane.grid(row=1, column=0, sticky="nsew", padx=10, pady=(0, 10))
@@ -192,12 +214,15 @@ class Launcher(tk.Tk):
 
         dash_tab = ttk.Frame(notebook, padding=10)
         stream_tab = ttk.Frame(notebook, padding=10)
+        jolt_tab = ttk.Frame(notebook, padding=10)
         ephemeris_tab = ttk.Frame(notebook, padding=10)
         notebook.add(dash_tab, text="Dashboard")
         notebook.add(stream_tab, text="REBOUND Streamer")
+        notebook.add(jolt_tab, text="JoltConsumer")
         notebook.add(ephemeris_tab, text="Ephemeris Import")
         self._build_dashboard_tab(dash_tab)
         self._build_streamer_tab(stream_tab)
+        self._build_jolt_tab(jolt_tab)
         self._build_ephemeris_tab(ephemeris_tab)
 
         log_frame = ttk.Frame(pane, padding=(0, 8, 0, 0))
@@ -285,6 +310,56 @@ class Launcher(tk.Tk):
         preview.columnconfigure(0, weight=1)
         self.streamer_cmd = tk.Text(preview, height=5, wrap="word", font=("Cascadia Code", 9))
         self.streamer_cmd.grid(row=0, column=0, sticky="ew")
+        ttk.Button(preview, text="刷新预览", command=self.refresh_command_preview).grid(row=0, column=1, padx=(8, 0), sticky="n")
+
+    def _build_jolt_tab(self, tab: ttk.Frame) -> None:
+        for column in range(6):
+            tab.columnconfigure(column, weight=1 if column in (1, 3, 5) else 0)
+
+        runtime = ttk.LabelFrame(tab, text="C++ 运行时", padding=10)
+        runtime.grid(row=0, column=0, columnspan=6, sticky="ew", pady=(0, 10))
+        runtime.columnconfigure(1, weight=1)
+        labeled_entry(runtime, 0, 0, "JoltConsumer.exe", self.vars["jolt_exe"], width=58)
+        ttk.Button(runtime, text="浏览", command=lambda: self.pick_file("jolt_exe", [("Executable", "*.exe"), ("All files", "*.*")])).grid(row=0, column=2, padx=6)
+        ttk.Label(runtime, text="Build").grid(row=1, column=0, sticky="w", padx=(0, 6), pady=4)
+        ttk.Combobox(runtime, textvariable=self.vars["jolt_build_config"], values=("Debug", "Release", "Distribution"), width=14, state="readonly").grid(row=1, column=1, sticky="w", pady=4)
+        ttk.Button(runtime, text="构建 JoltConsumer", command=self.build_jolt_consumer).grid(row=1, column=2, padx=6, sticky="w")
+
+        mode_box = ttk.LabelFrame(tab, text="模式", padding=10)
+        mode_box.grid(row=1, column=0, columnspan=6, sticky="ew", pady=(0, 10))
+        mode_box.columnconfigure(1, weight=1)
+        ttk.Radiobutton(mode_box, text="Rail cache 直读", variable=self.vars["jolt_mode"], value="rails").grid(row=0, column=0, sticky="w")
+        ttk.Entry(mode_box, textvariable=self.vars["jolt_rails_input"], width=58).grid(row=0, column=1, sticky="ew", padx=(0, 12), pady=4)
+        ttk.Button(mode_box, text="浏览", command=lambda: self.pick_file("jolt_rails_input", [("CDE2 rails", "*.trk"), ("All files", "*.*")])).grid(row=0, column=2, padx=6)
+        ttk.Radiobutton(mode_box, text="Binary stream 监听", variable=self.vars["jolt_mode"], value="stream").grid(row=1, column=0, sticky="w")
+        labeled_entry(mode_box, 1, 1, "Port", self.vars["jolt_stream_port"], width=12)
+        labeled_entry(mode_box, 1, 3, "Stream time-scale", self.vars["jolt_stream_time_scale"], width=14)
+
+        rail_box = ttk.LabelFrame(tab, text="Rail 时间与坐标", padding=10)
+        rail_box.grid(row=2, column=0, columnspan=6, sticky="ew", pady=(0, 10))
+        labeled_entry(rail_box, 0, 0, "Duration", self.vars["jolt_duration"], width=12)
+        labeled_entry(rail_box, 0, 2, "Rail time-scale", self.vars["jolt_time_scale"], width=12)
+        labeled_entry(rail_box, 0, 4, "Origin body", self.vars["jolt_origin_body"], width=14)
+        labeled_entry(rail_box, 1, 0, "Position scale", self.vars["jolt_position_scale"], width=12)
+        labeled_entry(rail_box, 1, 2, "Radius scale", self.vars["jolt_radius_scale"], width=12)
+        ttk.Checkbutton(rail_box, text="realtime", variable=self.vars["jolt_realtime"]).grid(row=1, column=4, columnspan=2, sticky="w", padx=8)
+
+        physics_box = ttk.LabelFrame(tab, text="Jolt 物理步进", padding=10)
+        physics_box.grid(row=3, column=0, columnspan=6, sticky="ew", pady=(0, 10))
+        labeled_entry(physics_box, 0, 0, "physics-dt", self.vars["jolt_physics_dt"], width=12)
+        labeled_entry(physics_box, 0, 2, "threads", self.vars["jolt_threads"], width=12)
+        labeled_entry(physics_box, 0, 4, "collision-steps", self.vars["jolt_collision_steps"], width=12)
+
+        actions = ttk.Frame(tab)
+        actions.grid(row=4, column=0, columnspan=6, sticky="ew", pady=(0, 10))
+        ttk.Button(actions, text="启动 JoltConsumer", command=self.start_jolt).grid(row=0, column=0, padx=(0, 8))
+        ttk.Button(actions, text="停止 JoltConsumer", command=self.stop_jolt).grid(row=0, column=1, padx=8)
+
+        preview = ttk.LabelFrame(tab, text="命令预览", padding=10)
+        preview.grid(row=5, column=0, columnspan=6, sticky="nsew")
+        preview.columnconfigure(0, weight=1)
+        self.jolt_cmd = tk.Text(preview, height=5, wrap="word", font=("Cascadia Code", 9))
+        self.jolt_cmd.grid(row=0, column=0, sticky="ew")
         ttk.Button(preview, text="刷新预览", command=self.refresh_command_preview).grid(row=0, column=1, padx=(8, 0), sticky="n")
 
     def _build_ephemeris_tab(self, tab: ttk.Frame) -> None:
@@ -406,6 +481,49 @@ class Launcher(tk.Tk):
             command += ["--host", self.get("stream_host"), "--port", self.get("stream_port")]
         return command
 
+    def build_jolt_command(self) -> list[str]:
+        exe = self.get("jolt_exe") or str(DEFAULT_JOLT_EXE)
+        command = [exe]
+        if self.get("jolt_mode") == "rails":
+            if self.get("jolt_rails_input"):
+                command += ["--rails", self.get("jolt_rails_input")]
+            if self.get("jolt_duration"):
+                command += ["--duration", self.get("jolt_duration")]
+            if self.get("jolt_time_scale"):
+                command += ["--time-scale", self.get("jolt_time_scale")]
+            if self.get("jolt_position_scale"):
+                command += ["--position-scale", self.get("jolt_position_scale")]
+            if self.get("jolt_radius_scale"):
+                command += ["--radius-scale", self.get("jolt_radius_scale")]
+            if self.get("jolt_origin_body"):
+                command += ["--origin-body", self.get("jolt_origin_body")]
+            if not bool(self.vars["jolt_realtime"].get()):
+                command.append("--no-realtime")
+        else:
+            command += ["--port", self.get("jolt_stream_port")]
+            if self.get("jolt_stream_time_scale"):
+                command += ["--time-scale", self.get("jolt_stream_time_scale")]
+
+        if self.get("jolt_physics_dt"):
+            command += ["--physics-dt", self.get("jolt_physics_dt")]
+        if self.get("jolt_threads"):
+            command += ["--threads", self.get("jolt_threads")]
+        if self.get("jolt_collision_steps"):
+            command += ["--collision-steps", self.get("jolt_collision_steps")]
+        return command
+
+    def build_jolt_build_command(self) -> list[str]:
+        return [
+            POWERSHELL,
+            "-NoProfile",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-File",
+            str(ROOT / "scripts" / "build_jolt_consumer.ps1"),
+            "-Config",
+            self.get("jolt_build_config") or "Release",
+        ]
+
     def build_download_kernels_command(self) -> list[str]:
         return [str(PYTHON), "scripts/download_spice_kernels.py"]
 
@@ -467,6 +585,24 @@ class Launcher(tk.Tk):
     def stop_streamer(self) -> None:
         self.streamer.stop()
 
+    def start_jolt(self) -> None:
+        try:
+            self.jolt.start(self.build_jolt_command())
+        except Exception as exc:
+            messagebox.showerror("JoltConsumer 启动失败", str(exc))
+
+    def stop_jolt(self) -> None:
+        self.jolt.stop()
+
+    def build_jolt_consumer(self) -> None:
+        config = self.get("jolt_build_config") or "Release"
+        self.vars["jolt_exe"].set(str(ROOT / "temp" / "build" / "jolt-consumer" / config / "JoltConsumer.exe"))
+        self.refresh_command_preview()
+        try:
+            self.jolt.start(self.build_jolt_build_command())
+        except Exception as exc:
+            messagebox.showerror("JoltConsumer 构建失败", str(exc))
+
     def download_spice_kernels(self) -> None:
         try:
             self.ephemeris.start(self.build_download_kernels_command())
@@ -497,12 +633,20 @@ class Launcher(tk.Tk):
         path = self.get("eph_rails_output")
         self.vars["stream_rails_input"].set(path)
         self.vars["stream_source"].set("rails")
+        self.vars["jolt_rails_input"].set(path)
+        self.vars["jolt_mode"].set("rails")
+        scale_by_unit = {"cm": "1e-11", "m": "1e-9", "km": "1e-6"}
+        scale = scale_by_unit.get(self.get("eph_rails_units"), "")
+        if scale:
+            self.vars["jolt_position_scale"].set(scale)
+            self.vars["jolt_radius_scale"].set(scale)
         self.refresh_command_preview()
         if not Path(path).exists():
             messagebox.showwarning("Input not found", f"Rail cache does not exist yet:\n{path}")
 
     def stop_all(self) -> None:
         self.stop_ephemeris()
+        self.stop_jolt()
         self.stop_streamer()
         self.stop_dashboard()
 
@@ -512,6 +656,7 @@ class Launcher(tk.Tk):
     def refresh_command_preview(self) -> None:
         self._set_text(self.dashboard_cmd, format_command(self.build_dashboard_command()))
         self._set_text(self.streamer_cmd, format_command(self.build_streamer_command()))
+        self._set_text(self.jolt_cmd, format_command(self.build_jolt_command()))
         self._set_text(self.ephemeris_cmd, format_command(self.build_ephemeris_command()))
 
     def pick_file(self, var_name: str, filetypes: list[tuple[str, str]]) -> None:
@@ -545,8 +690,9 @@ class Launcher(tk.Tk):
     def _refresh_status(self) -> None:
         dash = "running" if self.dashboard.is_running() else "stopped"
         stream = "running" if self.streamer.is_running() else "stopped"
+        jolt = "running" if self.jolt.is_running() else "stopped"
         eph = "running" if self.ephemeris.is_running() else "stopped"
-        self.status_label.configure(text=f"Dashboard: {dash} | Streamer: {stream} | Ephemeris: {eph}")
+        self.status_label.configure(text=f"Dashboard: {dash} | Streamer: {stream} | Jolt: {jolt} | Ephemeris: {eph}")
         self.after(600, self._refresh_status)
 
     def _set_text(self, widget: tk.Text, value: str) -> None:
@@ -554,7 +700,7 @@ class Launcher(tk.Tk):
         widget.insert("1.0", value)
 
     def _on_close(self) -> None:
-        if self.dashboard.is_running() or self.streamer.is_running() or self.ephemeris.is_running():
+        if self.dashboard.is_running() or self.streamer.is_running() or self.jolt.is_running() or self.ephemeris.is_running():
             if not messagebox.askyesno("退出启动器", "有进程仍在运行，是否停止它们并退出？"):
                 return
         self.stop_all()

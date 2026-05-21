@@ -465,13 +465,10 @@ static vector<BodyID> CreateKinematicBodies(PhysicsRuntime &runtime, const vecto
     for (size_t i = 0; i < bodies.size(); ++i)
     {
         float radius = max(0.001f, bodies[i].radius * radius_scale);
-        float mass = bodies[i].mass > 0.0f ? bodies[i].mass : 1.0e-6f;
         BodyCreationSettings settings(new SphereShape(radius), RVec3::sZero(), Quat::sIdentity(), EMotionType::Kinematic, Layers::MOVING);
         settings.mUserData = (uint64_t)i;
-        settings.mOverrideMassProperties = EOverrideMassProperties::CalculateInertia;
-        settings.mMassPropertiesOverride.mMass = mass;
         ids.push_back(body_interface.CreateAndAddBody(settings, EActivation::Activate));
-        cout << "[JoltConsumer] body " << i << ": " << bodies[i].display_name << " radius=" << radius << " mass=" << mass << endl;
+        cout << "[JoltConsumer] body " << i << ": " << bodies[i].display_name << " radius=" << radius << " source_mass=" << bodies[i].mass << endl;
     }
     return ids;
 }
@@ -526,6 +523,7 @@ static int RunRailMode(const Options &options)
          << " physics_dt=" << options.physics_dt
          << " time_scale=" << options.time_scale
          << " threads=" << options.threads
+         << " collision_steps=" << options.collision_steps
          << " origin=" << (origin_index >= 0 ? rails.Bodies()[(size_t)origin_index].display_name : string("none"))
          << endl;
 
@@ -663,8 +661,6 @@ static int RunStreamMode(const Options &options)
 
                 BodyCreationSettings settings(new SphereShape(max(0.001f, radius)), RVec3::sZero(), Quat::sIdentity(), EMotionType::Kinematic, Layers::MOVING);
                 settings.mUserData = (uint64_t)i;
-                settings.mOverrideMassProperties = EOverrideMassProperties::CalculateInertia;
-                settings.mMassPropertiesOverride.mMass = (mass > 0.0f) ? mass : 1.0e-6f;
                 body_ids.push_back(body_interface.CreateAndAddBody(settings, EActivation::Activate));
                 cout << "[JoltConsumer] body " << i << ": " << name << endl;
             }
@@ -784,9 +780,15 @@ static Options ParseArgs(int argc, char **argv)
         else if (arg == "--origin-body")
             options.origin_body = need_value("--origin-body");
         else if (arg == "--threads")
-            options.threads = (uint)max(1, atoi(need_value("--threads")));
+        {
+            int value = atoi(need_value("--threads"));
+            options.threads = (uint)(value > 1 ? value : 1);
+        }
         else if (arg == "--collision-steps")
-            options.collision_steps = (uint)max(1, atoi(need_value("--collision-steps")));
+        {
+            int value = atoi(need_value("--collision-steps"));
+            options.collision_steps = (uint)(value > 1 ? value : 1);
+        }
         else if (arg == "--no-realtime")
             options.realtime = false;
         else
