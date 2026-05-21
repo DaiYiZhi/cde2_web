@@ -1,31 +1,21 @@
-// Jolt Physics Library (https://github.com/jrouwe/JoltPhysics)
-// SPDX-FileCopyrightText: 2021 Jorrit Rouwe
-// SPDX-License-Identifier: MIT
+// JoltConsumer
 //
-// JoltConsumer — 接收 REBOUND 二进制流并驱动 Jolt 运动学刚体。
-//
-// 用法:
-//   JoltConsumer.exe [--port 7777] [--time-scale 1.0]
-//
-// 协议: rebound.jolt.kinematic.binary.v1
-//   帧类型:
-//     0x4A4F4C42  create_bodies — 创建运动学刚体
-//     0x4A4F4C53  snapshot      — 更新刚体位置
-//     0x4A4F4C45  end           — 结束流
+// Modes:
+//   1. Stream mode, compatible with rebound_binary_stream.py.
+//   2. Rail mode, reads CDE2TRK1 trajectory rails directly and drives Jolt at
+//      a fixed physics timestep.
 
-// ── Jolt 头文件 ────────────────────────────────────────────
 #include <Jolt/Jolt.h>
 #include <Jolt/RegisterTypes.h>
 #include <Jolt/Core/Factory.h>
-#include <Jolt/Core/TempAllocator.h>
 #include <Jolt/Core/JobSystemThreadPool.h>
+#include <Jolt/Core/TempAllocator.h>
+#include <Jolt/Physics/Body/BodyActivationListener.h>
+#include <Jolt/Physics/Body/BodyCreationSettings.h>
+#include <Jolt/Physics/Collision/Shape/SphereShape.h>
 #include <Jolt/Physics/PhysicsSettings.h>
 #include <Jolt/Physics/PhysicsSystem.h>
-#include <Jolt/Physics/Collision/Shape/SphereShape.h>
-#include <Jolt/Physics/Body/BodyCreationSettings.h>
-#include <Jolt/Physics/Body/BodyActivationListener.h>
 
-// ── 跨平台 socket ──────────────────────────────────────────
 #ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
 #include <winsock2.h>
@@ -34,58 +24,69 @@
 using socklen_t = int;
 #define SHUT_RDWR SD_BOTH
 #else
-#include <sys/socket.h>
-#include <netinet/in.h>
 #include <arpa/inet.h>
-#include <unistd.h>
 #include <netdb.h>
+#include <netinet/in.h>
+#include <sys/socket.h>
+#include <unistd.h>
 #define SOCKET int
 #define INVALID_SOCKET (-1)
-#define SOCKET_ERROR   (-1)
-#define closesocket    close
+#define SOCKET_ERROR (-1)
+#define closesocket close
 #endif
 
-#include <iostream>
-#include <vector>
-#include <cstring>
-#include <string>
+#include <algorithm>
+#include <chrono>
+#include <cctype>
+#include <cmath>
 #include <cstdarg>
+#include <cstdint>
+#include <cstring>
+#include <fstream>
+#include <iostream>
+#include <limits>
+#include <memory>
+#include <stdexcept>
+#include <string>
+#include <thread>
+#include <vector>
 
 JPH_SUPPRESS_WARNINGS
 
 using namespace JPH;
-using namespace JPH::literals;
 using namespace std;
 
-// ── 二进制协议常量 ──────────────────────────────────────────
 constexpr uint32_t MAGIC_CREATE_BODIES = 0x4A4F4C42;
 constexpr uint32_t MAGIC_SNAPSHOT      = 0x4A4F4C53;
 constexpr uint32_t MAGIC_END           = 0x4A4F4C45;
+constexpr char     RAIL_MAGIC[]        = "CDE2TRK1";
 
-// 帧结构（单字节对齐）
 #pragma pack(push, 1)
-struct ParticleState {
+struct ParticleState
+{
     uint32_t body_index;
     float    x, y, z;
     float    vx, vy, vz;
 };
 static_assert(sizeof(ParticleState) == 28, "ParticleState must be 28 bytes");
 
-struct EndHeader {
-    uint32_t magic;
-    double   time;
+struct RailState
+{
+    double x, y, z;
+    double vx, vy, vz;
 };
-static_assert(sizeof(EndHeader) == 12, "EndHeader must be 12 bytes");
+static_assert(sizeof(RailState) == 48, "RailState must be 48 bytes");
 #pragma pack(pop)
 
-// ── 碰撞层 & 过滤器 ────────────────────────────────────────
-namespace Layers {
+namespace Layers
+{
     static constexpr ObjectLayer NON_MOVING = 0;
     static constexpr ObjectLayer MOVING     = 1;
     static constexpr ObjectLayer NUM_LAYERS = 2;
 }
 
-namespace BroadPhaseLayers {
+namespace BroadPhaseLayers
+{
     static constexpr BroadPhaseLayer NON_MOVING(0);
     static constexpr BroadPhaseLayer MOVING(1);
     static constexpr uint            NUM_LAYERS(2);
@@ -94,7 +95,7 @@ namespace BroadPhaseLayers {
 class ObjectLayerPairFilterImpl : public ObjectLayerPairFilter
 {
 public:
-    virtual bool ShouldCollide(ObjectLayer inObj1, ObjectLayer inObj2) const override
+    bool ShouldCollide(ObjectLayer inObj1, ObjectLayer inObj2) const override
     {
         switch (inObj1)
         {
@@ -113,20 +114,27 @@ public:
         mMapping[Layers::NON_MOVING] = BroadPhaseLayers::NON_MOVING;
         mMapping[Layers::MOVING]     = BroadPhaseLayers::MOVING;
     }
-    virtual uint GetNumBroadPhaseLayers() const override { return BroadPhaseLayers::NUM_LAYERS; }
-    virtual BroadPhaseLayer GetBroadPhaseLayer(ObjectLayer inLayer) const override
+
+    uint GetNumBroadPhaseLayers() const override
+    {
+        return BroadPhaseLayers::NUM_LAYERS;
+    }
+
+    BroadPhaseLayer GetBroadPhaseLayer(ObjectLayer inLayer) const override
     {
         return mMapping[inLayer];
     }
-    virtual const char *GetBroadPhaseLayerName(BroadPhaseLayer inLayer) const override
+
+    const char *GetBroadPhaseLayerName(BroadPhaseLayer inLayer) const override
     {
         switch ((BroadPhaseLayer::Type)inLayer)
         {
-        case (BroadPhaseLayer::Type)BroadPhaseLayers::NON_MOVING:  return "NON_MOVING";
-        case (BroadPhaseLayer::Type)BroadPhaseLayers::MOVING:      return "MOVING";
-        default:                                                    return "INVALID";
+        case (BroadPhaseLayer::Type)BroadPhaseLayers::NON_MOVING: return "NON_MOVING";
+        case (BroadPhaseLayer::Type)BroadPhaseLayers::MOVING:     return "MOVING";
+        default:                                                  return "INVALID";
         }
     }
+
 private:
     BroadPhaseLayer mMapping[Layers::NUM_LAYERS];
 };
@@ -134,7 +142,7 @@ private:
 class ObjectVsBroadPhaseLayerFilterImpl : public ObjectVsBroadPhaseLayerFilter
 {
 public:
-    virtual bool ShouldCollide(ObjectLayer inLayer, BroadPhaseLayer inBP) const override
+    bool ShouldCollide(ObjectLayer inLayer, BroadPhaseLayer inBP) const override
     {
         switch (inLayer)
         {
@@ -145,7 +153,6 @@ public:
     }
 };
 
-// ── 日志回调 ───────────────────────────────────────────────
 static void TraceImpl(const char *inFMT, ...)
 {
     va_list list;
@@ -157,140 +164,464 @@ static void TraceImpl(const char *inFMT, ...)
 }
 
 #ifdef JPH_ENABLE_ASSERTS
-static bool AssertFailedImpl(const char *inExpr, const char *inMsg,
-                              const char *inFile, uint inLine)
+static bool AssertFailedImpl(const char *inExpr, const char *inMsg, const char *inFile, uint inLine)
 {
-    cout << inFile << ":" << inLine << ": (" << inExpr << ") "
-         << (inMsg ? inMsg : "") << endl;
+    cout << inFile << ":" << inLine << ": (" << inExpr << ") " << (inMsg ? inMsg : "") << endl;
     return true;
 }
 #endif
 
-// ── 工具函数 ───────────────────────────────────────────────
+struct Options
+{
+    uint16_t port = 7777;
+    string rails_path;
+    double physics_dt = 1.0 / 60.0;
+    double time_scale = 1.0;
+    double duration_seconds = -1.0;
+    double position_scale = 1.0e-11;
+    float radius_scale = 1.0f;
+    string origin_body;
+    uint threads = max(1u, thread::hardware_concurrency() > 1 ? thread::hardware_concurrency() - 1 : 1u);
+    uint collision_steps = 1;
+    bool realtime = true;
+};
 
-/// 从 socket 精确读取 n 字节，失败返回 false
+struct BodyDesc
+{
+    string id;
+    string display_name;
+    float radius = 1.0f;
+    float mass = 1.0f;
+};
+
+static string ToLower(string value)
+{
+    transform(value.begin(), value.end(), value.begin(), [](unsigned char c) { return (char)tolower(c); });
+    return value;
+}
+
 static bool ReadAll(SOCKET sock, char *buf, size_t n)
 {
     size_t received = 0;
     while (received < n)
     {
         int r = recv(sock, buf + received, (int)(n - received), 0);
-        if (r <= 0) return false;
+        if (r <= 0)
+            return false;
         received += (size_t)r;
     }
     return true;
 }
 
-// ── 入口点 ─────────────────────────────────────────────────
-
-int main(int argc, char **argv)
+static size_t FindValueStart(const string &json, const string &key)
 {
-    // ── 解析命令行 ─────────────────────────────────────
-    uint16_t port       = 7777;
-    float    time_scale = 1.0f;
+    string needle = "\"" + key + "\"";
+    size_t pos = json.find(needle);
+    if (pos == string::npos)
+        return string::npos;
+    pos = json.find(':', pos + needle.size());
+    if (pos == string::npos)
+        return string::npos;
+    ++pos;
+    while (pos < json.size() && isspace((unsigned char)json[pos]))
+        ++pos;
+    return pos;
+}
 
-    for (int i = 1; i < argc; ++i)
+static string JsonString(const string &json, const string &key, const string &fallback = "")
+{
+    size_t pos = FindValueStart(json, key);
+    if (pos == string::npos || pos >= json.size() || json[pos] != '"')
+        return fallback;
+    ++pos;
+    string out;
+    while (pos < json.size())
     {
-        if (strcmp(argv[i], "--port") == 0 && i + 1 < argc)
-            port = (uint16_t)atoi(argv[++i]);
-        else if (strcmp(argv[i], "--time-scale") == 0 && i + 1 < argc)
-            time_scale = (float)atof(argv[++i]);
+        char c = json[pos++];
+        if (c == '\\' && pos < json.size())
+        {
+            out.push_back(json[pos++]);
+            continue;
+        }
+        if (c == '"')
+            break;
+        out.push_back(c);
+    }
+    return out;
+}
+
+static double JsonNumber(const string &json, const string &key, double fallback = 0.0)
+{
+    size_t pos = FindValueStart(json, key);
+    if (pos == string::npos)
+        return fallback;
+    char *end = nullptr;
+    double value = strtod(json.c_str() + pos, &end);
+    return end == json.c_str() + pos ? fallback : value;
+}
+
+static vector<string> JsonBodyObjects(const string &json)
+{
+    vector<string> objects;
+    size_t key = json.find("\"bodies\"");
+    if (key == string::npos)
+        return objects;
+    size_t array = json.find('[', key);
+    if (array == string::npos)
+        return objects;
+
+    bool in_string = false;
+    bool escape = false;
+    int depth = 0;
+    size_t object_start = string::npos;
+    for (size_t i = array + 1; i < json.size(); ++i)
+    {
+        char c = json[i];
+        if (escape)
+        {
+            escape = false;
+            continue;
+        }
+        if (c == '\\')
+        {
+            escape = true;
+            continue;
+        }
+        if (c == '"')
+        {
+            in_string = !in_string;
+            continue;
+        }
+        if (in_string)
+            continue;
+        if (c == '{')
+        {
+            if (depth == 0)
+                object_start = i;
+            ++depth;
+        }
+        else if (c == '}')
+        {
+            --depth;
+            if (depth == 0 && object_start != string::npos)
+            {
+                objects.push_back(json.substr(object_start, i - object_start + 1));
+                object_start = string::npos;
+            }
+        }
+        else if (c == ']' && depth == 0)
+        {
+            break;
+        }
+    }
+    return objects;
+}
+
+class RailEphemerisProvider
+{
+public:
+    explicit RailEphemerisProvider(const string &path)
+    {
+        mFile.open(path, ios::binary);
+        if (!mFile)
+            throw runtime_error("Could not open rail cache: " + path);
+
+        char magic[8] = {};
+        mFile.read(magic, 8);
+        if (strncmp(magic, RAIL_MAGIC, 8) != 0)
+            throw runtime_error("Unsupported rail cache magic: " + path);
+
+        uint32_t header_len = 0;
+        mFile.read(reinterpret_cast<char *>(&header_len), sizeof(header_len));
+        if (!mFile || header_len == 0)
+            throw runtime_error("Invalid rail header length: " + path);
+
+        mHeader.resize(header_len);
+        mFile.read(mHeader.data(), header_len);
+        mDataOffset = 8 + sizeof(uint32_t) + header_len;
+
+        mFrameCount = (uint32_t)JsonNumber(mHeader, "frame_count", 0);
+        mBodyCount = (uint32_t)JsonNumber(mHeader, "body_count", 0);
+        mSampleDt = JsonNumber(mHeader, "sample_dt_seconds", 0.0);
+        mDuration = JsonNumber(mHeader, "duration_seconds", (mFrameCount > 0 ? (mFrameCount - 1) * mSampleDt : 0.0));
+        if (mFrameCount == 0 || mBodyCount == 0 || mSampleDt <= 0.0)
+            throw runtime_error("Invalid rail header values");
+
+        for (const string &obj : JsonBodyObjects(mHeader))
+        {
+            BodyDesc body;
+            body.id = JsonString(obj, "body_id", "rail_body");
+            body.display_name = JsonString(obj, "display_name", body.id);
+            body.radius = (float)JsonNumber(obj, "radius", 1.0);
+            body.mass = (float)JsonNumber(obj, "mass_kg", 1.0);
+            mBodies.push_back(body);
+        }
+        if (mBodies.size() != mBodyCount)
+            throw runtime_error("Rail body metadata count does not match body_count");
+
+        mFile.seekg(0, ios::end);
+        const uint64_t actual = (uint64_t)mFile.tellg() - mDataOffset;
+        const uint64_t expected = (uint64_t)mFrameCount * (uint64_t)mBodyCount * sizeof(RailState);
+        if (actual != expected)
+            throw runtime_error("Rail data size mismatch");
     }
 
-    // ── Winsock 初始化 ─────────────────────────────────
+    const vector<BodyDesc> &Bodies() const { return mBodies; }
+    double Duration() const { return mDuration; }
+
+    vector<RailState> Sample(double time_seconds)
+    {
+        if (time_seconds < 0.0)
+            time_seconds = 0.0;
+        if (time_seconds > mDuration)
+            time_seconds = mDuration;
+
+        double position = time_seconds / mSampleDt;
+        uint32_t left = (uint32_t)floor(position);
+        if (left >= mFrameCount - 1)
+            return ReadFrame(mFrameCount - 1);
+
+        double alpha = position - (double)left;
+        vector<RailState> a = ReadFrame(left);
+        vector<RailState> b = ReadFrame(left + 1);
+        vector<RailState> out(mBodyCount);
+        for (uint32_t i = 0; i < mBodyCount; ++i)
+        {
+            out[i].x  = a[i].x  + (b[i].x  - a[i].x)  * alpha;
+            out[i].y  = a[i].y  + (b[i].y  - a[i].y)  * alpha;
+            out[i].z  = a[i].z  + (b[i].z  - a[i].z)  * alpha;
+            out[i].vx = a[i].vx + (b[i].vx - a[i].vx) * alpha;
+            out[i].vy = a[i].vy + (b[i].vy - a[i].vy) * alpha;
+            out[i].vz = a[i].vz + (b[i].vz - a[i].vz) * alpha;
+        }
+        return out;
+    }
+
+private:
+    vector<RailState> ReadFrame(uint32_t frame_index)
+    {
+        vector<RailState> states(mBodyCount);
+        uint64_t offset = mDataOffset + (uint64_t)frame_index * (uint64_t)mBodyCount * sizeof(RailState);
+        mFile.seekg((streamoff)offset, ios::beg);
+        mFile.read(reinterpret_cast<char *>(states.data()), (streamsize)(states.size() * sizeof(RailState)));
+        if (!mFile)
+            throw runtime_error("Failed to read rail frame");
+        return states;
+    }
+
+    ifstream mFile;
+    string mHeader;
+    uint64_t mDataOffset = 0;
+    uint32_t mFrameCount = 0;
+    uint32_t mBodyCount = 0;
+    double mSampleDt = 0.0;
+    double mDuration = 0.0;
+    vector<BodyDesc> mBodies;
+};
+
+class JoltFoundation
+{
+public:
+    JoltFoundation()
+    {
+        RegisterDefaultAllocator();
+        Trace = TraceImpl;
+        JPH_IF_ENABLE_ASSERTS(AssertFailed = AssertFailedImpl;)
+        Factory::sInstance = new Factory();
+        RegisterTypes();
+    }
+
+    ~JoltFoundation()
+    {
+        UnregisterTypes();
+        delete Factory::sInstance;
+        Factory::sInstance = nullptr;
+    }
+};
+
+struct PhysicsRuntime
+{
+    explicit PhysicsRuntime(uint threads)
+        : temp_allocator(32 * 1024 * 1024),
+          job_system(cMaxPhysicsJobs, cMaxPhysicsBarriers, max(1u, threads))
+    {
+        physics.Init(65536, 0, 65536, 10240, bp_layer, obj_vs_bp, obj_vs_obj);
+    }
+
+    TempAllocatorImpl temp_allocator;
+    JobSystemThreadPool job_system;
+    BPLayerInterfaceImpl bp_layer;
+    ObjectVsBroadPhaseLayerFilterImpl obj_vs_bp;
+    ObjectLayerPairFilterImpl obj_vs_obj;
+    PhysicsSystem physics;
+};
+
+static vector<BodyID> CreateKinematicBodies(PhysicsRuntime &runtime, const vector<BodyDesc> &bodies, float radius_scale)
+{
+    vector<BodyID> ids;
+    ids.reserve(bodies.size());
+    BodyInterface &body_interface = runtime.physics.GetBodyInterface();
+
+    for (size_t i = 0; i < bodies.size(); ++i)
+    {
+        float radius = max(0.001f, bodies[i].radius * radius_scale);
+        float mass = bodies[i].mass > 0.0f ? bodies[i].mass : 1.0e-6f;
+        BodyCreationSettings settings(new SphereShape(radius), RVec3::sZero(), Quat::sIdentity(), EMotionType::Kinematic, Layers::MOVING);
+        settings.mUserData = (uint64_t)i;
+        settings.mOverrideMassProperties = EOverrideMassProperties::CalculateInertia;
+        settings.mMassPropertiesOverride.mMass = mass;
+        ids.push_back(body_interface.CreateAndAddBody(settings, EActivation::Activate));
+        cout << "[JoltConsumer] body " << i << ": " << bodies[i].display_name << " radius=" << radius << " mass=" << mass << endl;
+    }
+    return ids;
+}
+
+static void DestroyBodies(PhysicsRuntime &runtime, const vector<BodyID> &ids)
+{
+    BodyInterface &body_interface = runtime.physics.GetBodyInterface();
+    for (BodyID id : ids)
+    {
+        body_interface.RemoveBody(id);
+        body_interface.DestroyBody(id);
+    }
+}
+
+static int FindBodyIndex(const vector<BodyDesc> &bodies, const string &name)
+{
+    if (name.empty())
+        return -1;
+    string wanted = ToLower(name);
+    for (size_t i = 0; i < bodies.size(); ++i)
+    {
+        if (ToLower(bodies[i].id) == wanted || ToLower(bodies[i].display_name) == wanted)
+            return (int)i;
+    }
+    return -1;
+}
+
+static RVec3 ToJoltPosition(const RailState &state, const RailState *origin, double scale)
+{
+    double ox = origin ? origin->x : 0.0;
+    double oy = origin ? origin->y : 0.0;
+    double oz = origin ? origin->z : 0.0;
+    return RVec3(
+        static_cast<float>((state.x - ox) * scale),
+        static_cast<float>((state.y - oy) * scale),
+        static_cast<float>((state.z - oz) * scale));
+}
+
+static int RunRailMode(const Options &options)
+{
+    JoltFoundation foundation;
+    PhysicsRuntime runtime(options.threads);
+    RailEphemerisProvider rails(options.rails_path);
+
+    vector<BodyID> ids = CreateKinematicBodies(runtime, rails.Bodies(), options.radius_scale);
+    int origin_index = FindBodyIndex(rails.Bodies(), options.origin_body);
+    double duration = options.duration_seconds >= 0.0 ? min(options.duration_seconds, rails.Duration()) : rails.Duration();
+
+    cout << "[JoltConsumer] Rail mode"
+         << " bodies=" << rails.Bodies().size()
+         << " duration=" << duration
+         << " physics_dt=" << options.physics_dt
+         << " time_scale=" << options.time_scale
+         << " threads=" << options.threads
+         << " origin=" << (origin_index >= 0 ? rails.Bodies()[(size_t)origin_index].display_name : string("none"))
+         << endl;
+
+    BodyInterface &body_interface = runtime.physics.GetBodyInterface();
+    auto wall_start = chrono::steady_clock::now();
+    double sim_time = 0.0;
+    uint64_t step_count = 0;
+
+    while (sim_time <= duration)
+    {
+        vector<RailState> states = rails.Sample(sim_time);
+        const RailState *origin = origin_index >= 0 ? &states[(size_t)origin_index] : nullptr;
+        for (size_t i = 0; i < states.size() && i < ids.size(); ++i)
+        {
+            body_interface.MoveKinematic(ids[i], ToJoltPosition(states[i], origin, options.position_scale), Quat::sIdentity(), (float)options.physics_dt);
+        }
+
+        runtime.physics.Update((float)options.physics_dt, options.collision_steps, &runtime.temp_allocator, &runtime.job_system);
+
+        ++step_count;
+        if (step_count % 600 == 0)
+            cout << "[JoltConsumer] sim_time=" << sim_time << " steps=" << step_count << endl;
+
+        sim_time += options.physics_dt * options.time_scale;
+        if (options.realtime)
+        {
+            auto desired = chrono::duration<double>(step_count * options.physics_dt);
+            auto elapsed = chrono::duration<double>(chrono::steady_clock::now() - wall_start);
+            if (elapsed < desired)
+                this_thread::sleep_for(desired - elapsed);
+        }
+    }
+
+    DestroyBodies(runtime, ids);
+    cout << "[JoltConsumer] Rail mode done. steps=" << step_count << endl;
+    return 0;
+}
+
+static SOCKET AcceptClient(uint16_t port)
+{
 #ifdef _WIN32
     WSADATA wsa;
     if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0)
-    {
-        cerr << "WSAStartup failed" << endl;
-        return 1;
-    }
+        throw runtime_error("WSAStartup failed");
 #endif
 
-    // ── 创建 TCP 监听 socket ───────────────────────────
     SOCKET server_sock = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
     if (server_sock == INVALID_SOCKET)
-    {
-        cerr << "Failed to create socket" << endl;
-        return 1;
-    }
+        throw runtime_error("Failed to create socket");
 
-    // 允许端口重用
     int opt = 1;
-    setsockopt(server_sock, SOL_SOCKET, SO_REUSEADDR,
-                (const char *)&opt, sizeof(opt));
+    setsockopt(server_sock, SOL_SOCKET, SO_REUSEADDR, (const char *)&opt, sizeof(opt));
 
     sockaddr_in addr = {};
-    addr.sin_family      = AF_INET;
+    addr.sin_family = AF_INET;
     addr.sin_addr.s_addr = INADDR_ANY;
-    addr.sin_port        = htons(port);
+    addr.sin_port = htons(port);
 
     if (::bind(server_sock, (sockaddr *)&addr, sizeof(addr)) == SOCKET_ERROR)
     {
-        cerr << "Bind failed on port " << port << endl;
         closesocket(server_sock);
-        return 1;
+        throw runtime_error("Bind failed");
     }
-
     if (listen(server_sock, 1) == SOCKET_ERROR)
     {
-        cerr << "Listen failed" << endl;
         closesocket(server_sock);
-        return 1;
+        throw runtime_error("Listen failed");
     }
 
-    cout << "[JoltConsumer] Waiting for stream on port " << port
-         << " ..." << endl;
-
+    cout << "[JoltConsumer] Waiting for stream on port " << port << " ..." << endl;
     sockaddr_in client_addr = {};
-    socklen_t   client_len  = sizeof(client_addr);
-    SOCKET client_sock = accept(server_sock, (sockaddr *)&client_addr,
-                                 &client_len);
+    socklen_t client_len = sizeof(client_addr);
+    SOCKET client_sock = accept(server_sock, (sockaddr *)&client_addr, &client_len);
+    closesocket(server_sock);
     if (client_sock == INVALID_SOCKET)
-    {
-        cerr << "Accept failed" << endl;
-        closesocket(server_sock);
-        return 1;
-    }
+        throw runtime_error("Accept failed");
     cout << "[JoltConsumer] Client connected." << endl;
+    return client_sock;
+}
 
-    // ── Jolt 初始化 ───────────────────────────────────
-    RegisterDefaultAllocator();
-    Trace = TraceImpl;
-    JPH_IF_ENABLE_ASSERTS(AssertFailed = AssertFailedImpl;)
+static int RunStreamMode(const Options &options)
+{
+    SOCKET client_sock = AcceptClient(options.port);
 
-    Factory::sInstance = new Factory();
-    RegisterTypes();
+    JoltFoundation foundation;
+    PhysicsRuntime runtime(options.threads);
+    vector<BodyID> body_ids;
+    BodyInterface &body_interface = runtime.physics.GetBodyInterface();
 
-    TempAllocatorImpl temp_allocator(10 * 1024 * 1024);
-    JobSystemThreadPool job_system(cMaxPhysicsJobs, cMaxPhysicsBarriers,
-                                    max(1u, thread::hardware_concurrency() - 1));
-
-    const uint cMaxBodies            = 65536;
-    const uint cNumBodyMutexes       = 0;
-    const uint cMaxBodyPairs         = 65536;
-    const uint cMaxContactConstraints = 10240;
-
-    BPLayerInterfaceImpl               bp_layer;
-    ObjectVsBroadPhaseLayerFilterImpl  obj_vs_bp;
-    ObjectLayerPairFilterImpl          obj_vs_obj;
-
-    PhysicsSystem physics_system;
-    physics_system.Init(cMaxBodies, cNumBodyMutexes, cMaxBodyPairs,
-                         cMaxContactConstraints, bp_layer, obj_vs_bp, obj_vs_obj);
-
-    BodyInterface &body_interface = physics_system.GetBodyInterface();
-
-    // ── 主循环：读取并分发二进制帧 ─────────────────────
-    vector<BodyID> body_ids;       // 按创建顺序储存刚体 ID
-    double         prev_time = 0.0;
-    bool           first_snapshot = true;
-    uint32_t       snapshot_count = 0;
-
+    double prev_time = 0.0;
+    bool first_snapshot = true;
+    uint32_t snapshot_count = 0;
     bool running = true;
+
     while (running)
     {
-        // 读取 magic
         uint32_t magic = 0;
         if (!ReadAll(client_sock, (char *)&magic, sizeof(magic)))
             break;
@@ -302,85 +633,57 @@ int main(int argc, char **argv)
             uint32_t n_bodies = 0;
             if (!ReadAll(client_sock, (char *)&n_bodies, sizeof(n_bodies)))
             {
-                cerr << "Failed to read create_bodies n_bodies" << endl;
                 running = false;
                 break;
             }
-
-            cout << "[JoltConsumer] Creating " << n_bodies
-                 << " kinematic bodies..." << endl;
-
+            cout << "[JoltConsumer] Creating " << n_bodies << " streamed kinematic bodies..." << endl;
             body_ids.reserve(n_bodies);
 
             for (uint32_t i = 0; i < n_bodies; ++i)
             {
-                // 读取 name_len (u16)
                 uint16_t name_len = 0;
-                if (!ReadAll(client_sock, (char *)&name_len, sizeof(name_len)))
-                {
-                    cerr << "Failed to read body name_len" << endl;
-                    running = false;
-                    break;
-                }
-
-                // 读取 radius + mass (8 bytes)
                 float radius = 0.0f, mass = 0.0f;
-                if (!ReadAll(client_sock, (char *)&radius, sizeof(radius))
-                    || !ReadAll(client_sock, (char *)&mass, sizeof(mass)))
+                if (!ReadAll(client_sock, (char *)&name_len, sizeof(name_len)) ||
+                    !ReadAll(client_sock, (char *)&radius, sizeof(radius)) ||
+                    !ReadAll(client_sock, (char *)&mass, sizeof(mass)))
                 {
-                    cerr << "Failed to read body radius/mass" << endl;
                     running = false;
                     break;
                 }
-
-                // 读取名称
                 string name;
                 if (name_len > 0)
                 {
                     name.resize(name_len);
                     if (!ReadAll(client_sock, name.data(), name_len))
                     {
-                        cerr << "Failed to read body name" << endl;
                         running = false;
                         break;
                     }
                 }
 
-                BodyCreationSettings settings(
-                    new SphereShape(radius),
-                    RVec3::sZero(),
-                    Quat::sIdentity(),
-                    EMotionType::Kinematic,
-                    Layers::MOVING
-                );
-                settings.mUserData = i;
+                BodyCreationSettings settings(new SphereShape(max(0.001f, radius)), RVec3::sZero(), Quat::sIdentity(), EMotionType::Kinematic, Layers::MOVING);
+                settings.mUserData = (uint64_t)i;
                 settings.mOverrideMassProperties = EOverrideMassProperties::CalculateInertia;
-                settings.mMassPropertiesOverride.mMass = (mass > 0.0f) ? mass : 1e-6f;
-
-                BodyID id = body_interface.CreateAndAddBody(settings,
-                                                             EActivation::Activate);
-                body_ids.push_back(id);
+                settings.mMassPropertiesOverride.mMass = (mass > 0.0f) ? mass : 1.0e-6f;
+                body_ids.push_back(body_interface.CreateAndAddBody(settings, EActivation::Activate));
+                cout << "[JoltConsumer] body " << i << ": " << name << endl;
             }
             break;
         }
 
         case MAGIC_SNAPSHOT:
         {
-            double   snap_time = 0.0;
-            uint32_t n_bodies  = 0;
-            if (!ReadAll(client_sock, (char *)&snap_time, sizeof(snap_time))
-                || !ReadAll(client_sock, (char *)&n_bodies, sizeof(n_bodies)))
+            double snap_time = 0.0;
+            uint32_t n_bodies = 0;
+            if (!ReadAll(client_sock, (char *)&snap_time, sizeof(snap_time)) ||
+                !ReadAll(client_sock, (char *)&n_bodies, sizeof(n_bodies)))
             {
-                cerr << "Failed to read snapshot header" << endl;
                 running = false;
                 break;
             }
 
-            // 第一次 snapshot 用固定 dt_out 估值（后续用实际时间差）
-            double dt = first_snapshot
-                            ? (1.0 / 60.0)
-                            : (snap_time - prev_time) * (double)time_scale;
-            prev_time      = snap_time;
+            double dt = first_snapshot ? options.physics_dt : max(options.physics_dt, (snap_time - prev_time) * options.time_scale);
+            prev_time = snap_time;
             first_snapshot = false;
 
             for (uint32_t i = 0; i < n_bodies; ++i)
@@ -388,26 +691,17 @@ int main(int argc, char **argv)
                 ParticleState ps;
                 if (!ReadAll(client_sock, (char *)&ps, sizeof(ps)))
                 {
-                    cerr << "Failed to read particle state" << endl;
                     running = false;
                     break;
                 }
-
                 if (ps.body_index < (uint32_t)body_ids.size())
-                    body_interface.MoveKinematic(
-                        body_ids[ps.body_index],
-                        RVec3(ps.x, ps.y, ps.z),
-                        Quat::sIdentity(),
-                        (float)dt);
+                    body_interface.MoveKinematic(body_ids[ps.body_index], RVec3(ps.x, ps.y, ps.z), Quat::sIdentity(), (float)dt);
             }
 
-            // 推进物理系统（维护 broad phase / 碰撞检测）
-            physics_system.Update((float)dt, 1, &temp_allocator, &job_system);
-
+            runtime.physics.Update((float)dt, options.collision_steps, &runtime.temp_allocator, &runtime.job_system);
             ++snapshot_count;
             if (snapshot_count % 60 == 0)
-                cout << "[JoltConsumer] t=" << snap_time
-                     << "  (" << snapshot_count << " snapshots)" << endl;
+                cout << "[JoltConsumer] t=" << snap_time << " (" << snapshot_count << " snapshots)" << endl;
             break;
         }
 
@@ -415,43 +709,109 @@ int main(int argc, char **argv)
         {
             double end_time = 0.0;
             if (ReadAll(client_sock, (char *)&end_time, sizeof(end_time)))
-                cout << "[JoltConsumer] End frame received at t="
-                     << end_time << endl;
-            else
-                cout << "[JoltConsumer] End frame received (partial)."
-                     << endl;
+                cout << "[JoltConsumer] End frame received at t=" << end_time << endl;
             running = false;
             break;
         }
 
         default:
-            cerr << "[JoltConsumer] Unknown magic: 0x" << hex << magic
-                 << dec << endl;
+            cerr << "[JoltConsumer] Unknown magic: 0x" << hex << magic << dec << endl;
             running = false;
             break;
         }
     }
 
-    // ── 清理 ──────────────────────────────────────────
-    cout << "[JoltConsumer] Shutting down..." << endl;
-
-    for (const auto &id : body_ids)
-    {
-        body_interface.RemoveBody(id);
-        body_interface.DestroyBody(id);
-    }
-
-    UnregisterTypes();
-    delete Factory::sInstance;
-    Factory::sInstance = nullptr;
-
+    DestroyBodies(runtime, body_ids);
     shutdown(client_sock, SHUT_RDWR);
     closesocket(client_sock);
-    closesocket(server_sock);
 #ifdef _WIN32
     WSACleanup();
 #endif
-
-    cout << "[JoltConsumer] Done." << endl;
+    cout << "[JoltConsumer] Stream mode done." << endl;
     return 0;
+}
+
+static void PrintUsage()
+{
+    cout << "Usage:\n"
+         << "  JoltConsumer.exe --port 7777 --time-scale 1\n"
+         << "  JoltConsumer.exe --rails temp\\rails\\solar_system_de440.trk --physics-dt 0.0166667 --time-scale 3600 --position-scale 1e-11\n"
+         << "\nOptions:\n"
+         << "  --rails <path>          Run fixed-step rail mode from CDE2TRK1 cache.\n"
+         << "  --port <port>           Stream mode TCP port.\n"
+         << "  --physics-dt <seconds>  Fixed Jolt timestep for rail mode.\n"
+         << "  --time-scale <scale>    Rail seconds per wall/physics second.\n"
+         << "  --duration <seconds>    Rail mode duration; default uses cache duration.\n"
+         << "  --position-scale <s>    Scale rail positions into Jolt local units.\n"
+         << "  --radius-scale <s>      Scale rail radii.\n"
+         << "  --origin-body <id>      Keep this body at local origin.\n"
+         << "  --threads <n>           Jolt worker threads.\n"
+         << "  --collision-steps <n>   Jolt collision substeps per Update.\n"
+         << "  --no-realtime           Run as fast as possible.\n";
+}
+
+static Options ParseArgs(int argc, char **argv)
+{
+    Options options;
+    for (int i = 1; i < argc; ++i)
+    {
+        string arg = argv[i];
+        auto need_value = [&](const char *name) -> const char * {
+            if (i + 1 >= argc)
+                throw runtime_error(string("Missing value for ") + name);
+            return argv[++i];
+        };
+
+        if (arg == "--help" || arg == "-h")
+        {
+            PrintUsage();
+            exit(0);
+        }
+        else if (arg == "--rails")
+            options.rails_path = need_value("--rails");
+        else if (arg == "--port")
+            options.port = (uint16_t)atoi(need_value("--port"));
+        else if (arg == "--physics-dt")
+            options.physics_dt = atof(need_value("--physics-dt"));
+        else if (arg == "--time-scale")
+            options.time_scale = atof(need_value("--time-scale"));
+        else if (arg == "--duration")
+            options.duration_seconds = atof(need_value("--duration"));
+        else if (arg == "--position-scale")
+            options.position_scale = atof(need_value("--position-scale"));
+        else if (arg == "--radius-scale")
+            options.radius_scale = (float)atof(need_value("--radius-scale"));
+        else if (arg == "--origin-body")
+            options.origin_body = need_value("--origin-body");
+        else if (arg == "--threads")
+            options.threads = (uint)max(1, atoi(need_value("--threads")));
+        else if (arg == "--collision-steps")
+            options.collision_steps = (uint)max(1, atoi(need_value("--collision-steps")));
+        else if (arg == "--no-realtime")
+            options.realtime = false;
+        else
+            throw runtime_error("Unknown argument: " + arg);
+    }
+
+    if (options.physics_dt <= 0.0)
+        throw runtime_error("--physics-dt must be positive");
+    if (options.time_scale <= 0.0)
+        throw runtime_error("--time-scale must be positive");
+    return options;
+}
+
+int main(int argc, char **argv)
+{
+    try
+    {
+        Options options = ParseArgs(argc, argv);
+        if (!options.rails_path.empty())
+            return RunRailMode(options);
+        return RunStreamMode(options);
+    }
+    catch (const exception &exc)
+    {
+        cerr << "[JoltConsumer] ERROR: " << exc.what() << endl;
+        return 1;
+    }
 }

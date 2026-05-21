@@ -111,9 +111,30 @@ optional `CDE2TRK1` trajectory rail cache for future Jolt runtime sampling:
 ```
 
 The REBOUND output can be selected in `launcher.py` or passed to
-`rebound_to_jolt.py --input`. The rail cache is intended for the planned
-C++/Jolt path where large solar-system bodies are kinematic rails and dynamic
-entities are driven by game logic, REBOUND, Jolt, or custom forces.
+`rebound_to_jolt.py --input`. The rail cache can be consumed directly by
+`JoltConsumer` so large solar-system bodies run as kinematic ephemeris rails
+while dynamic entities are driven by game logic, REBOUND, Jolt, or custom
+forces.
+
+Build and smoke-test the C++ rail consumer:
+
+```powershell
+.\scripts\build_jolt_consumer.ps1 -Config Debug
+
+temp\build\jolt-consumer\Debug\JoltConsumer.exe `
+  --rails temp\rails\solar_system_de440.trk `
+  --duration 3600 `
+  --physics-dt 0.0166667 `
+  --time-scale 3600 `
+  --position-scale 1e-11 `
+  --radius-scale 1e-6 `
+  --origin-body earth `
+  --no-realtime
+```
+
+`--physics-dt` is the fixed Jolt step. `--time-scale` controls how many rail
+seconds advance per physics second, and `--origin-body` keeps a selected rail
+body near local origin for precision.
 
 ## Replay A JSONL File Instead
 
@@ -172,7 +193,14 @@ REBOUND trajectory stream
   -> encounter/docking scene
 ```
 
-The current JoltConsumer may need further development to emit the event stream the dashboard will consume.
+JoltConsumer currently has two runtime modes:
+
+- Stream mode: accepts `rebound_binary_stream.py` snapshots over TCP.
+- Rail mode: reads `CDE2TRK1` caches directly and samples kinematic bodies at a
+  fixed Jolt timestep.
+
+It still needs further development to emit the event stream the dashboard will
+consume.
 
 ## Event Source Policy
 

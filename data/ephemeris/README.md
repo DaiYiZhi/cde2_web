@@ -36,5 +36,20 @@ Notes:
   kernels provide those robustly.
 - The generated REBOUND input uses `cm`, `cm/s`, `kg`, and
   `G = 6.67430e-5`.
-- The generated `CDE2TRK1` rail cache is meant for future C++/Jolt runtime
-  sampling, not for Python per-frame gameplay logic.
+- The generated `CDE2TRK1` rail cache can be sampled directly by the C++
+  `JoltConsumer` rail mode, avoiding Python per-frame gameplay logic for
+  large ephemeris bodies.
+
+Example C++ rail-mode smoke test after building `JoltConsumer`:
+
+```powershell
+temp\build\jolt-consumer\Debug\JoltConsumer.exe `
+  --rails temp\rails\solar_system_de440.trk `
+  --duration 3600 `
+  --physics-dt 0.0166667 `
+  --time-scale 3600 `
+  --position-scale 1e-11 `
+  --radius-scale 1e-6 `
+  --origin-body earth `
+  --no-realtime
+```
