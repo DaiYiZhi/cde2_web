@@ -160,7 +160,32 @@ def make_sink(args: argparse.Namespace) -> Sink:
 
 # ---------------- 粒子工具函数 ----------------
 
-def particle_name(index: int, particle: Any) -> str:
+def load_input_metadata(input_path: str | None) -> list[dict[str, Any]]:
+    if not input_path:
+        return []
+    metadata_path = Path(input_path).with_suffix(Path(input_path).suffix + ".json")
+    if not metadata_path.exists():
+        return []
+    try:
+        packet = json.loads(metadata_path.read_text(encoding="utf-8"))
+    except Exception as exc:
+        print(f"[rebound_to_jolt] warning: could not read metadata {metadata_path}: {exc}", file=sys.stderr)
+        return []
+    bodies = packet.get("bodies", [])
+    return bodies if isinstance(bodies, list) else []
+
+
+def body_metadata(args: argparse.Namespace | None, index: int) -> dict[str, Any]:
+    metadata = getattr(args, "_body_metadata", []) if args is not None else []
+    if 0 <= index < len(metadata) and isinstance(metadata[index], dict):
+        return metadata[index]
+    return {}
+
+
+def particle_name(index: int, particle: Any, args: argparse.Namespace | None = None) -> str:
+    meta = body_metadata(args, index)
+    if meta.get("body_id"):
+        return str(meta["body_id"])
     """
     为粒子生成唯一 ID 字符串。
     格式: rebound_<索引>_<hash值>
@@ -180,6 +205,18 @@ def particle_radius(particle: Any, fallback: float) -> float:
     """
     radius = float(getattr(particle, "r", 0.0))
     return radius if radius > 0.0 else fallback
+
+
+def metadata_radius(args: argparse.Namespace, index: int) -> float | None:
+    meta = body_metadata(args, index)
+    for key in ("radius", "radius_cm"):
+        if key in meta:
+            try:
+                radius = float(meta[key])
+            except (TypeError, ValueError):
+                return None
+            return radius if radius > 0.0 else None
+    return None
 
 # ---------------- 仿真构建 ----------------
 
@@ -231,15 +268,18 @@ def create_packet(sim: Any, args: argparse.Namespace) -> dict[str, Any]:
         # 默认跳过中心质量（索引0），除非用户显式要求包含
         if not args.include_static_source and i == 0:
             continue
-        radius = particle_radius(p, args.default_radius) * args.radius_scale
+        radius = (metadata_radius(args, i) or particle_radius(p, args.default_radius)) * args.radius_scale
+        meta = body_metadata(args, i)
         bodies.append(
             {
-                "body_id": particle_name(i, p),       # Jolt 端唯一标识
+                "body_id": particle_name(i, p, args),       # Jolt 端唯一标识
                 "source_index": i,                     # REBOUND 粒子索引（调试用）
                 "motion_type": "kinematic",            # 运动学类型：位置由外部驱动
                 "object_layer": args.object_layer,     # 碰撞层
                 "shape": {"type": "sphere", "radius": radius},  # 球体碰撞形状
                 "mass": float(p.m),                    # 质量
+                "display_name": meta.get("display_name"),
+                "tags": meta.get("tags", {}),
                 "user_data": i,                        # 用户自定义数据（索引）
             }
         )
@@ -254,7 +294,7 @@ def body_state(index: int, particle: Any, args: argparse.Namespace) -> dict[str,
     """
     scale = args.position_scale
     return {
-        "body_id": particle_name(index, particle),
+        "body_id": particle_name(index, particle, args),
         "source_index": index,
         "position": [float(particle.x) * scale, float(particle.y) * scale, float(particle.z) * scale],
         "rotation_xyzw": [0.0, 0.0, 0.0, 1.0],    # 单位四元数：无旋转
@@ -304,6 +344,7 @@ def run(args: argparse.Namespace) -> None:
     5. 发送 end 标记包
     6. 如果 --realtime 模式，通过 sleep 同步墙钟时间
     """
+    args._body_metadata = load_input_metadata(args.input)
     # 加载仿真：指定输入文件则从文件加载，否则构建默认场景
     if args.input:
         sim = load_simulation(Path(args.input), args.snapshot)

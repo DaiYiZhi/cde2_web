@@ -26,10 +26,11 @@ def convert_create_bodies(packet: dict) -> dict:
     for b in packet.get("bodies", []):
         bodies.append(
             {
-                "id": b.get("body_id", ""),
+                "id": b.get("display_name") or b.get("body_id", ""),
                 "idx": b.get("source_index", 0),
                 "m": b.get("mass", 0.0),
                 "r": b.get("shape", {}).get("radius", 0.0),
+                "tags": b.get("tags", {}),
             }
         )
     return {

@@ -315,7 +315,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--body-config", default=str(DEFAULT_BODY_CONFIG), help="Body constants JSON.")
     parser.add_argument("--epoch", default="2026-05-21 00:00:00 UTC", help="Epoch accepted by SPICE, e.g. UTC date or JD.")
     parser.add_argument("--bodies", nargs="*", help="Body ids from body_constants.json. Default: all.")
-    parser.add_argument("--frame", default="J2000", help="SPICE reference frame.")
+    parser.add_argument("--frame", default="ECLIPJ2000", help="SPICE reference frame.")
     parser.add_argument("--observer", default="SSB", help="SPICE observer, usually SSB or SOLAR SYSTEM BARYCENTER.")
     parser.add_argument("--abcorr", default="NONE", help="SPICE aberration correction.")
     parser.add_argument("--snapshot-json", default=str(DEFAULT_SNAPSHOT_JSON), help="Output snapshot JSON path. Use empty string to skip.")

@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import argparse
 import io
+import json
 import socket
 import struct
 import sys
@@ -116,7 +117,32 @@ def make_binary_sink(args: argparse.Namespace) -> BinarySink:
 
 # ─── 帧构建函数 ─────────────────────────────────────────────
 
-def particle_name(index: int, particle: Any) -> str:
+def load_input_metadata(input_path: str | None) -> list[dict[str, Any]]:
+    if not input_path:
+        return []
+    metadata_path = Path(input_path).with_suffix(Path(input_path).suffix + ".json")
+    if not metadata_path.exists():
+        return []
+    try:
+        packet = json.loads(metadata_path.read_text(encoding="utf-8"))
+    except Exception as exc:
+        print(f"[rebound_binary_stream] warning: could not read metadata {metadata_path}: {exc}", file=sys.stderr)
+        return []
+    bodies = packet.get("bodies", [])
+    return bodies if isinstance(bodies, list) else []
+
+
+def body_metadata(args: argparse.Namespace | None, index: int) -> dict[str, Any]:
+    metadata = getattr(args, "_body_metadata", []) if args is not None else []
+    if 0 <= index < len(metadata) and isinstance(metadata[index], dict):
+        return metadata[index]
+    return {}
+
+
+def particle_name(index: int, particle: Any, args: argparse.Namespace | None = None) -> str:
+    meta = body_metadata(args, index)
+    if meta.get("body_id"):
+        return str(meta["body_id"])
     try:
         hash_val = int(particle.hash.value)
     except AttributeError:
@@ -129,13 +155,25 @@ def particle_radius(particle: Any, fallback: float) -> float:
     return r if r > 0.0 else fallback
 
 
+def metadata_radius(args: argparse.Namespace, index: int) -> float | None:
+    meta = body_metadata(args, index)
+    for key in ("radius", "radius_cm"):
+        if key in meta:
+            try:
+                radius = float(meta[key])
+            except (TypeError, ValueError):
+                return None
+            return radius if radius > 0.0 else None
+    return None
+
+
 def build_create_frame(sim: Any, args: argparse.Namespace) -> bytes:
     particles = list(sim.particles)
     buf = io.BytesIO()
     buf.write(struct.pack(FMT_CREATE_HDR, MAGIC_CREATE_BODIES, len(particles)))
     for i, p in enumerate(particles):
-        name = particle_name(i, p).encode("utf-8")
-        radius = particle_radius(p, args.default_radius) * args.radius_scale
+        name = particle_name(i, p, args).encode("utf-8")
+        radius = (metadata_radius(args, i) or particle_radius(p, args.default_radius)) * args.radius_scale
         mass = float(p.m)
         buf.write(struct.pack(FMT_BODY_ENTRY, len(name), radius, mass))
         buf.write(name)
@@ -190,6 +228,7 @@ def stream_times(t_start: float, t_end: float, dt_out: float) -> Iterable[float]
 # ─── 主循环 ──────────────────────────────────────────────────
 
 def run(args: argparse.Namespace) -> None:
+    args._body_metadata = load_input_metadata(args.input)
     sim = load_simulation(Path(args.input), args.snapshot) if args.input else build_default_simulation()
     if args.integrator:
         sim.integrator = args.integrator

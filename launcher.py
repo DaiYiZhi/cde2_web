@@ -146,6 +146,7 @@ class Launcher(tk.Tk):
             "eph_tls": tk.StringVar(value=str(DEFAULT_TLS)),
             "eph_body_config": tk.StringVar(value=str(DEFAULT_BODY_CONFIG)),
             "eph_epoch": tk.StringVar(value="2026-05-21 00:00:00 UTC"),
+            "eph_frame": tk.StringVar(value="ECLIPJ2000"),
             "eph_bodies": tk.StringVar(value=""),
             "eph_snapshot_json": tk.StringVar(value=str(DEFAULT_EPHEMERIS_JSON)),
             "eph_rebound_output": tk.StringVar(value=str(DEFAULT_EPHEMERIS_REBOUND)),
@@ -298,11 +299,12 @@ class Launcher(tk.Tk):
         labeled_entry(sampling, 0, 0, "Epoch", self.vars["eph_epoch"], width=28)
         labeled_entry(sampling, 0, 2, "Bodies", self.vars["eph_bodies"], width=38)
         ttk.Label(sampling, text="blank = all; space separated body ids").grid(row=0, column=4, columnspan=2, sticky="w")
-        labeled_entry(sampling, 1, 0, "Duration days", self.vars["eph_duration_days"], width=12)
-        labeled_entry(sampling, 1, 2, "Sample dt hours", self.vars["eph_sample_dt_hours"], width=12)
-        ttk.Label(sampling, text="Rail units").grid(row=1, column=4, sticky="w", padx=(0, 6), pady=4)
-        ttk.Combobox(sampling, textvariable=self.vars["eph_rails_units"], values=("cm", "m", "km"), width=8, state="readonly").grid(row=1, column=5, sticky="w", pady=4)
-        ttk.Checkbutton(sampling, text="move REBOUND snapshot to COM", variable=self.vars["eph_move_to_com"]).grid(row=2, column=0, columnspan=3, sticky="w", pady=4)
+        labeled_entry(sampling, 1, 0, "Frame", self.vars["eph_frame"], width=14)
+        labeled_entry(sampling, 1, 2, "Duration days", self.vars["eph_duration_days"], width=12)
+        labeled_entry(sampling, 1, 4, "Sample dt hours", self.vars["eph_sample_dt_hours"], width=12)
+        ttk.Label(sampling, text="Rail units").grid(row=2, column=0, sticky="w", padx=(0, 6), pady=4)
+        ttk.Combobox(sampling, textvariable=self.vars["eph_rails_units"], values=("cm", "m", "km"), width=8, state="readonly").grid(row=2, column=1, sticky="w", pady=4)
+        ttk.Checkbutton(sampling, text="move REBOUND snapshot to COM", variable=self.vars["eph_move_to_com"]).grid(row=2, column=2, columnspan=3, sticky="w", pady=4)
 
         outputs = ttk.LabelFrame(tab, text="Outputs", padding=10)
         outputs.grid(row=2, column=0, columnspan=6, sticky="ew", pady=(0, 10))
@@ -382,6 +384,7 @@ class Launcher(tk.Tk):
             "--tls", self.get("eph_tls"),
             "--body-config", self.get("eph_body_config"),
             "--epoch", self.get("eph_epoch"),
+            "--frame", self.get("eph_frame"),
             "--snapshot-json", self.get("eph_snapshot_json"),
             "--duration-days", self.get("eph_duration_days"),
             "--sample-dt-hours", self.get("eph_sample_dt_hours"),
