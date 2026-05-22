@@ -169,10 +169,12 @@ main { display: flex; height: calc(100vh - 45px); overflow: hidden; }
   color: var(--text);
   font: 11px var(--font-mono);
 }
+.orbit-action,
 .proj-toggle button {
   background: var(--bg); border: 1px solid var(--border); color: var(--text-dim);
   padding: 2px 8px; font-size: 11px; cursor: pointer; border-radius: 3px;
 }
+.orbit-action:hover,
 .proj-toggle button.active { background: var(--accent); color: #fff; border-color: var(--accent); }
 
 @media (max-width: 900px) {

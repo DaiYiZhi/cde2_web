@@ -38,6 +38,7 @@
   const $search = document.getElementById("search");
   const $trailRange = document.getElementById("trail-length");
   const $trailInput = document.getElementById("trail-length-value");
+  const $orbitFitAll = document.getElementById("orbit-fit-all");
   const $tablePanel = document.getElementById("table-panel");
   const $tables = document.getElementById("body-tables");
   const $eventLog = document.getElementById("event-log");
@@ -62,6 +63,9 @@
     lastX: 0,
     lastY: 0,
   };
+  const ORBIT_ZOOM_MIN = 0.000001;
+  const ORBIT_ZOOM_MAX = 1000000000;
+  const ORBIT_GRID_TARGET_PX = 88;
 
   const energyChart = new Chart(energyCtx, {
     type: "line",
@@ -87,6 +91,15 @@
       updateOrbitChart();
     });
   });
+  if ($orbitFitAll) {
+    $orbitFitAll.addEventListener("click", function () {
+      state.focusBodyIdx = null;
+      state.viewExtentOverride = null;
+      orbitCamera.zoom = 100;
+      renderTables();
+      updateOrbitChart();
+    });
+  }
 
   orbitCanvas.addEventListener("pointerdown", function (e) {
     orbitCamera.dragging = true;
@@ -119,7 +132,7 @@
   orbitCanvas.addEventListener("pointercancel", endOrbitDrag);
   orbitCanvas.addEventListener("wheel", function (e) {
     e.preventDefault();
-    orbitCamera.zoom = clamp(orbitCamera.zoom * Math.exp(-e.deltaY * 0.001), 0.5, 200000);
+    orbitCamera.zoom = clamp(orbitCamera.zoom * Math.exp(-e.deltaY * 0.0016), ORBIT_ZOOM_MIN, ORBIT_ZOOM_MAX);
     updateOrbitChart();
   }, { passive: false });
 
@@ -657,23 +670,49 @@
     return extent;
   }
 
+  function orbitZoomFactor() {
+    return Math.max(orbitCamera.zoom / 100, 1.0e-12);
+  }
+
+  function getViewportWorldExtent(width, height, scale) {
+    if (!isFinite(scale) || scale <= 0) return 1;
+    return Math.max(1, (Math.max(width, height) * 0.58) / scale);
+  }
+
+  function niceGridStep(rawStep) {
+    if (!isFinite(rawStep) || rawStep <= 0) return 1;
+    var power = Math.pow(10, Math.floor(Math.log10(rawStep)));
+    var base = rawStep / power;
+    if (base <= 1) return power;
+    if (base <= 2) return 2 * power;
+    if (base <= 5) return 5 * power;
+    return 10 * power;
+  }
+
   function drawOrbitGrid(cx, cy, scale, extent) {
-    var gridExtent = extent || 1;
-    var step = Math.pow(10, Math.floor(Math.log10(gridExtent)));
-    if (gridExtent / step < 3) step /= 2;
-    var lines = Math.min(8, Math.max(3, Math.ceil(gridExtent / step)));
+    var gridExtent = Math.max(1, extent || 1);
+    var center = focusCenterPoint();
+    var step = niceGridStep(ORBIT_GRID_TARGET_PX / Math.max(scale, 1.0e-30));
+    var x0 = Math.floor((center.x - gridExtent) / step);
+    var x1 = Math.ceil((center.x + gridExtent) / step);
+    var y0 = Math.floor((center.y - gridExtent) / step);
+    var y1 = Math.ceil((center.y + gridExtent) / step);
+    var lineExtent = Math.ceil(gridExtent / step) * step;
 
     orbitCtx.lineWidth = 1;
     orbitCtx.strokeStyle = "rgba(139, 148, 158, 0.16)";
-    for (var i = -lines; i <= lines; i++) {
-      var v = i * step;
-      drawReferenceLine({ x: -lines * step, y: v, z: 0 }, { x: lines * step, y: v, z: 0 }, cx, cy, scale);
-      drawReferenceLine({ x: v, y: -lines * step, z: 0 }, { x: v, y: lines * step, z: 0 }, cx, cy, scale);
+    for (var yi = y0; yi <= y1; yi++) {
+      var y = yi * step;
+      drawReferenceLine({ x: center.x - lineExtent, y: y, z: center.z }, { x: center.x + lineExtent, y: y, z: center.z }, cx, cy, scale);
+    }
+    for (var xi = x0; xi <= x1; xi++) {
+      var x = xi * step;
+      drawReferenceLine({ x: x, y: center.y - lineExtent, z: center.z }, { x: x, y: center.y + lineExtent, z: center.z }, cx, cy, scale);
     }
 
-    drawAxis("X", "#f85149", { x: -gridExtent, y: 0, z: 0 }, { x: gridExtent, y: 0, z: 0 }, cx, cy, scale);
-    drawAxis("Y", "#3fb950", { x: 0, y: -gridExtent, z: 0 }, { x: 0, y: gridExtent, z: 0 }, cx, cy, scale);
-    drawAxis("Z", "#58a6ff", { x: 0, y: 0, z: -gridExtent }, { x: 0, y: 0, z: gridExtent }, cx, cy, scale);
+    drawAxis("X", "#f85149", { x: center.x - lineExtent, y: center.y, z: center.z }, { x: center.x + lineExtent, y: center.y, z: center.z }, cx, cy, scale);
+    drawAxis("Y", "#3fb950", { x: center.x, y: center.y - lineExtent, z: center.z }, { x: center.x, y: center.y + lineExtent, z: center.z }, cx, cy, scale);
+    drawAxis("Z", "#58a6ff", { x: center.x, y: center.y, z: center.z - lineExtent }, { x: center.x, y: center.y, z: center.z + lineExtent }, cx, cy, scale);
   }
 
   function drawReferenceLine(a, b, cx, cy, scale) {
@@ -707,9 +746,10 @@
     var cx = width / 2;
     var cy = height / 2;
     var extent = getOrbitExtent();
-    var scale = (Math.min(width, height) * 0.42 / extent) * (orbitCamera.zoom / 100);
+    var scale = (Math.min(width, height) * 0.42 / extent) * orbitZoomFactor();
+    var viewportExtent = getViewportWorldExtent(width, height, scale);
 
-    drawOrbitGrid(cx, cy, scale, extent);
+    drawOrbitGrid(cx, cy, scale, viewportExtent);
 
     var points = [];
     state.bodies.forEach(function (meta) {
@@ -751,7 +791,7 @@
       orbitCtx.stroke();
     });
 
-    drawOrbitHud(width, height, extent);
+    drawOrbitHud(width, height, extent, viewportExtent);
   }
 
   function currentRadius(body) {
@@ -760,12 +800,30 @@
     return clamp(2.5 + Math.log10(mass + 1) * 0.18, 3, 7);
   }
 
-  function drawOrbitHud(width, height, extent) {
+  function drawTrimmedText(text, x, y, maxWidth) {
+    if (orbitCtx.measureText(text).width <= maxWidth) {
+      orbitCtx.fillText(text, x, y);
+      return;
+    }
+    var trimmed = text;
+    while (trimmed.length > 3 && orbitCtx.measureText(trimmed + "...").width > maxWidth) {
+      trimmed = trimmed.slice(0, -1);
+    }
+    orbitCtx.fillText(trimmed + "...", x, y);
+  }
+
+  function drawOrbitHud(width, height, fitExtent, viewportExtent) {
     orbitCtx.fillStyle = "rgba(139, 148, 158, 0.86)";
     orbitCtx.font = "11px Cascadia Code, monospace";
     var ref = state.referenceBodyIdx == null ? "inertial" : bodyName(state.referenceBodyIdx);
     var focus = state.focusBodyIdx == null ? "none" : bodyName(state.focusBodyIdx);
-    orbitCtx.fillText("ref " + ref + "  |  focus " + focus + "  |  span " + fmt(extent, 3), 10, height - 12);
+    var line =
+      "ref " + ref +
+      "  |  focus " + focus +
+      "  |  fit " + fmt(fitExtent, 3) +
+      "  |  view " + fmt(viewportExtent, 3) +
+      "  |  zoom " + fmt(orbitZoomFactor(), 3) + "x";
+    drawTrimmedText(line, 10, height - 12, Math.max(40, width - 20));
   }
 
   // ---- Energy chart ----
