@@ -7,11 +7,32 @@ The actual kernel files are intentionally ignored by git:
 
 - `de440.bsp` or `de440s.bsp` - planetary SPK ephemeris
 - `naif0012.tls` - leap-seconds kernel used for UTC/TDB conversion
+- optional satellite/small-body SPKs such as `mar099s.bsp`, `jup349.bsp`,
+  `sat459.bsp`, `plu060.bsp`, and `codes_300ast_20100725.bsp`
 
 Download the default kernels:
 
 ```powershell
 .\.conda\python.exe scripts\download_spice_kernels.py
+```
+
+List optional kernels:
+
+```powershell
+.\.conda\python.exe scripts\download_spice_kernels.py --list
+```
+
+Download common optional bodies:
+
+```powershell
+.\.conda\python.exe scripts\download_spice_kernels.py `
+  --kernel de440 `
+  --kernel naif0012 `
+  --kernel mars_moons `
+  --kernel jupiter_moons `
+  --kernel saturn_moons `
+  --kernel asteroids_300 `
+  --kernel pluto_moons
 ```
 
 Convert one epoch into a REBOUND input and optionally bake a CDE2 trajectory
@@ -29,6 +50,18 @@ rail cache:
   --sample-dt-hours 1
 ```
 
+Multiple SPK kernels can be loaded by repeating `--bsp`:
+
+```powershell
+.\.conda\python.exe scripts\create_solar_system_from_spice.py `
+  --bsp data\ephemeris\de440.bsp `
+  --bsp data\ephemeris\jup349.bsp `
+  --bsp data\ephemeris\sat459.bsp `
+  --bsp data\ephemeris\codes_300ast_20100725.bsp `
+  --tls data\ephemeris\naif0012.tls `
+  --rails-output temp\rails\solar_system_de440.trk
+```
+
 Notes:
 
 - The default body list uses planet centers for the inner planets and
@@ -39,6 +72,9 @@ Notes:
 - The generated `CDE2TRK1` rail cache can be sampled directly by the C++
   `JoltConsumer` rail mode, avoiding Python per-frame gameplay logic for
   large ephemeris bodies.
+- Bodies listed in `body_constants.json` but not covered by the loaded BSP
+  files are skipped by default. Add `--strict-bodies` when you want missing
+  body coverage to fail the conversion.
 
 Example C++ rail-mode smoke test after building `JoltConsumer`:
 

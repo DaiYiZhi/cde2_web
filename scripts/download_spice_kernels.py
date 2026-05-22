@@ -28,6 +28,31 @@ KERNELS = {
         "url": "https://naif.jpl.nasa.gov/pub/naif/generic_kernels/lsk/naif0012.tls",
         "description": "NAIF leap-seconds kernel",
     },
+    "mars_moons": {
+        "filename": "mar099s.bsp",
+        "url": "https://naif.jpl.nasa.gov/pub/naif/generic_kernels/spk/satellites/mar099s.bsp",
+        "description": "Mars satellite SPK kernel, Phobos/Deimos, about 64 MiB",
+    },
+    "jupiter_moons": {
+        "filename": "jup349.bsp",
+        "url": "https://naif.jpl.nasa.gov/pub/naif/generic_kernels/spk/satellites/jup349.bsp",
+        "description": "Jupiter satellite SPK kernel, about 93 MiB",
+    },
+    "saturn_moons": {
+        "filename": "sat459.bsp",
+        "url": "https://naif.jpl.nasa.gov/pub/naif/generic_kernels/spk/satellites/sat459.bsp",
+        "description": "Saturn satellite SPK kernel, about 80 MiB",
+    },
+    "pluto_moons": {
+        "filename": "plu060.bsp",
+        "url": "https://naif.jpl.nasa.gov/pub/naif/generic_kernels/spk/satellites/plu060.bsp",
+        "description": "Pluto system satellite SPK kernel, about 129 MiB",
+    },
+    "asteroids_300": {
+        "filename": "codes_300ast_20100725.bsp",
+        "url": "https://naif.jpl.nasa.gov/pub/naif/generic_kernels/spk/asteroids/codes_300ast_20100725.bsp",
+        "description": "300-asteroid SPK kernel, about 59 MiB",
+    },
 }
 
 

@@ -29,6 +29,15 @@ DEFAULT_JOLT_RELEASE_EXE = ROOT / "temp" / "build" / "jolt-consumer" / "Release"
 DEFAULT_JOLT_DEBUG_EXE = ROOT / "temp" / "build" / "jolt-consumer" / "Debug" / "JoltConsumer.exe"
 DEFAULT_JOLT_EXE = DEFAULT_JOLT_RELEASE_EXE if DEFAULT_JOLT_RELEASE_EXE.exists() else DEFAULT_JOLT_DEBUG_EXE
 POWERSHELL = "powershell.exe" if os.name == "nt" else "pwsh"
+KERNEL_BSP_FILES = {
+    "de440": "de440.bsp",
+    "de440s": "de440s.bsp",
+    "mars_moons": "mar099s.bsp",
+    "jupiter_moons": "jup349.bsp",
+    "saturn_moons": "sat459.bsp",
+    "pluto_moons": "plu060.bsp",
+    "asteroids_300": "codes_300ast_20100725.bsp",
+}
 
 
 class ManagedProcess:
@@ -171,6 +180,7 @@ class Launcher(tk.Tk):
             "jolt_collision_steps": tk.StringVar(value="1"),
             "jolt_realtime": tk.BooleanVar(value=True),
             "eph_bsp": tk.StringVar(value=str(DEFAULT_BSP)),
+            "eph_download_kernels": tk.StringVar(value="de440 naif0012"),
             "eph_tls": tk.StringVar(value=str(DEFAULT_TLS)),
             "eph_body_config": tk.StringVar(value=str(DEFAULT_BODY_CONFIG)),
             "eph_epoch": tk.StringVar(value="2026-05-21 00:00:00 UTC"),
@@ -420,13 +430,16 @@ class Launcher(tk.Tk):
         kernels = ttk.LabelFrame(tab, text="Local SPICE kernels", padding=10)
         kernels.grid(row=0, column=0, columnspan=6, sticky="ew", pady=(0, 10))
         kernels.columnconfigure(1, weight=1)
-        labeled_entry(kernels, 0, 0, "BSP", self.vars["eph_bsp"], width=56)
-        ttk.Button(kernels, text="Browse", command=lambda: self.pick_file("eph_bsp", [("SPK/BSP", "*.bsp"), ("All files", "*.*")])).grid(row=0, column=2, padx=6)
+        labeled_entry(kernels, 0, 0, "BSPs", self.vars["eph_bsp"], width=56)
+        ttk.Button(kernels, text="Browse", command=lambda: self.pick_files("eph_bsp", [("SPK/BSP", "*.bsp"), ("All files", "*.*")])).grid(row=0, column=2, padx=6)
         labeled_entry(kernels, 1, 0, "TLS", self.vars["eph_tls"], width=56)
         ttk.Button(kernels, text="Browse", command=lambda: self.pick_file("eph_tls", [("Leap seconds", "*.tls"), ("All files", "*.*")])).grid(row=1, column=2, padx=6)
         labeled_entry(kernels, 2, 0, "Body config", self.vars["eph_body_config"], width=56)
         ttk.Button(kernels, text="Browse", command=lambda: self.pick_file("eph_body_config", [("JSON", "*.json"), ("All files", "*.*")])).grid(row=2, column=2, padx=6)
-        ttk.Button(kernels, text="Download default kernels", command=self.download_spice_kernels).grid(row=3, column=0, columnspan=2, sticky="w", pady=(6, 0))
+        labeled_entry(kernels, 3, 0, "Kernel keys", self.vars["eph_download_kernels"], width=56)
+        ttk.Button(kernels, text="Download kernels", command=self.download_spice_kernels).grid(row=3, column=2, padx=6)
+        ttk.Button(kernels, text="List keys", command=self.list_spice_kernels).grid(row=3, column=3, padx=6)
+        ttk.Button(kernels, text="Use keys as BSPs", command=self.use_download_keys_as_bsps).grid(row=3, column=4, padx=6)
 
         sampling = ttk.LabelFrame(tab, text="Sampling", padding=10)
         sampling.grid(row=1, column=0, columnspan=6, sticky="ew", pady=(0, 10))
@@ -577,13 +590,18 @@ class Launcher(tk.Tk):
         ]
 
     def build_download_kernels_command(self) -> list[str]:
-        return [str(PYTHON), "scripts/download_spice_kernels.py"]
+        command = [str(PYTHON), "scripts/download_spice_kernels.py"]
+        for key in self.get("eph_download_kernels").split():
+            command += ["--kernel", key]
+        return command
+
+    def build_list_kernels_command(self) -> list[str]:
+        return [str(PYTHON), "scripts/download_spice_kernels.py", "--list"]
 
     def build_ephemeris_command(self) -> list[str]:
         command = [
             str(PYTHON),
             "scripts/create_solar_system_from_spice.py",
-            "--bsp", self.get("eph_bsp"),
             "--tls", self.get("eph_tls"),
             "--body-config", self.get("eph_body_config"),
             "--epoch", self.get("eph_epoch"),
@@ -593,6 +611,8 @@ class Launcher(tk.Tk):
             "--sample-dt-hours", self.get("eph_sample_dt_hours"),
             "--rails-units", self.get("eph_rails_units"),
         ]
+        for bsp in split_path_list(self.get("eph_bsp")):
+            command += ["--bsp", bsp]
         bodies = self.get("eph_bodies").split()
         if bodies:
             command.append("--bodies")
@@ -659,6 +679,28 @@ class Launcher(tk.Tk):
             self.ephemeris.start(self.build_download_kernels_command())
         except Exception as exc:
             messagebox.showerror("SPICE download failed", str(exc))
+
+    def list_spice_kernels(self) -> None:
+        try:
+            self.ephemeris.start(self.build_list_kernels_command())
+        except Exception as exc:
+            messagebox.showerror("SPICE kernel list failed", str(exc))
+
+    def use_download_keys_as_bsps(self) -> None:
+        paths: list[str] = []
+        unknown: list[str] = []
+        for key in self.get("eph_download_kernels").split():
+            filename = KERNEL_BSP_FILES.get(key)
+            if filename is None:
+                if key != "naif0012":
+                    unknown.append(key)
+                continue
+            paths.append(str(DEFAULT_BSP.parent / filename))
+        if paths:
+            self.vars["eph_bsp"].set(";".join(dict.fromkeys(paths)))
+            self.refresh_command_preview()
+        if unknown:
+            messagebox.showwarning("Unknown kernel keys", "No BSP filename mapping for: " + ", ".join(unknown))
 
     def convert_ephemeris(self) -> None:
         try:
@@ -738,6 +780,12 @@ class Launcher(tk.Tk):
             self.vars[var_name].set(path)
             self.refresh_command_preview()
 
+    def pick_files(self, var_name: str, filetypes: list[tuple[str, str]]) -> None:
+        paths = filedialog.askopenfilenames(initialdir=ROOT, filetypes=filetypes)
+        if paths:
+            self.vars[var_name].set(";".join(paths))
+            self.refresh_command_preview()
+
     def pick_save_file(self, var_name: str, suffix: str) -> None:
         path = filedialog.asksaveasfilename(initialdir=ROOT, defaultextension=suffix)
         if path:
@@ -797,6 +845,10 @@ def shell_quote(value: str) -> str:
     if not value or any(ch.isspace() or ch in "'\"$`" for ch in value):
         return "'" + value.replace("'", "'\\''") + "'"
     return value
+
+
+def split_path_list(value: str) -> list[str]:
+    return [part.strip() for part in value.replace("\n", ";").split(";") if part.strip()]
 
 
 def format_number(value: float) -> str:

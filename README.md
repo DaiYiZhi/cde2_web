@@ -97,6 +97,22 @@ Download local NASA/JPL NAIF kernels. Kernel files are stored under
 .\.conda\python.exe scripts\download_spice_kernels.py
 ```
 
+Optional SPK kernels can add Mars moons, Galilean moons, major Saturn moons,
+Pluto-system moons, and large main-belt asteroids:
+
+```powershell
+.\.conda\python.exe scripts\download_spice_kernels.py --list
+
+.\.conda\python.exe scripts\download_spice_kernels.py `
+  --kernel de440 `
+  --kernel naif0012 `
+  --kernel mars_moons `
+  --kernel jupiter_moons `
+  --kernel saturn_moons `
+  --kernel asteroids_300 `
+  --kernel pluto_moons
+```
+
 Convert `de440.bsp` into a CDE2 snapshot, a REBOUND initial-state input, and an
 optional `CDE2TRK1` trajectory rail cache for future Jolt runtime sampling:
 
@@ -109,6 +125,21 @@ optional `CDE2TRK1` trajectory rail cache for future Jolt runtime sampling:
   --duration-days 365 `
   --sample-dt-hours 1
 ```
+
+Load multiple SPK files by repeating `--bsp`:
+
+```powershell
+.\.conda\python.exe scripts\create_solar_system_from_spice.py `
+  --bsp data\ephemeris\de440.bsp `
+  --bsp data\ephemeris\jup349.bsp `
+  --bsp data\ephemeris\sat459.bsp `
+  --bsp data\ephemeris\codes_300ast_20100725.bsp `
+  --tls data\ephemeris\naif0012.tls `
+  --rails-output temp\rails\solar_system_de440.trk
+```
+
+Bodies without coverage in the loaded BSP files are skipped by default; pass
+`--strict-bodies` when missing coverage should fail the conversion.
 
 The REBOUND output can be selected in `launcher.py` or passed to
 `rebound_to_jolt.py --input`. The rail cache can be consumed directly by

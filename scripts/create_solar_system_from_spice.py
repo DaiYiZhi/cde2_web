@@ -12,6 +12,7 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import re
 import struct
 import sys
 from dataclasses import dataclass
@@ -131,6 +132,23 @@ def normalize_epoch(epoch: str) -> str:
     return value
 
 
+def split_kernel_paths(values: list[str]) -> list[Path]:
+    tokens: list[str] = []
+    for value in values:
+        tokens.extend(part.strip() for part in re.split(r"[;\n]", value) if part.strip())
+    if not tokens:
+        tokens = [str(DEFAULT_BSP)]
+    return [Path(token) for token in tokens]
+
+
+def source_metadata(args: argparse.Namespace) -> dict[str, Any]:
+    return {
+        "bsp": [str(path) for path in args.bsp_paths],
+        "tls": str(Path(args.tls)),
+        "body_config": str(Path(args.body_config)),
+    }
+
+
 def sample_states(spice: Any, bodies: list[BodyDef], et: float, frame: str, observer: str, abcorr: str) -> list[BodyState]:
     states: list[BodyState] = []
     for body in bodies:
@@ -145,8 +163,42 @@ def sample_states(spice: Any, bodies: list[BodyDef], et: float, frame: str, obse
     return states
 
 
+def filter_available_bodies(spice: Any, bodies: list[BodyDef], et: float, args: argparse.Namespace) -> list[BodyDef]:
+    available: list[BodyDef] = []
+    skipped: list[str] = []
+    for body in bodies:
+        try:
+            spice.spkezr(body.spice_target, et, args.frame, args.abcorr, args.observer)
+        except Exception as exc:
+            if args.strict_bodies:
+                raise SystemExit(
+                    f"SPICE state is unavailable for {body.body_id} ({body.spice_target}). "
+                    f"Load a matching BSP kernel or remove the body from --bodies.\n{exc}"
+                ) from exc
+            skipped.append(f"{body.body_id}({body.spice_target})")
+            continue
+        available.append(body)
+    if skipped:
+        print(
+            "[spice-convert] skipped bodies without loaded SPK coverage: "
+            + ", ".join(skipped),
+            file=sys.stderr,
+            flush=True,
+        )
+    if not available:
+        raise SystemExit("No selected bodies have SPICE coverage in the loaded kernels.")
+    return available
+
+
 def to_snapshot_body(state: BodyState) -> dict[str, Any]:
     body = state.body
+    tags = {
+        "group": body.group,
+        "source": "spice",
+        "barycenter": bool(body.raw.get("barycenter", False)),
+    }
+    if body.raw.get("requires_kernel"):
+        tags["requires_kernel"] = body.raw["requires_kernel"]
     return {
         "body_id": body.body_id,
         "display_name": body.display_name,
@@ -155,11 +207,7 @@ def to_snapshot_body(state: BodyState) -> dict[str, Any]:
         "radius_cm": body.radius_km * CM_PER_KM,
         "position_cm": [component * CM_PER_KM for component in state.position_km],
         "velocity_cm_s": [component * CM_PER_KM for component in state.velocity_km_s],
-        "tags": {
-            "group": body.group,
-            "source": "spice",
-            "barycenter": bool(body.raw.get("barycenter", False)),
-        },
+        "tags": tags,
     }
 
 
@@ -167,11 +215,7 @@ def write_snapshot_json(path: Path, args: argparse.Namespace, et_start: float, s
     packet = {
         "schema": SNAPSHOT_SCHEMA,
         "type": "post_jolt_state",
-        "source": {
-            "bsp": str(Path(args.bsp)),
-            "tls": str(Path(args.tls)),
-            "body_config": str(Path(args.body_config)),
-        },
+        "source": source_metadata(args),
         "epoch": normalize_epoch(args.epoch),
         "et_seconds_tdb": et_start,
         "frame": args.frame,
@@ -218,6 +262,7 @@ def write_rebound_input(path: Path, args: argparse.Namespace, states: list[BodyS
     metadata = {
         "schema": "cde2.rebound_input.metadata.v1",
         "source_schema": SNAPSHOT_SCHEMA,
+        "source": source_metadata(args),
         "epoch": normalize_epoch(args.epoch),
         "units": {"position": "cm", "velocity": "cm/s", "mass": "kg", "radius": "cm"},
         "G": G_CM3_KG_S2,
@@ -243,14 +288,24 @@ def write_rails(path: Path, args: argparse.Namespace, spice: Any, bodies: list[B
         frame_count += 1
 
     scale = UNIT_SCALE_FROM_KM[args.rails_units]
+    rail_bodies = []
+    for body in bodies:
+        rail_body = {
+            "body_id": body.body_id,
+            "display_name": body.display_name,
+            "spice_target": body.spice_target,
+            "mass_kg": body.mass_kg,
+            "radius": body.radius_km * scale,
+            "group": body.group,
+            "barycenter": bool(body.raw.get("barycenter", False)),
+        }
+        if body.raw.get("requires_kernel"):
+            rail_body["requires_kernel"] = body.raw["requires_kernel"]
+        rail_bodies.append(rail_body)
     header = {
         "schema": RAILS_SCHEMA,
         "version": 1,
-        "source": {
-            "bsp": str(Path(args.bsp)),
-            "tls": str(Path(args.tls)),
-            "body_config": str(Path(args.body_config)),
-        },
+        "source": source_metadata(args),
         "epoch": normalize_epoch(args.epoch),
         "et_start_seconds_tdb": et_start,
         "duration_seconds": duration,
@@ -268,18 +323,7 @@ def write_rails(path: Path, args: argparse.Namespace, spice: Any, bodies: list[B
         },
         "state_components": ["x", "y", "z", "vx", "vy", "vz"],
         "interpolation": "linear_or_hermite_runtime",
-        "bodies": [
-            {
-                "body_id": body.body_id,
-                "display_name": body.display_name,
-                "spice_target": body.spice_target,
-                "mass_kg": body.mass_kg,
-                "radius": body.radius_km * scale,
-                "group": body.group,
-                "barycenter": bool(body.raw.get("barycenter", False)),
-            }
-            for body in bodies
-        ],
+        "bodies": rail_bodies,
     }
 
     header_bytes = json.dumps(header, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
@@ -310,7 +354,12 @@ def write_rails(path: Path, args: argparse.Namespace, spice: Any, bodies: list[B
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Convert local SPICE kernels into CDE2 solar-system inputs.")
-    parser.add_argument("--bsp", default=str(DEFAULT_BSP), help="Local planetary SPK .bsp kernel.")
+    parser.add_argument(
+        "--bsp",
+        action="append",
+        default=[],
+        help="Local SPK .bsp kernel. May be repeated; semicolon/newline-separated lists are also accepted.",
+    )
     parser.add_argument("--tls", default=str(DEFAULT_TLS), help="Local leap-seconds .tls kernel.")
     parser.add_argument("--body-config", default=str(DEFAULT_BODY_CONFIG), help="Body constants JSON.")
     parser.add_argument("--epoch", default="2026-05-21 00:00:00 UTC", help="Epoch accepted by SPICE, e.g. UTC date or JD.")
@@ -318,6 +367,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--frame", default="ECLIPJ2000", help="SPICE reference frame.")
     parser.add_argument("--observer", default="SSB", help="SPICE observer, usually SSB or SOLAR SYSTEM BARYCENTER.")
     parser.add_argument("--abcorr", default="NONE", help="SPICE aberration correction.")
+    parser.add_argument("--strict-bodies", action="store_true", help="Fail instead of skipping bodies missing from the loaded BSP kernels.")
     parser.add_argument("--snapshot-json", default=str(DEFAULT_SNAPSHOT_JSON), help="Output snapshot JSON path. Use empty string to skip.")
     parser.add_argument("--rebound-output", default=str(DEFAULT_REBOUND_OUTPUT), help="Output REBOUND .bin path. Use empty string to skip.")
     parser.add_argument("--integrator", default="ias15", help="Integrator stored in the REBOUND input.")
@@ -332,19 +382,22 @@ def parse_args() -> argparse.Namespace:
 
 def main() -> None:
     args = parse_args()
-    bsp = Path(args.bsp)
+    args.bsp_paths = split_kernel_paths(args.bsp)
     tls = Path(args.tls)
-    if not bsp.exists():
-        raise SystemExit(f"Missing BSP kernel: {bsp}. Run scripts/download_spice_kernels.py first.")
+    for bsp in args.bsp_paths:
+        if not bsp.exists():
+            raise SystemExit(f"Missing BSP kernel: {bsp}. Run scripts/download_spice_kernels.py first.")
     if not tls.exists():
         raise SystemExit(f"Missing TLS kernel: {tls}. Run scripts/download_spice_kernels.py first.")
 
     bodies = load_body_defs(Path(args.body_config), args.bodies)
     spice = load_spice_module()
     spice.furnsh(str(tls))
-    spice.furnsh(str(bsp))
+    for bsp in args.bsp_paths:
+        spice.furnsh(str(bsp))
     try:
         et_start = float(spice.str2et(normalize_epoch(args.epoch)))
+        bodies = filter_available_bodies(spice, bodies, et_start, args)
         states = sample_states(spice, bodies, et_start, args.frame, args.observer, args.abcorr)
         print(
             f"[spice-convert] sampled {len(states)} bodies at {normalize_epoch(args.epoch)} "

@@ -26,7 +26,8 @@
   };
 
   const GROUP_COLORS = {
-    star: "#ffd700", planet: "#58a6ff", moon: "#a5d6ff",
+    star: "#ffd700", planet: "#58a6ff", dwarf_planet: "#c9d1d9", moon: "#a5d6ff",
+    asteroid: "#d29922", kbo: "#79c0ff",
     ship: "#f778ba", probe: "#7ee787", debris: "#d2a8ff", unknown: "#8b949e",
   };
 
@@ -329,9 +330,10 @@
   }
 
   // ---- Rendering tables ----
-  var GROUP_ORDER = ["star", "planet", "moon", "ship", "probe", "debris", "unknown"];
+  var GROUP_ORDER = ["star", "planet", "dwarf_planet", "moon", "asteroid", "kbo", "ship", "probe", "debris", "unknown"];
   var GROUP_LABELS = {
-    star: "恒星 Star", planet: "行星 Planet", moon: "卫星 Moon",
+    star: "恒星 Star", planet: "行星 Planet", dwarf_planet: "矮行星 Dwarf Planet", moon: "卫星 Moon",
+    asteroid: "小行星 Asteroid", kbo: "柯伊伯带 KBO",
     ship: "飞船 Ship", probe: "探测器 Probe", debris: "碎片 Debris", unknown: "未知",
   };
 

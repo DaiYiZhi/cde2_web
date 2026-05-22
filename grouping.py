@@ -5,12 +5,15 @@ from __future__ import annotations
 from typing import Any
 
 
-GROUP_ORDER = ["star", "planet", "moon", "ship", "probe", "debris", "unknown"]
+GROUP_ORDER = ["star", "planet", "dwarf_planet", "moon", "asteroid", "kbo", "ship", "probe", "debris", "unknown"]
 
 GROUP_LABELS = {
     "star": "恒星 Star",
     "planet": "行星 Planet",
+    "dwarf_planet": "矮行星 Dwarf Planet",
     "moon": "卫星 Moon",
+    "asteroid": "小行星 Asteroid",
+    "kbo": "柯伊伯带 KBO",
     "ship": "飞船 Ship",
     "probe": "探测器 Probe",
     "debris": "碎片 Debris",

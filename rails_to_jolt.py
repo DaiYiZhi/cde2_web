@@ -153,6 +153,7 @@ def create_packet(table: RailTable, args: argparse.Namespace) -> dict[str, Any]:
                     "group": body.get("group", "unknown"),
                     "source": "rail",
                     "barycenter": bool(body.get("barycenter", False)),
+                    "requires_kernel": body.get("requires_kernel"),
                 },
                 "user_data": i,
             }
