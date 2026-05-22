@@ -17,6 +17,8 @@ gravity_mixed_test_*.bin
 rebound_jolt_stream.jsonl
 trajectory.bin
 *.eph
+*.bsp.part
+*.tls.part
 
 # Package staging residual from package_source.ps1 interruption.
 CDE2_SourceBuild/

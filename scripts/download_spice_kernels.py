@@ -4,9 +4,12 @@
 from __future__ import annotations
 
 import argparse
+import json
+import subprocess
 import sys
 import time
 from pathlib import Path
+from typing import Any
 from urllib.error import HTTPError, URLError
 from urllib.request import Request
 from urllib.request import urlopen
@@ -66,14 +69,45 @@ def validate_existing_kernel(path: Path) -> tuple[bool, str]:
 
     suffix = path.suffix.lower()
     if suffix == ".bsp":
+        code = r"""
+import json
+import sys
+
+try:
+    import spiceypy as spice
+except Exception as exc:
+    print(json.dumps({"status": "skipped", "detail": f"spiceypy unavailable: {exc}"}))
+    raise SystemExit(0)
+
+try:
+    object_ids = sorted(int(item) for item in spice.spkobj(sys.argv[1]))
+    print(json.dumps({"status": "ok", "object_ids": object_ids}))
+except Exception as exc:
+    print(json.dumps({"status": "error", "detail": str(exc)}))
+finally:
+    try:
+        spice.kclear()
+    except Exception:
+        pass
+"""
+        result = subprocess.run(
+            [sys.executable, "-c", code, str(path)],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+        )
         try:
-            import spiceypy as spice
-        except Exception:
-            return True, "spiceypy unavailable; skipped SPK validation"
-        try:
-            object_ids = sorted(int(item) for item in spice.spkobj(str(path)))
-        except Exception as exc:
-            return False, f"SPK directory unreadable: {exc}"
+            packet = json.loads(result.stdout.strip().splitlines()[-1])
+        except (IndexError, json.JSONDecodeError):
+            detail = result.stderr.strip() or result.stdout.strip() or f"validator exited with code {result.returncode}"
+            return False, f"SPK validation failed: {detail}"
+        if packet.get("status") == "skipped":
+            return True, str(packet.get("detail", "spiceypy unavailable; skipped SPK validation"))
+        if packet.get("status") != "ok":
+            return False, f"SPK directory unreadable: {packet.get('detail', 'unknown error')}"
+        object_ids = list(packet.get("object_ids", []))
         if not object_ids:
             return False, "SPK contains no objects"
         preview = ", ".join(str(item) for item in object_ids[:12])
@@ -91,6 +125,31 @@ def validate_existing_kernel(path: Path) -> tuple[bool, str]:
         return True, "leap-seconds kernel"
 
     return True, "validation not available"
+
+
+def retry_file_op(description: str, operation: Any, attempts: int = 10, delay: float = 0.25) -> None:
+    last_exc: OSError | None = None
+    for attempt in range(1, attempts + 1):
+        try:
+            operation()
+            return
+        except OSError as exc:
+            last_exc = exc
+            if attempt == attempts:
+                break
+            time.sleep(delay)
+    raise RuntimeError(
+        f"{description} failed. Close any process that may be using the file and retry.\n{last_exc}"
+    ) from last_exc
+
+
+def safe_unlink(path: Path) -> None:
+    if path.exists():
+        retry_file_op(f"remove {path}", path.unlink)
+
+
+def safe_replace(source: Path, destination: Path) -> None:
+    retry_file_op(f"replace {destination}", lambda: source.replace(destination))
 
 
 def remote_file_size(url: str, timeout: float) -> int | None:
@@ -124,7 +183,7 @@ def download_once(url: str, tmp: Path, timeout: float, expected_size: int | None
         status = getattr(response, "status", None)
         if start > 0 and status != 206:
             print("[spice-download] server did not resume; restarting from byte 0", flush=True)
-            tmp.unlink(missing_ok=True)
+            safe_unlink(tmp)
             start = 0
 
         total_header = response.headers.get("Content-Length")
@@ -168,18 +227,18 @@ def download(url: str, destination: Path, force: bool, timeout: float, retries: 
         if expected_size and 0 < destination.stat().st_size < expected_size:
             tmp = destination.with_suffix(destination.suffix + ".part")
             if not tmp.exists() or destination.stat().st_size > tmp.stat().st_size:
-                destination.replace(tmp)
+                safe_replace(destination, tmp)
                 print(f"[spice-download] moved incomplete file to resume cache: {tmp}", flush=True)
         else:
-            destination.unlink()
+            safe_unlink(destination)
             print("[spice-download] removed invalid file; re-downloading", flush=True)
 
     destination.parent.mkdir(parents=True, exist_ok=True)
     tmp = destination.with_suffix(destination.suffix + ".part")
     if force and tmp.exists():
-        tmp.unlink()
+        safe_unlink(tmp)
     if force and destination.exists():
-        destination.unlink()
+        safe_unlink(destination)
     print(f"[spice-download] downloading {url}", flush=True)
     print(f"[spice-download] -> {destination}", flush=True)
     if expected_size:
@@ -214,7 +273,7 @@ def download(url: str, destination: Path, force: bool, timeout: float, retries: 
                 continue
             break
 
-    tmp.replace(destination)
+    safe_replace(tmp, destination)
     valid, detail = validate_existing_kernel(destination)
     if not valid:
         raise RuntimeError(f"downloaded kernel failed validation: {destination}\n{detail}")
