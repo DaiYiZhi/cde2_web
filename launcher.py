@@ -113,10 +113,12 @@ class Launcher(tk.Tk):
         self.streamer = ManagedProcess("streamer", self.log_queue)
         self.jolt = ManagedProcess("jolt", self.log_queue)
         self.ephemeris = ManagedProcess("ephemeris", self.log_queue)
+        self._syncing_timing = False
 
         self.vars: dict[str, tk.Variable] = {}
         self._build_vars()
         self._build_ui()
+        self._wire_var_traces()
         self.after(120, self._pump_logs)
         self.after(600, self._refresh_status)
         self.protocol("WM_DELETE_WINDOW", self._on_close)
@@ -152,6 +154,7 @@ class Launcher(tk.Tk):
             "stream_output": tk.StringVar(value=str(DEFAULT_STREAM_OUTPUT)),
             "stream_host": tk.StringVar(value="127.0.0.1"),
             "stream_port": tk.StringVar(value="7777"),
+            "rail_preview_fps": tk.StringVar(value="30"),
             "jolt_exe": tk.StringVar(value=str(DEFAULT_JOLT_EXE)),
             "jolt_build_config": tk.StringVar(value="Release"),
             "jolt_mode": tk.StringVar(value="rails"),
@@ -207,7 +210,8 @@ class Launcher(tk.Tk):
         timing.grid(row=1, column=0, sticky="ew")
         timing.columnconfigure(6, weight=1)
         labeled_entry(timing, 0, 0, "Runtime time-scale", self.vars["runtime_time_scale"], width=12)
-        ttk.Label(timing, text="sim seconds per wall-clock second").grid(row=0, column=2, sticky="w", padx=(0, 14))
+        labeled_entry(timing, 0, 2, "Rail output FPS", self.vars["rail_preview_fps"], width=8)
+        ttk.Label(timing, text="sim seconds per wall-clock second").grid(row=0, column=4, sticky="w", padx=(0, 14))
 
         pane = ttk.PanedWindow(self, orient=tk.VERTICAL)
         pane.grid(row=2, column=0, sticky="nsew", padx=10, pady=(0, 10))
@@ -247,6 +251,48 @@ class Launcher(tk.Tk):
         scroll = ttk.Scrollbar(log_frame, orient=tk.VERTICAL, command=self.log_text.yview)
         scroll.grid(row=1, column=1, sticky="ns")
         self.log_text.configure(yscrollcommand=scroll.set)
+
+    def _wire_var_traces(self) -> None:
+        self.vars["runtime_time_scale"].trace_add("write", lambda *_: self._sync_dt_out_from_fps())
+        self.vars["rail_preview_fps"].trace_add("write", lambda *_: self._sync_dt_out_from_fps())
+        self.vars["stream_source"].trace_add("write", lambda *_: self._sync_dt_out_from_fps())
+        self.vars["stream_dt_out"].trace_add("write", lambda *_: self._sync_fps_from_dt_out())
+
+    def _sync_dt_out_from_fps(self) -> None:
+        if self._syncing_timing or self.get("stream_source") != "rails":
+            self._safe_refresh_command_preview()
+            return
+        time_scale = self._float_var("runtime_time_scale", 0.0)
+        fps = self._float_var("rail_preview_fps", 0.0)
+        if time_scale <= 0.0 or fps <= 0.0:
+            self._safe_refresh_command_preview()
+            return
+        self._syncing_timing = True
+        try:
+            self.vars["stream_dt_out"].set(format_number(max(1.0e-6, time_scale / fps)))
+        finally:
+            self._syncing_timing = False
+        self._safe_refresh_command_preview()
+
+    def _sync_fps_from_dt_out(self) -> None:
+        if self._syncing_timing or self.get("stream_source") != "rails":
+            self._safe_refresh_command_preview()
+            return
+        time_scale = self._float_var("runtime_time_scale", 0.0)
+        dt_out = self._float_var("stream_dt_out", 0.0)
+        if time_scale <= 0.0 or dt_out <= 0.0:
+            self._safe_refresh_command_preview()
+            return
+        self._syncing_timing = True
+        try:
+            self.vars["rail_preview_fps"].set(format_number(time_scale / dt_out))
+        finally:
+            self._syncing_timing = False
+        self._safe_refresh_command_preview()
+
+    def _safe_refresh_command_preview(self) -> None:
+        if hasattr(self, "dashboard_cmd"):
+            self.refresh_command_preview()
 
     def _build_dashboard_tab(self, tab: ttk.Frame) -> None:
         tab.columnconfigure(1, weight=1)
@@ -630,7 +676,7 @@ class Launcher(tk.Tk):
         self.vars["stream_snapshot"].set("-1")
         self.vars["stream_integrator"].set("whfast")
         self.vars["stream_dt"].set("86400")
-        self._apply_ephemeris_timing_preset()
+        self._apply_ephemeris_timing_preset(smooth_rail_stream=False)
         self.refresh_command_preview()
         if not Path(path).exists():
             messagebox.showwarning("Input not found", f"REBOUND input does not exist yet:\n{path}")
@@ -641,7 +687,7 @@ class Launcher(tk.Tk):
         self.vars["stream_source"].set("rails")
         self.vars["jolt_rails_input"].set(path)
         self.vars["jolt_mode"].set("rails")
-        self._apply_ephemeris_timing_preset()
+        self._apply_ephemeris_timing_preset(smooth_rail_stream=True)
         scale_by_unit = {"cm": "1e-11", "m": "1e-9", "km": "1e-6"}
         scale = scale_by_unit.get(self.get("eph_rails_units"), "")
         if scale:
@@ -651,13 +697,19 @@ class Launcher(tk.Tk):
         if not Path(path).exists():
             messagebox.showwarning("Input not found", f"Rail cache does not exist yet:\n{path}")
 
-    def _apply_ephemeris_timing_preset(self) -> None:
+    def _apply_ephemeris_timing_preset(self, smooth_rail_stream: bool) -> None:
         duration_seconds = max(0.0, self._float_var("eph_duration_days", 365.0) * 86400.0)
         sample_seconds = max(1.0, self._float_var("eph_sample_dt_hours", 1.0) * 3600.0)
-        self.vars["stream_t_end"].set(format_number(duration_seconds))
-        self.vars["stream_dt_out"].set(format_number(sample_seconds))
-        self.vars["jolt_duration"].set(format_number(duration_seconds))
-        self.vars["runtime_time_scale"].set(format_number(sample_seconds))
+        fps = max(1.0, self._float_var("rail_preview_fps", 30.0))
+        stream_dt_out = max(1.0, sample_seconds / fps) if smooth_rail_stream else sample_seconds
+        self._syncing_timing = True
+        try:
+            self.vars["stream_t_end"].set(format_number(duration_seconds))
+            self.vars["stream_dt_out"].set(format_number(stream_dt_out))
+            self.vars["jolt_duration"].set(format_number(duration_seconds))
+            self.vars["runtime_time_scale"].set(format_number(sample_seconds))
+        finally:
+            self._syncing_timing = False
 
     def _float_var(self, var_name: str, fallback: float) -> float:
         try:
