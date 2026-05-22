@@ -141,15 +141,20 @@ def split_kernel_paths(values: list[str]) -> list[Path]:
     return [Path(token) for token in tokens]
 
 
-def is_planetary_spk(path: Path) -> bool:
-    return re.fullmatch(r"de\d+s?\.bsp", path.name.lower()) is not None
+def spk_load_rank(path: Path) -> int:
+    name = path.name.lower()
+    if re.fullmatch(r"de\d+s\.bsp", name):
+        return 1
+    if re.fullmatch(r"de\d+\.bsp", name):
+        return 2
+    return 0
 
 
 def bsp_load_order(paths: list[Path]) -> list[Path]:
     # CSPICE searches the most recently loaded SPK first. Load broad planetary
     # kernels last so their complete SSB planet chains win over short support
     # segments bundled in satellite/small-body kernels.
-    return sorted(paths, key=lambda path: 1 if is_planetary_spk(path) else 0)
+    return sorted(paths, key=lambda path: (spk_load_rank(path), path.name.lower()))
 
 
 def source_metadata(args: argparse.Namespace) -> dict[str, Any]:

@@ -38,6 +38,27 @@ KERNEL_BSP_FILES = {
     "pluto_moons": "plu060.bsp",
     "asteroids_300": "codes_300ast_20100725.bsp",
 }
+DEFAULT_EPHEMERIS_KERNEL_KEYS = (
+    "de440",
+    "naif0012",
+    "mars_moons",
+    "jupiter_moons",
+    "saturn_moons",
+    "asteroids_300",
+    "pluto_moons",
+)
+DEFAULT_EPHEMERIS_BSP_KEYS = (
+    "mars_moons",
+    "jupiter_moons",
+    "saturn_moons",
+    "asteroids_300",
+    "pluto_moons",
+    "de440",
+)
+DEFAULT_EPHEMERIS_BSPS = ";".join(
+    str(DEFAULT_BSP.parent / KERNEL_BSP_FILES[key]) for key in DEFAULT_EPHEMERIS_BSP_KEYS
+)
+DEFAULT_EPHEMERIS_KERNEL_KEY_TEXT = " ".join(DEFAULT_EPHEMERIS_KERNEL_KEYS)
 
 
 class ManagedProcess:
@@ -179,8 +200,8 @@ class Launcher(tk.Tk):
             "jolt_threads": tk.StringVar(value=""),
             "jolt_collision_steps": tk.StringVar(value="1"),
             "jolt_realtime": tk.BooleanVar(value=True),
-            "eph_bsp": tk.StringVar(value=str(DEFAULT_BSP)),
-            "eph_download_kernels": tk.StringVar(value="de440 naif0012"),
+            "eph_bsp": tk.StringVar(value=DEFAULT_EPHEMERIS_BSPS),
+            "eph_download_kernels": tk.StringVar(value=DEFAULT_EPHEMERIS_KERNEL_KEY_TEXT),
             "eph_tls": tk.StringVar(value=str(DEFAULT_TLS)),
             "eph_body_config": tk.StringVar(value=str(DEFAULT_BODY_CONFIG)),
             "eph_epoch": tk.StringVar(value="2026-05-21 00:00:00 UTC"),
@@ -698,7 +719,7 @@ class Launcher(tk.Tk):
             paths.append(str(DEFAULT_BSP.parent / filename))
         if paths:
             unique_paths = list(dict.fromkeys(paths))
-            unique_paths.sort(key=lambda path: 1 if is_planetary_bsp_path(path) else 0)
+            unique_paths.sort(key=bsp_load_sort_key)
             self.vars["eph_bsp"].set(";".join(unique_paths))
             self.refresh_command_preview()
         if unknown:
@@ -853,9 +874,13 @@ def split_path_list(value: str) -> list[str]:
     return [part.strip() for part in value.replace("\n", ";").split(";") if part.strip()]
 
 
-def is_planetary_bsp_path(value: str) -> bool:
+def bsp_load_sort_key(value: str) -> tuple[int, str]:
     name = Path(value).name.lower()
-    return name.startswith("de") and name.endswith(".bsp")
+    if name.startswith("de") and name.endswith("s.bsp"):
+        return (1, name)
+    if name.startswith("de") and name.endswith(".bsp"):
+        return (2, name)
+    return (0, name)
 
 
 def format_number(value: float) -> str:
