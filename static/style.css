@@ -138,13 +138,48 @@ main { display: flex; height: calc(100vh - 45px); overflow: hidden; }
 
 .chart-header {
   display: flex; justify-content: space-between; align-items: center;
-  font-size: 12px; font-weight: 600; margin-bottom: 4px;
+  gap: 8px; font-size: 12px; font-weight: 600; margin-bottom: 4px;
+}
+.orbit-controls {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 10px;
+  min-width: 0;
+}
+.trail-control {
+  display: grid;
+  grid-template-columns: auto minmax(80px, 140px) 64px;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  color: var(--text-dim);
+  font: 11px var(--font-mono);
+}
+.trail-control input[type="range"] {
+  width: 100%;
+  accent-color: var(--accent);
+}
+.trail-control input[type="number"] {
+  width: 64px;
+  padding: 2px 5px;
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  background: var(--bg);
+  color: var(--text);
+  font: 11px var(--font-mono);
 }
 .proj-toggle button {
   background: var(--bg); border: 1px solid var(--border); color: var(--text-dim);
   padding: 2px 8px; font-size: 11px; cursor: pointer; border-radius: 3px;
 }
 .proj-toggle button.active { background: var(--accent); color: #fff; border-color: var(--accent); }
+
+@media (max-width: 900px) {
+  .chart-header { align-items: flex-start; flex-direction: column; }
+  .orbit-controls { width: 100%; justify-content: space-between; }
+  .trail-control { grid-template-columns: auto minmax(72px, 1fr) 58px; flex: 1; }
+}
 
 canvas { width: 100% !important; max-height: 100%; }
 #orbit-chart {

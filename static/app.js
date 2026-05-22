@@ -35,6 +35,8 @@
   const $simTime = document.getElementById("sim-time");
   const $simInfo = document.getElementById("sim-info");
   const $search = document.getElementById("search");
+  const $trailRange = document.getElementById("trail-length");
+  const $trailInput = document.getElementById("trail-length-value");
   const $tablePanel = document.getElementById("table-panel");
   const $tables = document.getElementById("body-tables");
   const $eventLog = document.getElementById("event-log");
@@ -122,6 +124,53 @@
 
   window.addEventListener("resize", updateOrbitChart);
 
+  function setTrailLength(value) {
+    var next = clamp(Math.round(Number(value) || state.maxTrail), 1, 20000);
+    state.maxTrail = next;
+    if ($trailRange) $trailRange.value = String(clamp(next, Number($trailRange.min), Number($trailRange.max)));
+    if ($trailInput) $trailInput.value = String(next);
+    try {
+      localStorage.setItem("cde2.trailLength", String(next));
+    } catch (_err) {
+      // Local storage can be unavailable in restricted browser contexts.
+    }
+    trimAllTrails();
+    updateOrbitChart();
+  }
+
+  function trimAllTrails() {
+    Object.keys(state.trails).forEach(function (key) {
+      var trail = state.trails[key];
+      if (trail && trail.length > state.maxTrail) {
+        trail.splice(0, trail.length - state.maxTrail);
+      }
+    });
+  }
+
+  function initTrailControls() {
+    var stored = null;
+    try {
+      stored = localStorage.getItem("cde2.trailLength");
+    } catch (_err) {
+      stored = null;
+    }
+    setTrailLength(stored || state.maxTrail);
+    if ($trailRange) {
+      $trailRange.addEventListener("input", function () {
+        setTrailLength($trailRange.value);
+      });
+    }
+    if ($trailInput) {
+      $trailInput.addEventListener("change", function () {
+        setTrailLength($trailInput.value);
+      });
+      $trailInput.addEventListener("keydown", function (e) {
+        if (e.key === "Enter") setTrailLength($trailInput.value);
+      });
+    }
+  }
+  initTrailControls();
+
   // ---- Search ----
   $search.addEventListener("input", function () {
     state.filterText = $search.value.toLowerCase();
@@ -208,7 +257,7 @@
         var trailPoint = point3D(b);
         trailPoint.t = msg.t;
         trail.push(trailPoint);
-        if (trail.length > state.maxTrail) trail.shift();
+        if (trail.length > state.maxTrail) trail.splice(0, trail.length - state.maxTrail);
       });
       if (msg.energy != null) {
         state.energyHistory.push({ t: msg.t, energy: msg.energy });

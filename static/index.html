@@ -4,7 +4,7 @@
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>CDE2 Dashboard</title>
-<link rel="stylesheet" href="/static/style.css?v=reference-menu-1">
+<link rel="stylesheet" href="/static/style.css?v=trail-controls-1">
 <script src="/static/chart.umd.min.js"></script>
 </head>
 <body>
@@ -27,10 +27,17 @@
       <div id="orbit-container">
         <div class="chart-header">
           <span>Orbit View</span>
-          <div class="proj-toggle">
-            <button data-proj="xy" class="active">XY</button>
-            <button data-proj="xz">XZ</button>
-            <button data-proj="yz">YZ</button>
+          <div class="orbit-controls">
+            <label class="trail-control">
+              <span>Trail</span>
+              <input id="trail-length" type="range" min="1" max="20000" step="1" value="300">
+              <input id="trail-length-value" type="number" min="1" max="20000" step="1" value="300">
+            </label>
+            <div class="proj-toggle">
+              <button data-proj="xy" class="active">XY</button>
+              <button data-proj="xz">XZ</button>
+              <button data-proj="yz">YZ</button>
+            </div>
           </div>
         </div>
         <canvas id="orbit-chart"></canvas>
@@ -46,6 +53,6 @@
     </aside>
   </main>
 
-  <script src="/static/app.js?v=reference-menu-1"></script>
+  <script src="/static/app.js?v=trail-controls-1"></script>
 </body>
 </html>
