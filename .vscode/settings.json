@@ -7,9 +7,8 @@
         "PowerShell (cde2 .conda)": {
             "source": "PowerShell",
             "args": [
-                "-NoExit",
-                "-Command",
-                "& 'C:\\ProgramData\\anaconda3\\shell\\condabin\\conda-hook.ps1'; conda activate '${workspaceFolder}\\.conda'"
+                "-NoLogo",
+                "-NoProfile"
             ]
         }
     },
