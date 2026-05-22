@@ -1,6 +1,18 @@
 {
   "schema": "cde2.rebound_input.metadata.v1",
   "source_schema": "cde2.solar_system.snapshot.v1",
+  "source": {
+    "bsp": [
+      "C:\\Users\\29863\\OneDrive\\Desktop\\cde2_web\\data\\ephemeris\\de440.bsp",
+      "C:\\Users\\29863\\OneDrive\\Desktop\\cde2_web\\data\\ephemeris\\mar099s.bsp",
+      "C:\\Users\\29863\\OneDrive\\Desktop\\cde2_web\\data\\ephemeris\\jup349.bsp",
+      "C:\\Users\\29863\\OneDrive\\Desktop\\cde2_web\\data\\ephemeris\\sat459.bsp",
+      "C:\\Users\\29863\\OneDrive\\Desktop\\cde2_web\\data\\ephemeris\\codes_300ast_20100725.bsp",
+      "C:\\Users\\29863\\OneDrive\\Desktop\\cde2_web\\data\\ephemeris\\plu060.bsp"
+    ],
+    "tls": "C:\\Users\\29863\\OneDrive\\Desktop\\cde2_web\\data\\ephemeris\\naif0012.tls",
+    "body_config": "C:\\Users\\29863\\OneDrive\\Desktop\\cde2_web\\data\\ephemeris\\body_constants.json"
+  },
   "epoch": "2026-05-21 00:00:00 UTC",
   "units": {
     "position": "cm",
@@ -35,204 +47,6 @@
       }
     },
     {
-      "body_id": "mercury",
-      "display_name": "Mercury",
-      "spice_target": "199",
-      "mass_kg": 3.3011e+23,
-      "radius_cm": 243969999.99999997,
-      "position_cm": [
-        -322214099466.2087,
-        4524248664853.465,
-        404717810209.8702
-      ],
-      "velocity_cm_s": [
-        -5837751.096759224,
-        -130095.1313111556,
-        524852.1220899976
-      ],
-      "tags": {
-        "group": "planet",
-        "source": "spice",
-        "barycenter": false
-      }
-    },
-    {
-      "body_id": "venus",
-      "display_name": "Venus",
-      "spice_target": "299",
-      "mass_kg": 4.8675e+24,
-      "radius_cm": 605180000.0,
-      "position_cm": [
-        -8372467086791.601,
-        6673503787377.792,
-        575757835166.2397
-      ],
-      "velocity_cm_s": [
-        -2216147.443592359,
-        -2739306.239342449,
-        90274.80235287033
-      ],
-      "tags": {
-        "group": "planet",
-        "source": "spice",
-        "barycenter": false
-      }
-    },
-    {
-      "body_id": "earth",
-      "display_name": "Earth",
-      "spice_target": "399",
-      "mass_kg": 5.972168e+24,
-      "radius_cm": 637100000.0,
-      "position_cm": [
-        -7689750433436.476,
-        -13140146364727.822,
-        2481708579.678088
-      ],
-      "velocity_cm_s": [
-        2523559.6109235636,
-        -1517328.2941816158,
-        140.57239972418145
-      ],
-      "tags": {
-        "group": "planet",
-        "source": "spice",
-        "barycenter": false
-      }
-    },
-    {
-      "body_id": "moon",
-      "display_name": "Moon",
-      "spice_target": "301",
-      "mass_kg": 7.346e+22,
-      "radius_cm": 173740000.0,
-      "position_cm": [
-        -7706968562399.207,
-        -13107715022100.77,
-        4396683659.840375
-      ],
-      "velocity_cm_s": [
-        2426836.2852782793,
-        -1561790.230549,
-        -7059.909899886918
-      ],
-      "tags": {
-        "group": "moon",
-        "source": "spice",
-        "barycenter": false
-      }
-    },
-    {
-      "body_id": "mars",
-      "display_name": "Mars Barycenter",
-      "spice_target": "4",
-      "mass_kg": 6.4171e+23,
-      "radius_cm": 338950000.0,
-      "position_cm": [
-        20558862926237.97,
-        3962718596202.7827,
-        -418464633595.54486
-      ],
-      "velocity_cm_s": [
-        -372743.28576749156,
-        2584913.894477407,
-        63309.99669677375
-      ],
-      "tags": {
-        "group": "planet",
-        "source": "spice",
-        "barycenter": true
-      }
-    },
-    {
-      "body_id": "jupiter_barycenter",
-      "display_name": "Jupiter Barycenter",
-      "spice_target": "5",
-      "mass_kg": 1.8982e+27,
-      "radius_cm": 6991100000.0,
-      "position_cm": [
-        -39902279038546.164,
-        67789909839802.375,
-        611800168522.4832
-      ],
-      "velocity_cm_s": [
-        -1141590.2592525033,
-        -601056.8382088399,
-        28041.84929087865
-      ],
-      "tags": {
-        "group": "planet",
-        "source": "spice",
-        "barycenter": true
-      }
-    },
-    {
-      "body_id": "saturn_barycenter",
-      "display_name": "Saturn Barycenter",
-      "spice_target": "6",
-      "mass_kg": 5.6834e+26,
-      "radius_cm": 5823200000.0,
-      "position_cm": [
-        140747766440776.8,
-        15401795685798.309,
-        -5871799958164.686
-      ],
-      "velocity_cm_s": [
-        -158237.63278548748,
-        958122.3961928469,
-        -10362.711913409983
-      ],
-      "tags": {
-        "group": "planet",
-        "source": "spice",
-        "barycenter": true
-      }
-    },
-    {
-      "body_id": "uranus_barycenter",
-      "display_name": "Uranus Barycenter",
-      "spice_target": "7",
-      "mass_kg": 8.681e+25,
-      "radius_cm": 2536200000.0,
-      "position_cm": [
-        140543275635941.36,
-        254934659411936.84,
-        -873961350454.5331
-      ],
-      "velocity_cm_s": [
-        -601397.0869996244,
-        297035.6860260387,
-        8893.84544016052
-      ],
-      "tags": {
-        "group": "planet",
-        "source": "spice",
-        "barycenter": true
-      }
-    },
-    {
-      "body_id": "neptune_barycenter",
-      "display_name": "Neptune Barycenter",
-      "spice_target": "8",
-      "mass_kg": 1.02413e+26,
-      "radius_cm": 2462200000.0,
-      "position_cm": [
-        446629757826123.3,
-        14291931837803.436,
-        -10587356233568.95
-      ],
-      "velocity_cm_s": [
-        -20960.004060947704,
-        546472.4963416759,
-        -10770.656532672485
-      ],
-      "tags": {
-        "group": "planet",
-        "source": "spice",
-        "barycenter": true
-      }
-    },
-    {
       "body_id": "pluto_barycenter",
       "display_name": "Pluto Barycenter",
       "spice_target": "9",
@@ -252,6 +66,98 @@
         "group": "planet",
         "source": "spice",
         "barycenter": true
+      }
+    },
+    {
+      "body_id": "pluto",
+      "display_name": "Pluto",
+      "spice_target": "999",
+      "mass_kg": 1.303e+22,
+      "radius_cm": 118830000.0,
+      "position_cm": [
+        293280310012989.94,
+        -441533879235205.2,
+        -37587228066559.53
+      ],
+      "velocity_cm_s": [
+        468562.158772092,
+        181098.3386242923,
+        -152857.812911926
+      ],
+      "tags": {
+        "group": "dwarf_planet",
+        "source": "spice",
+        "barycenter": false,
+        "requires_kernel": "pluto_moons"
+      }
+    },
+    {
+      "body_id": "charon",
+      "display_name": "Charon",
+      "spice_target": "901",
+      "mass_kg": 1.586e+21,
+      "radius_cm": 60600000.0,
+      "position_cm": [
+        293281694945934.94,
+        -441533079398211.5,
+        -37588360014734.984
+      ],
+      "velocity_cm_s": [
+        464067.0798024666,
+        166224.56279168226,
+        -168871.88105236177
+      ],
+      "tags": {
+        "group": "moon",
+        "source": "spice",
+        "barycenter": false,
+        "requires_kernel": "pluto_moons"
+      }
+    },
+    {
+      "body_id": "nix",
+      "display_name": "Nix",
+      "spice_target": "902",
+      "mass_kg": 4.5e+16,
+      "radius_cm": 1950000.0,
+      "position_cm": [
+        293277031538805.56,
+        -441537228384610.94,
+        -37586885975947.41
+      ],
+      "velocity_cm_s": [
+        465066.6885192633,
+        184320.57002754108,
+        -141586.40082492048
+      ],
+      "tags": {
+        "group": "moon",
+        "source": "spice",
+        "barycenter": false,
+        "requires_kernel": "pluto_moons"
+      }
+    },
+    {
+      "body_id": "hydra",
+      "display_name": "Hydra",
+      "spice_target": "903",
+      "mass_kg": 4.8e+16,
+      "radius_cm": 2550000.0,
+      "position_cm": [
+        293276907339373.5,
+        -441538855482883.94,
+        -37589290208387.64
+      ],
+      "velocity_cm_s": [
+        462054.05895251903,
+        179534.7524018638,
+        -143866.9600997562
+      ],
+      "tags": {
+        "group": "moon",
+        "source": "spice",
+        "barycenter": false,
+        "requires_kernel": "pluto_moons"
       }
     }
   ]
