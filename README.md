@@ -130,16 +130,21 @@ Load multiple SPK files by repeating `--bsp`:
 
 ```powershell
 .\.conda\python.exe scripts\create_solar_system_from_spice.py `
-  --bsp data\ephemeris\de440.bsp `
-  --bsp data\ephemeris\jup349.bsp `
-  --bsp data\ephemeris\sat459.bsp `
+  --bsp data\ephemeris\jup365.bsp `
+  --bsp data\ephemeris\sat441.bsp `
   --bsp data\ephemeris\codes_300ast_20100725.bsp `
+  --bsp data\ephemeris\de440.bsp `
   --tls data\ephemeris\naif0012.tls `
   --rails-output temp\rails\solar_system_de440.trk
 ```
 
 Bodies without coverage in the loaded BSP files are skipped by default; pass
 `--strict-bodies` when missing coverage should fail the conversion.
+`jup365.bsp` and `sat441.bsp` are the kernels used for the default Galilean and
+major Saturn moon body definitions; `jup349.bsp`/`sat459.bsp` are not substitutes
+for those major moons. The converter automatically loads broad `de*.bsp`
+planetary kernels after satellite/small-body kernels, matching CSPICE's
+later-loaded-kernel priority.
 
 The REBOUND output can be selected in `launcher.py` or passed to
 `rebound_to_jolt.py --input`. The rail cache can be consumed directly by

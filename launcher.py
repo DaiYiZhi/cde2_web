@@ -33,8 +33,8 @@ KERNEL_BSP_FILES = {
     "de440": "de440.bsp",
     "de440s": "de440s.bsp",
     "mars_moons": "mar099s.bsp",
-    "jupiter_moons": "jup349.bsp",
-    "saturn_moons": "sat459.bsp",
+    "jupiter_moons": "jup365.bsp",
+    "saturn_moons": "sat441.bsp",
     "pluto_moons": "plu060.bsp",
     "asteroids_300": "codes_300ast_20100725.bsp",
 }
@@ -697,7 +697,9 @@ class Launcher(tk.Tk):
                 continue
             paths.append(str(DEFAULT_BSP.parent / filename))
         if paths:
-            self.vars["eph_bsp"].set(";".join(dict.fromkeys(paths)))
+            unique_paths = list(dict.fromkeys(paths))
+            unique_paths.sort(key=lambda path: 1 if is_planetary_bsp_path(path) else 0)
+            self.vars["eph_bsp"].set(";".join(unique_paths))
             self.refresh_command_preview()
         if unknown:
             messagebox.showwarning("Unknown kernel keys", "No BSP filename mapping for: " + ", ".join(unknown))
@@ -849,6 +851,11 @@ def shell_quote(value: str) -> str:
 
 def split_path_list(value: str) -> list[str]:
     return [part.strip() for part in value.replace("\n", ";").split(";") if part.strip()]
+
+
+def is_planetary_bsp_path(value: str) -> bool:
+    name = Path(value).name.lower()
+    return name.startswith("de") and name.endswith(".bsp")
 
 
 def format_number(value: float) -> str:

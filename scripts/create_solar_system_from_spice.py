@@ -141,12 +141,39 @@ def split_kernel_paths(values: list[str]) -> list[Path]:
     return [Path(token) for token in tokens]
 
 
+def is_planetary_spk(path: Path) -> bool:
+    return re.fullmatch(r"de\d+s?\.bsp", path.name.lower()) is not None
+
+
+def bsp_load_order(paths: list[Path]) -> list[Path]:
+    # CSPICE searches the most recently loaded SPK first. Load broad planetary
+    # kernels last so their complete SSB planet chains win over short support
+    # segments bundled in satellite/small-body kernels.
+    return sorted(paths, key=lambda path: 1 if is_planetary_spk(path) else 0)
+
+
 def source_metadata(args: argparse.Namespace) -> dict[str, Any]:
-    return {
+    metadata = {
         "bsp": [str(path) for path in args.bsp_paths],
         "tls": str(Path(args.tls)),
         "body_config": str(Path(args.body_config)),
     }
+    if hasattr(args, "bsp_load_paths"):
+        metadata["bsp_load_order"] = [str(path) for path in args.bsp_load_paths]
+    return metadata
+
+
+def validate_bsp_kernel(spice: Any, path: Path) -> None:
+    try:
+        object_ids = sorted(int(item) for item in spice.spkobj(str(path)))
+    except Exception as exc:
+        raise SystemExit(
+            f"BSP kernel appears unreadable or incomplete: {path}\n"
+            "Delete it or re-download it with scripts/download_spice_kernels.py --force.\n"
+            f"{exc}"
+        ) from exc
+    if not object_ids:
+        raise SystemExit(f"BSP kernel contains no SPK objects: {path}")
 
 
 def sample_states(spice: Any, bodies: list[BodyDef], et: float, frame: str, observer: str, abcorr: str) -> list[BodyState]:
@@ -392,8 +419,17 @@ def main() -> None:
 
     bodies = load_body_defs(Path(args.body_config), args.bodies)
     spice = load_spice_module()
-    spice.furnsh(str(tls))
     for bsp in args.bsp_paths:
+        validate_bsp_kernel(spice, bsp)
+    spice.furnsh(str(tls))
+    args.bsp_load_paths = bsp_load_order(args.bsp_paths)
+    if args.bsp_load_paths != args.bsp_paths:
+        print(
+            "[spice-convert] SPK load order: "
+            + " -> ".join(str(path) for path in args.bsp_load_paths),
+            flush=True,
+        )
+    for bsp in args.bsp_load_paths:
         spice.furnsh(str(bsp))
     try:
         et_start = float(spice.str2et(normalize_epoch(args.epoch)))
