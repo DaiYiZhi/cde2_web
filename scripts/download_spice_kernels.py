@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import sys
+import time
 from pathlib import Path
 from urllib.error import HTTPError, URLError
 from urllib.request import Request
@@ -92,7 +93,71 @@ def validate_existing_kernel(path: Path) -> tuple[bool, str]:
     return True, "validation not available"
 
 
-def download(url: str, destination: Path, force: bool, timeout: float) -> None:
+def remote_file_size(url: str, timeout: float) -> int | None:
+    request = Request(url, headers={"User-Agent": USER_AGENT}, method="HEAD")
+    try:
+        with urlopen(request, timeout=timeout) as response:
+            header = response.headers.get("Content-Length")
+            return int(header) if header else None
+    except Exception:
+        return None
+
+
+def parse_content_range(value: str | None) -> int | None:
+    if not value:
+        return None
+    try:
+        _unit_range, total = value.split("/", 1)
+        return None if total == "*" else int(total)
+    except ValueError:
+        return None
+
+
+def download_once(url: str, tmp: Path, timeout: float, expected_size: int | None) -> int | None:
+    start = tmp.stat().st_size if tmp.exists() else 0
+    headers = {"User-Agent": USER_AGENT}
+    if start > 0:
+        headers["Range"] = f"bytes={start}-"
+
+    request = Request(url, headers=headers)
+    with urlopen(request, timeout=timeout) as response:
+        status = getattr(response, "status", None)
+        if start > 0 and status != 206:
+            print("[spice-download] server did not resume; restarting from byte 0", flush=True)
+            tmp.unlink(missing_ok=True)
+            start = 0
+
+        total_header = response.headers.get("Content-Length")
+        response_length = int(total_header) if total_header else 0
+        content_range_total = parse_content_range(response.headers.get("Content-Range"))
+        total = expected_size or content_range_total or (start + response_length if response_length else None)
+        mode = "ab" if start > 0 else "wb"
+        next_report = int(start * 100 / total) if total else 0
+
+        if start > 0:
+            print(f"[spice-download] resuming at {start / (1024 * 1024):.1f} MiB", flush=True)
+
+        with tmp.open(mode) as f:
+            current = start
+            while True:
+                chunk = response.read(1024 * 1024)
+                if not chunk:
+                    break
+                f.write(chunk)
+                current += len(chunk)
+                if total:
+                    percent = int(current * 100 / total)
+                    if percent >= next_report:
+                        print(f"[spice-download] {percent:3d}% ({current / (1024 * 1024):.1f} MiB)", flush=True)
+                        next_report += 10
+                elif current >= next_report:
+                    print(f"[spice-download] {current / (1024 * 1024):.1f} MiB", flush=True)
+                    next_report += 10 * 1024 * 1024
+        return total
+
+
+def download(url: str, destination: Path, force: bool, timeout: float, retries: int, retry_delay: float) -> None:
+    expected_size = remote_file_size(url, timeout)
     if destination.exists() and not force:
         valid, detail = validate_existing_kernel(destination)
         if valid:
@@ -100,43 +165,54 @@ def download(url: str, destination: Path, force: bool, timeout: float) -> None:
             return
         print(f"[spice-download] existing file failed validation: {destination}", flush=True)
         print(f"[spice-download] {detail}", flush=True)
-        print("[spice-download] re-downloading", flush=True)
+        if expected_size and 0 < destination.stat().st_size < expected_size:
+            tmp = destination.with_suffix(destination.suffix + ".part")
+            if not tmp.exists() or destination.stat().st_size > tmp.stat().st_size:
+                destination.replace(tmp)
+                print(f"[spice-download] moved incomplete file to resume cache: {tmp}", flush=True)
+        else:
+            destination.unlink()
+            print("[spice-download] removed invalid file; re-downloading", flush=True)
 
     destination.parent.mkdir(parents=True, exist_ok=True)
     tmp = destination.with_suffix(destination.suffix + ".part")
-    if tmp.exists():
+    if force and tmp.exists():
         tmp.unlink()
+    if force and destination.exists():
+        destination.unlink()
     print(f"[spice-download] downloading {url}", flush=True)
     print(f"[spice-download] -> {destination}", flush=True)
+    if expected_size:
+        print(f"[spice-download] expected size: {expected_size / (1024 * 1024):.1f} MiB", flush=True)
 
-    request = Request(url, headers={"User-Agent": USER_AGENT})
-    try:
-        with urlopen(request, timeout=timeout) as response, tmp.open("wb") as f:
-            total_header = response.headers.get("Content-Length")
-            total = int(total_header) if total_header else 0
-            read = 0
-            next_report = 0
-            while True:
-                chunk = response.read(1024 * 1024)
-                if not chunk:
-                    break
-                f.write(chunk)
-                read += len(chunk)
-                if total:
-                    percent = int(read * 100 / total)
-                    if percent >= next_report:
-                        print(f"[spice-download] {percent:3d}% ({read / (1024 * 1024):.1f} MiB)", flush=True)
-                        next_report += 10
-                elif read >= next_report:
-                    print(f"[spice-download] {read / (1024 * 1024):.1f} MiB", flush=True)
-                    next_report += 10 * 1024 * 1024
-    except Exception:
-        tmp.unlink(missing_ok=True)
-        raise
+    total = expected_size
+    cached_size = tmp.stat().st_size if tmp.exists() else 0
+    if total and cached_size >= total:
+        print(f"[spice-download] using complete resume cache: {tmp}", flush=True)
+    else:
+        for attempt in range(1, max(1, retries) + 1):
+            try:
+                total = download_once(url, tmp, timeout, total)
+            except Exception as exc:
+                if attempt >= max(1, retries):
+                    raise RuntimeError(f"download failed after {attempt} attempt(s): {exc}") from exc
+                print(f"[spice-download] attempt {attempt} failed: {exc}", flush=True)
+                print(f"[spice-download] retrying in {retry_delay:g}s", flush=True)
+                time.sleep(retry_delay)
+                continue
 
-    if total and read != total:
-        tmp.unlink(missing_ok=True)
-        raise RuntimeError(f"incomplete download for {destination}: got {read} bytes, expected {total}")
+            current = tmp.stat().st_size if tmp.exists() else 0
+            if total and current < total:
+                if attempt >= max(1, retries):
+                    raise RuntimeError(f"incomplete download for {destination}: got {current} bytes, expected {total}")
+                print(
+                    f"[spice-download] connection ended early: got {current} bytes, expected {total}",
+                    flush=True,
+                )
+                print(f"[spice-download] retrying in {retry_delay:g}s", flush=True)
+                time.sleep(retry_delay)
+                continue
+            break
 
     tmp.replace(destination)
     valid, detail = validate_existing_kernel(destination)
@@ -157,6 +233,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--force", action="store_true", help="Re-download existing files.")
     parser.add_argument("--list", action="store_true", help="List known kernels and exit.")
     parser.add_argument("--timeout", type=float, default=60.0, help="Network operation timeout in seconds.")
+    parser.add_argument("--retries", type=int, default=20, help="Download retry/resume attempts per kernel.")
+    parser.add_argument("--retry-delay", type=float, default=3.0, help="Seconds to wait between retries.")
     return parser.parse_args()
 
 
@@ -173,7 +251,7 @@ def main() -> None:
     try:
         for key in selected:
             meta = KERNELS[key]
-            download(meta["url"], output_dir / meta["filename"], args.force, args.timeout)
+            download(meta["url"], output_dir / meta["filename"], args.force, args.timeout, args.retries, args.retry_delay)
     except KeyboardInterrupt:
         print("\n[spice-download] interrupted", file=sys.stderr)
         raise SystemExit(130)
