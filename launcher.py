@@ -29,6 +29,7 @@ DEFAULT_JOLT_RELEASE_EXE = ROOT / "temp" / "build" / "jolt-consumer" / "Release"
 DEFAULT_JOLT_DEBUG_EXE = ROOT / "temp" / "build" / "jolt-consumer" / "Debug" / "JoltConsumer.exe"
 DEFAULT_JOLT_EXE = DEFAULT_JOLT_RELEASE_EXE if DEFAULT_JOLT_RELEASE_EXE.exists() else DEFAULT_JOLT_DEBUG_EXE
 POWERSHELL = "powershell.exe" if os.name == "nt" else "pwsh"
+LAUNCHER_MIN_CONTENT_WIDTH = 1080
 KERNEL_BSP_FILES = {
     "de440": "de440.bsp",
     "de440s": "de440s.bsp",
@@ -144,6 +145,7 @@ class Launcher(tk.Tk):
         self.jolt = ManagedProcess("jolt", self.log_queue)
         self.ephemeris = ManagedProcess("ephemeris", self.log_queue)
         self._syncing_timing = False
+        self.log_visible = tk.BooleanVar(value=False)
 
         self.vars: dict[str, tk.Variable] = {}
         self._build_vars()
@@ -252,6 +254,8 @@ class Launcher(tk.Tk):
         ttk.Button(toolbar, text="停止 Jolt", command=self.stop_jolt).grid(row=0, column=6, padx=6)
         ttk.Button(toolbar, text="打开网页", command=self.open_dashboard).grid(row=0, column=7, padx=6)
         ttk.Button(toolbar, text="停止全部", command=self.stop_all).grid(row=0, column=8, padx=6)
+        self.log_toggle_button = ttk.Button(toolbar, text="Show Log", command=self.toggle_log)
+        self.log_toggle_button.grid(row=0, column=9, padx=6)
         self.status_label = ttk.Label(toolbar, text="Dashboard: stopped | Streamer: stopped | Jolt: stopped")
         self.status_label.grid(row=0, column=10, sticky="e")
 
@@ -262,12 +266,9 @@ class Launcher(tk.Tk):
         labeled_entry(timing, 0, 2, "Rail output FPS", self.vars["rail_preview_fps"], width=8)
         ttk.Label(timing, text="sim seconds per wall-clock second").grid(row=0, column=4, sticky="w", padx=(0, 14))
 
-        pane = ttk.PanedWindow(self.content, orient=tk.VERTICAL)
-        pane.grid(row=2, column=0, sticky="nsew", padx=10, pady=(0, 10))
-
-        config_frame = ttk.Frame(pane)
+        config_frame = ttk.Frame(self.content)
+        config_frame.grid(row=2, column=0, sticky="nsew", padx=10, pady=(0, 10))
         config_frame.columnconfigure(0, weight=1)
-        pane.add(config_frame, weight=3)
 
         notebook = ttk.Notebook(config_frame)
         notebook.grid(row=0, column=0, sticky="nsew")
@@ -286,26 +287,28 @@ class Launcher(tk.Tk):
         self._build_jolt_tab(jolt_tab)
         self._build_ephemeris_tab(ephemeris_tab)
 
-        log_frame = ttk.Frame(pane, padding=(0, 8, 0, 0))
-        log_frame.columnconfigure(0, weight=1)
-        log_frame.rowconfigure(1, weight=1)
-        pane.add(log_frame, weight=2)
-        log_header = ttk.Frame(log_frame)
+        self.log_frame = ttk.Frame(self.content, padding=(10, 0, 10, 10))
+        self.log_frame.grid(row=3, column=0, sticky="nsew")
+        self.log_frame.columnconfigure(0, weight=1)
+        self.log_frame.rowconfigure(1, weight=1)
+        log_header = ttk.Frame(self.log_frame)
         log_header.grid(row=0, column=0, sticky="ew", padx=0, pady=(0, 4))
         log_header.columnconfigure(0, weight=1)
-        ttk.Label(log_header, text="日志").grid(row=0, column=0, sticky="w")
-        ttk.Button(log_header, text="清空", command=self.clear_log).grid(row=0, column=1, sticky="e")
-        self.log_text = tk.Text(log_frame, height=12, wrap="word", font=("Cascadia Code", 10))
+        ttk.Label(log_header, text="Log").grid(row=0, column=0, sticky="w")
+        ttk.Button(log_header, text="Clear", command=self.clear_log).grid(row=0, column=1, sticky="e")
+        ttk.Button(log_header, text="Hide", command=self.toggle_log).grid(row=0, column=2, sticky="e", padx=(6, 0))
+        self.log_text = tk.Text(self.log_frame, height=10, wrap="word", font=("Cascadia Code", 10))
         self.log_text.grid(row=1, column=0, sticky="nsew")
-        scroll = ttk.Scrollbar(log_frame, orient=tk.VERTICAL, command=self.log_text.yview)
+        scroll = ttk.Scrollbar(self.log_frame, orient=tk.VERTICAL, command=self.log_text.yview)
         scroll.grid(row=1, column=1, sticky="ns")
         self.log_text.configure(yscrollcommand=scroll.set)
+        self.log_frame.grid_remove()
 
     def _on_content_configure(self, _event: tk.Event) -> None:
         self.scroll_canvas.configure(scrollregion=self.scroll_canvas.bbox("all"))
 
     def _on_canvas_configure(self, event: tk.Event) -> None:
-        width = max(int(event.width), self.content.winfo_reqwidth())
+        width = max(int(event.width), self.content.winfo_reqwidth(), LAUNCHER_MIN_CONTENT_WIDTH)
         height = max(int(event.height), self.content.winfo_reqheight())
         self.scroll_canvas.itemconfigure(self.content_window, width=width, height=height)
         self.scroll_canvas.configure(scrollregion=self.scroll_canvas.bbox("all"))
@@ -859,6 +862,25 @@ class Launcher(tk.Tk):
 
     def clear_log(self) -> None:
         self.log_text.delete("1.0", tk.END)
+
+    def toggle_log(self) -> None:
+        if bool(self.log_visible.get()):
+            self.log_frame.grid_remove()
+            self.log_visible.set(False)
+            self.log_toggle_button.configure(text="Show Log")
+        else:
+            self.log_frame.grid(row=3, column=0, sticky="nsew")
+            self.log_visible.set(True)
+            self.log_toggle_button.configure(text="Hide Log")
+            self.log_text.see(tk.END)
+        self.after_idle(self._refresh_scroll_region)
+
+    def _refresh_scroll_region(self) -> None:
+        self.content.update_idletasks()
+        width = max(self.scroll_canvas.winfo_width(), self.content.winfo_reqwidth(), LAUNCHER_MIN_CONTENT_WIDTH)
+        height = max(self.scroll_canvas.winfo_height(), self.content.winfo_reqheight())
+        self.scroll_canvas.itemconfigure(self.content_window, width=width, height=height)
+        self.scroll_canvas.configure(scrollregion=self.scroll_canvas.bbox("all"))
 
     def _pump_logs(self) -> None:
         while True:
