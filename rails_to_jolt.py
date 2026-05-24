@@ -9,6 +9,7 @@ import socket
 import struct
 import sys
 import time
+from concurrent.futures import Future, ProcessPoolExecutor
 from contextlib import AbstractContextManager
 from pathlib import Path
 from typing import Any
@@ -180,9 +181,16 @@ def snapshot_packet(table: RailTable, states: list[tuple[float, float, float, fl
     return {"type": "snapshot", "schema": SCHEMA, "time": t, "bodies": bodies}
 
 
+def capped_future_samples(requested: int, body_count: int, max_points: int) -> int:
+    samples = max(2, int(requested or 2))
+    if max_points > 0 and body_count > 0:
+        samples = min(samples, max(2, max_points // body_count))
+    return samples
+
+
 def future_trails_packet(table: RailTable, t: float, args: argparse.Namespace) -> dict[str, Any] | None:
     horizon = max(0.0, float(args.future_horizon or 0.0))
-    samples = max(2, int(args.future_samples or 2))
+    samples = capped_future_samples(args.future_samples, table.body_count, getattr(args, "future_max_points", 6000))
     if horizon <= 0.0:
         return None
 
@@ -223,6 +231,40 @@ def future_trails_packet(table: RailTable, t: float, args: argparse.Namespace) -
     }
 
 
+def future_trails_packet_from_path(path: str, t: float, args: argparse.Namespace) -> dict[str, Any] | None:
+    table = RailTable(Path(path))
+    try:
+        return future_trails_packet(table, t, args)
+    finally:
+        table.close()
+
+
+class FutureTrailWorker:
+    def __init__(self, rail_path: str) -> None:
+        self._rail_path = rail_path
+        self._executor = ProcessPoolExecutor(max_workers=1)
+        self._pending: Future[dict[str, Any] | None] | None = None
+
+    def request(self, t: float, args: argparse.Namespace) -> bool:
+        if self._pending is not None and not self._pending.done():
+            return False
+        self._pending = self._executor.submit(future_trails_packet_from_path, self._rail_path, t, args)
+        return True
+
+    def pop_ready(self, wait: bool = False) -> dict[str, Any] | None:
+        if self._pending is None:
+            return None
+        if not wait and not self._pending.done():
+            return None
+        try:
+            return self._pending.result()
+        finally:
+            self._pending = None
+
+    def close(self) -> None:
+        self._executor.shutdown(wait=False, cancel_futures=True)
+
+
 def iter_times(t_end: float, dt_out: float):
     steps = int(t_end / dt_out)
     yield 0.0
@@ -237,25 +279,35 @@ def run(args: argparse.Namespace) -> None:
         dt_out = args.dt_out if args.dt_out is not None else table.sample_dt
         with make_sink(args) as sink:
             sink.write(create_packet(table, args))
+            future_worker = FutureTrailWorker(args.input) if args.future_horizon > 0.0 else None
             next_future_t = 0.0
             wall_start = time.perf_counter()
             lag_warning_count = 0
-            for t in iter_times(t_end, dt_out):
-                sink.write(snapshot_packet(table, table.sample(t), t, args))
-                if args.future_horizon > 0.0 and t + 1.0e-9 >= next_future_t:
-                    packet = future_trails_packet(table, t, args)
+            try:
+                for t in iter_times(t_end, dt_out):
+                    sink.write(snapshot_packet(table, table.sample(t), t, args))
+                    if future_worker is not None:
+                        packet = future_worker.pop_ready()
+                        if packet is not None:
+                            sink.write(packet)
+                        if t + 1.0e-9 >= next_future_t:
+                            if future_worker.request(t, args):
+                                future_every = args.future_every if args.future_every > 0.0 else max(dt_out, 1.0)
+                                next_future_t = t + future_every
+                    if args.realtime:
+                        desired = t / args.time_scale
+                        delay = desired - (time.perf_counter() - wall_start)
+                        if delay > 0:
+                            time.sleep(delay)
+                        elif lag_warning_count < 5 and -delay > 1:
+                            print(f"[rails_to_jolt] realtime lag {-delay:.2f}s", file=sys.stderr)
+                            lag_warning_count += 1
+            finally:
+                if future_worker is not None:
+                    packet = future_worker.pop_ready(wait=True)
                     if packet is not None:
                         sink.write(packet)
-                    future_every = args.future_every if args.future_every > 0.0 else max(dt_out, 1.0)
-                    next_future_t = t + future_every
-                if args.realtime:
-                    desired = t / args.time_scale
-                    delay = desired - (time.perf_counter() - wall_start)
-                    if delay > 0:
-                        time.sleep(delay)
-                    elif lag_warning_count < 5 and -delay > 1:
-                        print(f"[rails_to_jolt] realtime lag {-delay:.2f}s", file=sys.stderr)
-                        lag_warning_count += 1
+                    future_worker.close()
             sink.write({"type": "end", "schema": SCHEMA, "time": t_end})
     finally:
         table.close()
@@ -275,6 +327,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--future-horizon", type=float, default=0.0, help="Future trail horizon in rail seconds; 0 disables.")
     parser.add_argument("--future-samples", type=int, default=128, help="Samples per future trail packet.")
     parser.add_argument("--future-every", type=float, default=3600.0, help="Future trail recompute interval in rail seconds.")
+    parser.add_argument("--future-max-points", type=int, default=6000, help="Maximum total points per future trail packet; 0 disables capping.")
     parser.add_argument("--mode", choices=("stdout", "file", "tcp", "udp"), default="stdout")
     parser.add_argument("--output", default=str(DEFAULT_OUTPUT), help="File output path.")
     parser.add_argument("--host", default="127.0.0.1", help="TCP/UDP host.")

@@ -13,6 +13,7 @@ import json
 import socket
 import sys
 import time
+from concurrent.futures import Future, ProcessPoolExecutor
 from contextlib import AbstractContextManager
 from pathlib import Path
 from typing import Any, Iterable
@@ -322,16 +323,24 @@ def snapshot_packet(sim: Any, args: argparse.Namespace) -> dict[str, Any]:
     }
 
 
-def future_trails_packet(sim: Any, args: argparse.Namespace) -> dict[str, Any] | None:
+def capped_future_samples(requested: int, body_count: int, max_points: int) -> int:
+    samples = max(2, int(requested or 2))
+    if max_points > 0 and body_count > 0:
+        samples = min(samples, max(2, max_points // body_count))
+    return samples
+
+
+def future_trails_packet(sim: Any, args: argparse.Namespace, copy_sim: bool = True) -> dict[str, Any] | None:
     horizon = max(0.0, float(args.future_horizon or 0.0))
-    samples = max(2, int(args.future_samples or 2))
     if horizon <= 0.0:
         return None
 
     t0 = float(sim.t)
+    body_count = len(sim.particles) - (0 if args.include_static_source else 1)
+    samples = capped_future_samples(args.future_samples, body_count, getattr(args, "future_max_points", 6000))
     dt = horizon / (samples - 1)
     scale = args.position_scale
-    future_sim = sim.copy()
+    future_sim = sim.copy() if copy_sim else sim
     trails = []
     trail_by_index: dict[int, dict[str, Any]] = {}
     for i, p in enumerate(future_sim.particles):
@@ -366,6 +375,32 @@ def future_trails_packet(sim: Any, args: argparse.Namespace) -> dict[str, Any] |
         "dt": dt,
         "trails": trails,
     }
+
+
+class FutureTrailWorker:
+    def __init__(self) -> None:
+        self._executor = ProcessPoolExecutor(max_workers=1)
+        self._pending: Future[dict[str, Any] | None] | None = None
+
+    def request(self, sim: Any, args: argparse.Namespace) -> bool:
+        if self._pending is not None and not self._pending.done():
+            return False
+        sim_copy = sim.copy()
+        self._pending = self._executor.submit(future_trails_packet, sim_copy, args, False)
+        return True
+
+    def pop_ready(self, wait: bool = False) -> dict[str, Any] | None:
+        if self._pending is None:
+            return None
+        if not wait and not self._pending.done():
+            return None
+        try:
+            return self._pending.result()
+        finally:
+            self._pending = None
+
+    def close(self) -> None:
+        self._executor.shutdown(wait=False, cancel_futures=True)
 
 
 def stream_times(t_start: float, t_end: float, dt_out: float) -> Iterable[float]:
@@ -405,10 +440,9 @@ def run(args: argparse.Namespace) -> None:
         # 初始握手：先声明刚体属性，再发送初始状态
         sink.write(create_packet(sim, args))
         sink.write(snapshot_packet(sim, args))
-        if args.future_horizon > 0.0:
-            packet = future_trails_packet(sim, args)
-            if packet is not None:
-                sink.write(packet)
+        future_worker = FutureTrailWorker() if args.future_horizon > 0.0 else None
+        if future_worker is not None:
+            future_worker.request(sim, args)
 
         wall_start = time.perf_counter()              # 实时模式用的墙钟起点
         sim_start = float(sim.t)                       # 仿真起始时间
@@ -416,29 +450,38 @@ def run(args: argparse.Namespace) -> None:
         future_every = args.future_every if args.future_every > 0.0 else args.dt_out
         next_future_t = float(sim.t) + future_every
 
-        # 以固定 cadence 推进仿真
-        for target_t in stream_times(float(sim.t), args.t_end, args.dt_out):
-            sim.integrate(target_t)                   # REBOUND 积分到目标时间
-            sink.write(snapshot_packet(sim, args))    # 输出该时间步状态
-            if args.future_horizon > 0.0 and float(sim.t) + 1.0e-9 >= next_future_t:
-                packet = future_trails_packet(sim, args)
+        try:
+            # 以固定 cadence 推进仿真
+            for target_t in stream_times(float(sim.t), args.t_end, args.dt_out):
+                sim.integrate(target_t)                   # REBOUND 积分到目标时间
+                sink.write(snapshot_packet(sim, args))    # 输出该时间步状态
+                if future_worker is not None:
+                    packet = future_worker.pop_ready()
+                    if packet is not None:
+                        sink.write(packet)
+                    if float(sim.t) + 1.0e-9 >= next_future_t:
+                        if future_worker.request(sim, args):
+                            next_future_t = float(sim.t) + future_every
+
+                # 实时模式：根据 time_scale 计算应消耗的墙钟时间，必要时 sleep
+                if args.realtime:
+                    desired = (float(sim.t) - sim_start) / args.time_scale
+                    delay = desired - (time.perf_counter() - wall_start)
+                    if delay > 0.0:
+                        time.sleep(delay)
+                    elif lag_warning_count < 5 and -delay > 1.0:
+                        print(
+                            f"[rebound_to_jolt] realtime lag {-delay:.2f}s; "
+                            "integration/output is slower than requested time-scale",
+                            file=sys.stderr,
+                        )
+                        lag_warning_count += 1
+        finally:
+            if future_worker is not None:
+                packet = future_worker.pop_ready(wait=True)
                 if packet is not None:
                     sink.write(packet)
-                next_future_t = float(sim.t) + future_every
-
-            # 实时模式：根据 time_scale 计算应消耗的墙钟时间，必要时 sleep
-            if args.realtime:
-                desired = (float(sim.t) - sim_start) / args.time_scale
-                delay = desired - (time.perf_counter() - wall_start)
-                if delay > 0.0:
-                    time.sleep(delay)
-                elif lag_warning_count < 5 and -delay > 1.0:
-                    print(
-                        f"[rebound_to_jolt] realtime lag {-delay:.2f}s; "
-                        "integration/output is slower than requested time-scale",
-                        file=sys.stderr,
-                    )
-                    lag_warning_count += 1
+                future_worker.close()
 
         # 仿真结束标记
         sink.write({"type": "end", "schema": SCHEMA, "time": float(sim.t)})
@@ -471,6 +514,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--future-horizon", type=float, default=0.0, help="Future trail horizon in simulation seconds; 0 disables.")
     parser.add_argument("--future-samples", type=int, default=128, help="Samples per future trail packet.")
     parser.add_argument("--future-every", type=float, default=1.0, help="Future trail recompute interval in simulation seconds.")
+    parser.add_argument("--future-max-points", type=int, default=6000, help="Maximum total points per future trail packet; 0 disables capping.")
     # --- 输出模式 ---
     parser.add_argument("--mode", choices=("stdout", "file", "tcp", "udp"), default="stdout",
                         help="输出模式：stdout（默认）、file、tcp、udp。")

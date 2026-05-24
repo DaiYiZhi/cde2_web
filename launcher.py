@@ -178,6 +178,7 @@ class Launcher(tk.Tk):
             "stream_future_horizon": tk.StringVar(value="3600"),
             "stream_future_samples": tk.StringVar(value="96"),
             "stream_future_every": tk.StringVar(value="60"),
+            "stream_future_max_points": tk.StringVar(value="6000"),
             "stream_position_scale": tk.StringVar(value="1.0"),
             "stream_radius_scale": tk.StringVar(value="1.0"),
             "stream_default_radius": tk.StringVar(value="0.02"),
@@ -336,6 +337,7 @@ class Launcher(tk.Tk):
         self.vars["stream_future_horizon"].trace_add("write", lambda *_: self._safe_refresh_command_preview())
         self.vars["stream_future_samples"].trace_add("write", lambda *_: self._safe_refresh_command_preview())
         self.vars["stream_future_every"].trace_add("write", lambda *_: self._safe_refresh_command_preview())
+        self.vars["stream_future_max_points"].trace_add("write", lambda *_: self._safe_refresh_command_preview())
 
     def _sync_dt_out_from_fps(self) -> None:
         if self._syncing_timing or self.get("stream_source") != "rails":
@@ -430,6 +432,7 @@ class Launcher(tk.Tk):
         labeled_entry(sim_box, 3, 0, "future-horizon", self.vars["stream_future_horizon"], width=12)
         labeled_entry(sim_box, 3, 2, "future-samples", self.vars["stream_future_samples"], width=12)
         labeled_entry(sim_box, 3, 4, "future-every", self.vars["stream_future_every"], width=12)
+        labeled_entry(sim_box, 4, 0, "future-max-points", self.vars["stream_future_max_points"], width=12)
 
         output_box = ttk.LabelFrame(tab, text="输出", padding=10)
         output_box.grid(row=2, column=0, columnspan=6, sticky="ew", pady=(0, 10))
@@ -572,6 +575,8 @@ class Launcher(tk.Tk):
             command += ["--future-samples", self.get("stream_future_samples")]
         if self.get("stream_future_every"):
             command += ["--future-every", self.get("stream_future_every")]
+        if self.get("stream_future_max_points"):
+            command += ["--future-max-points", self.get("stream_future_max_points")]
 
     def build_streamer_command(self) -> list[str]:
         if self.get("stream_source") == "rails":

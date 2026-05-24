@@ -79,10 +79,22 @@
   const ORBIT_ZOOM_MAX = 1000000000;
   const ORBIT_GRID_TARGET_PX = 88;
   const FUTURE_HORIZON_MAX = 31536000;
+  const FUTURE_DRAW_POINTS_PER_BODY = 220;
+  const FUTURE_EXTENT_POINTS_PER_BODY = 72;
   const TABLE_RENDER_DEFER_MS = 350;
   let tableRenderTimer = null;
   let tableInteractionUntil = 0;
   let splittingMain = false;
+  let orbitRenderPending = false;
+
+  function requestOrbitChartUpdate() {
+    if (orbitRenderPending) return;
+    orbitRenderPending = true;
+    requestAnimationFrame(function () {
+      orbitRenderPending = false;
+      updateOrbitChart();
+    });
+  }
 
   const energyChart = new Chart(energyCtx, {
     type: "line",
@@ -105,7 +117,7 @@
       btn.classList.add("active");
       state.projection = btn.dataset.proj;
       setOrbitPreset(state.projection);
-      updateOrbitChart();
+      requestOrbitChartUpdate();
     });
   });
   if ($orbitFitAll) {
@@ -114,7 +126,7 @@
       state.viewExtentOverride = null;
       orbitCamera.zoom = 100;
       requestTableRender(true);
-      updateOrbitChart();
+      requestOrbitChartUpdate();
     });
   }
   if ($orbitPopout) {
@@ -139,7 +151,7 @@
     orbitCamera.lastY = e.clientY;
     orbitCamera.yaw += dx * 0.008;
     orbitCamera.pitch = clamp(orbitCamera.pitch + dy * 0.008, -1.48, 1.48);
-    updateOrbitChart();
+    requestOrbitChartUpdate();
   });
 
   function endOrbitDrag(e) {
@@ -155,10 +167,10 @@
   orbitCanvas.addEventListener("wheel", function (e) {
     e.preventDefault();
     orbitCamera.zoom = clamp(orbitCamera.zoom * Math.exp(-e.deltaY * 0.0016), ORBIT_ZOOM_MIN, ORBIT_ZOOM_MAX);
-    updateOrbitChart();
+    requestOrbitChartUpdate();
   }, { passive: false });
 
-  window.addEventListener("resize", updateOrbitChart);
+  window.addEventListener("resize", requestOrbitChartUpdate);
   initLayoutControls();
 
   function setTrailLength(value, activeSource) {
@@ -172,7 +184,7 @@
       // Local storage can be unavailable in restricted browser contexts.
     }
     trimAllTrails();
-    updateOrbitChart();
+    requestOrbitChartUpdate();
   }
 
   function trimAllTrails() {
@@ -227,7 +239,7 @@
     } catch (_err) {
       // Local storage can be unavailable in restricted browser contexts.
     }
-    updateOrbitChart();
+    requestOrbitChartUpdate();
   }
 
   function initFutureControls() {
@@ -280,7 +292,7 @@
       var mainRect = document.querySelector("main").getBoundingClientRect();
       var width = clamp(((mainRect.right - e.clientX) / Math.max(1, mainRect.width)) * 100, 22, 82);
       applyViewerWidth(width);
-      updateOrbitChart();
+      requestOrbitChartUpdate();
     });
     function endSplit(e) {
       if (!splittingMain) return;
@@ -329,7 +341,7 @@
     }
     hideBodyMenu();
     requestTableRender(true);
-    updateOrbitChart();
+    requestOrbitChartUpdate();
   });
 
   document.addEventListener("click", hideBodyMenu);
@@ -403,7 +415,7 @@
         if (state.energyHistory.length > 500) state.energyHistory.shift();
       }
       requestTableRender(false);
-      updateOrbitChart();
+      requestOrbitChartUpdate();
       updateEnergyChart();
     } else if (msg.type === "collision") {
       state.events.push(msg);
@@ -431,7 +443,7 @@
     state.futureAvailableHorizon = Number(msg.horizon) || 0;
     var sourceTime = Number(msg.t0 != null ? msg.t0 : msg.t);
     state.futureSourceTime = isFinite(sourceTime) ? sourceTime : state.simTime;
-    updateOrbitChart();
+    requestOrbitChartUpdate();
   }
 
   function normalizeFuturePoint(point) {
@@ -853,10 +865,19 @@
 
   function futurePointForBodyAt(idx, time) {
     var trail = state.futureTrails[idx];
-    if (!trail || !trail.points) return null;
-    for (var i = 0; i < trail.points.length; i++) {
-      if (sameFutureTime(trail.points[i].t, time)) return trail.points[i];
+    if (!trail || !trail.points || time == null) return null;
+    var points = trail.points;
+    var lo = 0;
+    var hi = points.length - 1;
+    while (lo <= hi) {
+      var mid = (lo + hi) >> 1;
+      var mt = points[mid].t;
+      if (sameFutureTime(mt, time)) return points[mid];
+      if (mt < time) lo = mid + 1;
+      else hi = mid - 1;
     }
+    if (lo < points.length && sameFutureTime(points[lo].t, time)) return points[lo];
+    if (hi >= 0 && sameFutureTime(points[hi].t, time)) return points[hi];
     return null;
   }
 
@@ -890,14 +911,48 @@
     return meta.group || classifyBody(m, meta.tags) || "unknown";
   }
 
-  function visibleFuturePoints(trail) {
+  function futureLowerBound(points, time) {
+    var lo = 0;
+    var hi = points.length;
+    while (lo < hi) {
+      var mid = (lo + hi) >> 1;
+      if ((points[mid].t == null ? -Infinity : points[mid].t) < time) lo = mid + 1;
+      else hi = mid;
+    }
+    return lo;
+  }
+
+  function futureUpperBound(points, time) {
+    var lo = 0;
+    var hi = points.length;
+    while (lo < hi) {
+      var mid = (lo + hi) >> 1;
+      if ((points[mid].t == null ? Infinity : points[mid].t) <= time) lo = mid + 1;
+      else hi = mid;
+    }
+    return lo;
+  }
+
+  function sampleFutureWindow(points, first, last, maxPoints) {
+    var count = last - first + 1;
+    if (count <= 0) return [];
+    var stride = Math.max(1, Math.ceil(count / Math.max(2, maxPoints || count)));
+    var out = [];
+    for (var i = first; i <= last; i += stride) out.push(points[i]);
+    if (out[out.length - 1] !== points[last]) out.push(points[last]);
+    return out;
+  }
+
+  function visibleFuturePoints(trail, maxPoints) {
     if (!trail || !trail.points || state.futureHorizon <= 0) return [];
+    var points = trail.points;
+    if (points.length === 0) return [];
+    if (points[0].t == null) return sampleFutureWindow(points, 0, points.length - 1, maxPoints);
     var start = Number(state.simTime) || 0;
     var end = start + state.futureHorizon;
-    return trail.points.filter(function (p) {
-      if (p.t == null) return true;
-      return p.t + 1.0e-9 >= start && p.t <= end + 1.0e-9;
-    });
+    var first = futureLowerBound(points, start - 1.0e-9);
+    var last = futureUpperBound(points, end + 1.0e-9) - 1;
+    return sampleFutureWindow(points, first, last, maxPoints);
   }
 
   function getOrbitExtent() {
@@ -911,7 +966,7 @@
         var viewPoint = toViewPoint(p, trail, i);
         extent = Math.max(extent, Math.abs(viewPoint.x), Math.abs(viewPoint.y), Math.abs(viewPoint.z));
       });
-      visibleFuturePoints(state.futureTrails[meta.idx]).forEach(function (p) {
+      visibleFuturePoints(state.futureTrails[meta.idx], FUTURE_EXTENT_POINTS_PER_BODY).forEach(function (p) {
         var futurePoint = toFutureViewPoint(p);
         extent = Math.max(extent, Math.abs(futurePoint.x), Math.abs(futurePoint.y), Math.abs(futurePoint.z));
       });
@@ -994,7 +1049,7 @@
     orbitCtx.save();
     orbitCtx.setLineDash([7, 5]);
     state.bodies.forEach(function (meta) {
-      var points = visibleFuturePoints(state.futureTrails[meta.idx]);
+      var points = visibleFuturePoints(state.futureTrails[meta.idx], FUTURE_DRAW_POINTS_PER_BODY);
       if (points.length < 2) return;
       var g = bodyGroup(meta);
       var color = GROUP_COLORS[g] || "#8b949e";
