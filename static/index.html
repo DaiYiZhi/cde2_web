@@ -4,7 +4,7 @@
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>CDE2 Dashboard</title>
-<link rel="stylesheet" href="/static/style.css?v=viewer-scale-1">
+<link rel="stylesheet" href="/static/style.css?v=layout-controls-1">
 <script src="/static/chart.umd.min.js"></script>
 </head>
 <body>
@@ -23,6 +23,8 @@
       <div id="body-tables"></div>
     </section>
 
+    <div id="main-splitter" title="Resize viewer"></div>
+
     <aside id="charts-panel">
       <div id="orbit-container">
         <div class="chart-header">
@@ -34,6 +36,7 @@
               <input id="trail-length-value" type="number" min="1" max="20000" step="1" value="300">
             </label>
             <button id="orbit-fit-all" class="orbit-action" type="button" title="Fit all bodies">All</button>
+            <button id="orbit-popout" class="orbit-action" type="button" title="Open viewer window">Popout</button>
             <div class="proj-toggle">
               <button data-proj="xy" class="active">XY</button>
               <button data-proj="xz">XZ</button>
@@ -54,6 +57,6 @@
     </aside>
   </main>
 
-  <script src="/static/app.js?v=viewer-scale-1"></script>
+  <script src="/static/app.js?v=layout-controls-1"></script>
 </body>
 </html>

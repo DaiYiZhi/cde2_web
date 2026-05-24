@@ -2,6 +2,9 @@
 
 (function () {
   "use strict";
+  const queryParams = new URLSearchParams(window.location.search);
+  const isViewerMode = queryParams.get("viewer") === "1";
+  if (isViewerMode) document.documentElement.classList.add("viewer-mode");
 
   // ---- State ----
   const state = {
@@ -39,7 +42,10 @@
   const $trailRange = document.getElementById("trail-length");
   const $trailInput = document.getElementById("trail-length-value");
   const $orbitFitAll = document.getElementById("orbit-fit-all");
+  const $orbitPopout = document.getElementById("orbit-popout");
   const $tablePanel = document.getElementById("table-panel");
+  const $chartsPanel = document.getElementById("charts-panel");
+  const $mainSplitter = document.getElementById("main-splitter");
   const $tables = document.getElementById("body-tables");
   const $eventLog = document.getElementById("event-log");
   const $bodyMenu = document.createElement("div");
@@ -66,6 +72,10 @@
   const ORBIT_ZOOM_MIN = 0.000001;
   const ORBIT_ZOOM_MAX = 1000000000;
   const ORBIT_GRID_TARGET_PX = 88;
+  const TABLE_RENDER_DEFER_MS = 350;
+  let tableRenderTimer = null;
+  let tableInteractionUntil = 0;
+  let splittingMain = false;
 
   const energyChart = new Chart(energyCtx, {
     type: "line",
@@ -96,8 +106,13 @@
       state.focusBodyIdx = null;
       state.viewExtentOverride = null;
       orbitCamera.zoom = 100;
-      renderTables();
+      requestTableRender(true);
       updateOrbitChart();
+    });
+  }
+  if ($orbitPopout) {
+    $orbitPopout.addEventListener("click", function () {
+      window.open(location.origin + location.pathname + "?viewer=1", "cde2_orbit_viewer", "width=1100,height=760");
     });
   }
 
@@ -137,12 +152,13 @@
   }, { passive: false });
 
   window.addEventListener("resize", updateOrbitChart);
+  initLayoutControls();
 
-  function setTrailLength(value) {
+  function setTrailLength(value, activeSource) {
     var next = clamp(Math.round(Number(value) || state.maxTrail), 1, 20000);
     state.maxTrail = next;
-    if ($trailRange) $trailRange.value = String(clamp(next, Number($trailRange.min), Number($trailRange.max)));
-    if ($trailInput) $trailInput.value = String(next);
+    if ($trailRange && activeSource !== "range") $trailRange.value = String(clamp(next, Number($trailRange.min), Number($trailRange.max)));
+    if ($trailInput && activeSource !== "input") $trailInput.value = String(next);
     try {
       localStorage.setItem("cde2.trailLength", String(next));
     } catch (_err) {
@@ -170,25 +186,73 @@
     }
     setTrailLength(stored || state.maxTrail);
     if ($trailRange) {
+      $trailRange.addEventListener("pointerdown", function () { markTableInteraction(900); });
       $trailRange.addEventListener("input", function () {
-        setTrailLength($trailRange.value);
+        markTableInteraction(900);
+        setTrailLength($trailRange.value, "range");
       });
     }
     if ($trailInput) {
+      $trailInput.addEventListener("focus", function () { markTableInteraction(1200); });
       $trailInput.addEventListener("change", function () {
-        setTrailLength($trailInput.value);
+        markTableInteraction(900);
+        setTrailLength($trailInput.value, "input");
       });
       $trailInput.addEventListener("keydown", function (e) {
-        if (e.key === "Enter") setTrailLength($trailInput.value);
+        markTableInteraction(900);
+        if (e.key === "Enter") setTrailLength($trailInput.value, "input");
       });
     }
   }
   initTrailControls();
 
+  function initLayoutControls() {
+    var storedViewerWidth = null;
+    try {
+      storedViewerWidth = localStorage.getItem("cde2.viewerWidth");
+    } catch (_err) {
+      storedViewerWidth = null;
+    }
+    if (storedViewerWidth) applyViewerWidth(Number(storedViewerWidth));
+
+    if (!$mainSplitter) return;
+    $mainSplitter.addEventListener("pointerdown", function (e) {
+      splittingMain = true;
+      $mainSplitter.classList.add("dragging");
+      $mainSplitter.setPointerCapture(e.pointerId);
+      e.preventDefault();
+    });
+    $mainSplitter.addEventListener("pointermove", function (e) {
+      if (!splittingMain) return;
+      var mainRect = document.querySelector("main").getBoundingClientRect();
+      var width = clamp(((mainRect.right - e.clientX) / Math.max(1, mainRect.width)) * 100, 22, 82);
+      applyViewerWidth(width);
+      updateOrbitChart();
+    });
+    function endSplit(e) {
+      if (!splittingMain) return;
+      splittingMain = false;
+      $mainSplitter.classList.remove("dragging");
+      if (e && $mainSplitter.hasPointerCapture(e.pointerId)) $mainSplitter.releasePointerCapture(e.pointerId);
+    }
+    $mainSplitter.addEventListener("pointerup", endSplit);
+    $mainSplitter.addEventListener("pointercancel", endSplit);
+  }
+
+  function applyViewerWidth(width) {
+    var next = clamp(Number(width) || 40, 22, 82);
+    document.documentElement.style.setProperty("--viewer-width", next.toFixed(1) + "%");
+    try {
+      localStorage.setItem("cde2.viewerWidth", String(next));
+    } catch (_err) {
+      // Local storage can be unavailable in restricted browser contexts.
+    }
+  }
+
   // ---- Search ----
   $search.addEventListener("input", function () {
     state.filterText = $search.value.toLowerCase();
-    renderTables();
+    requestTableRender(true);
   });
 
   $tables.addEventListener("contextmenu", function (e) {
@@ -211,7 +275,7 @@
       state.viewExtentOverride = null;
     }
     hideBodyMenu();
-    renderTables();
+    requestTableRender(true);
     updateOrbitChart();
   });
 
@@ -220,7 +284,12 @@
     if (e.key === "Escape") hideBodyMenu();
   });
   window.addEventListener("resize", hideBodyMenu);
-  $tablePanel.addEventListener("scroll", hideBodyMenu);
+  $tablePanel.addEventListener("scroll", function () {
+    markTableInteraction(650);
+    hideBodyMenu();
+  });
+  $tablePanel.addEventListener("wheel", function () { markTableInteraction(650); }, { passive: true });
+  $tablePanel.addEventListener("pointerdown", function () { markTableInteraction(900); });
 
   // ---- WebSocket ----
   function connect() {
@@ -256,7 +325,7 @@
         state.trails[b.idx] = [];
       });
       $simInfo.textContent = msg.bodies.length + " bodies | G=" + state.G;
-      renderTables();
+      requestTableRender(true);
     } else if (msg.type === "state") {
       state.simTime = msg.t;
       $simTime.textContent = "t = " + msg.t.toExponential(4);
@@ -277,7 +346,7 @@
         state.energyHistory.push({ t: msg.t, energy: msg.energy });
         if (state.energyHistory.length > 500) state.energyHistory.shift();
       }
-      renderTables();
+      requestTableRender(false);
       updateOrbitChart();
       updateEnergyChart();
     } else if (msg.type === "collision") {
@@ -500,6 +569,31 @@
       '<div>a xyz: ' + fmt(s.ax, 3) + ' / ' + fmt(s.ay, 3) + ' / ' + fmt(s.az, 3) + '</div>' +
       '<div>nonG xyz: ' + fmt(s.ngax, 3) + ' / ' + fmt(s.ngay, 3) + ' / ' + fmt(s.ngaz, 3) + '</div>' +
       '</div>';
+  }
+
+  function markTableInteraction(ms) {
+    tableInteractionUntil = Math.max(tableInteractionUntil, Date.now() + (ms || TABLE_RENDER_DEFER_MS));
+  }
+
+  function shouldDeferTableRender() {
+    var active = document.activeElement;
+    var editingControl = active && (active === $trailRange || active === $trailInput);
+    return Date.now() < tableInteractionUntil || Boolean(editingControl);
+  }
+
+  function requestTableRender(immediate) {
+    if (tableRenderTimer != null) {
+      clearTimeout(tableRenderTimer);
+      tableRenderTimer = null;
+    }
+    if (immediate || !shouldDeferTableRender()) {
+      renderTables();
+      return;
+    }
+    tableRenderTimer = setTimeout(function () {
+      tableRenderTimer = null;
+      requestTableRender(false);
+    }, TABLE_RENDER_DEFER_MS);
   }
 
   function statusBadges(idx) {

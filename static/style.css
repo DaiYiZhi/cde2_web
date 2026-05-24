@@ -16,6 +16,7 @@
   --unknown: #8b949e;
   --font-mono: "Cascadia Code", "JetBrains Mono", "Fira Code", monospace;
   --font-sans: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  --viewer-width: 40%;
 }
 
 html, body { height: 100%; background: var(--bg); color: var(--text); font-family: var(--font-sans); }
@@ -36,10 +37,17 @@ header h1 { font-size: 16px; font-weight: 600; white-space: nowrap; }
 main { display: flex; height: calc(100vh - 45px); overflow: hidden; }
 
 #table-panel {
-  flex: 3; overflow: auto; padding: 12px;
+  flex: 1 1 auto; min-width: 220px; overflow: auto; padding: 12px;
 }
+#main-splitter {
+  flex: 0 0 7px;
+  cursor: col-resize;
+  background: linear-gradient(90deg, transparent 0, transparent 2px, var(--border) 2px, var(--border) 5px, transparent 5px);
+}
+#main-splitter:hover,
+#main-splitter.dragging { background: rgba(88,166,255,.35); }
 #charts-panel {
-  flex: 2; display: flex; flex-direction: column; gap: 8px;
+  flex: 0 0 var(--viewer-width); min-width: 260px; display: flex; flex-direction: column; gap: 8px;
   border-left: 1px solid var(--border); overflow: hidden;
 }
 
@@ -181,6 +189,26 @@ main { display: flex; height: calc(100vh - 45px); overflow: hidden; }
   .chart-header { align-items: flex-start; flex-direction: column; }
   .orbit-controls { width: 100%; justify-content: space-between; }
   .trail-control { grid-template-columns: auto minmax(72px, 1fr) 58px; flex: 1; }
+}
+html.viewer-mode header,
+html.viewer-mode #table-panel,
+html.viewer-mode #main-splitter,
+html.viewer-mode #energy-container,
+html.viewer-mode #event-log-container {
+  display: none;
+}
+html.viewer-mode main {
+  height: 100vh;
+}
+html.viewer-mode #charts-panel {
+  flex: 1 1 auto;
+  min-width: 0;
+  width: 100%;
+  border-left: 0;
+  padding: 8px;
+}
+html.viewer-mode #orbit-container {
+  flex: 1 1 auto;
 }
 
 canvas { width: 100% !important; max-height: 100%; }

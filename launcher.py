@@ -136,7 +136,7 @@ class Launcher(tk.Tk):
         super().__init__()
         self.title("CDE2 Web Launcher")
         self.geometry("980x720")
-        self.minsize(860, 620)
+        self.minsize(620, 420)
 
         self.log_queue: queue.Queue[str] = queue.Queue()
         self.dashboard = ManagedProcess("dashboard", self.log_queue)
@@ -220,9 +220,27 @@ class Launcher(tk.Tk):
 
     def _build_ui(self) -> None:
         self.columnconfigure(0, weight=1)
-        self.rowconfigure(2, weight=1)
+        self.rowconfigure(0, weight=1)
 
-        toolbar = ttk.Frame(self, padding=(10, 8, 10, 4))
+        self.scroll_canvas = tk.Canvas(self, highlightthickness=0)
+        self.scroll_canvas.grid(row=0, column=0, sticky="nsew")
+        self.scroll_y = ttk.Scrollbar(self, orient=tk.VERTICAL, command=self.scroll_canvas.yview)
+        self.scroll_y.grid(row=0, column=1, sticky="ns")
+        self.scroll_x = ttk.Scrollbar(self, orient=tk.HORIZONTAL, command=self.scroll_canvas.xview)
+        self.scroll_x.grid(row=1, column=0, sticky="ew")
+        self.scroll_canvas.configure(xscrollcommand=self.scroll_x.set, yscrollcommand=self.scroll_y.set)
+
+        self.content = ttk.Frame(self.scroll_canvas)
+        self.content_window = self.scroll_canvas.create_window((0, 0), window=self.content, anchor="nw")
+        self.content.bind("<Configure>", self._on_content_configure)
+        self.scroll_canvas.bind("<Configure>", self._on_canvas_configure)
+        self.bind_all("<MouseWheel>", self._on_launcher_mousewheel, add="+")
+        self.bind_all("<Shift-MouseWheel>", self._on_launcher_shift_mousewheel, add="+")
+
+        self.content.columnconfigure(0, weight=1)
+        self.content.rowconfigure(2, weight=1)
+
+        toolbar = ttk.Frame(self.content, padding=(10, 8, 10, 4))
         toolbar.grid(row=0, column=0, sticky="ew")
         toolbar.columnconfigure(10, weight=1)
         ttk.Button(toolbar, text="启动实时组合", command=self.start_realtime_combo).grid(row=0, column=0, padx=(0, 6))
@@ -237,14 +255,14 @@ class Launcher(tk.Tk):
         self.status_label = ttk.Label(toolbar, text="Dashboard: stopped | Streamer: stopped | Jolt: stopped")
         self.status_label.grid(row=0, column=10, sticky="e")
 
-        timing = ttk.Frame(self, padding=(10, 0, 10, 6))
+        timing = ttk.Frame(self.content, padding=(10, 0, 10, 6))
         timing.grid(row=1, column=0, sticky="ew")
         timing.columnconfigure(6, weight=1)
         labeled_entry(timing, 0, 0, "Runtime time-scale", self.vars["runtime_time_scale"], width=12)
         labeled_entry(timing, 0, 2, "Rail output FPS", self.vars["rail_preview_fps"], width=8)
         ttk.Label(timing, text="sim seconds per wall-clock second").grid(row=0, column=4, sticky="w", padx=(0, 14))
 
-        pane = ttk.PanedWindow(self, orient=tk.VERTICAL)
+        pane = ttk.PanedWindow(self.content, orient=tk.VERTICAL)
         pane.grid(row=2, column=0, sticky="nsew", padx=10, pady=(0, 10))
 
         config_frame = ttk.Frame(pane)
@@ -282,6 +300,27 @@ class Launcher(tk.Tk):
         scroll = ttk.Scrollbar(log_frame, orient=tk.VERTICAL, command=self.log_text.yview)
         scroll.grid(row=1, column=1, sticky="ns")
         self.log_text.configure(yscrollcommand=scroll.set)
+
+    def _on_content_configure(self, _event: tk.Event) -> None:
+        self.scroll_canvas.configure(scrollregion=self.scroll_canvas.bbox("all"))
+
+    def _on_canvas_configure(self, event: tk.Event) -> None:
+        width = max(int(event.width), self.content.winfo_reqwidth())
+        height = max(int(event.height), self.content.winfo_reqheight())
+        self.scroll_canvas.itemconfigure(self.content_window, width=width, height=height)
+        self.scroll_canvas.configure(scrollregion=self.scroll_canvas.bbox("all"))
+
+    def _on_launcher_mousewheel(self, event: tk.Event) -> None:
+        if isinstance(event.widget, tk.Text):
+            return
+        units = -1 if event.delta > 0 else 1
+        self.scroll_canvas.yview_scroll(units * 3, "units")
+
+    def _on_launcher_shift_mousewheel(self, event: tk.Event) -> None:
+        if isinstance(event.widget, tk.Text):
+            return
+        units = -1 if event.delta > 0 else 1
+        self.scroll_canvas.xview_scroll(units * 3, "units")
 
     def _wire_var_traces(self) -> None:
         self.vars["runtime_time_scale"].trace_add("write", lambda *_: self._sync_dt_out_from_fps())
