@@ -4,6 +4,29 @@ cde2_web is the web-facing CDE2 workspace. It contains the browser dashboard, th
 
 Unreal-specific plugins and bridge code were split out of this repo. Keep Unreal work in `cde2_unreal`; keep dashboard, REBOUND/Jolt streaming, tests, and web visualization work here.
 
+## Current Status
+
+The project has moved beyond a simple REBOUND visualizer. The current working
+shape is:
+
+- `launcher.py` starts and supervises the dashboard, streamers, JoltConsumer,
+  and SPICE ephemeris import tools. The launcher has scrollable small-screen
+  layout support and a collapsible log panel.
+- The dashboard can visualize live JSONL streams, REBOUND-generated streams,
+  and baked SPICE rail streams. Orbit View supports body focus, reference-frame
+  switching, adjustable trail length, adaptive grid/axis scaling, resizable
+  table/viewer layout, and a pop-out viewer window.
+- Local SPICE import supports multiple BSP kernels, resumable downloads,
+  corrupt/incomplete BSP validation, and `CDE2TRK1` rail-cache generation.
+- Large solar-system bodies are intended to run as pre-baked ephemeris rails:
+  runtime samples positions and updates Jolt kinematic bodies or trigger
+  volumes.
+- Dynamic entities such as spacecraft, probes, debris, and player objects are
+  intended to remain runtime-driven by game logic, REBOUND, Jolt, or a custom
+  flight-dynamics layer.
+- Physical contact events should come from JoltConsumer or a successor
+  Jolt-backed runtime, not from frontend distance heuristics.
+
 ## What Is Here
 
 ```text
@@ -16,7 +39,12 @@ cde2_web/
   grouping.py                   Body grouping/classification helpers
   static/                       Browser UI, charts, 3D orbit canvas
   rebound_to_jolt.py            JSONL REBOUND trajectory streamer
+  rails_to_jolt.py              JSONL streamer for baked CDE2TRK1 rail caches
   rebound_binary_stream.py      Binary REBOUND trajectory streamer for JoltConsumer
+  scripts/download_spice_kernels.py
+                                Resumable local NAIF/SPICE kernel downloader
+  scripts/create_solar_system_from_spice.py
+                                Converts local SPICE kernels into snapshots, REBOUND inputs, and rails
   scripts/create_many_body_input.py
                                 Generates reusable REBOUND input fixtures
   temp/inputs/many_body_100.bin Tracked 100-body demo input
@@ -44,6 +72,10 @@ rebound_to_jolt.py --input temp\inputs\many_body_100.bin --mode tcp --host 127.0
 ```
 
 The launcher also exposes individual Dashboard and REBOUND Streamer parameters, command previews, process logs, stop buttons, and a browser open button.
+It can import local SPICE ephemerides; the default kernel keys cover `de440`,
+`naif0012`, Mars moons, Galilean moons, major Saturn moons, large main-belt
+asteroids, and the Pluto system. Some optional kernels are large and may take
+time to download.
 
 ### CLI
 
@@ -76,6 +108,15 @@ http://localhost:8766
 ```
 
 The page should show `connected`, 100 bodies, realtime table updates, acceleration columns, orbital elements, and a rotatable/zoomable 3D Orbit View.
+
+Orbit View notes:
+
+- Right-click a body row to focus the view or set the reference frame to that
+  body.
+- Use the Trail slider/number input to control retained trajectory length.
+- Drag the splitter between table and viewer to adjust layout.
+- Use `Popout` to open a dedicated viewer window at `/?viewer=1`.
+- Use `All` to clear focus and fit the full scene again.
 
 ## Generate A New 100-Body Input
 
@@ -171,6 +212,39 @@ temp\build\jolt-consumer\Debug\JoltConsumer.exe `
 `--physics-dt` is the fixed Jolt step. `--time-scale` controls how many rail
 seconds advance per physics second, and `--origin-body` keeps a selected rail
 body near local origin for precision.
+
+## Planned Maneuver Controls
+
+The next major feature is browser-driven spacecraft/probe maneuver control.
+The intended first milestone is a closed control loop for impulsive maneuvers:
+
+```text
+browser Maneuver panel
+  -> dashboard command endpoint / WebSocket command
+  -> dynamic-entity runtime
+  -> velocity/state update
+  -> trajectory stream back to dashboard
+  -> JoltConsumer collision/event runtime
+```
+
+Initial scope:
+
+- Select an existing spacecraft/probe/debris entity from the dashboard.
+- Choose a maneuver frame: inertial, selected reference body, or RTN
+  radial/tangential/normal frame.
+- Apply an immediate impulsive `delta-v`.
+- Display current relative state, command vector, and resulting stream updates.
+
+Later scope:
+
+- Scheduled burns at a future simulation time.
+- Finite-thrust burns with duration, thrust, Isp, and propellant bookkeeping.
+- Maneuver preview arcs before execution.
+- C++/JoltConsumer integration for authoritative collision/event behavior after
+  maneuvers.
+
+Important policy: the dashboard may provide controls and previews, but gameplay
+collision/contact outcomes must still come from Jolt or a Jolt-derived runtime.
 
 ## Replay A JSONL File Instead
 

@@ -15,8 +15,11 @@ Unreal-specific code is intentionally out of scope here. Keep UE plugins, Unreal
 | `grouping.py` | Body display classification |
 | `static/` | Frontend UI, table, charts, and 3D Orbit View |
 | `rebound_to_jolt.py` | JSONL REBOUND trajectory streamer used by the current dashboard path |
+| `rails_to_jolt.py` | JSONL streamer for baked `CDE2TRK1` rail caches |
 | `rebound_binary_stream.py` | Binary trajectory streamer used by the JoltConsumer runtime path |
 | `JoltPhysics-master/JoltConsumer/` | Required collision/event runtime consumer; receives trajectories and runs Jolt bodies |
+| `scripts/download_spice_kernels.py` | Resumable NAIF/SPICE kernel downloader |
+| `scripts/create_solar_system_from_spice.py` | Converts local BSP kernels into snapshots, REBOUND inputs, and rail caches |
 | `scripts/create_many_body_input.py` | Generates reusable REBOUND input fixtures |
 | `temp/inputs/` | Tracked reusable input fixtures |
 | `test_*.py` | Root-level tests and protocol probes |
@@ -53,6 +56,15 @@ Open:
 http://localhost:8766
 ```
 
+## Current Architecture
+
+The dashboard now supports both live simulation streams and baked ephemeris rail streams.
+
+- Large solar-system bodies should use local SPICE BSP data converted into `CDE2TRK1` rail caches. At runtime they are sampled as kinematic bodies or trigger volumes.
+- Dynamic entities such as spacecraft, probes, debris, and player objects should remain runtime-driven by game logic, REBOUND, Jolt, or a dedicated flight-dynamics layer.
+- The browser Orbit View supports body focus, reference-frame switching, adjustable trail length, adaptive grid/axis scaling, table/viewer resizing, and a pop-out viewer window.
+- `launcher.py` is the primary local operator UI for starting processes, importing ephemerides, and selecting generated REBOUND or rail inputs.
+
 ## JoltConsumer Role
 
 JoltConsumer is a required runtime component for the project's intended collision/event architecture.
@@ -86,6 +98,31 @@ Rules:
 - Do not infer collision events in the dashboard by distance thresholds, orbit crossings, or table state.
 - Do not treat REBOUND-only collision callbacks or `test_collision.py` collision logs as authoritative event triggers for production behavior.
 - Test/replay fixtures may include synthetic collision packets, but document them as fixtures.
+
+## Maneuver Control Roadmap
+
+The next major feature area is browser-driven spacecraft/probe maneuver control.
+
+Initial implementation guidance:
+
+- Start with immediate impulsive `delta-v` commands for dynamic entities.
+- Expose command input in the browser, but route the command through the dashboard to a runtime authority instead of mutating frontend state only.
+- Support maneuver frames in this order: inertial first, selected-body-relative second, RTN radial/tangential/normal third.
+- Keep large ephemeris rail bodies kinematic; do not apply maneuver commands to SPICE rail bodies.
+- Preserve Jolt as the authority for collision/contact events after maneuvers.
+
+Planned command flow:
+
+```text
+browser Maneuver panel
+  -> dashboard command endpoint / WebSocket command
+  -> dynamic-entity runtime
+  -> state or velocity update
+  -> stream update back to dashboard
+  -> JoltConsumer collision/event runtime
+```
+
+Do not implement production maneuver effects as frontend-only visual offsets. Frontend previews are allowed, but committed burns must be sent to the runtime that owns the dynamic entity state.
 
 ## Protocols
 
