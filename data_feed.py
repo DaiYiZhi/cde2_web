@@ -73,6 +73,30 @@ def convert_snapshot(packet: dict) -> dict:
     }
 
 
+def convert_future_trails(packet: dict) -> dict:
+    """Convert future trajectory packets to dashboard-facing coordinates."""
+    trails = []
+    for trail in packet.get("trails", []):
+        trails.append(
+            {
+                "idx": trail.get("source_index", trail.get("idx", 0)),
+                "id": trail.get("body_id", ""),
+                "kind": trail.get("kind", "prediction"),
+                "points": trail.get("points", []),
+            }
+        )
+    return {
+        "type": "future_trails",
+        "schema": packet.get("schema", ""),
+        "t": packet.get("time", packet.get("t0", 0.0)),
+        "t0": packet.get("t0", packet.get("time", 0.0)),
+        "horizon": packet.get("horizon", 0.0),
+        "dt": packet.get("dt", 0.0),
+        "source": packet.get("source", "unknown"),
+        "trails": trails,
+    }
+
+
 def dispatch_packet(packet: dict, broadcast: Callable[[dict], None]) -> bool:
     """Convert one CDE2 JSONL packet and broadcast it.
 
@@ -83,6 +107,8 @@ def dispatch_packet(packet: dict, broadcast: Callable[[dict], None]) -> bool:
         broadcast(convert_create_bodies(packet))
     elif ptype == "snapshot":
         broadcast(convert_snapshot(packet))
+    elif ptype == "future_trails":
+        broadcast(convert_future_trails(packet))
     elif ptype == "end":
         broadcast({"type": "end", "t": packet.get("time", 0.0)})
         return True

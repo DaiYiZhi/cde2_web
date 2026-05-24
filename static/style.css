@@ -152,24 +152,28 @@ main { display: flex; height: calc(100vh - 45px); overflow: hidden; }
   display: flex;
   align-items: center;
   justify-content: flex-end;
+  flex-wrap: wrap;
   gap: 10px;
   min-width: 0;
 }
-.trail-control {
+.trail-control,
+.future-control {
   display: grid;
-  grid-template-columns: auto minmax(80px, 140px) 64px;
+  grid-template-columns: auto minmax(80px, 140px) 78px;
   align-items: center;
   gap: 6px;
   min-width: 0;
   color: var(--text-dim);
   font: 11px var(--font-mono);
 }
-.trail-control input[type="range"] {
+.trail-control input[type="range"],
+.future-control input[type="range"] {
   width: 100%;
   accent-color: var(--accent);
 }
-.trail-control input[type="number"] {
-  width: 64px;
+.trail-control input[type="number"],
+.future-control input[type="number"] {
+  width: 78px;
   padding: 2px 5px;
   border: 1px solid var(--border);
   border-radius: 4px;
@@ -188,7 +192,8 @@ main { display: flex; height: calc(100vh - 45px); overflow: hidden; }
 @media (max-width: 900px) {
   .chart-header { align-items: flex-start; flex-direction: column; }
   .orbit-controls { width: 100%; justify-content: space-between; }
-  .trail-control { grid-template-columns: auto minmax(72px, 1fr) 58px; flex: 1; }
+  .trail-control,
+  .future-control { grid-template-columns: auto minmax(72px, 1fr) 70px; flex: 1 1 260px; }
 }
 html.viewer-mode header,
 html.viewer-mode #table-panel,

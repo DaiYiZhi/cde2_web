@@ -322,6 +322,52 @@ def snapshot_packet(sim: Any, args: argparse.Namespace) -> dict[str, Any]:
     }
 
 
+def future_trails_packet(sim: Any, args: argparse.Namespace) -> dict[str, Any] | None:
+    horizon = max(0.0, float(args.future_horizon or 0.0))
+    samples = max(2, int(args.future_samples or 2))
+    if horizon <= 0.0:
+        return None
+
+    t0 = float(sim.t)
+    dt = horizon / (samples - 1)
+    scale = args.position_scale
+    future_sim = sim.copy()
+    trails = []
+    trail_by_index: dict[int, dict[str, Any]] = {}
+    for i, p in enumerate(future_sim.particles):
+        if not args.include_static_source and i == 0:
+            continue
+        trail = {
+            "body_id": particle_name(i, p, args),
+            "source_index": i,
+            "kind": "rebound",
+            "points": [],
+        }
+        trails.append(trail)
+        trail_by_index[i] = trail
+
+    for step in range(samples):
+        target_t = t0 + step * dt
+        if step > 0:
+            future_sim.integrate(target_t)
+        for i, p in enumerate(future_sim.particles):
+            trail = trail_by_index.get(i)
+            if trail is None:
+                continue
+            trail["points"].append([target_t, float(p.x) * scale, float(p.y) * scale, float(p.z) * scale])
+
+    return {
+        "type": "future_trails",
+        "schema": SCHEMA,
+        "source": "rebound",
+        "time": t0,
+        "t0": t0,
+        "horizon": horizon,
+        "dt": dt,
+        "trails": trails,
+    }
+
+
 def stream_times(t_start: float, t_end: float, dt_out: float) -> Iterable[float]:
     """
     生成输出时间序列的生成器。
@@ -359,15 +405,26 @@ def run(args: argparse.Namespace) -> None:
         # 初始握手：先声明刚体属性，再发送初始状态
         sink.write(create_packet(sim, args))
         sink.write(snapshot_packet(sim, args))
+        if args.future_horizon > 0.0:
+            packet = future_trails_packet(sim, args)
+            if packet is not None:
+                sink.write(packet)
 
         wall_start = time.perf_counter()              # 实时模式用的墙钟起点
         sim_start = float(sim.t)                       # 仿真起始时间
         lag_warning_count = 0
+        future_every = args.future_every if args.future_every > 0.0 else args.dt_out
+        next_future_t = float(sim.t) + future_every
 
         # 以固定 cadence 推进仿真
         for target_t in stream_times(float(sim.t), args.t_end, args.dt_out):
             sim.integrate(target_t)                   # REBOUND 积分到目标时间
             sink.write(snapshot_packet(sim, args))    # 输出该时间步状态
+            if args.future_horizon > 0.0 and float(sim.t) + 1.0e-9 >= next_future_t:
+                packet = future_trails_packet(sim, args)
+                if packet is not None:
+                    sink.write(packet)
+                next_future_t = float(sim.t) + future_every
 
             # 实时模式：根据 time_scale 计算应消耗的墙钟时间，必要时 sleep
             if args.realtime:
@@ -411,6 +468,9 @@ def parse_args() -> argparse.Namespace:
     # --- 实时模式 ---
     parser.add_argument("--realtime", action="store_true", help="开启实时模式，通过 sleep 同步墙钟时间。")
     parser.add_argument("--time-scale", type=float, default=1.0, help="实时模式下，每秒墙钟时间对应的仿真时间。")
+    parser.add_argument("--future-horizon", type=float, default=0.0, help="Future trail horizon in simulation seconds; 0 disables.")
+    parser.add_argument("--future-samples", type=int, default=128, help="Samples per future trail packet.")
+    parser.add_argument("--future-every", type=float, default=1.0, help="Future trail recompute interval in simulation seconds.")
     # --- 输出模式 ---
     parser.add_argument("--mode", choices=("stdout", "file", "tcp", "udp"), default="stdout",
                         help="输出模式：stdout（默认）、file、tcp、udp。")

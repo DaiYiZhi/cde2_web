@@ -4,7 +4,7 @@
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>CDE2 Dashboard</title>
-<link rel="stylesheet" href="/static/style.css?v=layout-controls-1">
+<link rel="stylesheet" href="/static/style.css?v=future-trails-1">
 <script src="/static/chart.umd.min.js"></script>
 </head>
 <body>
@@ -35,6 +35,11 @@
               <input id="trail-length" type="range" min="1" max="20000" step="1" value="300">
               <input id="trail-length-value" type="number" min="1" max="20000" step="1" value="300">
             </label>
+            <label class="future-control">
+              <span>Future s</span>
+              <input id="future-horizon" type="range" min="0" max="31536000" step="60" value="3600">
+              <input id="future-horizon-value" type="number" min="0" max="31536000" step="60" value="3600">
+            </label>
             <button id="orbit-fit-all" class="orbit-action" type="button" title="Fit all bodies">All</button>
             <button id="orbit-popout" class="orbit-action" type="button" title="Open viewer window">Popout</button>
             <div class="proj-toggle">
@@ -57,6 +62,6 @@
     </aside>
   </main>
 
-  <script src="/static/app.js?v=layout-controls-1"></script>
+  <script src="/static/app.js?v=future-trails-1"></script>
 </body>
 </html>

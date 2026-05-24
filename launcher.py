@@ -175,6 +175,9 @@ class Launcher(tk.Tk):
             "stream_dt": tk.StringVar(value=""),
             "stream_t_end": tk.StringVar(value="3600"),
             "stream_dt_out": tk.StringVar(value="0.1"),
+            "stream_future_horizon": tk.StringVar(value="3600"),
+            "stream_future_samples": tk.StringVar(value="96"),
+            "stream_future_every": tk.StringVar(value="60"),
             "stream_position_scale": tk.StringVar(value="1.0"),
             "stream_radius_scale": tk.StringVar(value="1.0"),
             "stream_default_radius": tk.StringVar(value="0.02"),
@@ -330,6 +333,9 @@ class Launcher(tk.Tk):
         self.vars["rail_preview_fps"].trace_add("write", lambda *_: self._sync_dt_out_from_fps())
         self.vars["stream_source"].trace_add("write", lambda *_: self._sync_dt_out_from_fps())
         self.vars["stream_dt_out"].trace_add("write", lambda *_: self._sync_fps_from_dt_out())
+        self.vars["stream_future_horizon"].trace_add("write", lambda *_: self._safe_refresh_command_preview())
+        self.vars["stream_future_samples"].trace_add("write", lambda *_: self._safe_refresh_command_preview())
+        self.vars["stream_future_every"].trace_add("write", lambda *_: self._safe_refresh_command_preview())
 
     def _sync_dt_out_from_fps(self) -> None:
         if self._syncing_timing or self.get("stream_source") != "rails":
@@ -421,6 +427,9 @@ class Launcher(tk.Tk):
         labeled_entry(sim_box, 1, 4, "default-radius", self.vars["stream_default_radius"], width=12)
         labeled_entry(sim_box, 2, 0, "object-layer", self.vars["stream_object_layer"], width=14)
         ttk.Checkbutton(sim_box, text="include-static-source", variable=self.vars["stream_include_static"]).grid(row=2, column=2, columnspan=2, padx=8, sticky="w")
+        labeled_entry(sim_box, 3, 0, "future-horizon", self.vars["stream_future_horizon"], width=12)
+        labeled_entry(sim_box, 3, 2, "future-samples", self.vars["stream_future_samples"], width=12)
+        labeled_entry(sim_box, 3, 4, "future-every", self.vars["stream_future_every"], width=12)
 
         output_box = ttk.LabelFrame(tab, text="输出", padding=10)
         output_box.grid(row=2, column=0, columnspan=6, sticky="ew", pady=(0, 10))
@@ -556,6 +565,14 @@ class Launcher(tk.Tk):
             command += ["--gravity-constant", self.get("dash_g")]
         return command
 
+    def _append_stream_future_args(self, command: list[str]) -> None:
+        if self.get("stream_future_horizon"):
+            command += ["--future-horizon", self.get("stream_future_horizon")]
+        if self.get("stream_future_samples"):
+            command += ["--future-samples", self.get("stream_future_samples")]
+        if self.get("stream_future_every"):
+            command += ["--future-every", self.get("stream_future_every")]
+
     def build_streamer_command(self) -> list[str]:
         if self.get("stream_source") == "rails":
             command = [str(PYTHON), "rails_to_jolt.py"]
@@ -571,6 +588,7 @@ class Launcher(tk.Tk):
                 "--time-scale", self.get("stream_time_scale"),
                 "--mode", self.get("stream_mode"),
             ]
+            self._append_stream_future_args(command)
             if bool(self.vars["stream_realtime"].get()):
                 command.append("--realtime")
             if self.get("stream_mode") == "file":
@@ -598,6 +616,7 @@ class Launcher(tk.Tk):
             "--time-scale", self.get("stream_time_scale"),
             "--mode", self.get("stream_mode"),
         ]
+        self._append_stream_future_args(command)
         if bool(self.vars["stream_include_static"].get()):
             command.append("--include-static-source")
         if bool(self.vars["stream_realtime"].get()):
@@ -809,10 +828,14 @@ class Launcher(tk.Tk):
         sample_seconds = max(1.0, self._float_var("eph_sample_dt_hours", 1.0) * 3600.0)
         fps = max(1.0, self._float_var("rail_preview_fps", 30.0))
         stream_dt_out = max(1.0, sample_seconds / fps) if smooth_rail_stream else sample_seconds
+        future_horizon = min(duration_seconds, 30.0 * 86400.0) if smooth_rail_stream else min(duration_seconds, sample_seconds)
+        future_every = max(stream_dt_out, min(sample_seconds, 3600.0)) if smooth_rail_stream else stream_dt_out
         self._syncing_timing = True
         try:
             self.vars["stream_t_end"].set(format_number(duration_seconds))
             self.vars["stream_dt_out"].set(format_number(stream_dt_out))
+            self.vars["stream_future_horizon"].set(format_number(future_horizon))
+            self.vars["stream_future_every"].set(format_number(future_every))
             self.vars["jolt_duration"].set(format_number(duration_seconds))
             self.vars["runtime_time_scale"].set(format_number(sample_seconds))
         finally:

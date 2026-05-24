@@ -180,6 +180,49 @@ def snapshot_packet(table: RailTable, states: list[tuple[float, float, float, fl
     return {"type": "snapshot", "schema": SCHEMA, "time": t, "bodies": bodies}
 
 
+def future_trails_packet(table: RailTable, t: float, args: argparse.Namespace) -> dict[str, Any] | None:
+    horizon = max(0.0, float(args.future_horizon or 0.0))
+    samples = max(2, int(args.future_samples or 2))
+    if horizon <= 0.0:
+        return None
+
+    duration = float(table.header.get("duration_seconds", 0.0))
+    if duration > 0.0:
+        horizon = max(0.0, min(horizon, duration - t))
+    if horizon <= 0.0:
+        return None
+
+    dt = horizon / (samples - 1)
+    trails = [
+        {
+            "body_id": body.get("body_id", f"rail_{i}"),
+            "source_index": i,
+            "kind": "rail",
+            "points": [],
+        }
+        for i, body in enumerate(table.bodies)
+    ]
+    scale = args.position_scale
+    for step in range(samples):
+        sample_t = t + step * dt
+        states = table.sample(sample_t)
+        for i, state in enumerate(states):
+            trails[i]["points"].append(
+                [sample_t, state[0] * scale, state[1] * scale, state[2] * scale]
+            )
+
+    return {
+        "type": "future_trails",
+        "schema": SCHEMA,
+        "source": "rail",
+        "time": t,
+        "t0": t,
+        "horizon": horizon,
+        "dt": dt,
+        "trails": trails,
+    }
+
+
 def iter_times(t_end: float, dt_out: float):
     steps = int(t_end / dt_out)
     yield 0.0
@@ -194,10 +237,17 @@ def run(args: argparse.Namespace) -> None:
         dt_out = args.dt_out if args.dt_out is not None else table.sample_dt
         with make_sink(args) as sink:
             sink.write(create_packet(table, args))
+            next_future_t = 0.0
             wall_start = time.perf_counter()
             lag_warning_count = 0
             for t in iter_times(t_end, dt_out):
                 sink.write(snapshot_packet(table, table.sample(t), t, args))
+                if args.future_horizon > 0.0 and t + 1.0e-9 >= next_future_t:
+                    packet = future_trails_packet(table, t, args)
+                    if packet is not None:
+                        sink.write(packet)
+                    future_every = args.future_every if args.future_every > 0.0 else max(dt_out, 1.0)
+                    next_future_t = t + future_every
                 if args.realtime:
                     desired = t / args.time_scale
                     delay = desired - (time.perf_counter() - wall_start)
@@ -222,6 +272,9 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--object-layer", default="MOVING", help="Jolt object layer.")
     parser.add_argument("--realtime", action="store_true", help="Pace output by wall clock.")
     parser.add_argument("--time-scale", type=float, default=1.0, help="Rail seconds per wall-clock second.")
+    parser.add_argument("--future-horizon", type=float, default=0.0, help="Future trail horizon in rail seconds; 0 disables.")
+    parser.add_argument("--future-samples", type=int, default=128, help="Samples per future trail packet.")
+    parser.add_argument("--future-every", type=float, default=3600.0, help="Future trail recompute interval in rail seconds.")
     parser.add_argument("--mode", choices=("stdout", "file", "tcp", "udp"), default="stdout")
     parser.add_argument("--output", default=str(DEFAULT_OUTPUT), help="File output path.")
     parser.add_argument("--host", default="127.0.0.1", help="TCP/UDP host.")
