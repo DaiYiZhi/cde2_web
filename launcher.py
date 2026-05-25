@@ -32,6 +32,8 @@ DEFAULT_GMAT_VERSION = "R2026a"
 DEFAULT_GMAT_DIR = ROOT / "third_party" / "gmat" / DEFAULT_GMAT_VERSION
 DEFAULT_GMAT_EXE = DEFAULT_GMAT_DIR / "bin" / "GMAT.exe"
 DEFAULT_GMAT_CONSOLE = DEFAULT_GMAT_DIR / "bin" / "GmatConsole.exe"
+DEFAULT_GMAT_BATCH_OUTPUT = ROOT / "temp" / "gmat-batch"
+DEFAULT_GMAT_BATCH_WORKERS = max(1, min(4, (os.cpu_count() or 2) - 1))
 POWERSHELL = "powershell.exe" if os.name == "nt" else "pwsh"
 LAUNCHER_MIN_CONTENT_WIDTH = 1080
 KERNEL_BSP_FILES = {
@@ -232,6 +234,11 @@ class Launcher(tk.Tk):
             "gmat_console": tk.StringVar(value=str(DEFAULT_GMAT_CONSOLE)),
             "gmat_script": tk.StringVar(value=""),
             "gmat_version": tk.StringVar(value=DEFAULT_GMAT_VERSION),
+            "gmat_batch_scripts": tk.StringVar(value=""),
+            "gmat_batch_list": tk.StringVar(value=""),
+            "gmat_batch_workers": tk.StringVar(value=str(DEFAULT_GMAT_BATCH_WORKERS)),
+            "gmat_batch_output": tk.StringVar(value=str(DEFAULT_GMAT_BATCH_OUTPUT)),
+            "gmat_batch_timeout": tk.StringVar(value="0"),
         }
 
     def _build_ui(self) -> None:
@@ -584,17 +591,31 @@ class Launcher(tk.Tk):
         labeled_entry(runtime, 4, 0, "Console script", self.vars["gmat_script"], width=58)
         ttk.Button(runtime, text="Browse", command=lambda: self.pick_file("gmat_script", [("GMAT script", "*.script"), ("All files", "*.*")])).grid(row=4, column=2, padx=6, sticky="w")
 
+        batch = ttk.LabelFrame(tab, text="Parallel GMAT batch", padding=10)
+        batch.grid(row=1, column=0, columnspan=6, sticky="ew", pady=(0, 10))
+        batch.columnconfigure(1, weight=1)
+        labeled_entry(batch, 0, 0, "Scripts", self.vars["gmat_batch_scripts"], width=58)
+        ttk.Button(batch, text="Browse", command=lambda: self.pick_files("gmat_batch_scripts", [("GMAT script", "*.script"), ("All files", "*.*")])).grid(row=0, column=2, padx=6, sticky="w")
+        labeled_entry(batch, 1, 0, "Script list", self.vars["gmat_batch_list"], width=58)
+        ttk.Button(batch, text="Browse", command=lambda: self.pick_file("gmat_batch_list", [("Text file", "*.txt"), ("All files", "*.*")])).grid(row=1, column=2, padx=6, sticky="w")
+        labeled_entry(batch, 2, 0, "Workers", self.vars["gmat_batch_workers"], width=8)
+        labeled_entry(batch, 2, 2, "Timeout sec", self.vars["gmat_batch_timeout"], width=10)
+        labeled_entry(batch, 3, 0, "Output dir", self.vars["gmat_batch_output"], width=58)
+        ttk.Button(batch, text="Browse", command=lambda: self.pick_directory("gmat_batch_output")).grid(row=3, column=2, padx=6, sticky="w")
+
         actions = ttk.Frame(tab)
-        actions.grid(row=1, column=0, columnspan=6, sticky="ew", pady=(0, 10))
+        actions.grid(row=2, column=0, columnspan=6, sticky="ew", pady=(0, 10))
         ttk.Button(actions, text="Validate GMAT", command=self.validate_gmat).grid(row=0, column=0, padx=(0, 8))
         ttk.Button(actions, text="Download/Install GMAT", command=self.download_gmat).grid(row=0, column=1, padx=8)
         ttk.Button(actions, text="Launch GMAT GUI", command=self.start_gmat_gui).grid(row=0, column=2, padx=8)
         ttk.Button(actions, text="Run GmatConsole", command=self.start_gmat_console).grid(row=0, column=3, padx=8)
-        ttk.Button(actions, text="Stop GMAT", command=self.stop_gmat).grid(row=0, column=4, padx=8)
-        ttk.Button(actions, text="Open GMAT folder", command=self.open_gmat_folder).grid(row=0, column=5, padx=8)
+        ttk.Button(actions, text="Run parallel batch", command=self.start_gmat_batch).grid(row=1, column=0, padx=(0, 8), pady=(8, 0))
+        ttk.Button(actions, text="Stop GMAT", command=self.stop_gmat).grid(row=1, column=1, padx=8, pady=(8, 0))
+        ttk.Button(actions, text="Open GMAT folder", command=self.open_gmat_folder).grid(row=1, column=2, padx=8, pady=(8, 0))
+        ttk.Button(actions, text="Open batch output", command=self.open_gmat_batch_output).grid(row=1, column=3, padx=8, pady=(8, 0))
 
         preview = ttk.LabelFrame(tab, text="Command preview", padding=10)
-        preview.grid(row=2, column=0, columnspan=6, sticky="nsew")
+        preview.grid(row=3, column=0, columnspan=6, sticky="nsew")
         preview.columnconfigure(0, weight=1)
         self.gmat_cmd = tk.Text(preview, height=5, wrap="word", font=("Cascadia Code", 9))
         self.gmat_cmd.grid(row=0, column=0, sticky="ew")
@@ -781,6 +802,25 @@ class Launcher(tk.Tk):
             self.get("gmat_dir") or str(DEFAULT_GMAT_DIR),
         ]
 
+    def build_gmat_batch_command(self) -> list[str]:
+        command = [
+            str(PYTHON),
+            "scripts/run_gmat_batch.py",
+            "--gmat-console",
+            self.get("gmat_console") or str(DEFAULT_GMAT_CONSOLE),
+            "--jobs",
+            self.get("gmat_batch_workers") or str(DEFAULT_GMAT_BATCH_WORKERS),
+            "--output-dir",
+            self.get("gmat_batch_output") or str(DEFAULT_GMAT_BATCH_OUTPUT),
+        ]
+        if self.get("gmat_batch_timeout"):
+            command += ["--timeout", self.get("gmat_batch_timeout")]
+        for script in split_path_list(self.get("gmat_batch_scripts")):
+            command += ["--script", script]
+        for script_list in split_path_list(self.get("gmat_batch_list")):
+            command += ["--script-list", script_list]
+        return command
+
     def start_realtime_combo(self) -> None:
         self.vars["dash_source"].set("listen")
         self.vars["stream_mode"].set("tcp")
@@ -905,6 +945,19 @@ class Launcher(tk.Tk):
         except Exception as exc:
             messagebox.showerror("GmatConsole launch failed", str(exc))
 
+    def start_gmat_batch(self) -> None:
+        exe = Path(self.get("gmat_console") or str(DEFAULT_GMAT_CONSOLE))
+        if not exe.exists():
+            messagebox.showerror("GMAT not found", f"GmatConsole.exe does not exist:\n{exe}")
+            return
+        if not split_path_list(self.get("gmat_batch_scripts")) and not split_path_list(self.get("gmat_batch_list")):
+            messagebox.showerror("No GMAT batch input", "Choose at least one GMAT script or script-list file.")
+            return
+        try:
+            self.gmat.start(self.build_gmat_batch_command())
+        except Exception as exc:
+            messagebox.showerror("GMAT batch failed", str(exc))
+
     def stop_gmat(self) -> None:
         self.gmat.stop()
 
@@ -913,6 +966,14 @@ class Launcher(tk.Tk):
         if not path.exists():
             messagebox.showerror("GMAT folder not found", str(path))
             return
+        if os.name == "nt":
+            os.startfile(path)  # type: ignore[attr-defined]
+        else:
+            webbrowser.open(path.as_uri())
+
+    def open_gmat_batch_output(self) -> None:
+        path = Path(self.get("gmat_batch_output") or str(DEFAULT_GMAT_BATCH_OUTPUT))
+        path.mkdir(parents=True, exist_ok=True)
         if os.name == "nt":
             os.startfile(path)  # type: ignore[attr-defined]
         else:
@@ -996,7 +1057,9 @@ class Launcher(tk.Tk):
             + "\n"
             + format_command(self.build_gmat_gui_command())
             + "\n"
-            + format_command(self.build_gmat_console_command()),
+            + format_command(self.build_gmat_console_command())
+            + "\n"
+            + format_command(self.build_gmat_batch_command()),
         )
 
     def pick_file(self, var_name: str, filetypes: list[tuple[str, str]]) -> None:

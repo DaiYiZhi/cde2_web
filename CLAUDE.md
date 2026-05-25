@@ -4,7 +4,7 @@ This file provides guidance to Claude Code when working in cde2_web.
 
 ## Project Overview
 
-cde2_web is a realtime orbital physics web dashboard. REBOUND N-body simulations stream over TCP as JSONL, an aiohttp WebSocket server broadcasts frames to browsers, and a vanilla JS frontend renders body tables, a 3D Orbit View, and energy charts.
+cde2_web is a realtime orbital physics web dashboard and local mission-analysis runtime workspace. REBOUND/Jolt streams still drive the current dashboard path, SPICE rail caches drive large solar-system bodies, and NASA GMAT is a required local runtime for maneuver design, targeting, optimization, and high-fidelity spacecraft/probe analysis.
 
 Data flow:
 
@@ -19,6 +19,8 @@ REBOUND input (.bin)
 ```
 
 `JoltConsumer.exe` is required for the intended collision/event runtime. The current dashboard can connect directly to JSONL for visualization and debugging, but production proximity, collision, encounter, and docking-scene triggers must come from Jolt collision output through JoltConsumer or a successor Jolt-backed consumer.
+
+GMAT should be used where its mature mission-analysis model replaces local custom code: maneuver design and validation, targeting, optimization, high-fidelity propagation, Monte Carlo, dispersion studies, and external mission script verification. NASA TechPort project 17827, "Parallel Enhancements of the General Mission Analysis Tool", is the project reference for GMAT parallelization. `scripts/run_gmat_batch.py` provides process-level parallelism over independent `GmatConsole.exe --run` jobs.
 
 ## Event And Collision Policy
 
@@ -47,7 +49,13 @@ The REBOUNDx install is optional and requires REBOUND first.
 Syntax checks:
 
 ```powershell
-.\.conda\python.exe -m py_compile dashboard.py data_feed.py orbital.py rebound_to_jolt.py rebound_binary_stream.py
+.\.conda\python.exe -m py_compile dashboard.py data_feed.py orbital.py rebound_to_jolt.py rebound_binary_stream.py launcher.py scripts\download_gmat.py scripts\run_gmat_batch.py
+```
+
+Validate the required local GMAT runtime:
+
+```powershell
+.\.conda\python.exe scripts\download_gmat.py --check
 ```
 
 Project tests:
@@ -81,6 +89,12 @@ Generate test input fixtures:
 .\.conda\python.exe scripts\create_many_body_input.py --output temp\inputs\many_body_100.bin --n-bodies 100 --seed 42
 ```
 
+Run independent GMAT scripts concurrently:
+
+```powershell
+.\.conda\python.exe scripts\run_gmat_batch.py --script-list temp\gmat_studies\cases.txt --jobs 8
+```
+
 Use `*_jolt.jsonl` files for dashboard replay, not `*_rebound.jsonl`.
 
 ## Architecture
@@ -96,6 +110,9 @@ Use `*_jolt.jsonl` files for dashboard replay, not `*_rebound.jsonl`.
 | `grouping.py` | Body classification by mass/name |
 | `rebound_to_jolt.py` | REBOUND to JSONL streamer |
 | `rebound_binary_stream.py` | Binary protocol streamer for the JoltConsumer runtime path |
+| `scripts/download_gmat.py` | Downloads and validates the required local GMAT runtime |
+| `scripts/run_gmat_batch.py` | Parallel runner for independent GMAT scripts |
+| `docs/gmat_parallel.md` | GMAT parallelization policy and TechPort 17827 notes |
 
 ### Frontend
 
@@ -119,11 +136,13 @@ Frontend state:
 - `rebound-main/`: REBOUND v4.6.0 source
 - `reboundx-main/`: REBOUNDx v4.6.1 source
 - `JoltPhysics-master/`: JoltPhysics source, required for JoltConsumer collision/event runtime work
+- `third_party/gmat/R2026a/`: local NASA GMAT runtime, required but ignored by git
 
 ## Key Conventions
 
 - Python interpreter is `.conda/python.exe`.
 - `.conda/` is ignored by git and should not be committed.
+- `third_party/gmat/` is ignored by git; use `scripts/download_gmat.py` to recreate it.
 - `temp/inputs/` contains tracked reusable fixtures.
 - `temp/streams/` and `temp/test-output/` are generated and ignored.
 - This repo is part of a split workspace: `cde2_web` for web/runtime, `cde2_unreal` for Unreal work, and `CDE2_SourceBuild` for source-build staging.

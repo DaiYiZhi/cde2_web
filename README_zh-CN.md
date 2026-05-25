@@ -30,8 +30,10 @@ cde2_web/
   rails_to_jolt.py              CDE2TRK1 rail cache -> JSONL streamer
   rebound_binary_stream.py      面向 JoltConsumer 的二进制轨迹 streamer
   scripts/download_gmat.py      下载/校验必需的 NASA GMAT 运行时
+  scripts/run_gmat_batch.py     并行运行多个 GMAT 脚本
   scripts/download_spice_kernels.py
                                 可断点续传的 NAIF/SPICE kernel 下载器
+  docs/gmat_parallel.md         GMAT 并行化与 TechPort 17827 接入说明
   scripts/create_solar_system_from_spice.py
                                 将本地 BSP 转为 snapshot、REBOUND input 和 rail cache
   scripts/create_many_body_input.py
@@ -101,7 +103,31 @@ third_party/gmat/R2026a/bin/GMAT.exe
 third_party/gmat/R2026a/bin/GmatConsole.exe
 ```
 
-`launcher.py` 的 GMAT 页也提供下载、校验、启动 GMAT GUI，以及选择 `.script` 后运行 `GmatConsole.exe` 的按钮。
+`launcher.py` 的 GMAT 页也提供下载、校验、启动 GMAT GUI、选择 `.script` 后运行 `GmatConsole.exe`，以及并行运行 GMAT batch 的按钮。
+
+### 并行 GMAT Batch
+
+NASA TechPort 项目 17827，`Parallel Enhancements of the General Mission Analysis Tool`，是本项目接入 GMAT 并行化路线的参考。当前先实现项目级并行：用多个 `GmatConsole.exe --run` 进程并发执行独立脚本，适合参数扫描、Monte Carlo、离散分析、launch-window sweep 和大规模 targeting case。
+
+直接传多个脚本：
+
+```powershell
+.\.conda\python.exe scripts\run_gmat_batch.py `
+  --script path\to\case_a.script `
+  --script path\to\case_b.script `
+  --jobs 4 `
+  --output-dir temp\gmat-batch
+```
+
+或使用一个文本文件，每行一个 GMAT script 路径：
+
+```powershell
+.\.conda\python.exe scripts\run_gmat_batch.py `
+  --script-list temp\gmat_studies\cases.txt `
+  --jobs 8
+```
+
+每个任务会输出独立 stdout、GMAT log，并写入 `temp/gmat-batch/summary.json`。哪些能力应该交给 GMAT、哪些仍应保留在浏览器/Jolt/SPICE rail runtime，见 `docs/gmat_parallel.md`。
 
 ## Orbit View 操作
 
@@ -229,7 +255,7 @@ browser Maneuver panel
 默认使用本仓库的 `.conda`：
 
 ```powershell
-.\.conda\python.exe -m py_compile dashboard.py data_feed.py orbital.py rebound_to_jolt.py rebound_binary_stream.py launcher.py scripts\download_gmat.py
+.\.conda\python.exe -m py_compile dashboard.py data_feed.py orbital.py rebound_to_jolt.py rebound_binary_stream.py launcher.py scripts\download_gmat.py scripts\run_gmat_batch.py
 .\.conda\python.exe scripts\download_gmat.py --check
 .\.conda\python.exe test_binary_protocol.py
 .\.conda\python.exe test_collision.py --scenario two_groups --n 10 --t-end 1 --dt-out 0.2

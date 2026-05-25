@@ -45,8 +45,10 @@ cde2_web/
   rails_to_jolt.py              JSONL streamer for baked CDE2TRK1 rail caches
   rebound_binary_stream.py      Binary REBOUND trajectory streamer for JoltConsumer
   scripts/download_gmat.py      Downloads and validates the required NASA GMAT runtime
+  scripts/run_gmat_batch.py     Runs multiple GMAT scripts concurrently
   scripts/download_spice_kernels.py
                                 Resumable local NAIF/SPICE kernel downloader
+  docs/gmat_parallel.md         GMAT parallelization and TechPort 17827 integration notes
   scripts/create_solar_system_from_spice.py
                                 Converts local SPICE kernels into snapshots, REBOUND inputs, and rails
   scripts/create_many_body_input.py
@@ -151,7 +153,40 @@ third_party/gmat/R2026a/bin/GmatConsole.exe
 ```
 
 The launcher GMAT tab exposes the same download/check path plus buttons to
-start the GMAT GUI or run `GmatConsole.exe` with a selected `.script` file.
+start the GMAT GUI, run `GmatConsole.exe` with a selected `.script` file, or
+run a parallel GMAT batch.
+
+### Parallel GMAT Batch Runs
+
+NASA TechPort project 17827, "Parallel Enhancements of the General Mission
+Analysis Tool", is the project reference for using GMAT as the mature engine
+for multicore mission-analysis workloads. The immediate CDE2 implementation is
+process-level parallelism over `GmatConsole.exe`, aimed at parameter studies,
+Monte Carlo runs, dispersion analysis, launch-window sweeps, and large targeting
+case sets.
+
+Run independent scripts concurrently:
+
+```powershell
+.\.conda\python.exe scripts\run_gmat_batch.py `
+  --script path\to\case_a.script `
+  --script path\to\case_b.script `
+  --jobs 4 `
+  --output-dir temp\gmat-batch
+```
+
+Or run a text file containing one GMAT script path per line:
+
+```powershell
+.\.conda\python.exe scripts\run_gmat_batch.py `
+  --script-list temp\gmat_studies\cases.txt `
+  --jobs 8
+```
+
+Each job writes a console stdout file, a GMAT log file, and contributes to
+`temp/gmat-batch/summary.json`. See `docs/gmat_parallel.md` for the policy on
+which CDE2 responsibilities should move to GMAT and which should remain in the
+browser/Jolt/SPICE rail runtime.
 
 ## Generate A New 100-Body Input
 
@@ -360,7 +395,7 @@ REBOUND provides trajectories and orbital integration. The dashboard may display
 Use the local `.conda` interpreter:
 
 ```powershell
-.\.conda\python.exe -m py_compile dashboard.py data_feed.py orbital.py rebound_to_jolt.py rebound_binary_stream.py launcher.py scripts\download_gmat.py
+.\.conda\python.exe -m py_compile dashboard.py data_feed.py orbital.py rebound_to_jolt.py rebound_binary_stream.py launcher.py scripts\download_gmat.py scripts\run_gmat_batch.py
 .\.conda\python.exe scripts\download_gmat.py --check
 .\.conda\python.exe test_binary_protocol.py
 .\.conda\python.exe test_collision.py --scenario two_groups --n 10 --t-end 1 --dt-out 0.2
