@@ -13,6 +13,7 @@ Unreal-specific code is intentionally out of scope here. Keep UE plugins, Unreal
 | `data_feed.py` | JSONL replay, TCP client, and TCP listener adapters |
 | `orbital.py` | Pure-Python orbital element calculation |
 | `grouping.py` | Body display classification |
+| `gmat_future.py` | GMAT-backed dynamic-object future trajectory prediction |
 | `static/` | Frontend UI, table, charts, and 3D Orbit View |
 | `rebound_to_jolt.py` | JSONL REBOUND trajectory streamer used by the current dashboard path |
 | `rails_to_jolt.py` | JSONL streamer for baked `CDE2TRK1` rail caches |
@@ -68,6 +69,7 @@ The dashboard now supports both live simulation streams and baked ephemeris rail
 - Dynamic entities such as spacecraft, probes, debris, and player objects should remain runtime-driven by game logic, REBOUND, Jolt, or a dedicated flight-dynamics layer.
 - NASA GMAT is a required local third-party runtime for the maneuver-control and high-fidelity mission-analysis roadmap. Keep the default install under `third_party/gmat/R2026a`, and use `scripts/download_gmat.py --check` when validating a workspace.
 - NASA TechPort project 17827, "Parallel Enhancements of the General Mission Analysis Tool", is the reference for project-level GMAT parallelization. Use `scripts/run_gmat_batch.py` for multicore batches of independent GMAT scripts such as parametric studies, Monte Carlo, dispersion analysis, launch-window sweeps, and large targeting case sets.
+- `rebound_to_jolt.py` can use `gmat_future.py` for dynamic-body future prediction with `--future-backend gmat` while preserving the browser `future_trails` packet format. Keep large SPICE/rail bodies on ephemeris rails; use GMAT future prediction for eligible metadata groups such as `ship`, `probe`, and `debris`.
 - The browser Orbit View supports body focus, reference-frame switching, adjustable trail length, adaptive grid/axis scaling, table/viewer resizing, and a pop-out viewer window.
 - `launcher.py` is the primary local operator UI for starting processes, importing ephemerides, selecting generated REBOUND or rail inputs, and managing the local GMAT runtime.
 
@@ -138,6 +140,8 @@ The current dashboard visualization path is JSONL:
 rebound_to_jolt.py -> TCP JSONL -> dashboard.py -> browser WebSocket
 ```
 
+Future trajectory visualization is carried by optional `future_trails` JSONL packets. The native predictor uses a copied REBOUND simulation; the GMAT predictor uses `gmat_future.py` and should be enabled through `--future-backend gmat` only for dynamic entities with known physical units and a clear central body.
+
 The required collision/event runtime path uses JoltConsumer:
 
 ```text
@@ -149,7 +153,7 @@ rebound_binary_stream.py -> JoltConsumer.exe
 Use the local `.conda` interpreter by default:
 
 ```powershell
-.\.conda\python.exe -m py_compile dashboard.py data_feed.py orbital.py rebound_to_jolt.py rebound_binary_stream.py launcher.py scripts\download_gmat.py scripts\run_gmat_batch.py
+.\.conda\python.exe -m py_compile dashboard.py data_feed.py orbital.py gmat_future.py rebound_to_jolt.py rebound_binary_stream.py launcher.py scripts\download_gmat.py scripts\run_gmat_batch.py
 .\.conda\python.exe scripts\download_gmat.py --check
 .\.conda\python.exe test_binary_protocol.py
 .\.conda\python.exe test_collision.py --scenario two_groups --n 10 --t-end 1 --dt-out 0.2

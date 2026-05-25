@@ -186,6 +186,11 @@ class Launcher(tk.Tk):
             "stream_future_samples": tk.StringVar(value="720"),
             "stream_future_every": tk.StringVar(value="60"),
             "stream_future_max_points": tk.StringVar(value="24000"),
+            "stream_future_backend": tk.StringVar(value="native"),
+            "stream_future_gmat_central_body": tk.StringVar(value="Earth"),
+            "stream_future_gmat_central_index": tk.StringVar(value="-1"),
+            "stream_future_gmat_units": tk.StringVar(value="auto"),
+            "stream_future_gmat_groups": tk.StringVar(value="ship,probe,debris"),
             "stream_position_scale": tk.StringVar(value="1.0"),
             "stream_radius_scale": tk.StringVar(value="1.0"),
             "stream_default_radius": tk.StringVar(value="0.02"),
@@ -358,6 +363,11 @@ class Launcher(tk.Tk):
         self.vars["stream_future_samples"].trace_add("write", lambda *_: self._safe_refresh_command_preview())
         self.vars["stream_future_every"].trace_add("write", lambda *_: self._safe_refresh_command_preview())
         self.vars["stream_future_max_points"].trace_add("write", lambda *_: self._safe_refresh_command_preview())
+        self.vars["stream_future_backend"].trace_add("write", lambda *_: self._safe_refresh_command_preview())
+        self.vars["stream_future_gmat_central_body"].trace_add("write", lambda *_: self._safe_refresh_command_preview())
+        self.vars["stream_future_gmat_central_index"].trace_add("write", lambda *_: self._safe_refresh_command_preview())
+        self.vars["stream_future_gmat_units"].trace_add("write", lambda *_: self._safe_refresh_command_preview())
+        self.vars["stream_future_gmat_groups"].trace_add("write", lambda *_: self._safe_refresh_command_preview())
 
     def _sync_dt_out_from_fps(self) -> None:
         if self._syncing_timing:
@@ -453,6 +463,13 @@ class Launcher(tk.Tk):
         labeled_entry(sim_box, 3, 2, "future-samples", self.vars["stream_future_samples"], width=12)
         labeled_entry(sim_box, 3, 4, "future-every", self.vars["stream_future_every"], width=12)
         labeled_entry(sim_box, 4, 0, "future-max-points", self.vars["stream_future_max_points"], width=12)
+        ttk.Label(sim_box, text="future-backend").grid(row=4, column=2, sticky="w", padx=(0, 6), pady=4)
+        ttk.Combobox(sim_box, textvariable=self.vars["stream_future_backend"], values=("native", "gmat", "auto"), width=10, state="readonly").grid(row=4, column=3, sticky="w", padx=(0, 12), pady=4)
+        ttk.Label(sim_box, text="GMAT units").grid(row=4, column=4, sticky="w", padx=(0, 6), pady=4)
+        ttk.Combobox(sim_box, textvariable=self.vars["stream_future_gmat_units"], values=("auto", "cm", "m", "km"), width=8, state="readonly").grid(row=4, column=5, sticky="w", padx=(0, 12), pady=4)
+        labeled_entry(sim_box, 5, 0, "GMAT central", self.vars["stream_future_gmat_central_body"], width=12)
+        labeled_entry(sim_box, 5, 2, "central-index", self.vars["stream_future_gmat_central_index"], width=12)
+        labeled_entry(sim_box, 5, 4, "GMAT groups", self.vars["stream_future_gmat_groups"], width=18)
 
         output_box = ttk.LabelFrame(tab, text="输出", padding=10)
         output_box.grid(row=2, column=0, columnspan=6, sticky="ew", pady=(0, 10))
@@ -635,7 +652,7 @@ class Launcher(tk.Tk):
             command += ["--gravity-constant", self.get("dash_g")]
         return command
 
-    def _append_stream_future_args(self, command: list[str]) -> None:
+    def _append_stream_future_args(self, command: list[str], include_backend: bool = False) -> None:
         if self.get("stream_future_horizon"):
             command += ["--future-horizon", self.get("stream_future_horizon")]
         if self.get("stream_future_samples"):
@@ -644,6 +661,21 @@ class Launcher(tk.Tk):
             command += ["--future-every", self.get("stream_future_every")]
         if self.get("stream_future_max_points"):
             command += ["--future-max-points", self.get("stream_future_max_points")]
+        if include_backend:
+            command += [
+                "--future-backend",
+                self.get("stream_future_backend") or "native",
+                "--future-gmat-dir",
+                self.get("gmat_dir") or str(DEFAULT_GMAT_DIR),
+                "--future-gmat-central-body",
+                self.get("stream_future_gmat_central_body") or "Earth",
+                "--future-gmat-central-index",
+                self.get("stream_future_gmat_central_index") or "-1",
+                "--future-gmat-units",
+                self.get("stream_future_gmat_units") or "auto",
+                "--future-gmat-groups",
+                self.get("stream_future_gmat_groups") or "ship,probe,debris",
+            ]
 
     def build_streamer_command(self) -> list[str]:
         if self.get("stream_source") == "rails":
@@ -688,7 +720,7 @@ class Launcher(tk.Tk):
             "--time-scale", self.get("stream_time_scale"),
             "--mode", self.get("stream_mode"),
         ]
-        self._append_stream_future_args(command)
+        self._append_stream_future_args(command, include_backend=True)
         if bool(self.vars["stream_include_static"].get()):
             command.append("--include-static-source")
         if bool(self.vars["stream_realtime"].get()):

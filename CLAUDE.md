@@ -20,7 +20,7 @@ REBOUND input (.bin)
 
 `JoltConsumer.exe` is required for the intended collision/event runtime. The current dashboard can connect directly to JSONL for visualization and debugging, but production proximity, collision, encounter, and docking-scene triggers must come from Jolt collision output through JoltConsumer or a successor Jolt-backed consumer.
 
-GMAT should be used where its mature mission-analysis model replaces local custom code: maneuver design and validation, targeting, optimization, high-fidelity propagation, Monte Carlo, dispersion studies, and external mission script verification. NASA TechPort project 17827, "Parallel Enhancements of the General Mission Analysis Tool", is the project reference for GMAT parallelization. `scripts/run_gmat_batch.py` provides process-level parallelism over independent `GmatConsole.exe --run` jobs.
+GMAT should be used where its mature mission-analysis model replaces local custom code: maneuver design and validation, targeting, optimization, high-fidelity propagation, Monte Carlo, dispersion studies, and external mission script verification. NASA TechPort project 17827, "Parallel Enhancements of the General Mission Analysis Tool", is the project reference for GMAT parallelization. `scripts/run_gmat_batch.py` provides process-level parallelism over independent `GmatConsole.exe --run` jobs. `gmat_future.py` is the first runtime integration point: `rebound_to_jolt.py --future-backend gmat` uses GMAT for dynamic-object future trails while preserving the existing browser `future_trails` protocol.
 
 ## Event And Collision Policy
 
@@ -49,7 +49,7 @@ The REBOUNDx install is optional and requires REBOUND first.
 Syntax checks:
 
 ```powershell
-.\.conda\python.exe -m py_compile dashboard.py data_feed.py orbital.py rebound_to_jolt.py rebound_binary_stream.py launcher.py scripts\download_gmat.py scripts\run_gmat_batch.py
+.\.conda\python.exe -m py_compile dashboard.py data_feed.py orbital.py gmat_future.py rebound_to_jolt.py rebound_binary_stream.py launcher.py scripts\download_gmat.py scripts\run_gmat_batch.py
 ```
 
 Validate the required local GMAT runtime:
@@ -75,6 +75,12 @@ Stream REBOUND data:
 
 ```powershell
 .\.conda\python.exe rebound_to_jolt.py --input temp\inputs\many_body_100.bin --mode tcp --host 127.0.0.1 --port 7777 --include-static-source --realtime --dt-out 0.1 --t-end 3600
+```
+
+Use GMAT for dynamic-object future trails when the input has physical units and metadata groups:
+
+```powershell
+.\.conda\python.exe rebound_to_jolt.py --input path\to\dynamic_scene.bin --mode tcp --host 127.0.0.1 --port 7777 --include-static-source --realtime --future-horizon 3600 --future-samples 720 --future-every 60 --future-backend gmat --future-gmat-central-body Earth --future-gmat-groups ship,probe,debris
 ```
 
 Replay a JSONL file:
@@ -108,6 +114,7 @@ Use `*_jolt.jsonl` files for dashboard replay, not `*_rebound.jsonl`.
 | `data_feed.py` | Packet parsing, JSONL replay, TCP server/client adapters |
 | `orbital.py` | Classical orbital element calculation; intentionally has no REBOUND dependency |
 | `grouping.py` | Body classification by mass/name |
+| `gmat_future.py` | GMAT-backed dynamic-object future trajectory prediction |
 | `rebound_to_jolt.py` | REBOUND to JSONL streamer |
 | `rebound_binary_stream.py` | Binary protocol streamer for the JoltConsumer runtime path |
 | `scripts/download_gmat.py` | Downloads and validates the required local GMAT runtime |

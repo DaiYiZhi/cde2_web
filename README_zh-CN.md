@@ -11,6 +11,7 @@ Unreal 相关插件、桥接服务和 UnrealJolt 集成不放在本仓库，请�
 - Orbit View 支持右键聚焦、设置参考系、轨迹拖尾长度、预测轨迹采样参数、自适应网格/坐标轴、表格与 viewer 宽度拖拽，以及独立 viewer 窗口。
 - 本地 SPICE 导入支持多个 BSP 文件、断点续传下载、坏 BSP 校验，以及 `CDE2TRK1` rail cache 生成。
 - NASA GMAT 现在是项目必需的本地第三方运行时，用于后续机动控制和高保真任务分析接入；默认安装位置是 `third_party/gmat/R2026a`。
+- `rebound_to_jolt.py` 已支持用 GMAT 作为动态对象未来轨迹预测后端，同时保持浏览器收到的 `future_trails` 数据格式不变。
 - 大天体的目标路线是预烘焙 ephemeris rails：运行时只采样位置，在 Jolt 中作为 kinematic bodies 或 trigger volumes。
 - 飞船、探测器、碎片和玩家对象属于动态实体，应由游戏逻辑、REBOUND、Jolt、GMAT 或自定义飞行动力学层驱动。
 - 碰撞、接触、交会等生产事件必须来自 JoltConsumer 或后续 Jolt 驱动运行时，不应由前端距离阈值推断。
@@ -25,6 +26,7 @@ cde2_web/
   data_feed.py                  JSONL 回放、TCP 客户端和 TCP 监听适配
   orbital.py                    纯 Python 轨道根数计算
   grouping.py                   天体显示分组
+  gmat_future.py                基于 GMAT 的动态对象未来轨迹预测
   static/                       浏览器 UI、表格、图表和 Orbit View
   rebound_to_jolt.py            REBOUND -> JSONL streamer
   rails_to_jolt.py              CDE2TRK1 rail cache -> JSONL streamer
@@ -128,6 +130,29 @@ NASA TechPort 项目 17827，`Parallel Enhancements of the General Mission Analy
 ```
 
 每个任务会输出独立 stdout、GMAT log，并写入 `temp/gmat-batch/summary.json`。哪些能力应该交给 GMAT、哪些仍应保留在浏览器/Jolt/SPICE rail runtime，见 `docs/gmat_parallel.md`。
+
+### GMAT 预测轨迹后端
+
+浏览器仍然接收普通的 `future_trails` 包。对于 REBOUND streamer，可以把预测后端从本地 REBOUND-copy predictor 切到 GMAT：
+
+```powershell
+.\.conda\python.exe rebound_to_jolt.py `
+  --input path\to\dynamic_scene.bin `
+  --mode tcp `
+  --host 127.0.0.1 `
+  --port 7777 `
+  --include-static-source `
+  --realtime `
+  --future-horizon 3600 `
+  --future-samples 720 `
+  --future-every 60 `
+  --future-backend gmat `
+  --future-gmat-units auto `
+  --future-gmat-central-body Earth `
+  --future-gmat-groups ship,probe,debris
+```
+
+`launcher.py` 的 streamer 面板也有对应控制项：`future-backend`、GMAT units、中心体/中心体 index，以及允许交给 GMAT 预测的 metadata group。`auto` 单位会读取 `.bin` 旁边的 metadata JSON。当前第一版 GMAT 后端会把选中的动态对象转换到单一中心体相对状态中预测，再映射回 streamer 的全局坐标；大天体和 SPICE rail 仍然作为 kinematic ephemeris bodies。
 
 ## Orbit View 操作
 
@@ -255,7 +280,7 @@ browser Maneuver panel
 默认使用本仓库的 `.conda`：
 
 ```powershell
-.\.conda\python.exe -m py_compile dashboard.py data_feed.py orbital.py rebound_to_jolt.py rebound_binary_stream.py launcher.py scripts\download_gmat.py scripts\run_gmat_batch.py
+.\.conda\python.exe -m py_compile dashboard.py data_feed.py orbital.py gmat_future.py rebound_to_jolt.py rebound_binary_stream.py launcher.py scripts\download_gmat.py scripts\run_gmat_batch.py
 .\.conda\python.exe scripts\download_gmat.py --check
 .\.conda\python.exe test_binary_protocol.py
 .\.conda\python.exe test_collision.py --scenario two_groups --n 10 --t-end 1 --dt-out 0.2

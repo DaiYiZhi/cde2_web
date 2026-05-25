@@ -21,6 +21,9 @@ shape is:
 - NASA GMAT is now a required local third-party runtime for the maneuver and
   high-fidelity flight-dynamics roadmap. The default project-managed install is
   `third_party/gmat/R2026a`.
+- `rebound_to_jolt.py` can use GMAT as the backend for dynamic-object future
+  trail prediction while keeping the browser `future_trails` packet shape
+  unchanged.
 - Large solar-system bodies are intended to run as pre-baked ephemeris rails:
   runtime samples positions and updates Jolt kinematic bodies or trigger
   volumes.
@@ -40,6 +43,7 @@ cde2_web/
   data_feed.py                  JSONL replay/TCP receiver adapter
   orbital.py                    Orbital element calculation for the table
   grouping.py                   Body grouping/classification helpers
+  gmat_future.py                GMAT-backed dynamic-object future prediction
   static/                       Browser UI, charts, 3D orbit canvas
   rebound_to_jolt.py            JSONL REBOUND trajectory streamer
   rails_to_jolt.py              JSONL streamer for baked CDE2TRK1 rail caches
@@ -187,6 +191,36 @@ Each job writes a console stdout file, a GMAT log file, and contributes to
 `temp/gmat-batch/summary.json`. See `docs/gmat_parallel.md` for the policy on
 which CDE2 responsibilities should move to GMAT and which should remain in the
 browser/Jolt/SPICE rail runtime.
+
+### GMAT Future-Trail Backend
+
+The browser still receives normal `future_trails` packets. For REBOUND streams,
+the prediction backend can now be switched from the native REBOUND-copy
+predictor to GMAT:
+
+```powershell
+.\.conda\python.exe rebound_to_jolt.py `
+  --input path\to\dynamic_scene.bin `
+  --mode tcp `
+  --host 127.0.0.1 `
+  --port 7777 `
+  --include-static-source `
+  --realtime `
+  --future-horizon 3600 `
+  --future-samples 720 `
+  --future-every 60 `
+  --future-backend gmat `
+  --future-gmat-units auto `
+  --future-gmat-central-body Earth `
+  --future-gmat-groups ship,probe,debris
+```
+
+The launcher exposes the same controls in the streamer panel:
+`future-backend`, GMAT units, central body/index, and eligible metadata groups.
+`auto` units are read from the REBOUND input metadata JSON generated beside the
+`.bin` file. The first GMAT backend predicts selected dynamic bodies relative to
+one central body and then maps the result back into the streamed global frame;
+large SPICE/rail bodies remain kinematic ephemeris bodies.
 
 ## Generate A New 100-Body Input
 
@@ -352,6 +386,7 @@ Frame types:
 |---|---|
 | `create_bodies` | Initial body metadata: name, source index, mass, shape radius |
 | `snapshot` | Per-frame position, velocity, mass, optional acceleration |
+| `future_trails` | Optional predicted trajectory polylines for visualization |
 | `end` | Stream end marker |
 
 ### Binary: `rebound.jolt.kinematic.binary.v1`
@@ -395,7 +430,7 @@ REBOUND provides trajectories and orbital integration. The dashboard may display
 Use the local `.conda` interpreter:
 
 ```powershell
-.\.conda\python.exe -m py_compile dashboard.py data_feed.py orbital.py rebound_to_jolt.py rebound_binary_stream.py launcher.py scripts\download_gmat.py scripts\run_gmat_batch.py
+.\.conda\python.exe -m py_compile dashboard.py data_feed.py orbital.py gmat_future.py rebound_to_jolt.py rebound_binary_stream.py launcher.py scripts\download_gmat.py scripts\run_gmat_batch.py
 .\.conda\python.exe scripts\download_gmat.py --check
 .\.conda\python.exe test_binary_protocol.py
 .\.conda\python.exe test_collision.py --scenario two_groups --n 10 --t-end 1 --dt-out 0.2

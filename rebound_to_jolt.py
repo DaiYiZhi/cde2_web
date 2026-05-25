@@ -25,6 +25,7 @@ from typing import Any, Iterable
 ROOT = Path(__file__).resolve().parent          # 脚本所在目录（CDE2 根目录）
 LOCAL_REBOUND = ROOT / "rebound-main"           # 本地 REBOUND 源码树路径（备用）
 DEFAULT_OUTPUT = ROOT / "temp" / "streams" / "rebound_jolt_stream.jsonl"
+DEFAULT_GMAT_DIR = ROOT / "third_party" / "gmat" / "R2026a"
 rebound = None                                   # 全局缓存：已加载的 rebound 模块
 
 SCHEMA = "rebound.jolt.kinematic.v1"             # JSON 数据包协议版本标识
@@ -202,17 +203,22 @@ def make_sink(args: argparse.Namespace) -> Sink:
 
 # ---------------- 粒子工具函数 ----------------
 
-def load_input_metadata(input_path: str | None) -> list[dict[str, Any]]:
+def load_input_metadata_packet(input_path: str | None) -> dict[str, Any]:
     if not input_path:
-        return []
+        return {}
     metadata_path = Path(input_path).with_suffix(Path(input_path).suffix + ".json")
     if not metadata_path.exists():
-        return []
+        return {}
     try:
         packet = json.loads(metadata_path.read_text(encoding="utf-8"))
     except Exception as exc:
         print(f"[rebound_to_jolt] warning: could not read metadata {metadata_path}: {exc}", file=sys.stderr)
-        return []
+        return {}
+    return packet if isinstance(packet, dict) else {}
+
+
+def load_input_metadata(input_path: str | None) -> list[dict[str, Any]]:
+    packet = load_input_metadata_packet(input_path)
     bodies = packet.get("bodies", [])
     return bodies if isinstance(bodies, list) else []
 
@@ -371,7 +377,7 @@ def capped_future_samples(requested: int, body_count: int, max_points: int) -> i
     return samples
 
 
-def future_trails_packet(sim: Any, args: argparse.Namespace, copy_sim: bool = True) -> dict[str, Any] | None:
+def native_future_trails_packet(sim: Any, args: argparse.Namespace, copy_sim: bool = True) -> dict[str, Any] | None:
     horizon = max(0.0, float(args.future_horizon or 0.0))
     if horizon <= 0.0:
         return None
@@ -416,6 +422,188 @@ def future_trails_packet(sim: Any, args: argparse.Namespace, copy_sim: bool = Tr
         "dt": dt,
         "trails": trails,
     }
+
+
+def _normalize_id(value: Any) -> str:
+    return str(value or "").strip().lower().replace(" ", "_")
+
+
+def _input_unit_to_km(args: argparse.Namespace) -> float | None:
+    unit = str(getattr(args, "future_gmat_units", "auto") or "auto").lower()
+    if unit == "auto":
+        units = getattr(args, "_input_metadata_units", {}) or {}
+        unit = str(units.get("position", "")).lower()
+    return {
+        "km": 1.0,
+        "kilometer": 1.0,
+        "kilometers": 1.0,
+        "m": 1.0e-3,
+        "meter": 1.0e-3,
+        "meters": 1.0e-3,
+        "cm": 1.0e-5,
+        "centimeter": 1.0e-5,
+        "centimeters": 1.0e-5,
+    }.get(unit)
+
+
+def _metadata_group(args: argparse.Namespace, index: int) -> str:
+    tags = body_metadata(args, index).get("tags", {})
+    if isinstance(tags, dict):
+        return str(tags.get("group", "")).lower()
+    return ""
+
+
+def _gmat_group_allowed(args: argparse.Namespace, index: int) -> bool:
+    configured = str(getattr(args, "future_gmat_groups", "ship,probe,debris") or "").strip().lower()
+    if configured in ("*", "all"):
+        return True
+    allowed = {part.strip() for part in configured.replace(";", ",").split(",") if part.strip()}
+    group = _metadata_group(args, index)
+    return bool(group and group in allowed)
+
+
+def _find_gmat_central_index(sim: Any, args: argparse.Namespace) -> int | None:
+    explicit = int(getattr(args, "future_gmat_central_index", -1))
+    if 0 <= explicit < len(sim.particles):
+        return explicit
+    wanted = _normalize_id(getattr(args, "future_gmat_central_body", "earth"))
+    aliases = {
+        "moon": {"moon", "luna"},
+        "luna": {"moon", "luna"},
+        "earth": {"earth", "terra"},
+        "sun": {"sun", "solar", "sol"},
+    }.get(wanted, {wanted})
+    for i, p in enumerate(sim.particles):
+        names = {
+            _normalize_id(particle_name(i, p, args)),
+            _normalize_id(body_metadata(args, i).get("display_name")),
+            _normalize_id(body_metadata(args, i).get("body_id")),
+        }
+        if names & aliases:
+            return i
+    return None
+
+
+def _gmat_future_initial_states(sim: Any, args: argparse.Namespace, central_index: int, unit_to_km: float) -> list[Any]:
+    from gmat_future import GmatInitialState
+
+    center = sim.particles[central_index]
+    states = []
+    for i, p in enumerate(sim.particles):
+        if i == central_index:
+            continue
+        if not args.include_static_source and i == 0:
+            continue
+        if not _gmat_group_allowed(args, i):
+            continue
+        mass = float(getattr(p, "m", 0.0))
+        if mass <= 0.0:
+            mass = 1000.0
+        states.append(
+            GmatInitialState(
+                source_index=i,
+                body_id=particle_name(i, p, args),
+                x_km=(float(p.x) - float(center.x)) * unit_to_km,
+                y_km=(float(p.y) - float(center.y)) * unit_to_km,
+                z_km=(float(p.z) - float(center.z)) * unit_to_km,
+                vx_km_s=(float(p.vx) - float(center.vx)) * unit_to_km,
+                vy_km_s=(float(p.vy) - float(center.vy)) * unit_to_km,
+                vz_km_s=(float(p.vz) - float(center.vz)) * unit_to_km,
+                mass_kg=mass,
+            )
+        )
+    return states
+
+
+def gmat_future_trails_packet(sim: Any, args: argparse.Namespace, copy_sim: bool = True) -> dict[str, Any] | None:
+    horizon = max(0.0, float(args.future_horizon or 0.0))
+    if horizon <= 0.0:
+        return None
+
+    unit_to_km = _input_unit_to_km(args)
+    if unit_to_km is None or unit_to_km <= 0.0:
+        raise RuntimeError("GMAT future backend requires physical input units: cm, m, or km")
+
+    central_index = _find_gmat_central_index(sim, args)
+    if central_index is None:
+        raise RuntimeError(f"GMAT future backend could not find central body {args.future_gmat_central_body!r}")
+
+    body_count = len(sim.particles) - (0 if args.include_static_source else 1)
+    samples = capped_future_samples(args.future_samples, body_count, getattr(args, "future_max_points", 6000))
+    dt = horizon / (samples - 1)
+    t0 = float(sim.t)
+
+    initial_states = _gmat_future_initial_states(sim, args, central_index, unit_to_km)
+    if not initial_states:
+        raise RuntimeError("GMAT future backend found no eligible dynamic bodies")
+
+    from gmat_future import predict_point_mass_relative
+
+    relative_points = predict_point_mass_relative(
+        initial_states,
+        horizon,
+        samples,
+        gmat_dir=getattr(args, "future_gmat_dir", DEFAULT_GMAT_DIR),
+        central_body=getattr(args, "future_gmat_central_body", "Earth"),
+        coordinate_system=getattr(args, "future_gmat_coordinate_system", ""),
+        epoch=getattr(args, "future_gmat_epoch", "01 Jan 2026 00:00:00.000"),
+        initial_step=max(1.0e-6, min(abs(dt), 3600.0)),
+        accuracy=getattr(args, "future_gmat_accuracy", 1.0e-10),
+    )
+
+    center_sim = sim.copy() if copy_sim else sim.copy()
+    trails = [
+        {
+            "body_id": state.body_id,
+            "source_index": state.source_index,
+            "kind": "gmat",
+            "points": [],
+        }
+        for state in initial_states
+    ]
+    trail_by_index = {trail["source_index"]: trail for trail in trails}
+    scale = args.position_scale
+    unit_from_km = 1.0 / unit_to_km
+
+    for step in range(samples):
+        target_t = t0 + step * dt
+        if step > 0:
+            center_sim.integrate(target_t)
+        center = center_sim.particles[central_index]
+        for state in initial_states:
+            rel = relative_points[state.source_index][step]
+            trail_by_index[state.source_index]["points"].append(
+                [
+                    target_t,
+                    (float(center.x) + rel[0] * unit_from_km) * scale,
+                    (float(center.y) + rel[1] * unit_from_km) * scale,
+                    (float(center.z) + rel[2] * unit_from_km) * scale,
+                ]
+            )
+
+    return {
+        "type": "future_trails",
+        "schema": SCHEMA,
+        "source": "gmat",
+        "time": t0,
+        "t0": t0,
+        "horizon": horizon,
+        "dt": dt,
+        "trails": trails,
+    }
+
+
+def future_trails_packet(sim: Any, args: argparse.Namespace, copy_sim: bool = True) -> dict[str, Any] | None:
+    backend = str(getattr(args, "future_backend", "native") or "native").lower()
+    if backend in ("gmat", "auto"):
+        try:
+            return gmat_future_trails_packet(sim, args, copy_sim=copy_sim)
+        except Exception as exc:
+            if backend == "gmat":
+                print(f"[rebound_to_jolt] GMAT future backend unavailable: {exc}", file=sys.stderr)
+            if backend == "gmat" and not getattr(args, "future_gmat_fallback", True):
+                return None
+    return native_future_trails_packet(sim, args, copy_sim=copy_sim)
 
 
 class FutureTrailWorker:
@@ -516,7 +704,13 @@ def run(args: argparse.Namespace) -> None:
     5. 发送 end 标记包
     6. 如果 --realtime 模式，通过 sleep 同步墙钟时间
     """
-    args._body_metadata = load_input_metadata(args.input)
+    args._input_metadata_packet = load_input_metadata_packet(args.input)
+    args._body_metadata = args._input_metadata_packet.get("bodies", [])
+    if not isinstance(args._body_metadata, list):
+        args._body_metadata = []
+    args._input_metadata_units = args._input_metadata_packet.get("units", {})
+    if not isinstance(args._input_metadata_units, dict):
+        args._input_metadata_units = {}
     # 加载仿真：指定输入文件则从文件加载，否则构建默认场景
     if args.input:
         sim = load_simulation(Path(args.input), args.snapshot)
@@ -620,6 +814,17 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--future-samples", type=int, default=128, help="Samples per future trail packet.")
     parser.add_argument("--future-every", type=float, default=1.0, help="Future trail recompute interval in simulation seconds.")
     parser.add_argument("--future-max-points", type=int, default=6000, help="Maximum total points per future trail packet; 0 disables capping.")
+    parser.add_argument("--future-backend", choices=("native", "gmat", "auto"), default="native", help="Future trail backend for REBOUND streams.")
+    parser.add_argument("--future-gmat-dir", default=str(DEFAULT_GMAT_DIR), help="GMAT install directory used by --future-backend gmat.")
+    parser.add_argument("--future-gmat-central-body", default="Earth", help="GMAT central body for dynamic future prediction.")
+    parser.add_argument("--future-gmat-central-index", type=int, default=-1, help="REBOUND particle index of the GMAT central body; -1 auto-detects by name.")
+    parser.add_argument("--future-gmat-coordinate-system", default="", help="GMAT coordinate system for initial relative states; default follows central body.")
+    parser.add_argument("--future-gmat-epoch", default="01 Jan 2026 00:00:00.000", help="GMAT UTCGregorian epoch used by future prediction.")
+    parser.add_argument("--future-gmat-units", choices=("auto", "cm", "m", "km"), default="auto", help="REBOUND position/velocity units for GMAT conversion.")
+    parser.add_argument("--future-gmat-groups", default="ship,probe,debris", help="Comma-separated body groups predicted by GMAT, or 'all'.")
+    parser.add_argument("--future-gmat-accuracy", type=float, default=1.0e-10, help="GMAT PrinceDormand78 accuracy.")
+    parser.add_argument("--no-future-gmat-fallback", dest="future_gmat_fallback", action="store_false", help="Do not fall back to native prediction if GMAT prediction fails.")
+    parser.set_defaults(future_gmat_fallback=True)
     # --- 输出模式 ---
     parser.add_argument("--mode", choices=("stdout", "file", "tcp", "udp"), default="stdout",
                         help="输出模式：stdout（默认）、file、tcp、udp。")
