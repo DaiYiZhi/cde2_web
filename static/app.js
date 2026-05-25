@@ -900,15 +900,8 @@
     return futurePointForBodyAt(state.referenceBodyIdx, point.t) || currentReferencePoint();
   }
 
-  function focusCenterPointForFuture(point) {
-    if (state.focusBodyIdx == null) return { x: 0, y: 0, z: 0 };
-    var focus = futurePointForBodyAt(state.focusBodyIdx, point.t) || currentBodyPoint(state.focusBodyIdx);
-    if (!focus) return { x: 0, y: 0, z: 0 };
-    return subtractPoint(focus, referencePointForFuture(point));
-  }
-
   function toFutureViewPoint(p) {
-    return subtractPoint(subtractPoint(p, referencePointForFuture(p)), focusCenterPointForFuture(p));
+    return subtractPoint(subtractPoint(p, referencePointForFuture(p)), focusCenterPoint());
   }
 
   function referenceCoordToViewPoint(p) {
