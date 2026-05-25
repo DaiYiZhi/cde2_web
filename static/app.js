@@ -92,6 +92,7 @@
   const OLD_DEFAULT_FUTURE_HORIZON = 3600;
   const FUTURE_SAMPLES_MAX = 8192;
   const FUTURE_DRAW_POINTS_MAX = 4096;
+  const FUTURE_DRAW_TOTAL_POINTS_MAX = 32000;
   const FUTURE_EXTENT_POINTS_PER_BODY = 128;
   const TABLE_RENDER_DEFER_MS = 350;
   let tableRenderTimer = null;
@@ -581,11 +582,16 @@
   function handleFutureTrails(msg) {
     var next = {};
     (msg.trails || []).forEach(function (trail) {
-      var idx = Number(trail.idx);
+      var idx = Number(trail.idx != null ? trail.idx : (trail.source_index != null ? trail.source_index : trail.sourceIndex));
+      var id = trail.id || trail.body_id || trail.bodyId;
+      if (!isFinite(idx) && id) {
+        var matched = state.bodies.find(function (body) { return sameBodyId(body.id, id); });
+        if (matched) idx = matched.idx;
+      }
       if (!isFinite(idx)) return;
       var points = (trail.points || []).map(normalizeFuturePoint).filter(Boolean);
       next[idx] = {
-        id: trail.id || bodyName(idx),
+        id: id || bodyName(idx),
         kind: trail.kind || "prediction",
         points: points,
       };
@@ -1149,6 +1155,26 @@
     return sampleFutureWindow(points, first, last, maxPoints);
   }
 
+  function visibleFuturePointsForBody(idx, maxPoints) {
+    var trail = futureTrailForBody(idx);
+    var points = visibleFuturePoints(trail, maxPoints);
+    if (points.length === 0) return points;
+    var current = currentBodyPoint(idx);
+    if (!current) return points;
+    var currentTime = Number(state.simTime) || 0;
+    var tolerance = Math.max(1, Math.abs(currentTime)) * 1.0e-9;
+    var anchor = { t: currentTime, x: current.x, y: current.y, z: current.z };
+    var futureOnly = points.filter(function (p) {
+      return p.t == null || p.t > currentTime + tolerance;
+    });
+    return [anchor].concat(futureOnly);
+  }
+
+  function futureDrawBudgetPerBody() {
+    var futureBodyCount = Math.max(1, Object.keys(state.futureTrails).length || state.bodies.length || 1);
+    return clamp(Math.floor(FUTURE_DRAW_TOTAL_POINTS_MAX / futureBodyCount), 8, FUTURE_DRAW_POINTS_MAX);
+  }
+
   function getOrbitExtent() {
     if (state.viewExtentOverride != null && state.viewExtentOverride > 0) {
       return state.viewExtentOverride;
@@ -1160,7 +1186,7 @@
         var viewPoint = toViewPoint(p, trail, i);
         extent = Math.max(extent, Math.abs(viewPoint.x), Math.abs(viewPoint.y), Math.abs(viewPoint.z));
       });
-      visibleFuturePoints(futureTrailForBody(meta.idx), FUTURE_EXTENT_POINTS_PER_BODY).forEach(function (p) {
+      visibleFuturePointsForBody(meta.idx, FUTURE_EXTENT_POINTS_PER_BODY).forEach(function (p) {
         var futurePoint = toFutureViewPoint(p);
         extent = Math.max(extent, Math.abs(futurePoint.x), Math.abs(futurePoint.y), Math.abs(futurePoint.z));
       });
@@ -1263,9 +1289,10 @@
     if (state.futureHorizon <= 0) return;
     orbitCtx.save();
     orbitCtx.setLineDash([7, 5]);
+    var budget = futureDrawBudgetPerBody();
     state.bodies.forEach(function (meta) {
-      var drawMax = clamp(state.futureSamples, 2, FUTURE_DRAW_POINTS_MAX);
-      var points = visibleFuturePoints(futureTrailForBody(meta.idx), drawMax);
+      var drawMax = clamp(Math.min(state.futureSamples, budget), 2, FUTURE_DRAW_POINTS_MAX);
+      var points = visibleFuturePointsForBody(meta.idx, drawMax);
       if (points.length < 2) return;
       var g = bodyGroup(meta);
       var color = GROUP_COLORS[g] || "#8b949e";

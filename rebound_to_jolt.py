@@ -395,6 +395,7 @@ def native_future_trails_packet(sim: Any, args: argparse.Namespace, copy_sim: bo
             continue
         trail = {
             "body_id": particle_name(i, p, args),
+            "idx": i,
             "source_index": i,
             "kind": "rebound",
             "points": [],
@@ -555,6 +556,7 @@ def gmat_future_trails_packet(sim: Any, args: argparse.Namespace, copy_sim: bool
     trails = [
         {
             "body_id": state.body_id,
+            "idx": state.source_index,
             "source_index": state.source_index,
             "kind": "gmat",
             "points": [],
@@ -812,7 +814,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--time-scale", type=float, default=1.0, help="实时模式下，每秒墙钟时间对应的仿真时间。")
     parser.add_argument("--future-horizon", type=float, default=0.0, help="Future trail horizon in simulation seconds; 0 disables.")
     parser.add_argument("--future-samples", type=int, default=128, help="Samples per future trail packet.")
-    parser.add_argument("--future-every", type=float, default=1.0, help="Future trail recompute interval in simulation seconds.")
+    parser.add_argument("--future-every", type=float, default=60.0, help="Future trail recompute interval in simulation seconds.")
     parser.add_argument("--future-max-points", type=int, default=6000, help="Maximum total points per future trail packet; 0 disables capping.")
     parser.add_argument("--future-backend", choices=("native", "gmat", "auto"), default="native", help="Future trail backend for REBOUND streams.")
     parser.add_argument("--future-gmat-dir", default=str(DEFAULT_GMAT_DIR), help="GMAT install directory used by --future-backend gmat.")

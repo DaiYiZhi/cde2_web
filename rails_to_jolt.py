@@ -245,6 +245,7 @@ def future_trails_packet(table: RailTable, t: float, args: argparse.Namespace) -
     trails = [
         {
             "body_id": body.get("body_id", f"rail_{i}"),
+            "idx": i,
             "source_index": i,
             "kind": "rail",
             "points": [],
