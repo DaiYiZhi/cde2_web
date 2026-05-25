@@ -13,7 +13,7 @@ import json
 import socket
 import sys
 import time
-from concurrent.futures import Future, ProcessPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import AbstractContextManager
 from pathlib import Path
 from typing import Any, Iterable
@@ -379,7 +379,7 @@ def future_trails_packet(sim: Any, args: argparse.Namespace, copy_sim: bool = Tr
 
 class FutureTrailWorker:
     def __init__(self) -> None:
-        self._executor = ProcessPoolExecutor(max_workers=1)
+        self._executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="future-trails")
         self._pending: Future[dict[str, Any] | None] | None = None
 
     def request(self, sim: Any, args: argparse.Namespace) -> bool:
@@ -441,14 +441,16 @@ def run(args: argparse.Namespace) -> None:
         sink.write(create_packet(sim, args))
         sink.write(snapshot_packet(sim, args))
         future_worker = FutureTrailWorker() if args.future_horizon > 0.0 else None
-        if future_worker is not None:
-            future_worker.request(sim, args)
 
         wall_start = time.perf_counter()              # 实时模式用的墙钟起点
         sim_start = float(sim.t)                       # 仿真起始时间
         lag_warning_count = 0
         future_every = args.future_every if args.future_every > 0.0 else args.dt_out
         next_future_t = float(sim.t) + future_every
+        if future_worker is not None:
+            packet = future_trails_packet(sim, args)
+            if packet is not None:
+                sink.write(packet)
 
         try:
             # 以固定 cadence 推进仿真

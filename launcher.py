@@ -267,7 +267,7 @@ class Launcher(tk.Tk):
         timing.grid(row=1, column=0, sticky="ew")
         timing.columnconfigure(6, weight=1)
         labeled_entry(timing, 0, 0, "Runtime time-scale", self.vars["runtime_time_scale"], width=12)
-        labeled_entry(timing, 0, 2, "Rail output FPS", self.vars["rail_preview_fps"], width=8)
+        labeled_entry(timing, 0, 2, "Output FPS", self.vars["rail_preview_fps"], width=8)
         ttk.Label(timing, text="sim seconds per wall-clock second").grid(row=0, column=4, sticky="w", padx=(0, 14))
 
         config_frame = ttk.Frame(self.content)
@@ -340,7 +340,7 @@ class Launcher(tk.Tk):
         self.vars["stream_future_max_points"].trace_add("write", lambda *_: self._safe_refresh_command_preview())
 
     def _sync_dt_out_from_fps(self) -> None:
-        if self._syncing_timing or self.get("stream_source") != "rails":
+        if self._syncing_timing:
             self._safe_refresh_command_preview()
             return
         time_scale = self._float_var("runtime_time_scale", 0.0)
@@ -356,7 +356,7 @@ class Launcher(tk.Tk):
         self._safe_refresh_command_preview()
 
     def _sync_fps_from_dt_out(self) -> None:
-        if self._syncing_timing or self.get("stream_source") != "rails":
+        if self._syncing_timing:
             self._safe_refresh_command_preview()
             return
         time_scale = self._float_var("runtime_time_scale", 0.0)
@@ -832,9 +832,12 @@ class Launcher(tk.Tk):
         duration_seconds = max(0.0, self._float_var("eph_duration_days", 365.0) * 86400.0)
         sample_seconds = max(1.0, self._float_var("eph_sample_dt_hours", 1.0) * 3600.0)
         fps = max(1.0, self._float_var("rail_preview_fps", 30.0))
-        stream_dt_out = max(1.0, sample_seconds / fps) if smooth_rail_stream else sample_seconds
-        future_horizon = min(duration_seconds, 30.0 * 86400.0) if smooth_rail_stream else min(duration_seconds, sample_seconds)
-        future_every = max(stream_dt_out, min(sample_seconds, 3600.0)) if smooth_rail_stream else stream_dt_out
+        stream_dt_out = max(1.0, sample_seconds / fps)
+        if smooth_rail_stream:
+            future_horizon = min(duration_seconds, 30.0 * 86400.0)
+        else:
+            future_horizon = min(duration_seconds, max(sample_seconds * 24.0, stream_dt_out * 8.0))
+        future_every = max(stream_dt_out, min(sample_seconds, 3600.0))
         self._syncing_timing = True
         try:
             self.vars["stream_t_end"].set(format_number(duration_seconds))

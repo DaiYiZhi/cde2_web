@@ -19,6 +19,7 @@ class DashboardServer:
         self.clients: set[web.WebSocketResponse] = set()
         self._last_init: str | None = None
         self._last_state: str | None = None
+        self._last_future: str | None = None
         self._app: web.Application | None = None
         self._runner: web.AppRunner | None = None
         self._loop: asyncio.AbstractEventLoop | None = None
@@ -36,6 +37,8 @@ class DashboardServer:
             self._last_init = text
         elif data.get("type") == "state":
             self._last_state = text
+        elif data.get("type") == "future_trails":
+            self._last_future = text
         if self._loop is None:
             return
         if not self.clients:
@@ -63,6 +66,8 @@ class DashboardServer:
             await ws.send_str(self._last_init)
         if self._last_state:
             await ws.send_str(self._last_state)
+        if self._last_future:
+            await ws.send_str(self._last_future)
         try:
             async for msg in ws:
                 if msg.type == WSMsgType.ERROR:

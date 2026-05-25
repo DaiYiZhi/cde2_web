@@ -17,7 +17,7 @@
     trails: {},         // idx -> [{x,y,z}]
     maxTrail: 300,
     futureTrails: {},   // idx -> {points:[{t,x,y,z}]}
-    futureHorizon: 3600,
+    futureHorizon: 86400,
     futureAvailableHorizon: 0,
     futureSourceTime: 0,
     energyHistory: [],  // [{t, energy}]
@@ -79,6 +79,8 @@
   const ORBIT_ZOOM_MAX = 1000000000;
   const ORBIT_GRID_TARGET_PX = 88;
   const FUTURE_HORIZON_MAX = 31536000;
+  const FUTURE_HORIZON_DEFAULT_VERSION = "2";
+  const OLD_DEFAULT_FUTURE_HORIZON = 3600;
   const FUTURE_DRAW_POINTS_PER_BODY = 220;
   const FUTURE_EXTENT_POINTS_PER_BODY = 72;
   const TABLE_RENDER_DEFER_MS = 350;
@@ -244,12 +246,24 @@
 
   function initFutureControls() {
     var stored = null;
+    var storedVersion = null;
     try {
       stored = localStorage.getItem("cde2.futureHorizon");
+      storedVersion = localStorage.getItem("cde2.futureHorizonDefaultVersion");
     } catch (_err) {
       stored = null;
+      storedVersion = null;
     }
-    setFutureHorizon(stored != null ? stored : state.futureHorizon);
+    var initial = state.futureHorizon;
+    if (stored != null && (storedVersion === FUTURE_HORIZON_DEFAULT_VERSION || Number(stored) !== OLD_DEFAULT_FUTURE_HORIZON)) {
+      initial = stored;
+    }
+    setFutureHorizon(initial);
+    try {
+      localStorage.setItem("cde2.futureHorizonDefaultVersion", FUTURE_HORIZON_DEFAULT_VERSION);
+    } catch (_err) {
+      // Local storage can be unavailable in restricted browser contexts.
+    }
     if ($futureRange) {
       $futureRange.addEventListener("pointerdown", function () { markTableInteraction(900); });
       $futureRange.addEventListener("input", function () {
@@ -952,6 +966,11 @@
     var end = start + state.futureHorizon;
     var first = futureLowerBound(points, start - 1.0e-9);
     var last = futureUpperBound(points, end + 1.0e-9) - 1;
+    if (last - first + 1 < 2 && points.length >= 2) {
+      var anchor = clamp(first, 1, points.length - 1);
+      first = anchor - 1;
+      last = anchor;
+    }
     return sampleFutureWindow(points, first, last, maxPoints);
   }
 

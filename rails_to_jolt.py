@@ -9,7 +9,7 @@ import socket
 import struct
 import sys
 import time
-from concurrent.futures import Future, ProcessPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import AbstractContextManager
 from pathlib import Path
 from typing import Any
@@ -242,7 +242,7 @@ def future_trails_packet_from_path(path: str, t: float, args: argparse.Namespace
 class FutureTrailWorker:
     def __init__(self, rail_path: str) -> None:
         self._rail_path = rail_path
-        self._executor = ProcessPoolExecutor(max_workers=1)
+        self._executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="future-rails")
         self._pending: Future[dict[str, Any] | None] | None = None
 
     def request(self, t: float, args: argparse.Namespace) -> bool:
@@ -283,6 +283,11 @@ def run(args: argparse.Namespace) -> None:
             next_future_t = 0.0
             wall_start = time.perf_counter()
             lag_warning_count = 0
+            if future_worker is not None:
+                packet = future_trails_packet(table, 0.0, args)
+                if packet is not None:
+                    sink.write(packet)
+                next_future_t = args.future_every if args.future_every > 0.0 else max(dt_out, 1.0)
             try:
                 for t in iter_times(t_end, dt_out):
                     sink.write(snapshot_packet(table, table.sample(t), t, args))
