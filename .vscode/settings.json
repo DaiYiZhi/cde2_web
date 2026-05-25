@@ -12,5 +12,7 @@
             ]
         }
     },
-    "terminal.integrated.defaultProfile.windows": "PowerShell (cde2 .conda)"
+    "terminal.integrated.defaultProfile.windows": "PowerShell (cde2 .conda)",
+    "python-envs.defaultEnvManager": "ms-python.python:conda",
+    "python-envs.defaultPackageManager": "ms-python.python:conda"
 }
