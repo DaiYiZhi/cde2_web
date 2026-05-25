@@ -28,6 +28,10 @@ DEFAULT_EPHEMERIS_RAILS = ROOT / "temp" / "rails" / "solar_system_de440.trk"
 DEFAULT_JOLT_RELEASE_EXE = ROOT / "temp" / "build" / "jolt-consumer" / "Release" / "JoltConsumer.exe"
 DEFAULT_JOLT_DEBUG_EXE = ROOT / "temp" / "build" / "jolt-consumer" / "Debug" / "JoltConsumer.exe"
 DEFAULT_JOLT_EXE = DEFAULT_JOLT_RELEASE_EXE if DEFAULT_JOLT_RELEASE_EXE.exists() else DEFAULT_JOLT_DEBUG_EXE
+DEFAULT_GMAT_VERSION = "R2026a"
+DEFAULT_GMAT_DIR = ROOT / "third_party" / "gmat" / DEFAULT_GMAT_VERSION
+DEFAULT_GMAT_EXE = DEFAULT_GMAT_DIR / "bin" / "GMAT.exe"
+DEFAULT_GMAT_CONSOLE = DEFAULT_GMAT_DIR / "bin" / "GmatConsole.exe"
 POWERSHELL = "powershell.exe" if os.name == "nt" else "pwsh"
 LAUNCHER_MIN_CONTENT_WIDTH = 1080
 KERNEL_BSP_FILES = {
@@ -73,13 +77,13 @@ class ManagedProcess:
     def is_running(self) -> bool:
         return self.proc is not None and self.proc.poll() is None
 
-    def start(self, command: list[str]) -> None:
+    def start(self, command: list[str], cwd: Path = ROOT, visible: bool = False) -> None:
         if self.is_running():
             raise RuntimeError(f"{self.name} is already running")
 
         startupinfo = None
         creationflags = 0
-        if os.name == "nt":
+        if os.name == "nt" and not visible:
             startupinfo = subprocess.STARTUPINFO()
             startupinfo.dwFlags |= subprocess.STARTF_USESHOWWINDOW
             creationflags = subprocess.CREATE_NEW_PROCESS_GROUP
@@ -87,7 +91,7 @@ class ManagedProcess:
         self.log(f"$ {format_command(command)}")
         self.proc = subprocess.Popen(
             command,
-            cwd=ROOT,
+            cwd=cwd,
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
             stdin=subprocess.DEVNULL,
@@ -144,6 +148,7 @@ class Launcher(tk.Tk):
         self.streamer = ManagedProcess("streamer", self.log_queue)
         self.jolt = ManagedProcess("jolt", self.log_queue)
         self.ephemeris = ManagedProcess("ephemeris", self.log_queue)
+        self.gmat = ManagedProcess("gmat", self.log_queue)
         self._syncing_timing = False
         self.log_visible = tk.BooleanVar(value=False)
 
@@ -222,6 +227,11 @@ class Launcher(tk.Tk):
             "eph_sample_dt_hours": tk.StringVar(value="1"),
             "eph_rails_units": tk.StringVar(value="cm"),
             "eph_move_to_com": tk.BooleanVar(value=False),
+            "gmat_dir": tk.StringVar(value=str(DEFAULT_GMAT_DIR)),
+            "gmat_exe": tk.StringVar(value=str(DEFAULT_GMAT_EXE)),
+            "gmat_console": tk.StringVar(value=str(DEFAULT_GMAT_CONSOLE)),
+            "gmat_script": tk.StringVar(value=""),
+            "gmat_version": tk.StringVar(value=DEFAULT_GMAT_VERSION),
         }
 
     def _build_ui(self) -> None:
@@ -282,14 +292,17 @@ class Launcher(tk.Tk):
         stream_tab = ttk.Frame(notebook, padding=10)
         jolt_tab = ttk.Frame(notebook, padding=10)
         ephemeris_tab = ttk.Frame(notebook, padding=10)
+        gmat_tab = ttk.Frame(notebook, padding=10)
         notebook.add(dash_tab, text="Dashboard")
         notebook.add(stream_tab, text="REBOUND Streamer")
         notebook.add(jolt_tab, text="JoltConsumer")
         notebook.add(ephemeris_tab, text="Ephemeris Import")
+        notebook.add(gmat_tab, text="GMAT")
         self._build_dashboard_tab(dash_tab)
         self._build_streamer_tab(stream_tab)
         self._build_jolt_tab(jolt_tab)
         self._build_ephemeris_tab(ephemeris_tab)
+        self._build_gmat_tab(gmat_tab)
 
         self.log_frame = ttk.Frame(self.content, padding=(10, 0, 10, 10))
         self.log_frame.grid(row=3, column=0, sticky="nsew")
@@ -554,6 +567,39 @@ class Launcher(tk.Tk):
         self.ephemeris_cmd.grid(row=0, column=0, sticky="ew")
         ttk.Button(preview, text="Refresh preview", command=self.refresh_command_preview).grid(row=0, column=1, padx=(8, 0), sticky="n")
 
+    def _build_gmat_tab(self, tab: ttk.Frame) -> None:
+        for column in range(6):
+            tab.columnconfigure(column, weight=1 if column in (1, 3, 5) else 0)
+
+        runtime = ttk.LabelFrame(tab, text="Required NASA GMAT runtime", padding=10)
+        runtime.grid(row=0, column=0, columnspan=6, sticky="ew", pady=(0, 10))
+        runtime.columnconfigure(1, weight=1)
+        labeled_entry(runtime, 0, 0, "GMAT root", self.vars["gmat_dir"], width=58)
+        ttk.Button(runtime, text="Browse", command=lambda: self.pick_directory("gmat_dir")).grid(row=0, column=2, padx=6, sticky="w")
+        labeled_entry(runtime, 1, 0, "GMAT version", self.vars["gmat_version"], width=18)
+        labeled_entry(runtime, 2, 0, "GMAT.exe", self.vars["gmat_exe"], width=58)
+        ttk.Button(runtime, text="Browse", command=lambda: self.pick_file("gmat_exe", [("Executable", "*.exe"), ("All files", "*.*")])).grid(row=2, column=2, padx=6, sticky="w")
+        labeled_entry(runtime, 3, 0, "GmatConsole.exe", self.vars["gmat_console"], width=58)
+        ttk.Button(runtime, text="Browse", command=lambda: self.pick_file("gmat_console", [("Executable", "*.exe"), ("All files", "*.*")])).grid(row=3, column=2, padx=6, sticky="w")
+        labeled_entry(runtime, 4, 0, "Console script", self.vars["gmat_script"], width=58)
+        ttk.Button(runtime, text="Browse", command=lambda: self.pick_file("gmat_script", [("GMAT script", "*.script"), ("All files", "*.*")])).grid(row=4, column=2, padx=6, sticky="w")
+
+        actions = ttk.Frame(tab)
+        actions.grid(row=1, column=0, columnspan=6, sticky="ew", pady=(0, 10))
+        ttk.Button(actions, text="Validate GMAT", command=self.validate_gmat).grid(row=0, column=0, padx=(0, 8))
+        ttk.Button(actions, text="Download/Install GMAT", command=self.download_gmat).grid(row=0, column=1, padx=8)
+        ttk.Button(actions, text="Launch GMAT GUI", command=self.start_gmat_gui).grid(row=0, column=2, padx=8)
+        ttk.Button(actions, text="Run GmatConsole", command=self.start_gmat_console).grid(row=0, column=3, padx=8)
+        ttk.Button(actions, text="Stop GMAT", command=self.stop_gmat).grid(row=0, column=4, padx=8)
+        ttk.Button(actions, text="Open GMAT folder", command=self.open_gmat_folder).grid(row=0, column=5, padx=8)
+
+        preview = ttk.LabelFrame(tab, text="Command preview", padding=10)
+        preview.grid(row=2, column=0, columnspan=6, sticky="nsew")
+        preview.columnconfigure(0, weight=1)
+        self.gmat_cmd = tk.Text(preview, height=5, wrap="word", font=("Cascadia Code", 9))
+        self.gmat_cmd.grid(row=0, column=0, sticky="ew")
+        ttk.Button(preview, text="Refresh preview", command=self.refresh_command_preview).grid(row=0, column=1, padx=(8, 0), sticky="n")
+
     def build_dashboard_command(self) -> list[str]:
         command = [str(PYTHON), "dashboard.py"]
         source = self.get("dash_source")
@@ -714,6 +760,27 @@ class Launcher(tk.Tk):
             command.append("--move-to-com")
         return command
 
+    def build_gmat_gui_command(self) -> list[str]:
+        return [self.get("gmat_exe") or str(DEFAULT_GMAT_EXE)]
+
+    def build_gmat_console_command(self) -> list[str]:
+        command = [self.get("gmat_console") or str(DEFAULT_GMAT_CONSOLE)]
+        if self.get("gmat_script"):
+            command.append(self.get("gmat_script"))
+        return command
+
+    def build_download_gmat_command(self) -> list[str]:
+        return [
+            str(PYTHON),
+            "scripts/download_gmat.py",
+            "--version",
+            self.get("gmat_version") or DEFAULT_GMAT_VERSION,
+            "--root",
+            str(Path(self.get("gmat_dir") or str(DEFAULT_GMAT_DIR)).parent),
+            "--install-dir",
+            self.get("gmat_dir") or str(DEFAULT_GMAT_DIR),
+        ]
+
     def start_realtime_combo(self) -> None:
         self.vars["dash_source"].set("listen")
         self.vars["stream_mode"].set("tcp")
@@ -800,6 +867,57 @@ class Launcher(tk.Tk):
     def stop_ephemeris(self) -> None:
         self.ephemeris.stop()
 
+    def validate_gmat(self) -> bool:
+        missing = [
+            path
+            for path in (Path(self.get("gmat_exe")), Path(self.get("gmat_console")))
+            if not path.exists()
+        ]
+        if missing:
+            messagebox.showerror("GMAT not found", "Missing required GMAT files:\n" + "\n".join(str(path) for path in missing))
+            return False
+        messagebox.showinfo("GMAT ready", f"GMAT runtime is available:\n{self.get('gmat_dir')}")
+        return True
+
+    def download_gmat(self) -> None:
+        try:
+            self.gmat.start(self.build_download_gmat_command())
+        except Exception as exc:
+            messagebox.showerror("GMAT download failed", str(exc))
+
+    def start_gmat_gui(self) -> None:
+        exe = Path(self.get("gmat_exe") or str(DEFAULT_GMAT_EXE))
+        if not exe.exists():
+            messagebox.showerror("GMAT not found", f"GMAT.exe does not exist:\n{exe}")
+            return
+        try:
+            self.gmat.start([str(exe)], cwd=exe.parent, visible=True)
+        except Exception as exc:
+            messagebox.showerror("GMAT launch failed", str(exc))
+
+    def start_gmat_console(self) -> None:
+        exe = Path(self.get("gmat_console") or str(DEFAULT_GMAT_CONSOLE))
+        if not exe.exists():
+            messagebox.showerror("GMAT not found", f"GmatConsole.exe does not exist:\n{exe}")
+            return
+        try:
+            self.gmat.start(self.build_gmat_console_command(), cwd=exe.parent)
+        except Exception as exc:
+            messagebox.showerror("GmatConsole launch failed", str(exc))
+
+    def stop_gmat(self) -> None:
+        self.gmat.stop()
+
+    def open_gmat_folder(self) -> None:
+        path = Path(self.get("gmat_dir") or str(DEFAULT_GMAT_DIR))
+        if not path.exists():
+            messagebox.showerror("GMAT folder not found", str(path))
+            return
+        if os.name == "nt":
+            os.startfile(path)  # type: ignore[attr-defined]
+        else:
+            webbrowser.open(path.as_uri())
+
     def use_ephemeris_rebound_input(self) -> None:
         path = self.get("eph_rebound_output")
         self.vars["stream_input"].set(path)
@@ -858,6 +976,7 @@ class Launcher(tk.Tk):
             return fallback
 
     def stop_all(self) -> None:
+        self.stop_gmat()
         self.stop_ephemeris()
         self.stop_jolt()
         self.stop_streamer()
@@ -871,6 +990,14 @@ class Launcher(tk.Tk):
         self._set_text(self.streamer_cmd, format_command(self.build_streamer_command()))
         self._set_text(self.jolt_cmd, format_command(self.build_jolt_command()))
         self._set_text(self.ephemeris_cmd, format_command(self.build_ephemeris_command()))
+        self._set_text(
+            self.gmat_cmd,
+            format_command(self.build_download_gmat_command())
+            + "\n"
+            + format_command(self.build_gmat_gui_command())
+            + "\n"
+            + format_command(self.build_gmat_console_command()),
+        )
 
     def pick_file(self, var_name: str, filetypes: list[tuple[str, str]]) -> None:
         path = filedialog.askopenfilename(initialdir=ROOT, filetypes=filetypes)
@@ -888,6 +1015,17 @@ class Launcher(tk.Tk):
         path = filedialog.asksaveasfilename(initialdir=ROOT, defaultextension=suffix)
         if path:
             self.vars[var_name].set(path)
+            self.refresh_command_preview()
+
+    def pick_directory(self, var_name: str) -> None:
+        path = filedialog.askdirectory(initialdir=ROOT)
+        if path:
+            self.vars[var_name].set(path)
+            gmat_exe = Path(path) / "bin" / "GMAT.exe"
+            gmat_console = Path(path) / "bin" / "GmatConsole.exe"
+            if var_name == "gmat_dir":
+                self.vars["gmat_exe"].set(str(gmat_exe))
+                self.vars["gmat_console"].set(str(gmat_console))
             self.refresh_command_preview()
 
     def get(self, var_name: str) -> str:
@@ -930,7 +1068,9 @@ class Launcher(tk.Tk):
         stream = "running" if self.streamer.is_running() else "stopped"
         jolt = "running" if self.jolt.is_running() else "stopped"
         eph = "running" if self.ephemeris.is_running() else "stopped"
-        self.status_label.configure(text=f"Dashboard: {dash} | Streamer: {stream} | Jolt: {jolt} | Ephemeris: {eph}")
+        gmat_ready = Path(self.get("gmat_exe")).exists() and Path(self.get("gmat_console")).exists()
+        gmat = "running" if self.gmat.is_running() else ("ready" if gmat_ready else "missing")
+        self.status_label.configure(text=f"Dashboard: {dash} | Streamer: {stream} | Jolt: {jolt} | Ephemeris: {eph} | GMAT: {gmat}")
         self.after(600, self._refresh_status)
 
     def _set_text(self, widget: tk.Text, value: str) -> None:
@@ -938,7 +1078,7 @@ class Launcher(tk.Tk):
         widget.insert("1.0", value)
 
     def _on_close(self) -> None:
-        if self.dashboard.is_running() or self.streamer.is_running() or self.jolt.is_running() or self.ephemeris.is_running():
+        if self.dashboard.is_running() or self.streamer.is_running() or self.jolt.is_running() or self.ephemeris.is_running() or self.gmat.is_running():
             if not messagebox.askyesno("退出启动器", "有进程仍在运行，是否停止它们并退出？"):
                 return
         self.stop_all()

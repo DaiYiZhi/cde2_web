@@ -18,6 +18,9 @@ shape is:
   table/viewer layout, and a pop-out viewer window.
 - Local SPICE import supports multiple BSP kernels, resumable downloads,
   corrupt/incomplete BSP validation, and `CDE2TRK1` rail-cache generation.
+- NASA GMAT is now a required local third-party runtime for the maneuver and
+  high-fidelity flight-dynamics roadmap. The default project-managed install is
+  `third_party/gmat/R2026a`.
 - Large solar-system bodies are intended to run as pre-baked ephemeris rails:
   runtime samples positions and updates Jolt kinematic bodies or trigger
   volumes.
@@ -41,6 +44,7 @@ cde2_web/
   rebound_to_jolt.py            JSONL REBOUND trajectory streamer
   rails_to_jolt.py              JSONL streamer for baked CDE2TRK1 rail caches
   rebound_binary_stream.py      Binary REBOUND trajectory streamer for JoltConsumer
+  scripts/download_gmat.py      Downloads and validates the required NASA GMAT runtime
   scripts/download_spice_kernels.py
                                 Resumable local NAIF/SPICE kernel downloader
   scripts/create_solar_system_from_spice.py
@@ -51,6 +55,7 @@ cde2_web/
   rebound-main/                 Vendored REBOUND source tree
   reboundx-main/                Vendored REBOUNDx source tree
   JoltPhysics-master/           Vendored JoltPhysics source tree
+  third_party/gmat/             Required local NASA GMAT runtime, ignored by git
   .conda/                       Local Python runtime, ignored by git
 ```
 
@@ -75,7 +80,8 @@ The launcher also exposes individual Dashboard and REBOUND Streamer parameters, 
 It can import local SPICE ephemerides; the default kernel keys cover `de440`,
 `naif0012`, Mars moons, Galilean moons, major Saturn moons, large main-belt
 asteroids, and the Pluto system. Some optional kernels are large and may take
-time to download.
+time to download. The launcher also has a GMAT tab for installing, validating,
+and launching the required local NASA GMAT runtime.
 
 ### CLI
 
@@ -117,6 +123,35 @@ Orbit View notes:
 - Drag the splitter between table and viewer to adjust layout.
 - Use `Popout` to open a dedicated viewer window at `/?viewer=1`.
 - Use `All` to clear focus and fit the full scene again.
+
+## Required NASA GMAT Runtime
+
+GMAT is required for the upcoming browser-driven spacecraft/probe maneuver
+workflow and higher-fidelity mission-analysis integration. The runtime binary is
+too large to track in git, so the project keeps it under `third_party/gmat/`
+locally and provides a repeatable installer.
+
+Download and install the default GMAT release:
+
+```powershell
+.\.conda\python.exe scripts\download_gmat.py
+```
+
+Validate the local install:
+
+```powershell
+.\.conda\python.exe scripts\download_gmat.py --check
+```
+
+Expected executables:
+
+```text
+third_party/gmat/R2026a/bin/GMAT.exe
+third_party/gmat/R2026a/bin/GmatConsole.exe
+```
+
+The launcher GMAT tab exposes the same download/check path plus buttons to
+start the GMAT GUI or run `GmatConsole.exe` with a selected `.script` file.
 
 ## Generate A New 100-Body Input
 
@@ -320,6 +355,17 @@ REBOUND provides trajectories and orbital integration. The dashboard may display
 
 `test_collision.py` and replay JSONL files may be used as fixtures, but their collision logs are not the production authority.
 
+## Development Checks
+
+Use the local `.conda` interpreter:
+
+```powershell
+.\.conda\python.exe -m py_compile dashboard.py data_feed.py orbital.py rebound_to_jolt.py rebound_binary_stream.py launcher.py scripts\download_gmat.py
+.\.conda\python.exe scripts\download_gmat.py --check
+.\.conda\python.exe test_binary_protocol.py
+.\.conda\python.exe test_collision.py --scenario two_groups --n 10 --t-end 1 --dt-out 0.2
+```
+
 ## Git Notes
 
 The root of `cde2_web` is a normal git repository.
@@ -334,6 +380,7 @@ Tracked on purpose:
 Ignored on purpose:
 
 - `.conda/`
+- `third_party/gmat/` local NASA GMAT binary install
 - `temp/streams/`
 - `temp/test-output/`
 - build outputs, Python caches, native binaries, and transient logs

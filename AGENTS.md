@@ -18,6 +18,7 @@ Unreal-specific code is intentionally out of scope here. Keep UE plugins, Unreal
 | `rails_to_jolt.py` | JSONL streamer for baked `CDE2TRK1` rail caches |
 | `rebound_binary_stream.py` | Binary trajectory streamer used by the JoltConsumer runtime path |
 | `JoltPhysics-master/JoltConsumer/` | Required collision/event runtime consumer; receives trajectories and runs Jolt bodies |
+| `scripts/download_gmat.py` | Downloads and validates the required local NASA GMAT runtime |
 | `scripts/download_spice_kernels.py` | Resumable NAIF/SPICE kernel downloader |
 | `scripts/create_solar_system_from_spice.py` | Converts local BSP kernels into snapshots, REBOUND inputs, and rail caches |
 | `scripts/create_many_body_input.py` | Generates reusable REBOUND input fixtures |
@@ -26,6 +27,7 @@ Unreal-specific code is intentionally out of scope here. Keep UE plugins, Unreal
 | `rebound-main/` | Vendored REBOUND source tree |
 | `reboundx-main/` | Vendored REBOUNDx source tree |
 | `JoltPhysics-master/` | Vendored JoltPhysics source tree |
+| `third_party/gmat/` | Required local NASA GMAT runtime; ignored by git |
 | `.conda/` | Local Python runtime; ignored by git |
 
 ## Main Runtime
@@ -62,8 +64,9 @@ The dashboard now supports both live simulation streams and baked ephemeris rail
 
 - Large solar-system bodies should use local SPICE BSP data converted into `CDE2TRK1` rail caches. At runtime they are sampled as kinematic bodies or trigger volumes.
 - Dynamic entities such as spacecraft, probes, debris, and player objects should remain runtime-driven by game logic, REBOUND, Jolt, or a dedicated flight-dynamics layer.
+- NASA GMAT is a required local third-party runtime for the maneuver-control and high-fidelity mission-analysis roadmap. Keep the default install under `third_party/gmat/R2026a`, and use `scripts/download_gmat.py --check` when validating a workspace.
 - The browser Orbit View supports body focus, reference-frame switching, adjustable trail length, adaptive grid/axis scaling, table/viewer resizing, and a pop-out viewer window.
-- `launcher.py` is the primary local operator UI for starting processes, importing ephemerides, and selecting generated REBOUND or rail inputs.
+- `launcher.py` is the primary local operator UI for starting processes, importing ephemerides, selecting generated REBOUND or rail inputs, and managing the local GMAT runtime.
 
 ## JoltConsumer Role
 
@@ -143,7 +146,8 @@ rebound_binary_stream.py -> JoltConsumer.exe
 Use the local `.conda` interpreter by default:
 
 ```powershell
-.\.conda\python.exe -m py_compile dashboard.py data_feed.py orbital.py rebound_to_jolt.py rebound_binary_stream.py
+.\.conda\python.exe -m py_compile dashboard.py data_feed.py orbital.py rebound_to_jolt.py rebound_binary_stream.py launcher.py scripts\download_gmat.py
+.\.conda\python.exe scripts\download_gmat.py --check
 .\.conda\python.exe test_binary_protocol.py
 .\.conda\python.exe test_collision.py --scenario two_groups --n 10 --t-end 1 --dt-out 0.2
 ```
@@ -173,6 +177,7 @@ Tracked:
 Ignored:
 
 - `.conda/`
+- `third_party/gmat/`
 - `temp/streams/`
 - `temp/test-output/`
 - build products

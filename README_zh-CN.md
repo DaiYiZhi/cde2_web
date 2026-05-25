@@ -1,17 +1,18 @@
 # cde2_web
 
-cde2_web 是 CDE2 的 Web 仪表盘和本地物理运行时工作区。这里维护浏览器仪表盘、REBOUND/Jolt 流式工具、SPICE 星历转换、JoltConsumer 运行时测试，以及后续网页端飞船/探测器控制功能。
+cde2_web 是 CDE2 的 Web 仪表盘和本地物理运行时工作区。这里维护浏览器仪表盘、REBOUND/Jolt 流式工具、SPICE 星历转换、JoltConsumer 运行时测试，以及后续网页端飞船/探测器机动控制功能。
 
 Unreal 相关插件、桥接服务和 UnrealJolt 集成不放在本仓库，请放到 `cde2_unreal`。
 
 ## 当前进度
 
-- `launcher.py` 已经可以启动和管理 Dashboard、Streamer、JoltConsumer 和 Ephemeris Import。小屏幕下支持滚动，日志窗口默认收起，可手动展开。
+- `launcher.py` 可以启动和管理 Dashboard、Streamer、JoltConsumer、Ephemeris Import 和 GMAT。小屏幕下支持横向/纵向滚动，日志窗口默认收起，可手动展开。
 - Dashboard 可以显示实时 JSONL、REBOUND 输出和预烘焙 SPICE rail stream。
-- Orbit View 支持右键聚焦、设置参考系、轨迹拖尾长度、太阳系尺度缩放、自适应网格/坐标轴、表格与 viewer 宽度拖拽，以及独立 viewer 窗口。
+- Orbit View 支持右键聚焦、设置参考系、轨迹拖尾长度、预测轨迹采样参数、自适应网格/坐标轴、表格与 viewer 宽度拖拽，以及独立 viewer 窗口。
 - 本地 SPICE 导入支持多个 BSP 文件、断点续传下载、坏 BSP 校验，以及 `CDE2TRK1` rail cache 生成。
+- NASA GMAT 现在是项目必需的本地第三方运行时，用于后续机动控制和高保真任务分析接入；默认安装位置是 `third_party/gmat/R2026a`。
 - 大天体的目标路线是预烘焙 ephemeris rails：运行时只采样位置，在 Jolt 中作为 kinematic bodies 或 trigger volumes。
-- 飞船、探测器、碎片和玩家对象属于动态实体，应由游戏逻辑、REBOUND、Jolt 或自定义飞行动力学驱动。
+- 飞船、探测器、碎片和玩家对象属于动态实体，应由游戏逻辑、REBOUND、Jolt、GMAT 或自定义飞行动力学层驱动。
 - 碰撞、接触、交会等生产事件必须来自 JoltConsumer 或后续 Jolt 驱动运行时，不应由前端距离阈值推断。
 
 ## 目录结构
@@ -28,6 +29,7 @@ cde2_web/
   rebound_to_jolt.py            REBOUND -> JSONL streamer
   rails_to_jolt.py              CDE2TRK1 rail cache -> JSONL streamer
   rebound_binary_stream.py      面向 JoltConsumer 的二进制轨迹 streamer
+  scripts/download_gmat.py      下载/校验必需的 NASA GMAT 运行时
   scripts/download_spice_kernels.py
                                 可断点续传的 NAIF/SPICE kernel 下载器
   scripts/create_solar_system_from_spice.py
@@ -37,9 +39,10 @@ cde2_web/
   JoltPhysics-master/JoltConsumer/
                                 Jolt 碰撞/事件运行时消费者
   temp/inputs/                  跟踪的可复用输入 fixture
+  third_party/gmat/             本地 GMAT 安装目录，git 忽略
 ```
 
-## 快速启动
+## 快速开始
 
 启动 GUI launcher：
 
@@ -75,10 +78,36 @@ cde2_web/
 http://localhost:8766
 ```
 
+## 必需的 NASA GMAT 运行时
+
+GMAT 用于后续网页端飞船/探测器机动控制和高保真任务分析接入。GMAT 二进制体积较大，不进入 git；项目默认把它安装在 `third_party/gmat/R2026a`。
+
+下载并安装默认版本：
+
+```powershell
+.\.conda\python.exe scripts\download_gmat.py
+```
+
+校验本地安装：
+
+```powershell
+.\.conda\python.exe scripts\download_gmat.py --check
+```
+
+预期文件：
+
+```text
+third_party/gmat/R2026a/bin/GMAT.exe
+third_party/gmat/R2026a/bin/GmatConsole.exe
+```
+
+`launcher.py` 的 GMAT 页也提供下载、校验、启动 GMAT GUI，以及选择 `.script` 后运行 `GmatConsole.exe` 的按钮。
+
 ## Orbit View 操作
 
 - 在左侧天体列表右键，可以聚焦视角或把参考系设置到该天体。
 - `Trail` 滑条和数字输入控制轨迹拖尾长度。
+- 预测轨迹的 horizon、samples、更新间隔和最大点数可在网页里调整，用于避免长时间预测时过卡或轨道线多边形化。
 - 表格和 viewer 中间的分隔条可以拖拽，调整 viewer 区域占比。
 - `Popout` 会打开独立 viewer 窗口：`/?viewer=1`。
 - `All` 会清除聚焦并回到全局视图。
@@ -118,7 +147,7 @@ http://localhost:8766
 - `jup349.bsp` 和 `sat459.bsp` 不是默认大卫星列表所需的替代品。
 - 下载器支持 `.part` 断点续传，并会校验 BSP 是否损坏。
 
-转换为 snapshot、REBOUND input 和 CDE2TRK1 rail：
+转换为 snapshot、REBOUND input 和 `CDE2TRK1` rail：
 
 ```powershell
 .\.conda\python.exe scripts\create_solar_system_from_spice.py `
@@ -158,6 +187,7 @@ REBOUND 或 rail 轨迹
 ## 事件和碰撞策略
 
 - REBOUND 负责轨道积分和轨迹生成。
+- GMAT 负责后续高保真任务分析、机动设计或外部任务脚本验证。
 - Jolt 负责接触、碰撞和事件触发。
 - Dashboard 可以展示事件，但不要用前端距离判断、轨道交叉或表格状态来生成生产事件。
 - 测试 JSONL 可以包含合成 collision packet，但需要明确它是 fixture。
@@ -189,6 +219,7 @@ browser Maneuver panel
 - 指定未来仿真时间执行机动。
 - 有限推力燃烧：duration、thrust、Isp、fuel。
 - 执行前轨迹预览。
+- 与 GMAT 脚本/任务分析流程互相校验。
 - 将动态实体状态和事件更完整地接入 C++/JoltConsumer。
 
 重要约束：前端可以做 UI 和预览，但正式机动效果不能只是前端视觉偏移，必须发送给拥有动态实体状态的运行时。
@@ -198,7 +229,8 @@ browser Maneuver panel
 默认使用本仓库的 `.conda`：
 
 ```powershell
-.\.conda\python.exe -m py_compile dashboard.py data_feed.py orbital.py rebound_to_jolt.py rebound_binary_stream.py
+.\.conda\python.exe -m py_compile dashboard.py data_feed.py orbital.py rebound_to_jolt.py rebound_binary_stream.py launcher.py scripts\download_gmat.py
+.\.conda\python.exe scripts\download_gmat.py --check
 .\.conda\python.exe test_binary_protocol.py
 .\.conda\python.exe test_collision.py --scenario two_groups --n 10 --t-end 1 --dt-out 0.2
 ```
@@ -227,6 +259,7 @@ browser Maneuver panel
 忽略：
 
 - `.conda/`
+- `third_party/gmat/`
 - `temp/streams/`
 - `temp/test-output/`
 - SPICE 下载半成品 `*.bsp.part` / `*.tls.part`

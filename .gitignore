@@ -23,6 +23,9 @@ trajectory.bin
 # Package staging residual from package_source.ps1 interruption.
 CDE2_SourceBuild/
 
+# Local third-party binary tools.
+third_party/
+
 # Native scratch artifacts from ad hoc Windows builds.
 *.obj
 *.exp
