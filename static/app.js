@@ -18,8 +18,12 @@
     maxTrail: 300,
     futureTrails: {},   // idx -> {points:[{t,x,y,z}]}
     futureHorizon: 86400,
+    futureSamples: 720,
+    futureRefresh: 3600,
+    futureSmooth: true,
     futureAvailableHorizon: 0,
     futureSourceTime: 0,
+    futureDt: 0,
     energyHistory: [],  // [{t, energy}]
     events: [],
     groupCollapsed: {},
@@ -47,6 +51,11 @@
   const $trailInput = document.getElementById("trail-length-value");
   const $futureRange = document.getElementById("future-horizon");
   const $futureInput = document.getElementById("future-horizon-value");
+  const $futureSamplesRange = document.getElementById("future-samples");
+  const $futureSamplesInput = document.getElementById("future-samples-value");
+  const $futureRefreshRange = document.getElementById("future-refresh");
+  const $futureRefreshInput = document.getElementById("future-refresh-value");
+  const $futureSmooth = document.getElementById("future-smooth");
   const $orbitFitAll = document.getElementById("orbit-fit-all");
   const $orbitPopout = document.getElementById("orbit-popout");
   const $tablePanel = document.getElementById("table-panel");
@@ -81,13 +90,15 @@
   const FUTURE_HORIZON_MAX = 31536000;
   const FUTURE_HORIZON_DEFAULT_VERSION = "2";
   const OLD_DEFAULT_FUTURE_HORIZON = 3600;
-  const FUTURE_DRAW_POINTS_PER_BODY = 220;
-  const FUTURE_EXTENT_POINTS_PER_BODY = 72;
+  const FUTURE_SAMPLES_MAX = 8192;
+  const FUTURE_DRAW_POINTS_MAX = 4096;
+  const FUTURE_EXTENT_POINTS_PER_BODY = 128;
   const TABLE_RENDER_DEFER_MS = 350;
   let tableRenderTimer = null;
   let tableInteractionUntil = 0;
   let splittingMain = false;
   let orbitRenderPending = false;
+  let futureSettingsTimer = null;
 
   function requestOrbitChartUpdate() {
     if (orbitRenderPending) return;
@@ -241,18 +252,97 @@
     } catch (_err) {
       // Local storage can be unavailable in restricted browser contexts.
     }
+    scheduleFutureSettingsCommand();
     requestOrbitChartUpdate();
+  }
+
+  function setFutureSamples(value, activeSource) {
+    var parsed = Number(value);
+    if (!isFinite(parsed)) parsed = state.futureSamples;
+    var next = clamp(Math.round(parsed), 16, FUTURE_SAMPLES_MAX);
+    state.futureSamples = next;
+    if ($futureSamplesRange && activeSource !== "range") {
+      $futureSamplesRange.value = String(clamp(next, Number($futureSamplesRange.min), Number($futureSamplesRange.max)));
+    }
+    if ($futureSamplesInput && activeSource !== "input") $futureSamplesInput.value = String(next);
+    try {
+      localStorage.setItem("cde2.futureSamples", String(next));
+    } catch (_err) {
+      // Local storage can be unavailable in restricted browser contexts.
+    }
+    scheduleFutureSettingsCommand();
+    requestOrbitChartUpdate();
+  }
+
+  function setFutureRefresh(value, activeSource) {
+    var parsed = Number(value);
+    if (!isFinite(parsed)) parsed = state.futureRefresh;
+    var next = clamp(Math.round(parsed), 0, FUTURE_HORIZON_MAX);
+    state.futureRefresh = next;
+    if ($futureRefreshRange && activeSource !== "range") {
+      $futureRefreshRange.value = String(clamp(next, Number($futureRefreshRange.min), Number($futureRefreshRange.max)));
+    }
+    if ($futureRefreshInput && activeSource !== "input") $futureRefreshInput.value = String(next);
+    try {
+      localStorage.setItem("cde2.futureRefresh", String(next));
+    } catch (_err) {
+      // Local storage can be unavailable in restricted browser contexts.
+    }
+    scheduleFutureSettingsCommand();
+  }
+
+  function setFutureSmooth(value) {
+    state.futureSmooth = Boolean(value);
+    if ($futureSmooth) $futureSmooth.checked = state.futureSmooth;
+    try {
+      localStorage.setItem("cde2.futureSmooth", state.futureSmooth ? "1" : "0");
+    } catch (_err) {
+      // Local storage can be unavailable in restricted browser contexts.
+    }
+    requestOrbitChartUpdate();
+  }
+
+  function scheduleFutureSettingsCommand() {
+    if (futureSettingsTimer != null) clearTimeout(futureSettingsTimer);
+    futureSettingsTimer = setTimeout(function () {
+      futureSettingsTimer = null;
+      sendFutureSettingsCommand();
+    }, 180);
+  }
+
+  function sendFutureSettingsCommand() {
+    if (!state.ws || state.ws.readyState !== WebSocket.OPEN) return;
+    var samples = clamp(Math.round(state.futureSamples), 2, FUTURE_SAMPLES_MAX);
+    var bodyCount = Math.max(1, state.bodies.length || 1);
+    state.ws.send(JSON.stringify({
+      type: "command",
+      target: "streamer",
+      command: "future_settings",
+      future_horizon: state.futureHorizon,
+      future_samples: samples,
+      future_every: state.futureRefresh,
+      future_max_points: Math.min(500000, samples * bodyCount),
+    }));
   }
 
   function initFutureControls() {
     var stored = null;
     var storedVersion = null;
+    var storedSamples = null;
+    var storedRefresh = null;
+    var storedSmooth = null;
     try {
       stored = localStorage.getItem("cde2.futureHorizon");
       storedVersion = localStorage.getItem("cde2.futureHorizonDefaultVersion");
+      storedSamples = localStorage.getItem("cde2.futureSamples");
+      storedRefresh = localStorage.getItem("cde2.futureRefresh");
+      storedSmooth = localStorage.getItem("cde2.futureSmooth");
     } catch (_err) {
       stored = null;
       storedVersion = null;
+      storedSamples = null;
+      storedRefresh = null;
+      storedSmooth = null;
     }
     var initial = state.futureHorizon;
     if (stored != null && (storedVersion === FUTURE_HORIZON_DEFAULT_VERSION || Number(stored) !== OLD_DEFAULT_FUTURE_HORIZON)) {
@@ -264,6 +354,9 @@
     } catch (_err) {
       // Local storage can be unavailable in restricted browser contexts.
     }
+    setFutureSamples(storedSamples != null ? storedSamples : state.futureSamples);
+    setFutureRefresh(storedRefresh != null ? storedRefresh : state.futureRefresh);
+    setFutureSmooth(storedSmooth == null ? state.futureSmooth : storedSmooth === "1");
     if ($futureRange) {
       $futureRange.addEventListener("pointerdown", function () { markTableInteraction(900); });
       $futureRange.addEventListener("input", function () {
@@ -280,6 +373,47 @@
       $futureInput.addEventListener("keydown", function (e) {
         markTableInteraction(900);
         if (e.key === "Enter") setFutureHorizon($futureInput.value, "input");
+      });
+    }
+    if ($futureSamplesRange) {
+      $futureSamplesRange.addEventListener("pointerdown", function () { markTableInteraction(900); });
+      $futureSamplesRange.addEventListener("input", function () {
+        markTableInteraction(900);
+        setFutureSamples($futureSamplesRange.value, "range");
+      });
+    }
+    if ($futureSamplesInput) {
+      $futureSamplesInput.addEventListener("focus", function () { markTableInteraction(1200); });
+      $futureSamplesInput.addEventListener("change", function () {
+        markTableInteraction(900);
+        setFutureSamples($futureSamplesInput.value, "input");
+      });
+      $futureSamplesInput.addEventListener("keydown", function (e) {
+        markTableInteraction(900);
+        if (e.key === "Enter") setFutureSamples($futureSamplesInput.value, "input");
+      });
+    }
+    if ($futureRefreshRange) {
+      $futureRefreshRange.addEventListener("pointerdown", function () { markTableInteraction(900); });
+      $futureRefreshRange.addEventListener("input", function () {
+        markTableInteraction(900);
+        setFutureRefresh($futureRefreshRange.value, "range");
+      });
+    }
+    if ($futureRefreshInput) {
+      $futureRefreshInput.addEventListener("focus", function () { markTableInteraction(1200); });
+      $futureRefreshInput.addEventListener("change", function () {
+        markTableInteraction(900);
+        setFutureRefresh($futureRefreshInput.value, "input");
+      });
+      $futureRefreshInput.addEventListener("keydown", function (e) {
+        markTableInteraction(900);
+        if (e.key === "Enter") setFutureRefresh($futureRefreshInput.value, "input");
+      });
+    }
+    if ($futureSmooth) {
+      $futureSmooth.addEventListener("change", function () {
+        setFutureSmooth($futureSmooth.checked);
       });
     }
   }
@@ -376,6 +510,7 @@
     ws.onopen = function () {
       $status.textContent = "connected";
       $status.className = "status connected";
+      sendFutureSettingsCommand();
     };
     ws.onclose = function () {
       $status.textContent = "disconnected";
@@ -398,6 +533,7 @@
       state.futureTrails = {};
       state.futureAvailableHorizon = 0;
       state.futureSourceTime = 0;
+      state.futureDt = 0;
       state.energyHistory = [];
       state.events = [];
       state.focusBodyIdx = null;
@@ -407,6 +543,7 @@
         state.trails[b.idx] = [];
       });
       $simInfo.textContent = msg.bodies.length + " bodies | G=" + state.G;
+      scheduleFutureSettingsCommand();
       requestTableRender(true);
     } else if (msg.type === "state") {
       state.simTime = msg.t;
@@ -455,6 +592,7 @@
     });
     state.futureTrails = next;
     state.futureAvailableHorizon = Number(msg.horizon) || 0;
+    state.futureDt = Number(msg.dt) || 0;
     var sourceTime = Number(msg.t0 != null ? msg.t0 : msg.t);
     state.futureSourceTime = isFinite(sourceTime) ? sourceTime : state.simTime;
     requestOrbitChartUpdate();
@@ -731,7 +869,11 @@
       active === $trailRange ||
       active === $trailInput ||
       active === $futureRange ||
-      active === $futureInput
+      active === $futureInput ||
+      active === $futureSamplesRange ||
+      active === $futureSamplesInput ||
+      active === $futureRefreshRange ||
+      active === $futureRefreshInput
     );
     return Date.now() < tableInteractionUntil || Boolean(editingControl);
   }
@@ -1018,7 +1160,7 @@
         var viewPoint = toViewPoint(p, trail, i);
         extent = Math.max(extent, Math.abs(viewPoint.x), Math.abs(viewPoint.y), Math.abs(viewPoint.z));
       });
-      visibleFuturePoints(state.futureTrails[meta.idx], FUTURE_EXTENT_POINTS_PER_BODY).forEach(function (p) {
+      visibleFuturePoints(futureTrailForBody(meta.idx), FUTURE_EXTENT_POINTS_PER_BODY).forEach(function (p) {
         var futurePoint = toFutureViewPoint(p);
         extent = Math.max(extent, Math.abs(futurePoint.x), Math.abs(futurePoint.y), Math.abs(futurePoint.z));
       });
@@ -1096,25 +1238,44 @@
     orbitCtx.globalAlpha = 1;
   }
 
+  function drawProjectedPath(projected) {
+    if (projected.length < 2) return;
+    orbitCtx.beginPath();
+    orbitCtx.moveTo(projected[0].x, projected[0].y);
+    if (!state.futureSmooth || projected.length < 3) {
+      for (var i = 1; i < projected.length; i++) {
+        orbitCtx.lineTo(projected[i].x, projected[i].y);
+      }
+      orbitCtx.stroke();
+      return;
+    }
+    for (var j = 1; j < projected.length - 1; j++) {
+      var midX = (projected[j].x + projected[j + 1].x) * 0.5;
+      var midY = (projected[j].y + projected[j + 1].y) * 0.5;
+      orbitCtx.quadraticCurveTo(projected[j].x, projected[j].y, midX, midY);
+    }
+    var last = projected[projected.length - 1];
+    orbitCtx.lineTo(last.x, last.y);
+    orbitCtx.stroke();
+  }
+
   function drawFutureTrails(cx, cy, scale) {
     if (state.futureHorizon <= 0) return;
     orbitCtx.save();
     orbitCtx.setLineDash([7, 5]);
     state.bodies.forEach(function (meta) {
-      var points = visibleFuturePoints(state.futureTrails[meta.idx], FUTURE_DRAW_POINTS_PER_BODY);
+      var drawMax = clamp(state.futureSamples, 2, FUTURE_DRAW_POINTS_MAX);
+      var points = visibleFuturePoints(futureTrailForBody(meta.idx), drawMax);
       if (points.length < 2) return;
       var g = bodyGroup(meta);
       var color = GROUP_COLORS[g] || "#8b949e";
       orbitCtx.strokeStyle = color;
       orbitCtx.globalAlpha = 0.78;
       orbitCtx.lineWidth = 1.25;
-      orbitCtx.beginPath();
-      points.forEach(function (p, i) {
-        var pp = projectPoint(toFutureViewPoint(p), cx, cy, scale);
-        if (i === 0) orbitCtx.moveTo(pp.x, pp.y);
-        else orbitCtx.lineTo(pp.x, pp.y);
+      var projected = points.map(function (p) {
+        return projectPoint(toFutureViewPoint(p), cx, cy, scale);
       });
-      orbitCtx.stroke();
+      drawProjectedPath(projected);
     });
     orbitCtx.restore();
   }
@@ -1205,6 +1366,8 @@
     var focus = state.focusBodyIdx == null ? "none" : bodyName(state.focusBodyIdx);
     var future = fmt(state.futureHorizon, 3);
     if (state.futureAvailableHorizon > 0) future += "/" + fmt(state.futureAvailableHorizon, 3);
+    future += "  |  samples " + state.futureSamples;
+    if (state.futureDt > 0) future += " @ " + fmt(state.futureDt, 3);
     var line =
       "ref " + ref +
       "  |  focus " + focus +

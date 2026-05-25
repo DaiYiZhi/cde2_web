@@ -176,9 +176,9 @@ class Launcher(tk.Tk):
             "stream_t_end": tk.StringVar(value="3600"),
             "stream_dt_out": tk.StringVar(value="0.1"),
             "stream_future_horizon": tk.StringVar(value="3600"),
-            "stream_future_samples": tk.StringVar(value="96"),
+            "stream_future_samples": tk.StringVar(value="720"),
             "stream_future_every": tk.StringVar(value="60"),
-            "stream_future_max_points": tk.StringVar(value="6000"),
+            "stream_future_max_points": tk.StringVar(value="24000"),
             "stream_position_scale": tk.StringVar(value="1.0"),
             "stream_radius_scale": tk.StringVar(value="1.0"),
             "stream_default_radius": tk.StringVar(value="0.02"),
@@ -843,7 +843,9 @@ class Launcher(tk.Tk):
             self.vars["stream_t_end"].set(format_number(duration_seconds))
             self.vars["stream_dt_out"].set(format_number(stream_dt_out))
             self.vars["stream_future_horizon"].set(format_number(future_horizon))
+            self.vars["stream_future_samples"].set("720")
             self.vars["stream_future_every"].set(format_number(future_every))
+            self.vars["stream_future_max_points"].set("24000")
             self.vars["jolt_duration"].set(format_number(duration_seconds))
             self.vars["runtime_time_scale"].set(format_number(sample_seconds))
         finally:

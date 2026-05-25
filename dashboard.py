@@ -25,7 +25,7 @@ import math
 import time
 
 from server import DashboardServer
-from data_feed import replay_jsonl, tcp_client, tcp_server
+from data_feed import StreamCommandChannel, replay_jsonl, tcp_client, tcp_server
 from grouping import classify_body
 
 
@@ -176,7 +176,8 @@ def main():
 
     args = parser.parse_args()
 
-    server = DashboardServer(port=args.port)
+    command_channel = StreamCommandChannel()
+    server = DashboardServer(port=args.port, command_handler=command_channel.send)
     server.start()
     broadcast = _broadcast_with_grouping(server, args.gravity_constant)
 
@@ -184,10 +185,10 @@ def main():
         replay_jsonl(args.replay, broadcast, speed=args.speed)
     elif args.connect:
         host, _, port = args.connect.partition(":")
-        tcp_client(host, int(port), broadcast)
+        tcp_client(host, int(port), broadcast, command_channel)
     elif args.listen:
         host, _, port = args.listen.partition(":")
-        tcp_server(host, int(port), broadcast)
+        tcp_server(host, int(port), broadcast, command_channel)
 
     # Keep server alive after replay/TCP ends
     print("[dashboard] server running (Ctrl+C to quit)")

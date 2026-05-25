@@ -6,7 +6,7 @@ import asyncio
 import json
 import threading
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from aiohttp import web, WSMsgType
 
@@ -14,8 +14,9 @@ STATIC_DIR = Path(__file__).resolve().parent / "static"
 
 
 class DashboardServer:
-    def __init__(self, port: int = 8765):
+    def __init__(self, port: int = 8765, command_handler: Callable[[dict[str, Any]], bool] | None = None):
         self.port = port
+        self.command_handler = command_handler
         self.clients: set[web.WebSocketResponse] = set()
         self._last_init: str | None = None
         self._last_state: str | None = None
@@ -45,6 +46,9 @@ class DashboardServer:
             return
         asyncio.run_coroutine_threadsafe(self._do_broadcast(text), self._loop)
 
+    def set_command_handler(self, command_handler: Callable[[dict[str, Any]], bool] | None) -> None:
+        self.command_handler = command_handler
+
     # ---- internals ----
 
     async def _do_broadcast(self, text: str) -> None:
@@ -70,11 +74,39 @@ class DashboardServer:
             await ws.send_str(self._last_future)
         try:
             async for msg in ws:
+                if msg.type == WSMsgType.TEXT:
+                    await self._handle_client_message(ws, msg.data)
+                    continue
                 if msg.type == WSMsgType.ERROR:
                     break
         finally:
             self.clients.discard(ws)
         return ws
+
+    async def _handle_client_message(self, ws: web.WebSocketResponse, text: str) -> None:
+        try:
+            packet = json.loads(text)
+        except json.JSONDecodeError:
+            return
+        if not isinstance(packet, dict) or packet.get("type") != "command":
+            return
+        ok = False
+        error = None
+        if self.command_handler is None:
+            error = "no command channel"
+        else:
+            try:
+                ok = bool(self.command_handler(packet))
+            except Exception as exc:
+                error = str(exc)
+        response: dict[str, Any] = {
+            "type": "command_ack",
+            "command": packet.get("command", ""),
+            "ok": ok,
+        }
+        if error:
+            response["error"] = error
+        await ws.send_str(json.dumps(response, ensure_ascii=False))
 
     def _run(self) -> None:
         self._loop = asyncio.new_event_loop()

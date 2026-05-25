@@ -4,9 +4,48 @@ from __future__ import annotations
 
 import json
 import socket
+import threading
 import time
 from pathlib import Path
 from typing import Any, Callable
+
+
+class StreamCommandChannel:
+    """Thread-safe command bridge back to the active TCP streamer."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._sock: socket.socket | None = None
+
+    def attach(self, sock: socket.socket) -> None:
+        with self._lock:
+            self._sock = sock
+
+    def detach(self, sock: socket.socket) -> None:
+        with self._lock:
+            if self._sock is sock:
+                self._sock = None
+
+    def send(self, command: dict[str, Any]) -> bool:
+        if command.get("target") not in (None, "streamer"):
+            return False
+        name = command.get("command")
+        if not name:
+            return False
+        packet = {"type": "command", "command": name}
+        for key in ("future_horizon", "future_samples", "future_every", "future_max_points"):
+            if key in command:
+                packet[key] = command[key]
+        payload = (json.dumps(packet, separators=(",", ":")) + "\n").encode("utf-8")
+        with self._lock:
+            if self._sock is None:
+                return False
+            try:
+                self._sock.sendall(payload)
+                return True
+            except OSError:
+                self._sock = None
+                return False
 
 
 def parse_jsonl_line(line: str) -> dict[str, Any] | None:
@@ -163,6 +202,7 @@ def tcp_client(
     host: str,
     port: int,
     broadcast: Callable[[dict], None],
+    command_channel: StreamCommandChannel | None = None,
 ) -> None:
     """Connect to an existing TCP JSONL stream and broadcast each frame."""
     sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
@@ -170,12 +210,16 @@ def tcp_client(
     try:
         sock.connect((host, port))
         print(f"[dashboard] connected to {host}:{port}")
+        if command_channel is not None:
+            command_channel.attach(sock)
         _read_jsonl_socket(sock, broadcast)
     except ConnectionRefusedError:
         print(f"[dashboard] connection refused: {host}:{port}")
     except KeyboardInterrupt:
         pass
     finally:
+        if command_channel is not None:
+            command_channel.detach(sock)
         sock.close()
         print("[dashboard] disconnected")
 
@@ -184,6 +228,7 @@ def tcp_server(
     host: str,
     port: int,
     broadcast: Callable[[dict], None],
+    command_channel: StreamCommandChannel | None = None,
 ) -> None:
     """Listen for CDE2 JSONL streams, e.g. rebound_to_jolt.py --mode tcp."""
     server_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
@@ -198,12 +243,16 @@ def tcp_server(
             print(f"[dashboard] CDE2 stream connected: {peer}")
             try:
                 with client:
+                    if command_channel is not None:
+                        command_channel.attach(client)
                     _read_jsonl_socket(client, broadcast)
             except KeyboardInterrupt:
                 raise
             except Exception as exc:
                 print(f"[dashboard] CDE2 stream error from {peer}: {exc}")
             finally:
+                if command_channel is not None:
+                    command_channel.detach(client)
                 print(f"[dashboard] CDE2 stream disconnected: {peer}")
     except KeyboardInterrupt:
         pass

@@ -4,7 +4,7 @@
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>CDE2 Dashboard</title>
-<link rel="stylesheet" href="/static/style.css?v=future-trails-1">
+<link rel="stylesheet" href="/static/style.css?v=future-trails-4">
 <script src="/static/chart.umd.min.js"></script>
 </head>
 <body>
@@ -40,6 +40,20 @@
               <input id="future-horizon" type="range" min="0" max="31536000" step="60" value="86400">
               <input id="future-horizon-value" type="number" min="0" max="31536000" step="60" value="86400">
             </label>
+            <label class="future-control">
+              <span>Samples</span>
+              <input id="future-samples" type="range" min="16" max="2048" step="1" value="720">
+              <input id="future-samples-value" type="number" min="16" max="8192" step="1" value="720">
+            </label>
+            <label class="future-control">
+              <span>Refresh s</span>
+              <input id="future-refresh" type="range" min="1" max="86400" step="1" value="3600">
+              <input id="future-refresh-value" type="number" min="0" max="31536000" step="1" value="3600">
+            </label>
+            <label class="future-toggle">
+              <input id="future-smooth" type="checkbox" checked>
+              <span>Smooth</span>
+            </label>
             <button id="orbit-fit-all" class="orbit-action" type="button" title="Fit all bodies">All</button>
             <button id="orbit-popout" class="orbit-action" type="button" title="Open viewer window">Popout</button>
             <div class="proj-toggle">
@@ -62,6 +76,6 @@
     </aside>
   </main>
 
-  <script src="/static/app.js?v=future-trails-3"></script>
+  <script src="/static/app.js?v=future-trails-4"></script>
 </body>
 </html>

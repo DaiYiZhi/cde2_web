@@ -10,8 +10,10 @@ from __future__ import annotations
 
 import argparse
 import json
+import queue
 import socket
 import sys
+import threading
 import time
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import AbstractContextManager
@@ -81,6 +83,9 @@ class Sink(AbstractContextManager):
         """写入一个数据包（dict），由子类负责 JSON 序列化和传输。"""
         raise NotImplementedError
 
+    def pop_commands(self) -> list[dict[str, Any]]:
+        return []
+
     def close(self) -> None:
         """关闭资源（文件/套接字）。默认无操作。"""
         pass
@@ -117,13 +122,49 @@ class TCPSink(Sink):
 
     def __init__(self, host: str, port: int):
         self._socket = socket.create_connection((host, port))
+        self._commands: queue.Queue[dict[str, Any]] = queue.Queue()
+        self._closed = False
+        self._reader = threading.Thread(target=self._read_commands, daemon=True)
+        self._reader.start()
 
     def write(self, packet: dict[str, Any]) -> None:
         # JSONL 格式：每行一个 JSON + 换行符
         payload = json.dumps(packet, separators=(",", ":")).encode("utf-8") + b"\n"
         self._socket.sendall(payload)
 
+    def _read_commands(self) -> None:
+        buf = b""
+        while not self._closed:
+            try:
+                data = self._socket.recv(4096)
+            except OSError:
+                break
+            if not data:
+                break
+            buf += data
+            while b"\n" in buf:
+                line, buf = buf.split(b"\n", 1)
+                try:
+                    packet = json.loads(line.decode("utf-8", errors="replace"))
+                except json.JSONDecodeError:
+                    continue
+                if isinstance(packet, dict):
+                    self._commands.put(packet)
+
+    def pop_commands(self) -> list[dict[str, Any]]:
+        out: list[dict[str, Any]] = []
+        while True:
+            try:
+                out.append(self._commands.get_nowait())
+            except queue.Empty:
+                return out
+
     def close(self) -> None:
+        self._closed = True
+        try:
+            self._socket.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
         self._socket.close()
 
 
@@ -403,6 +444,56 @@ class FutureTrailWorker:
         self._executor.shutdown(wait=False, cancel_futures=True)
 
 
+def _float_setting(value: Any, fallback: float) -> float:
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return fallback
+
+
+def _int_setting(value: Any, fallback: int) -> int:
+    try:
+        return int(float(value))
+    except (TypeError, ValueError):
+        return fallback
+
+
+def apply_future_settings(args: argparse.Namespace, command: dict[str, Any]) -> bool:
+    if command.get("type") != "command" or command.get("command") != "future_settings":
+        return False
+    changed = False
+
+    if "future_horizon" in command:
+        value = max(0.0, _float_setting(command.get("future_horizon"), args.future_horizon))
+        if value != args.future_horizon:
+            args.future_horizon = value
+            changed = True
+    if "future_samples" in command:
+        value = max(2, min(8192, _int_setting(command.get("future_samples"), args.future_samples)))
+        if value != args.future_samples:
+            args.future_samples = value
+            changed = True
+    if "future_every" in command:
+        value = max(0.0, _float_setting(command.get("future_every"), args.future_every))
+        if value != args.future_every:
+            args.future_every = value
+            changed = True
+    if "future_max_points" in command:
+        value = max(0, min(500000, _int_setting(command.get("future_max_points"), args.future_max_points)))
+        if value != args.future_max_points:
+            args.future_max_points = value
+            changed = True
+
+    if changed:
+        print(
+            "[rebound_to_jolt] future settings: "
+            f"horizon={args.future_horizon:g}, samples={args.future_samples}, "
+            f"every={args.future_every:g}, max_points={args.future_max_points}",
+            file=sys.stderr,
+        )
+    return changed
+
+
 def stream_times(t_start: float, t_end: float, dt_out: float) -> Iterable[float]:
     """
     生成输出时间序列的生成器。
@@ -457,6 +548,18 @@ def run(args: argparse.Namespace) -> None:
             for target_t in stream_times(float(sim.t), args.t_end, args.dt_out):
                 sim.integrate(target_t)                   # REBOUND 积分到目标时间
                 sink.write(snapshot_packet(sim, args))    # 输出该时间步状态
+                settings_changed = False
+                for command in sink.pop_commands():
+                    if apply_future_settings(args, command):
+                        settings_changed = True
+                if settings_changed:
+                    if future_worker is not None:
+                        future_worker.close()
+                    future_worker = FutureTrailWorker() if args.future_horizon > 0.0 else None
+                    future_every = args.future_every if args.future_every > 0.0 else args.dt_out
+                    next_future_t = float(sim.t)
+                    if future_worker is not None and future_worker.request(sim, args):
+                        next_future_t = float(sim.t) + future_every
                 if future_worker is not None:
                     packet = future_worker.pop_ready()
                     if packet is not None:

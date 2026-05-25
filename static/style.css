@@ -166,6 +166,17 @@ main { display: flex; height: calc(100vh - 45px); overflow: hidden; }
   color: var(--text-dim);
   font: 11px var(--font-mono);
 }
+.future-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  color: var(--text-dim);
+  font: 11px var(--font-mono);
+  white-space: nowrap;
+}
+.future-toggle input {
+  accent-color: var(--accent);
+}
 .trail-control input[type="range"],
 .future-control input[type="range"] {
   width: 100%;
@@ -194,6 +205,7 @@ main { display: flex; height: calc(100vh - 45px); overflow: hidden; }
   .orbit-controls { width: 100%; justify-content: space-between; }
   .trail-control,
   .future-control { grid-template-columns: auto minmax(72px, 1fr) 70px; flex: 1 1 260px; }
+  .future-toggle { flex: 0 0 auto; }
 }
 html.viewer-mode header,
 html.viewer-mode #table-panel,

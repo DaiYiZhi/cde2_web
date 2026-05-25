@@ -5,9 +5,11 @@ from __future__ import annotations
 
 import argparse
 import json
+import queue
 import socket
 import struct
 import sys
+import threading
 import time
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import AbstractContextManager
@@ -74,6 +76,9 @@ class Sink(AbstractContextManager):
     def write(self, packet: dict[str, Any]) -> None:
         raise NotImplementedError
 
+    def pop_commands(self) -> list[dict[str, Any]]:
+        return []
+
     def close(self) -> None:
         pass
 
@@ -102,11 +107,47 @@ class FileSink(Sink):
 class TCPSink(Sink):
     def __init__(self, host: str, port: int) -> None:
         self._socket = socket.create_connection((host, port))
+        self._commands: queue.Queue[dict[str, Any]] = queue.Queue()
+        self._closed = False
+        self._reader = threading.Thread(target=self._read_commands, daemon=True)
+        self._reader.start()
 
     def write(self, packet: dict[str, Any]) -> None:
         self._socket.sendall(json.dumps(packet, separators=(",", ":")).encode("utf-8") + b"\n")
 
+    def _read_commands(self) -> None:
+        buf = b""
+        while not self._closed:
+            try:
+                data = self._socket.recv(4096)
+            except OSError:
+                break
+            if not data:
+                break
+            buf += data
+            while b"\n" in buf:
+                line, buf = buf.split(b"\n", 1)
+                try:
+                    packet = json.loads(line.decode("utf-8", errors="replace"))
+                except json.JSONDecodeError:
+                    continue
+                if isinstance(packet, dict):
+                    self._commands.put(packet)
+
+    def pop_commands(self) -> list[dict[str, Any]]:
+        out: list[dict[str, Any]] = []
+        while True:
+            try:
+                out.append(self._commands.get_nowait())
+            except queue.Empty:
+                return out
+
     def close(self) -> None:
+        self._closed = True
+        try:
+            self._socket.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
         self._socket.close()
 
 
@@ -265,6 +306,56 @@ class FutureTrailWorker:
         self._executor.shutdown(wait=False, cancel_futures=True)
 
 
+def _float_setting(value: Any, fallback: float) -> float:
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return fallback
+
+
+def _int_setting(value: Any, fallback: int) -> int:
+    try:
+        return int(float(value))
+    except (TypeError, ValueError):
+        return fallback
+
+
+def apply_future_settings(args: argparse.Namespace, command: dict[str, Any]) -> bool:
+    if command.get("type") != "command" or command.get("command") != "future_settings":
+        return False
+    changed = False
+
+    if "future_horizon" in command:
+        value = max(0.0, _float_setting(command.get("future_horizon"), args.future_horizon))
+        if value != args.future_horizon:
+            args.future_horizon = value
+            changed = True
+    if "future_samples" in command:
+        value = max(2, min(8192, _int_setting(command.get("future_samples"), args.future_samples)))
+        if value != args.future_samples:
+            args.future_samples = value
+            changed = True
+    if "future_every" in command:
+        value = max(0.0, _float_setting(command.get("future_every"), args.future_every))
+        if value != args.future_every:
+            args.future_every = value
+            changed = True
+    if "future_max_points" in command:
+        value = max(0, min(500000, _int_setting(command.get("future_max_points"), args.future_max_points)))
+        if value != args.future_max_points:
+            args.future_max_points = value
+            changed = True
+
+    if changed:
+        print(
+            "[rails_to_jolt] future settings: "
+            f"horizon={args.future_horizon:g}, samples={args.future_samples}, "
+            f"every={args.future_every:g}, max_points={args.future_max_points}",
+            file=sys.stderr,
+        )
+    return changed
+
+
 def iter_times(t_end: float, dt_out: float):
     steps = int(t_end / dt_out)
     yield 0.0
@@ -291,6 +382,21 @@ def run(args: argparse.Namespace) -> None:
             try:
                 for t in iter_times(t_end, dt_out):
                     sink.write(snapshot_packet(table, table.sample(t), t, args))
+                    settings_changed = False
+                    for command in sink.pop_commands():
+                        if apply_future_settings(args, command):
+                            settings_changed = True
+                    if settings_changed:
+                        if future_worker is not None:
+                            future_worker.close()
+                        future_worker = FutureTrailWorker(args.input) if args.future_horizon > 0.0 else None
+                        if future_worker is not None:
+                            packet = future_trails_packet(table, t, args)
+                            if packet is not None:
+                                sink.write(packet)
+                            next_future_t = t + (args.future_every if args.future_every > 0.0 else max(dt_out, 1.0))
+                        else:
+                            next_future_t = float("inf")
                     if future_worker is not None:
                         packet = future_worker.pop_ready()
                         if packet is not None:
