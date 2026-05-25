@@ -137,11 +137,12 @@ main { display: flex; height: calc(100vh - 45px); overflow: hidden; }
 }
 
 /* ---- Charts ---- */
-#orbit-container, #energy-container, #event-log-container {
+#orbit-container, #energy-container, #spawn-container, #event-log-container {
   background: var(--surface); border: 1px solid var(--border); border-radius: 6px; padding: 8px;
 }
 #orbit-container { flex: 2; min-height: 0; display: flex; flex-direction: column; }
 #energy-container { flex: 1; min-height: 0; }
+#spawn-container { flex: 0 0 auto; }
 #event-log-container { flex: 1; min-height: 0; overflow: hidden; display: flex; flex-direction: column; }
 
 .chart-header {
@@ -200,17 +201,58 @@ main { display: flex; height: calc(100vh - 45px); overflow: hidden; }
 .orbit-action:hover,
 .proj-toggle button.active { background: var(--accent); color: #fff; border-color: var(--accent); }
 
+.spawn-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr)) auto;
+  gap: 6px;
+  align-items: end;
+}
+.spawn-grid label {
+  display: grid;
+  gap: 3px;
+  min-width: 0;
+  color: var(--text-dim);
+  font: 11px var(--font-mono);
+}
+.spawn-grid input,
+.spawn-grid select {
+  width: 100%;
+  min-width: 0;
+  padding: 3px 5px;
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  background: var(--bg);
+  color: var(--text);
+  font: 11px var(--font-mono);
+}
+.spawn-grid button {
+  padding: 4px 10px;
+  border: 1px solid var(--accent);
+  border-radius: 4px;
+  background: var(--accent);
+  color: #fff;
+  font: 11px var(--font-mono);
+  cursor: pointer;
+}
+.spawn-grid button:disabled {
+  opacity: .55;
+  cursor: not-allowed;
+}
+
 @media (max-width: 900px) {
   .chart-header { align-items: flex-start; flex-direction: column; }
   .orbit-controls { width: 100%; justify-content: space-between; }
   .trail-control,
   .future-control { grid-template-columns: auto minmax(72px, 1fr) 70px; flex: 1 1 260px; }
   .future-toggle { flex: 0 0 auto; }
+  .spawn-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .spawn-grid button { grid-column: 1 / -1; }
 }
 html.viewer-mode header,
 html.viewer-mode #table-panel,
 html.viewer-mode #main-splitter,
 html.viewer-mode #energy-container,
+html.viewer-mode #spawn-container,
 html.viewer-mode #event-log-container {
   display: none;
 }

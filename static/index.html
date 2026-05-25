@@ -4,7 +4,7 @@
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>CDE2 Dashboard</title>
-<link rel="stylesheet" href="/static/style.css?v=future-trails-5">
+<link rel="stylesheet" href="/static/style.css?v=spawn-body-1">
 <script src="/static/chart.umd.min.js"></script>
 </head>
 <body>
@@ -69,6 +69,22 @@
         <div class="chart-header"><span>Energy Drift</span></div>
         <canvas id="energy-chart"></canvas>
       </div>
+      <div id="spawn-container">
+        <div class="chart-header"><span>Create Body</span></div>
+        <div class="spawn-grid">
+          <label><span>ID</span><input id="spawn-id" type="text" value="probe_1"></label>
+          <label><span>Kind</span><select id="spawn-group"><option value="probe">probe</option><option value="ship">ship</option><option value="debris">debris</option></select></label>
+          <label><span>Frame</span><select id="spawn-frame"><option value="inertial">inertial</option><option value="reference">reference</option><option value="focus">focus</option></select></label>
+          <label><span>Radius</span><input id="spawn-radius" type="number" step="any" value="0.02"></label>
+          <label><span>x</span><input id="spawn-x" type="number" step="any" value="0"></label>
+          <label><span>y</span><input id="spawn-y" type="number" step="any" value="0"></label>
+          <label><span>z</span><input id="spawn-z" type="number" step="any" value="0"></label>
+          <label><span>vx</span><input id="spawn-vx" type="number" step="any" value="0"></label>
+          <label><span>vy</span><input id="spawn-vy" type="number" step="any" value="0"></label>
+          <label><span>vz</span><input id="spawn-vz" type="number" step="any" value="0"></label>
+          <button id="spawn-create" type="button">Create</button>
+        </div>
+      </div>
       <div id="event-log-container">
         <div class="chart-header"><span>Events</span></div>
         <div id="event-log"></div>
@@ -76,6 +92,6 @@
     </aside>
   </main>
 
-  <script src="/static/app.js?v=future-trails-5"></script>
+  <script src="/static/app.js?v=spawn-body-1"></script>
 </body>
 </html>

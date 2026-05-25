@@ -99,6 +99,20 @@ def _broadcast_with_grouping(server: DashboardServer, gravity_constant: float):
 
             for b in bodies_list:
                 meta = body_meta.get(b["idx"])
+                if meta is None:
+                    group = classify_body(b.get("m", 0.0), b.get("id", ""))
+                    tags = b.get("tags", {})
+                    if isinstance(tags, dict) and tags.get("group"):
+                        group = tags["group"]
+                    meta = {
+                        "id": b.get("display_name") or b.get("id", f"body {b['idx']}"),
+                        "idx": b["idx"],
+                        "m": b.get("m", 0.0),
+                        "r": b.get("r", 0.0),
+                        "tags": tags if isinstance(tags, dict) else {},
+                        "group": group,
+                    }
+                    body_meta[b["idx"]] = meta
                 if meta and "m" not in b:
                     b["m"] = meta.get("m", 0.0)
 

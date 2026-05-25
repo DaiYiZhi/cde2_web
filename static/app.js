@@ -56,6 +56,17 @@
   const $futureRefreshRange = document.getElementById("future-refresh");
   const $futureRefreshInput = document.getElementById("future-refresh-value");
   const $futureSmooth = document.getElementById("future-smooth");
+  const $spawnId = document.getElementById("spawn-id");
+  const $spawnGroup = document.getElementById("spawn-group");
+  const $spawnFrame = document.getElementById("spawn-frame");
+  const $spawnRadius = document.getElementById("spawn-radius");
+  const $spawnX = document.getElementById("spawn-x");
+  const $spawnY = document.getElementById("spawn-y");
+  const $spawnZ = document.getElementById("spawn-z");
+  const $spawnVx = document.getElementById("spawn-vx");
+  const $spawnVy = document.getElementById("spawn-vy");
+  const $spawnVz = document.getElementById("spawn-vz");
+  const $spawnCreate = document.getElementById("spawn-create");
   const $orbitFitAll = document.getElementById("orbit-fit-all");
   const $orbitPopout = document.getElementById("orbit-popout");
   const $tablePanel = document.getElementById("table-panel");
@@ -100,6 +111,7 @@
   let splittingMain = false;
   let orbitRenderPending = false;
   let futureSettingsTimer = null;
+  let spawnCounter = 1;
 
   function requestOrbitChartUpdate() {
     if (orbitRenderPending) return;
@@ -420,6 +432,60 @@
   }
   initFutureControls();
 
+  function spawnNumber(input, fallback) {
+    var value = input ? Number(input.value) : fallback;
+    return isFinite(value) ? value : fallback;
+  }
+
+  function nextSpawnId() {
+    do {
+      spawnCounter += 1;
+    } while (state.bodies.some(function (body) { return body.id === "probe_" + spawnCounter; }));
+    return "probe_" + spawnCounter;
+  }
+
+  function selectedSpawnFrameIndex() {
+    var mode = $spawnFrame ? $spawnFrame.value : "inertial";
+    if (mode === "reference" && state.referenceBodyIdx != null) return state.referenceBodyIdx;
+    if (mode === "focus" && state.focusBodyIdx != null) return state.focusBodyIdx;
+    return -1;
+  }
+
+  function sendAddBodyCommand() {
+    if (!state.ws || state.ws.readyState !== WebSocket.OPEN) return;
+    var rawId = ($spawnId && $spawnId.value.trim()) || nextSpawnId();
+    var group = ($spawnGroup && $spawnGroup.value) || "probe";
+    state.ws.send(JSON.stringify({
+      type: "command",
+      target: "streamer",
+      command: "add_body",
+      body_id: rawId,
+      display_name: rawId,
+      group: group,
+      frame_idx: selectedSpawnFrameIndex(),
+      radius: Math.max(0, spawnNumber($spawnRadius, 0.02)),
+      x: spawnNumber($spawnX, 0),
+      y: spawnNumber($spawnY, 0),
+      z: spawnNumber($spawnZ, 0),
+      vx: spawnNumber($spawnVx, 0),
+      vy: spawnNumber($spawnVy, 0),
+      vz: spawnNumber($spawnVz, 0),
+    }));
+    if ($spawnId) $spawnId.value = nextSpawnId();
+  }
+
+  function initSpawnControls() {
+    if (!$spawnCreate) return;
+    $spawnCreate.addEventListener("click", sendAddBodyCommand);
+    [$spawnId, $spawnRadius, $spawnX, $spawnY, $spawnZ, $spawnVx, $spawnVy, $spawnVz].forEach(function (input) {
+      if (!input) return;
+      input.addEventListener("keydown", function (e) {
+        if (e.key === "Enter") sendAddBodyCommand();
+      });
+    });
+  }
+  initSpawnControls();
+
   function initLayoutControls() {
     var storedViewerWidth = null;
     try {
@@ -543,13 +609,14 @@
       msg.bodies.forEach(function (b) {
         state.trails[b.idx] = [];
       });
-      $simInfo.textContent = msg.bodies.length + " bodies | G=" + state.G;
+      updateBodyCountLabel();
       scheduleFutureSettingsCommand();
       requestTableRender(true);
     } else if (msg.type === "state") {
       state.simTime = msg.t;
       $simTime.textContent = "t = " + msg.t.toExponential(4);
       msg.bodies.forEach(function (b) {
+        ensureBodyMetadataFromState(b);
         state.bodyState[b.idx] = b;
         if (b.orbit) {
           state.bodyOrbit[b.idx] = b.orbit;
@@ -574,9 +641,39 @@
       renderEvents();
     } else if (msg.type === "future_trails") {
       handleFutureTrails(msg);
+    } else if (msg.type === "command_ack") {
+      state.events.push(msg);
+      renderEvents();
     } else if (msg.type === "end") {
       $simTime.textContent = "t = " + msg.t.toExponential(4) + " [END]";
     }
+  }
+
+  function updateBodyCountLabel() {
+    $simInfo.textContent = state.bodies.length + " bodies | G=" + state.G;
+  }
+
+  function ensureBodyMetadataFromState(b) {
+    if (b == null || b.idx == null) return;
+    var existing = bodyMetaByIdx(b.idx);
+    if (existing) {
+      if (b.r != null) existing.r = b.r;
+      if (b.tags && !existing.tags) existing.tags = b.tags;
+      return;
+    }
+    var tags = b.tags && typeof b.tags === "object" ? b.tags : {};
+    var id = b.display_name || b.id || ("body " + b.idx);
+    state.bodies.push({
+      id: id,
+      idx: b.idx,
+      m: b.m || 0,
+      r: b.r || 0,
+      tags: tags,
+      group: tags.group || classifyBody(b.m || 0, tags),
+    });
+    state.bodies.sort(function (a, c) { return a.idx - c.idx; });
+    if (!state.trails[b.idx]) state.trails[b.idx] = [];
+    updateBodyCountLabel();
   }
 
   function handleFutureTrails(msg) {
@@ -1417,7 +1514,14 @@
   function renderEvents() {
     var html = "";
     state.events.slice(-50).forEach(function (evt) {
-      html += '<div class="evt"><span class="t">t=' + fmt(evt.t, 3) + '</span> <span class="detail">collision: body ' + evt.p1 + ' ↔ body ' + evt.p2 + '</span></div>';
+      var label = "t=" + fmt(evt.t, 3);
+      var detail = "collision: body " + evt.p1 + " -> body " + evt.p2;
+      if (evt.type === "command_ack") {
+        label = "cmd";
+        detail = (evt.ok ? "ok: " : "failed: ") + (evt.command || "command");
+        if (evt.error) detail += " | " + evt.error;
+      }
+      html += '<div class="evt"><span class="t">' + escapeHtml(label) + '</span> <span class="detail">' + escapeHtml(detail) + '</span></div>';
     });
     $eventLog.innerHTML = html;
     $eventLog.scrollTop = $eventLog.scrollHeight;

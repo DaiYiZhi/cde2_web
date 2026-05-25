@@ -33,7 +33,24 @@ class StreamCommandChannel:
         if not name:
             return False
         packet = {"type": "command", "command": name}
-        for key in ("future_horizon", "future_samples", "future_every", "future_max_points"):
+        allowed_fields = (
+            "future_horizon",
+            "future_samples",
+            "future_every",
+            "future_max_points",
+            "body_id",
+            "display_name",
+            "group",
+            "frame_idx",
+            "x",
+            "y",
+            "z",
+            "vx",
+            "vy",
+            "vz",
+            "radius",
+        )
+        for key in allowed_fields:
             if key in command:
                 packet[key] = command[key]
         payload = (json.dumps(packet, separators=(",", ":")) + "\n").encode("utf-8")
@@ -96,6 +113,15 @@ def convert_snapshot(packet: dict) -> dict:
             "vz": vel[2],
             "m": b.get("mass", 0.0),
         }
+        radius = b.get("radius")
+        if radius is None:
+            radius = b.get("shape", {}).get("radius")
+        if radius is not None:
+            body["r"] = radius
+        if b.get("display_name"):
+            body["display_name"] = b["display_name"]
+        if isinstance(b.get("tags"), dict):
+            body["tags"] = b["tags"]
 
         accel = b.get("acceleration", b.get("acceleration_cm_s2"))
         if isinstance(accel, (list, tuple)) and len(accel) == 3:

@@ -268,6 +268,18 @@ def metadata_radius(args: argparse.Namespace, index: int) -> float | None:
 
 # ---------------- 仿真构建 ----------------
 
+def ensure_metadata_slot(args: argparse.Namespace, index: int) -> dict[str, Any]:
+    metadata = getattr(args, "_body_metadata", None)
+    if not isinstance(metadata, list):
+        metadata = []
+        args._body_metadata = metadata
+    while len(metadata) <= index:
+        metadata.append({})
+    if not isinstance(metadata[index], dict):
+        metadata[index] = {}
+    return metadata[index]
+
+
 def build_default_simulation() -> Any:
     """
     构建默认的 N 体仿真场景（当 --input 未指定时使用）。
@@ -341,6 +353,8 @@ def body_state(index: int, particle: Any, args: argparse.Namespace) -> dict[str,
     rotation 固定为单位四元数（无旋转），angular_velocity 固定为零。
     """
     scale = args.position_scale
+    meta = body_metadata(args, index)
+    radius = (metadata_radius(args, index) or particle_radius(particle, args.default_radius)) * args.radius_scale
     return {
         "body_id": particle_name(index, particle, args),
         "source_index": index,
@@ -349,6 +363,9 @@ def body_state(index: int, particle: Any, args: argparse.Namespace) -> dict[str,
         "linear_velocity": [float(particle.vx) * scale, float(particle.vy) * scale, float(particle.vz) * scale],
         "angular_velocity": [0.0, 0.0, 0.0],       # 无角速度（粒子是点质量）
         "mass": float(particle.m),
+        "radius": radius,
+        "display_name": meta.get("display_name"),
+        "tags": meta.get("tags", {}),
     }
 
 
@@ -684,6 +701,109 @@ def apply_future_settings(args: argparse.Namespace, command: dict[str, Any]) -> 
     return changed
 
 
+def _command_float(command: dict[str, Any], key: str, fallback: float = 0.0) -> float:
+    try:
+        return float(command.get(key, fallback))
+    except (TypeError, ValueError):
+        return fallback
+
+
+def _command_int(command: dict[str, Any], key: str, fallback: int = -1) -> int:
+    try:
+        return int(float(command.get(key, fallback)))
+    except (TypeError, ValueError):
+        return fallback
+
+
+def _sanitize_body_id(value: Any, fallback: str) -> str:
+    raw = str(value or "").strip() or fallback
+    cleaned = []
+    for char in raw:
+        if char.isalnum() or char in ("_", "-", "."):
+            cleaned.append(char)
+        elif char.isspace():
+            cleaned.append("_")
+    body_id = "".join(cleaned).strip("._-")
+    return body_id or fallback
+
+
+def _unique_body_id(sim: Any, args: argparse.Namespace, requested: str) -> str:
+    existing = {
+        _normalize_id(particle_name(i, p, args))
+        for i, p in enumerate(sim.particles)
+    }
+    base = _sanitize_body_id(requested, f"probe_{len(sim.particles)}")
+    candidate = base
+    suffix = 1
+    while _normalize_id(candidate) in existing:
+        suffix += 1
+        candidate = f"{base}_{suffix}"
+    return candidate
+
+
+def apply_add_body_command(sim: Any, args: argparse.Namespace, command: dict[str, Any]) -> bool:
+    if command.get("type") != "command" or command.get("command") != "add_body":
+        return False
+
+    index = len(sim.particles)
+    group = str(command.get("group") or "probe").strip().lower()
+    if group not in {"ship", "probe", "debris"}:
+        group = "probe"
+    body_id = _unique_body_id(sim, args, str(command.get("body_id") or f"{group}_{index}"))
+    display_name = str(command.get("display_name") or body_id).strip() or body_id
+
+    position_scale = float(args.position_scale or 1.0)
+    if position_scale == 0.0:
+        position_scale = 1.0
+    radius_scale = float(args.radius_scale or 1.0)
+    if radius_scale == 0.0:
+        radius_scale = 1.0
+
+    frame_idx = _command_int(command, "frame_idx", -1)
+    frame = sim.particles[frame_idx] if 0 <= frame_idx < len(sim.particles) else None
+    base_x = float(frame.x) if frame is not None else 0.0
+    base_y = float(frame.y) if frame is not None else 0.0
+    base_z = float(frame.z) if frame is not None else 0.0
+    base_vx = float(frame.vx) if frame is not None else 0.0
+    base_vy = float(frame.vy) if frame is not None else 0.0
+    base_vz = float(frame.vz) if frame is not None else 0.0
+
+    x = base_x + _command_float(command, "x") / position_scale
+    y = base_y + _command_float(command, "y") / position_scale
+    z = base_z + _command_float(command, "z") / position_scale
+    vx = base_vx + _command_float(command, "vx") / position_scale
+    vy = base_vy + _command_float(command, "vy") / position_scale
+    vz = base_vz + _command_float(command, "vz") / position_scale
+    radius = max(0.0, _command_float(command, "radius", args.default_radius * args.radius_scale)) / radius_scale
+
+    try:
+        sim.add(m=0.0, x=x, y=y, z=z, vx=vx, vy=vy, vz=vz, r=radius, hash=body_id)
+    except Exception:
+        sim.add(m=0.0, x=x, y=y, z=z, vx=vx, vy=vy, vz=vz, r=radius)
+
+    meta = ensure_metadata_slot(args, index)
+    meta.clear()
+    meta.update(
+        {
+            "body_id": body_id,
+            "display_name": display_name,
+            "mass_kg": 0.0,
+            "radius": radius,
+            "tags": {
+                "group": group,
+                "source": "web",
+                "dynamic": True,
+                "restricted_nbody": True,
+            },
+        }
+    )
+    print(
+        f"[rebound_to_jolt] added massless body {body_id!r} at index {index}",
+        file=sys.stderr,
+    )
+    return True
+
+
 def stream_times(t_start: float, t_end: float, dt_out: float) -> Iterable[float]:
     """
     生成输出时间序列的生成器。
@@ -745,15 +865,20 @@ def run(args: argparse.Namespace) -> None:
                 sim.integrate(target_t)                   # REBOUND 积分到目标时间
                 sink.write(snapshot_packet(sim, args))    # 输出该时间步状态
                 settings_changed = False
+                topology_changed = False
                 for command in sink.pop_commands():
                     if apply_future_settings(args, command):
                         settings_changed = True
-                if settings_changed:
+                    elif apply_add_body_command(sim, args, command):
+                        topology_changed = True
+                if settings_changed or topology_changed:
                     if future_worker is not None:
                         future_worker.close()
                     future_worker = FutureTrailWorker() if args.future_horizon > 0.0 else None
                     future_every = args.future_every if args.future_every > 0.0 else args.dt_out
                     next_future_t = float(sim.t)
+                    if topology_changed:
+                        sink.write(snapshot_packet(sim, args))
                     if future_worker is not None and future_worker.request(sim, args):
                         next_future_t = float(sim.t) + future_every
                 if future_worker is not None:
