@@ -511,6 +511,20 @@
     return found ? found.id : "body " + idx;
   }
 
+  function bodyMetaByIdx(idx) {
+    return state.bodies.find(function (body) { return body.idx === idx; }) || null;
+  }
+
+  function normalizeBodyId(value) {
+    return String(value || "").toLowerCase().replace(/\s+/g, "_");
+  }
+
+  function sameBodyId(a, b) {
+    var aa = normalizeBodyId(a);
+    var bb = normalizeBodyId(b);
+    return aa !== "" && bb !== "" && aa === bb;
+  }
+
   function showBodyMenu(x, y) {
     $bodyMenu.classList.add("open");
     var rect = $bodyMenu.getBoundingClientRect();
@@ -823,6 +837,14 @@
   }
 
   function fitOrbitToBody(idx) {
+    if (state.referenceBodyIdx != null && state.referenceBodyIdx !== idx) {
+      var refDistance = distanceBetweenBodies(idx, state.referenceBodyIdx);
+      if (refDistance != null && refDistance > 0) {
+        state.viewExtentOverride = refDistance * 1.35;
+        orbitCamera.zoom = 100;
+        return;
+      }
+    }
     var best = null;
     state.bodies.forEach(function (meta) {
       if (meta.idx === idx) return;
@@ -877,8 +899,26 @@
     return Math.abs(a - b) <= scale * 1.0e-9;
   }
 
+  function futureTrailForBody(idx) {
+    var direct = state.futureTrails[idx];
+    var meta = bodyMetaByIdx(idx);
+    if (direct && direct.points && (!meta || !direct.id || sameBodyId(direct.id, meta.id))) {
+      return direct;
+    }
+    if (!meta) return direct || null;
+    var targetId = normalizeBodyId(meta.id);
+    var keys = Object.keys(state.futureTrails);
+    for (var i = 0; i < keys.length; i++) {
+      var trail = state.futureTrails[keys[i]];
+      if (trail && trail.points && normalizeBodyId(trail.id) === targetId) {
+        return trail;
+      }
+    }
+    return direct || null;
+  }
+
   function futurePointForBodyAt(idx, time) {
-    var trail = state.futureTrails[idx];
+    var trail = futureTrailForBody(idx);
     if (!trail || !trail.points || time == null) return null;
     var points = trail.points;
     var lo = 0;
