@@ -179,7 +179,55 @@ def make_sink(args: argparse.Namespace) -> Sink:
     raise ValueError(args.mode)
 
 
-def create_packet(table: RailTable, args: argparse.Namespace) -> dict[str, Any]:
+def _command_float(command: dict[str, Any], key: str, fallback: float = 0.0) -> float:
+    try:
+        return float(command.get(key, fallback))
+    except (TypeError, ValueError):
+        return fallback
+
+
+def _command_int(command: dict[str, Any], key: str, fallback: int = -1) -> int:
+    try:
+        return int(float(command.get(key, fallback)))
+    except (TypeError, ValueError):
+        return fallback
+
+
+def _normalize_id(value: Any) -> str:
+    return str(value or "").strip().lower()
+
+
+def _sanitize_body_id(value: Any, fallback: str) -> str:
+    raw = str(value or "").strip() or fallback
+    cleaned = []
+    for char in raw:
+        if char.isalnum() or char in ("_", "-", "."):
+            cleaned.append(char)
+        elif char.isspace():
+            cleaned.append("_")
+    body_id = "".join(cleaned).strip("._-")
+    return body_id or fallback
+
+
+def _unique_dynamic_body_id(table: RailTable, dynamic_bodies: list[dict[str, Any]], requested: str, fallback: str) -> str:
+    existing = {_normalize_id(body.get("body_id")) for body in table.bodies}
+    existing.update(_normalize_id(body.get("body_id")) for body in dynamic_bodies)
+    base = _sanitize_body_id(requested, fallback)
+    candidate = base
+    suffix = 1
+    while _normalize_id(candidate) in existing:
+        suffix += 1
+        candidate = f"{base}_{suffix}"
+    return candidate
+
+
+def dynamic_state_at(body: dict[str, Any], t: float) -> tuple[float, float, float, float, float, float]:
+    x, y, z, vx, vy, vz = body["state"]
+    dt = float(t) - float(body.get("t0", 0.0))
+    return (x + vx * dt, y + vy * dt, z + vz * dt, vx, vy, vz)
+
+
+def create_packet(table: RailTable, args: argparse.Namespace, dynamic_bodies: list[dict[str, Any]] | None = None) -> dict[str, Any]:
     bodies = []
     for i, body in enumerate(table.bodies):
         radius = float(body.get("radius", args.default_radius)) * args.radius_scale
@@ -201,6 +249,22 @@ def create_packet(table: RailTable, args: argparse.Namespace) -> dict[str, Any]:
                 "user_data": i,
             }
         )
+    for body in dynamic_bodies or []:
+        idx = int(body["source_index"])
+        radius = float(body.get("radius", args.default_radius)) * args.radius_scale
+        bodies.append(
+            {
+                "body_id": body.get("body_id", f"dynamic_{idx}"),
+                "source_index": idx,
+                "motion_type": "kinematic",
+                "object_layer": args.object_layer,
+                "shape": {"type": "sphere", "radius": radius},
+                "mass": 0.0,
+                "display_name": body.get("display_name"),
+                "tags": body.get("tags", {}),
+                "user_data": idx,
+            }
+        )
     return {
         "type": "create_bodies",
         "schema": SCHEMA,
@@ -211,7 +275,13 @@ def create_packet(table: RailTable, args: argparse.Namespace) -> dict[str, Any]:
     }
 
 
-def snapshot_packet(table: RailTable, states: list[tuple[float, float, float, float, float, float]], t: float, args: argparse.Namespace) -> dict[str, Any]:
+def snapshot_packet(
+    table: RailTable,
+    states: list[tuple[float, float, float, float, float, float]],
+    t: float,
+    args: argparse.Namespace,
+    dynamic_bodies: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
     scale = args.position_scale
     bodies = []
     for i, state in enumerate(states):
@@ -225,6 +295,21 @@ def snapshot_packet(table: RailTable, states: list[tuple[float, float, float, fl
                 "linear_velocity": [state[3] * scale, state[4] * scale, state[5] * scale],
                 "angular_velocity": [0.0, 0.0, 0.0],
                 "mass": float(meta.get("mass_kg", 0.0)),
+            }
+        )
+    for body in dynamic_bodies or []:
+        state = dynamic_state_at(body, t)
+        bodies.append(
+            {
+                "body_id": body.get("body_id", f"dynamic_{body['source_index']}"),
+                "source_index": int(body["source_index"]),
+                "position": [state[0] * scale, state[1] * scale, state[2] * scale],
+                "rotation_xyzw": [0.0, 0.0, 0.0, 1.0],
+                "linear_velocity": [state[3] * scale, state[4] * scale, state[5] * scale],
+                "angular_velocity": [0.0, 0.0, 0.0],
+                "mass": 0.0,
+                "display_name": body.get("display_name"),
+                "tags": body.get("tags", {}),
             }
         )
     return {"type": "snapshot", "schema": SCHEMA, "time": t, "bodies": bodies}
@@ -336,6 +421,78 @@ def default_future_every(args: argparse.Namespace) -> float:
     return MIN_FUTURE_EVERY
 
 
+def _frame_state(
+    table: RailTable,
+    states: list[tuple[float, float, float, float, float, float]],
+    dynamic_bodies: list[dict[str, Any]],
+    frame_idx: int,
+    t: float,
+) -> tuple[float, float, float, float, float, float] | None:
+    if 0 <= frame_idx < table.body_count:
+        return states[frame_idx]
+    for body in dynamic_bodies:
+        if int(body.get("source_index", -1)) == frame_idx:
+            return dynamic_state_at(body, t)
+    return None
+
+
+def apply_add_body_command(
+    table: RailTable,
+    args: argparse.Namespace,
+    command: dict[str, Any],
+    t: float,
+    states: list[tuple[float, float, float, float, float, float]],
+    dynamic_bodies: list[dict[str, Any]],
+) -> bool:
+    if command.get("type") != "command" or command.get("command") != "add_body":
+        return False
+
+    index = table.body_count + len(dynamic_bodies)
+    group = str(command.get("group") or "probe").strip().lower()
+    if group not in {"ship", "probe", "debris"}:
+        group = "probe"
+    body_id = _unique_dynamic_body_id(table, dynamic_bodies, str(command.get("body_id") or ""), f"{group}_{index}")
+    display_name = str(command.get("display_name") or body_id).strip() or body_id
+
+    position_scale = float(args.position_scale or 1.0)
+    if position_scale == 0.0:
+        position_scale = 1.0
+    radius_scale = float(args.radius_scale or 1.0)
+    if radius_scale == 0.0:
+        radius_scale = 1.0
+
+    frame_idx = _command_int(command, "frame_idx", -1)
+    frame = _frame_state(table, states, dynamic_bodies, frame_idx, t)
+    base_x, base_y, base_z, base_vx, base_vy, base_vz = frame or (0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
+    state = (
+        base_x + _command_float(command, "x") / position_scale,
+        base_y + _command_float(command, "y") / position_scale,
+        base_z + _command_float(command, "z") / position_scale,
+        base_vx + _command_float(command, "vx") / position_scale,
+        base_vy + _command_float(command, "vy") / position_scale,
+        base_vz + _command_float(command, "vz") / position_scale,
+    )
+    radius = max(0.0, _command_float(command, "radius", args.default_radius * args.radius_scale)) / radius_scale
+    dynamic_bodies.append(
+        {
+            "source_index": index,
+            "body_id": body_id,
+            "display_name": display_name,
+            "radius": radius,
+            "t0": float(t),
+            "state": state,
+            "tags": {
+                "group": group,
+                "source": "web",
+                "dynamic": True,
+                "rail_overlay": True,
+            },
+        }
+    )
+    print(f"[rails_to_jolt] added dynamic overlay body {body_id!r} at index {index}", file=sys.stderr)
+    return True
+
+
 def apply_future_settings(args: argparse.Namespace, command: dict[str, Any]) -> bool:
     if command.get("type") != "command" or command.get("command") != "future_settings":
         return False
@@ -391,8 +548,9 @@ def run(args: argparse.Namespace) -> None:
     try:
         t_end = args.t_end if args.t_end is not None else float(table.header["duration_seconds"])
         dt_out = args.dt_out if args.dt_out is not None else table.sample_dt
+        dynamic_bodies: list[dict[str, Any]] = []
         with make_sink(args) as sink:
-            sink.write(create_packet(table, args))
+            sink.write(create_packet(table, args, dynamic_bodies))
             future_worker = FutureTrailWorker(args.input) if args.future_horizon > 0.0 else None
             next_future_t = 0.0
             wall_start = time.perf_counter()
@@ -404,11 +562,18 @@ def run(args: argparse.Namespace) -> None:
                 next_future_t = effective_future_every(args, dt_out)
             try:
                 for t in iter_times(t_end, dt_out):
-                    sink.write(snapshot_packet(table, table.sample(t), t, args))
+                    states = table.sample(t)
+                    sink.write(snapshot_packet(table, states, t, args, dynamic_bodies))
                     settings_changed = False
+                    topology_changed = False
                     for command in sink.pop_commands():
                         if apply_future_settings(args, command):
                             settings_changed = True
+                        elif apply_add_body_command(table, args, command, t, states, dynamic_bodies):
+                            topology_changed = True
+                    if topology_changed:
+                        sink.write(create_packet(table, args, dynamic_bodies))
+                        sink.write(snapshot_packet(table, states, t, args, dynamic_bodies))
                     if settings_changed:
                         if future_worker is not None:
                             future_worker.close()
