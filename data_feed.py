@@ -89,11 +89,18 @@ def convert_create_bodies(packet: dict) -> dict:
                 "tags": b.get("tags", {}),
             }
         )
-    return {
+    init = {
         "type": "init",
         "schema": packet.get("schema", ""),
         "bodies": bodies,
     }
+    if isinstance(packet.get("units"), dict):
+        init["units"] = packet["units"]
+    if packet.get("position_scale") is not None:
+        init["position_scale"] = packet.get("position_scale")
+    if packet.get("radius_scale") is not None:
+        init["radius_scale"] = packet.get("radius_scale")
+    return init
 
 
 def convert_snapshot(packet: dict) -> dict:

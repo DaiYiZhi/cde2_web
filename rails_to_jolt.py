@@ -200,7 +200,14 @@ def create_packet(table: RailTable, args: argparse.Namespace) -> dict[str, Any]:
                 "user_data": i,
             }
         )
-    return {"type": "create_bodies", "schema": SCHEMA, "bodies": bodies}
+    return {
+        "type": "create_bodies",
+        "schema": SCHEMA,
+        "units": table.header.get("units", {}),
+        "position_scale": args.position_scale,
+        "radius_scale": args.radius_scale,
+        "bodies": bodies,
+    }
 
 
 def snapshot_packet(table: RailTable, states: list[tuple[float, float, float, float, float, float]], t: float, args: argparse.Namespace) -> dict[str, Any]:

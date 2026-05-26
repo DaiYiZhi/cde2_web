@@ -343,7 +343,17 @@ def create_packet(sim: Any, args: argparse.Namespace) -> dict[str, Any]:
                 "user_data": i,                        # 用户自定义数据（索引）
             }
         )
-    return {"type": "create_bodies", "schema": SCHEMA, "bodies": bodies}
+    packet = {
+        "type": "create_bodies",
+        "schema": SCHEMA,
+        "position_scale": args.position_scale,
+        "radius_scale": args.radius_scale,
+        "bodies": bodies,
+    }
+    units = getattr(args, "_input_metadata_units", {})
+    if isinstance(units, dict) and units:
+        packet["units"] = units
+    return packet
 
 
 def body_state(index: int, particle: Any, args: argparse.Namespace) -> dict[str, Any]:

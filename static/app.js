@@ -56,6 +56,9 @@
   const $futureRefreshRange = document.getElementById("future-refresh");
   const $futureRefreshInput = document.getElementById("future-refresh-value");
   const $futureSmooth = document.getElementById("future-smooth");
+  const $distanceUnit = document.getElementById("distance-unit");
+  const $timeUnit = document.getElementById("time-unit");
+  const $sceneDistanceUnit = document.getElementById("scene-distance-unit");
   const $spawnContainer = document.getElementById("spawn-container");
   const $spawnId = document.getElementById("spawn-id");
   const $spawnGroup = document.getElementById("spawn-group");
@@ -114,12 +117,31 @@
   const FUTURE_DRAW_TOTAL_POINTS_MAX = 32000;
   const FUTURE_EXTENT_POINTS_PER_BODY = 128;
   const TABLE_RENDER_DEFER_MS = 350;
+  const DISTANCE_UNIT_KM = {
+    cm: 1.0e-5,
+    m: 1.0e-3,
+    km: 1,
+    Mm: 1.0e3,
+    Gm: 1.0e6,
+    AU: 149597870.7,
+  };
+  const TIME_UNIT_SECONDS = {
+    s: 1,
+    min: 60,
+    h: 3600,
+    d: 86400,
+    wk: 604800,
+    mo: 2629800,
+    yr: 31557600,
+  };
   let tableRenderTimer = null;
   let tableInteractionUntil = 0;
   let splittingMain = false;
   let orbitRenderPending = false;
   let futureSettingsTimer = null;
   let spawnCounter = 1;
+  let previousDistanceUnit = "km";
+  let previousTimeUnit = "s";
 
   function requestOrbitChartUpdate() {
     if (orbitRenderPending) return;
@@ -207,6 +229,221 @@
   window.addEventListener("resize", requestOrbitChartUpdate);
   initLayoutControls();
 
+  function selectedUnit(select, table, fallback) {
+    var value = select && select.value;
+    return table[value] != null ? value : fallback;
+  }
+
+  function selectedDistanceUnit() {
+    return selectedUnit($distanceUnit, DISTANCE_UNIT_KM, "km");
+  }
+
+  function selectedSceneDistanceUnit() {
+    return selectedUnit($sceneDistanceUnit, DISTANCE_UNIT_KM, "km");
+  }
+
+  function selectedTimeUnit() {
+    return selectedUnit($timeUnit, TIME_UNIT_SECONDS, "s");
+  }
+
+  function selectedTimeSeconds() {
+    return TIME_UNIT_SECONDS[selectedTimeUnit()] || 1;
+  }
+
+  function sceneKmPerRawUnit() {
+    return DISTANCE_UNIT_KM[selectedSceneDistanceUnit()] || 1;
+  }
+
+  function displayKmPerUnit() {
+    return DISTANCE_UNIT_KM[selectedDistanceUnit()] || 1;
+  }
+
+  function rawDistanceToDisplay(value) {
+    return Number(value) * sceneKmPerRawUnit() / displayKmPerUnit();
+  }
+
+  function displayDistanceToRaw(value) {
+    return Number(value) * displayKmPerUnit() / sceneKmPerRawUnit();
+  }
+
+  function rawVelocityToDisplay(value) {
+    return rawDistanceToDisplay(value) * selectedTimeSeconds();
+  }
+
+  function displayVelocityToRaw(value) {
+    return displayDistanceToRaw(value) / selectedTimeSeconds();
+  }
+
+  function rawAccelerationToDisplay(value) {
+    var seconds = selectedTimeSeconds();
+    return rawDistanceToDisplay(value) * seconds * seconds;
+  }
+
+  function rawTimeToDisplay(value) {
+    return Number(value) / selectedTimeSeconds();
+  }
+
+  function displayTimeToRaw(value) {
+    return Number(value) * selectedTimeSeconds();
+  }
+
+  function rawAngularMomentumToDisplay(value) {
+    var distanceScale = sceneKmPerRawUnit() / displayKmPerUnit();
+    return Number(value) * distanceScale * distanceScale * selectedTimeSeconds();
+  }
+
+  function unitInputText(value) {
+    if (!isFinite(value)) return "";
+    if (Math.abs(value) < 1.0e-12) return "0";
+    return String(Number(value.toPrecision(8)));
+  }
+
+  function scaleNumberInput(input, factor) {
+    if (!input || !isFinite(factor) || factor <= 0) return;
+    var value = Number(input.value);
+    if (!isFinite(value)) return;
+    input.value = unitInputText(value * factor);
+  }
+
+  function convertSpawnInputsForUnitChange(oldDistance, oldTime, nextDistance, nextTime) {
+    var oldDistanceKm = DISTANCE_UNIT_KM[oldDistance] || 1;
+    var nextDistanceKm = DISTANCE_UNIT_KM[nextDistance] || oldDistanceKm;
+    var oldTimeSeconds = TIME_UNIT_SECONDS[oldTime] || 1;
+    var nextTimeSeconds = TIME_UNIT_SECONDS[nextTime] || oldTimeSeconds;
+    var distanceFactor = oldDistanceKm / nextDistanceKm;
+    var timeFactor = oldTimeSeconds / nextTimeSeconds;
+    var velocityFactor = distanceFactor / timeFactor;
+    [$spawnRadius, $spawnA, $spawnX, $spawnY, $spawnZ].forEach(function (input) {
+      scaleNumberInput(input, distanceFactor);
+    });
+    scaleNumberInput($spawnTime, timeFactor);
+    [$spawnVx, $spawnVy, $spawnVz].forEach(function (input) {
+      scaleNumberInput(input, velocityFactor);
+    });
+  }
+
+  function updateSimTimeLabel(ended) {
+    if (!$simTime) return;
+    if (!isFinite(state.simTime)) {
+      $simTime.textContent = "t = --";
+      return;
+    }
+    $simTime.textContent = "t = " + fmt(rawTimeToDisplay(state.simTime), 4) + " " + selectedTimeUnit() + (ended ? " [END]" : "");
+  }
+
+  function syncFutureTimeControlBounds() {
+    var maxDisplay = rawTimeToDisplay(FUTURE_HORIZON_MAX);
+    var horizonStep = Math.max(rawTimeToDisplay(60), 1.0e-9);
+    var refreshStep = Math.max(rawTimeToDisplay(1), 1.0e-9);
+    if ($futureRange) {
+      $futureRange.min = "0";
+      $futureRange.max = unitInputText(maxDisplay);
+      $futureRange.step = unitInputText(horizonStep);
+    }
+    if ($futureInput) {
+      $futureInput.min = "0";
+      $futureInput.max = unitInputText(maxDisplay);
+      $futureInput.step = unitInputText(horizonStep);
+    }
+    if ($futureRefreshRange) {
+      $futureRefreshRange.min = "0";
+      $futureRefreshRange.max = unitInputText(maxDisplay);
+      $futureRefreshRange.step = unitInputText(refreshStep);
+    }
+    if ($futureRefreshInput) {
+      $futureRefreshInput.min = "0";
+      $futureRefreshInput.max = unitInputText(maxDisplay);
+      $futureRefreshInput.step = unitInputText(refreshStep);
+    }
+  }
+
+  function syncFutureTimeControlValues() {
+    syncFutureTimeControlBounds();
+    var horizon = unitInputText(rawTimeToDisplay(state.futureHorizon));
+    var refresh = unitInputText(rawTimeToDisplay(state.futureRefresh));
+    if ($futureRange) $futureRange.value = horizon;
+    if ($futureInput) $futureInput.value = horizon;
+    if ($futureRefreshRange) $futureRefreshRange.value = refresh;
+    if ($futureRefreshInput) $futureRefreshInput.value = refresh;
+  }
+
+  function findDistanceUnitForKm(kmPerRaw) {
+    if (!isFinite(kmPerRaw) || kmPerRaw <= 0) return null;
+    var best = null;
+    var bestErr = Infinity;
+    Object.keys(DISTANCE_UNIT_KM).forEach(function (unit) {
+      var target = DISTANCE_UNIT_KM[unit];
+      var err = Math.abs(Math.log(kmPerRaw / target));
+      if (err < bestErr) {
+        bestErr = err;
+        best = unit;
+      }
+    });
+    return bestErr < 1.0e-8 ? best : null;
+  }
+
+  function applySceneUnitFromStream(msg) {
+    if (!$sceneDistanceUnit || !msg || !msg.units) return;
+    var sourceUnit = msg.units.position;
+    var sourceKm = DISTANCE_UNIT_KM[sourceUnit];
+    var scale = Number(msg.position_scale == null ? 1 : msg.position_scale);
+    if (!isFinite(sourceKm) || !isFinite(scale) || scale <= 0) return;
+    var inferred = findDistanceUnitForKm(sourceKm / scale);
+    if (!inferred || !$sceneDistanceUnit.querySelector('option[value="' + inferred + '"]')) return;
+    $sceneDistanceUnit.value = inferred;
+    try {
+      localStorage.setItem("cde2.sceneDistanceUnit", inferred);
+    } catch (_err) {
+      // Local storage can be unavailable in restricted browser contexts.
+    }
+  }
+
+  function initUnitControls() {
+    [
+      [$distanceUnit, "cde2.distanceUnit", DISTANCE_UNIT_KM, "km"],
+      [$timeUnit, "cde2.timeUnit", TIME_UNIT_SECONDS, "s"],
+      [$sceneDistanceUnit, "cde2.sceneDistanceUnit", DISTANCE_UNIT_KM, "km"],
+    ].forEach(function (entry) {
+      var select = entry[0];
+      var key = entry[1];
+      var table = entry[2];
+      var fallback = entry[3];
+      if (!select) return;
+      var stored = null;
+      try {
+        stored = localStorage.getItem(key);
+      } catch (_err) {
+        stored = null;
+      }
+      if (table[stored] != null) select.value = stored;
+      else select.value = fallback;
+      select.addEventListener("change", function () {
+        var nextDistance = selectedDistanceUnit();
+        var nextTime = selectedTimeUnit();
+        if (select === $distanceUnit || select === $timeUnit) {
+          convertSpawnInputsForUnitChange(previousDistanceUnit, previousTimeUnit, nextDistance, nextTime);
+        }
+        previousDistanceUnit = nextDistance;
+        previousTimeUnit = nextTime;
+        try {
+          localStorage.setItem(key, select.value);
+        } catch (_err) {
+          // Local storage can be unavailable in restricted browser contexts.
+        }
+        syncFutureTimeControlValues();
+        updateSimTimeLabel(false);
+        updateBodyCountLabel();
+        requestTableRender(true);
+        requestOrbitChartUpdate();
+        updateEnergyChart();
+      });
+    });
+    previousDistanceUnit = selectedDistanceUnit();
+    previousTimeUnit = selectedTimeUnit();
+    syncFutureTimeControlValues();
+  }
+  initUnitControls();
+
   function setTrailLength(value, activeSource) {
     var next = clamp(Math.round(Number(value) || state.maxTrail), 1, 20000);
     state.maxTrail = next;
@@ -264,10 +501,11 @@
     if (!isFinite(parsed)) parsed = state.futureHorizon;
     var next = clamp(Math.round(parsed), 0, FUTURE_HORIZON_MAX);
     state.futureHorizon = next;
+    var display = unitInputText(rawTimeToDisplay(next));
     if ($futureRange && activeSource !== "range") {
-      $futureRange.value = String(clamp(next, Number($futureRange.min), Number($futureRange.max)));
+      $futureRange.value = display;
     }
-    if ($futureInput && activeSource !== "input") $futureInput.value = String(next);
+    if ($futureInput && activeSource !== "input") $futureInput.value = display;
     try {
       localStorage.setItem("cde2.futureHorizon", String(next));
     } catch (_err) {
@@ -300,10 +538,11 @@
     if (!isFinite(parsed)) parsed = state.futureRefresh;
     var next = clamp(Math.round(parsed), 0, FUTURE_HORIZON_MAX);
     state.futureRefresh = next;
+    var display = unitInputText(rawTimeToDisplay(next));
     if ($futureRefreshRange && activeSource !== "range") {
-      $futureRefreshRange.value = String(clamp(next, Number($futureRefreshRange.min), Number($futureRefreshRange.max)));
+      $futureRefreshRange.value = display;
     }
-    if ($futureRefreshInput && activeSource !== "input") $futureRefreshInput.value = String(next);
+    if ($futureRefreshInput && activeSource !== "input") $futureRefreshInput.value = display;
     try {
       localStorage.setItem("cde2.futureRefresh", String(next));
     } catch (_err) {
@@ -369,6 +608,7 @@
     if (stored != null && (storedVersion === FUTURE_HORIZON_DEFAULT_VERSION || Number(stored) !== OLD_DEFAULT_FUTURE_HORIZON)) {
       initial = stored;
     }
+    syncFutureTimeControlBounds();
     setFutureHorizon(initial);
     try {
       localStorage.setItem("cde2.futureHorizonDefaultVersion", FUTURE_HORIZON_DEFAULT_VERSION);
@@ -382,18 +622,18 @@
       $futureRange.addEventListener("pointerdown", function () { markTableInteraction(900); });
       $futureRange.addEventListener("input", function () {
         markTableInteraction(900);
-        setFutureHorizon($futureRange.value, "range");
+        setFutureHorizon(displayTimeToRaw($futureRange.value), "range");
       });
     }
     if ($futureInput) {
       $futureInput.addEventListener("focus", function () { markTableInteraction(1200); });
       $futureInput.addEventListener("change", function () {
         markTableInteraction(900);
-        setFutureHorizon($futureInput.value, "input");
+        setFutureHorizon(displayTimeToRaw($futureInput.value), "input");
       });
       $futureInput.addEventListener("keydown", function (e) {
         markTableInteraction(900);
-        if (e.key === "Enter") setFutureHorizon($futureInput.value, "input");
+        if (e.key === "Enter") setFutureHorizon(displayTimeToRaw($futureInput.value), "input");
       });
     }
     if ($futureSamplesRange) {
@@ -418,18 +658,18 @@
       $futureRefreshRange.addEventListener("pointerdown", function () { markTableInteraction(900); });
       $futureRefreshRange.addEventListener("input", function () {
         markTableInteraction(900);
-        setFutureRefresh($futureRefreshRange.value, "range");
+        setFutureRefresh(displayTimeToRaw($futureRefreshRange.value), "range");
       });
     }
     if ($futureRefreshInput) {
       $futureRefreshInput.addEventListener("focus", function () { markTableInteraction(1200); });
       $futureRefreshInput.addEventListener("change", function () {
         markTableInteraction(900);
-        setFutureRefresh($futureRefreshInput.value, "input");
+        setFutureRefresh(displayTimeToRaw($futureRefreshInput.value), "input");
       });
       $futureRefreshInput.addEventListener("keydown", function (e) {
         markTableInteraction(900);
-        if (e.key === "Enter") setFutureRefresh($futureRefreshInput.value, "input");
+        if (e.key === "Enter") setFutureRefresh(displayTimeToRaw($futureRefreshInput.value), "input");
       });
     }
     if ($futureSmooth) {
@@ -513,7 +753,7 @@
     if (!isFinite(mu) || mu <= 0) {
       throw new Error("central body has no positive GM");
     }
-    var a = spawnNumber($spawnA, 0);
+    var a = displayDistanceToRaw(spawnNumber($spawnA, 0));
     var e = spawnNumber($spawnE, 0);
     if (!isFinite(a) || a <= 0) throw new Error("a must be positive");
     if (!isFinite(e) || e < 0 || e >= 1) throw new Error("e must be in [0, 1)");
@@ -521,7 +761,7 @@
     var inc = degToRad(spawnNumber($spawnInc, 0));
     var raan = degToRad(spawnNumber($spawnRaan, 0));
     var argp = degToRad(spawnNumber($spawnArgp, 0));
-    var elapsed = spawnNumber($spawnTime, 0);
+    var elapsed = displayTimeToRaw(spawnNumber($spawnTime, 0));
     var n = Math.sqrt(mu / (a * a * a));
     var E = solveKeplerEllipse(n * elapsed, e);
     var cosE = Math.cos(E);
@@ -542,12 +782,12 @@
       return orbitalElementsToState(frameIdx);
     }
     return {
-      x: spawnNumber($spawnX, 0),
-      y: spawnNumber($spawnY, 0),
-      z: spawnNumber($spawnZ, 0),
-      vx: spawnNumber($spawnVx, 0),
-      vy: spawnNumber($spawnVy, 0),
-      vz: spawnNumber($spawnVz, 0),
+      x: displayDistanceToRaw(spawnNumber($spawnX, 0)),
+      y: displayDistanceToRaw(spawnNumber($spawnY, 0)),
+      z: displayDistanceToRaw(spawnNumber($spawnZ, 0)),
+      vx: displayVelocityToRaw(spawnNumber($spawnVx, 0)),
+      vy: displayVelocityToRaw(spawnNumber($spawnVy, 0)),
+      vz: displayVelocityToRaw(spawnNumber($spawnVz, 0)),
     };
   }
 
@@ -579,7 +819,7 @@
       display_name: rawId,
       group: group,
       frame_idx: frameIdx,
-      radius: Math.max(0, spawnNumber($spawnRadius, 0.02)),
+      radius: Math.max(0, displayDistanceToRaw(spawnNumber($spawnRadius, 0.02))),
       x: vector.x,
       y: vector.y,
       z: vector.z,
@@ -716,6 +956,7 @@
   // ---- Message handler ----
   function handleMessage(msg) {
     if (msg.type === "init") {
+      applySceneUnitFromStream(msg);
       state.bodies = msg.bodies;
       state.G = msg.G || 1.0;
       state.trails = {};
@@ -736,7 +977,7 @@
       requestTableRender(true);
     } else if (msg.type === "state") {
       state.simTime = msg.t;
-      $simTime.textContent = "t = " + msg.t.toExponential(4);
+      updateSimTimeLabel(false);
       msg.bodies.forEach(function (b) {
         ensureBodyMetadataFromState(b);
         state.bodyState[b.idx] = b;
@@ -767,12 +1008,13 @@
       state.events.push(msg);
       renderEvents();
     } else if (msg.type === "end") {
-      $simTime.textContent = "t = " + msg.t.toExponential(4) + " [END]";
+      state.simTime = msg.t;
+      updateSimTimeLabel(true);
     }
   }
 
   function updateBodyCountLabel() {
-    $simInfo.textContent = state.bodies.length + " bodies | G=" + state.G;
+    $simInfo.textContent = state.bodies.length + " bodies | G=" + state.G + " | " + selectedDistanceUnit() + "/" + selectedTimeUnit();
   }
 
   function ensureBodyMetadataFromState(b) {
@@ -939,34 +1181,75 @@
     return v.toFixed(digits || 4);
   }
 
+  function fmtDistance(v, digits) {
+    return fmt(rawDistanceToDisplay(v), digits || 4);
+  }
+
+  function fmtVelocity(v, digits) {
+    return fmt(rawVelocityToDisplay(v), digits || 4);
+  }
+
+  function fmtAcceleration(v, digits) {
+    return fmt(rawAccelerationToDisplay(v), digits || 4);
+  }
+
+  function fmtTime(v, digits) {
+    return fmt(rawTimeToDisplay(v), digits || 4);
+  }
+
+  function fmtAngle(v, digits) {
+    return fmt(Number(v) * 180 / Math.PI, digits || 4);
+  }
+
+  function fmtAngularMomentum(v, digits) {
+    return fmt(rawAngularMomentumToDisplay(v), digits || 4);
+  }
+
+  function unitSuffix(kind) {
+    var d = selectedDistanceUnit();
+    var t = selectedTimeUnit();
+    if (kind === "distance") return d;
+    if (kind === "velocity") return d + "/" + t;
+    if (kind === "acceleration") return d + "/" + t + "^2";
+    if (kind === "time") return t;
+    if (kind === "angle") return "deg";
+    if (kind === "angularMomentum") return d + "^2/" + t;
+    return "";
+  }
+
+  function columnLabel(col) {
+    var suffix = col.unit ? unitSuffix(col.unit) : "";
+    return suffix ? col.label + " " + suffix : col.label;
+  }
+
   var COLS = [
     { key: "name", label: "Name", group: null, fmt: function (_v, m) { return m.id; } },
     { key: "m", label: "Mass", group: "基础", fmt: function (v) { return fmt(v, 3); } },
-    { key: "r", label: "Radius", group: "基础", fmt: function (v) { return fmt(v, 4); } },
-    { key: "x", label: "x", group: "Pos", fmt: function (v) { return fmt(v, 4); } },
-    { key: "y", label: "y", group: "Pos", fmt: function (v) { return fmt(v, 4); } },
-    { key: "z", label: "z", group: "Pos", fmt: function (v) { return fmt(v, 4); } },
-    { key: "vx", label: "vx", group: "Vel", fmt: function (v) { return fmt(v, 4); } },
-    { key: "vy", label: "vy", group: "Vel", fmt: function (v) { return fmt(v, 4); } },
-    { key: "vz", label: "vz", group: "Vel", fmt: function (v) { return fmt(v, 4); } },
-    { key: "ax", label: "a.x", group: "Acceleration", fmt: function (v) { return fmt(v, 4); } },
-    { key: "ay", label: "a.y", group: "Acceleration", fmt: function (v) { return fmt(v, 4); } },
-    { key: "az", label: "a.z", group: "Acceleration", fmt: function (v) { return fmt(v, 4); } },
-    { key: "ngax", label: "a.x", group: "Non-Gravity Acc", fmt: function (v) { return fmt(v, 4); } },
-    { key: "ngay", label: "a.y", group: "Non-Gravity Acc", fmt: function (v) { return fmt(v, 4); } },
-    { key: "ngaz", label: "a.z", group: "Non-Gravity Acc", fmt: function (v) { return fmt(v, 4); } },
-    { key: "a", label: "a", group: "Orbit", fmt: function (v) { return fmt(v, 4); } },
+    { key: "r", label: "Radius", group: "基础", unit: "distance", fmt: function (v) { return fmtDistance(v, 4); } },
+    { key: "x", label: "x", group: "Pos", unit: "distance", fmt: function (v) { return fmtDistance(v, 4); } },
+    { key: "y", label: "y", group: "Pos", unit: "distance", fmt: function (v) { return fmtDistance(v, 4); } },
+    { key: "z", label: "z", group: "Pos", unit: "distance", fmt: function (v) { return fmtDistance(v, 4); } },
+    { key: "vx", label: "vx", group: "Vel", unit: "velocity", fmt: function (v) { return fmtVelocity(v, 4); } },
+    { key: "vy", label: "vy", group: "Vel", unit: "velocity", fmt: function (v) { return fmtVelocity(v, 4); } },
+    { key: "vz", label: "vz", group: "Vel", unit: "velocity", fmt: function (v) { return fmtVelocity(v, 4); } },
+    { key: "ax", label: "a.x", group: "Acceleration", unit: "acceleration", fmt: function (v) { return fmtAcceleration(v, 4); } },
+    { key: "ay", label: "a.y", group: "Acceleration", unit: "acceleration", fmt: function (v) { return fmtAcceleration(v, 4); } },
+    { key: "az", label: "a.z", group: "Acceleration", unit: "acceleration", fmt: function (v) { return fmtAcceleration(v, 4); } },
+    { key: "ngax", label: "a.x", group: "Non-Gravity Acc", unit: "acceleration", fmt: function (v) { return fmtAcceleration(v, 4); } },
+    { key: "ngay", label: "a.y", group: "Non-Gravity Acc", unit: "acceleration", fmt: function (v) { return fmtAcceleration(v, 4); } },
+    { key: "ngaz", label: "a.z", group: "Non-Gravity Acc", unit: "acceleration", fmt: function (v) { return fmtAcceleration(v, 4); } },
+    { key: "a", label: "a", group: "Orbit", unit: "distance", fmt: function (v) { return fmtDistance(v, 4); } },
     { key: "e", label: "e", group: "Orbit", fmt: function (v) { return fmt(v, 4); } },
-    { key: "inc", label: "i", group: "Orbit", fmt: function (v) { return fmt(v, 4); } },
-    { key: "Omega", label: "Ω", group: "Orbit", fmt: function (v) { return fmt(v, 4); } },
-    { key: "omega", label: "ω", group: "Orbit", fmt: function (v) { return fmt(v, 4); } },
-    { key: "f", label: "ν", group: "Orbit", fmt: function (v) { return fmt(v, 4); } },
-    { key: "P", label: "Period", group: "Derived", fmt: function (v) { return fmt(v, 3); } },
-    { key: "h_orb", label: "h", group: "Derived", fmt: function (v) { return fmt(v, 4); } },
-    { key: "d", label: "d", group: "Derived", fmt: function (v) { return fmt(v, 4); } },
-    { key: "r_peri", label: "r_peri", group: "Apsis", fmt: function (v) { return fmt(v, 4); } },
-    { key: "r_apo", label: "r_apo", group: "Apsis", fmt: function (v) { return fmt(v, 4); } },
-    { key: "rhill", label: "r_Hill", group: "Apsis", fmt: function (v) { return fmt(v, 4); } },
+    { key: "inc", label: "i", group: "Orbit", unit: "angle", fmt: function (v) { return fmtAngle(v, 4); } },
+    { key: "Omega", label: "Ω", group: "Orbit", unit: "angle", fmt: function (v) { return fmtAngle(v, 4); } },
+    { key: "omega", label: "ω", group: "Orbit", unit: "angle", fmt: function (v) { return fmtAngle(v, 4); } },
+    { key: "f", label: "ν", group: "Orbit", unit: "angle", fmt: function (v) { return fmtAngle(v, 4); } },
+    { key: "P", label: "Period", group: "Derived", unit: "time", fmt: function (v) { return fmtTime(v, 3); } },
+    { key: "h_orb", label: "h", group: "Derived", unit: "angularMomentum", fmt: function (v) { return fmtAngularMomentum(v, 4); } },
+    { key: "d", label: "d", group: "Derived", unit: "distance", fmt: function (v) { return fmtDistance(v, 4); } },
+    { key: "r_peri", label: "r_peri", group: "Apsis", unit: "distance", fmt: function (v) { return fmtDistance(v, 4); } },
+    { key: "r_apo", label: "r_apo", group: "Apsis", unit: "distance", fmt: function (v) { return fmtDistance(v, 4); } },
+    { key: "rhill", label: "r_Hill", group: "Apsis", unit: "distance", fmt: function (v) { return fmtDistance(v, 4); } },
   ];
 
   function renderTables() {
@@ -1040,7 +1323,7 @@
     COLS.forEach(function (c) {
       if (c.key === "name") return;
       var cls = c.group ? "col-group" : "";
-      html += '<th class="' + cls + '" data-sort="' + c.key + '">' + c.label + '</th>';
+      html += '<th class="' + cls + '" data-sort="' + c.key + '">' + columnLabel(c) + '</th>';
     });
     html += '</tr></thead><tbody>';
 
@@ -1078,9 +1361,10 @@
   }
 
   function accelSummary(s) {
+    var unit = unitSuffix("acceleration");
     return '<div class="accel-lines">' +
-      '<div>a xyz: ' + fmt(s.ax, 3) + ' / ' + fmt(s.ay, 3) + ' / ' + fmt(s.az, 3) + '</div>' +
-      '<div>nonG xyz: ' + fmt(s.ngax, 3) + ' / ' + fmt(s.ngay, 3) + ' / ' + fmt(s.ngaz, 3) + '</div>' +
+      '<div>a xyz ' + unit + ': ' + fmtAcceleration(s.ax, 3) + ' / ' + fmtAcceleration(s.ay, 3) + ' / ' + fmtAcceleration(s.az, 3) + '</div>' +
+      '<div>nonG xyz ' + unit + ': ' + fmtAcceleration(s.ngax, 3) + ' / ' + fmtAcceleration(s.ngay, 3) + ' / ' + fmtAcceleration(s.ngaz, 3) + '</div>' +
       '</div>';
   }
 
@@ -1098,7 +1382,10 @@
       active === $futureSamplesRange ||
       active === $futureSamplesInput ||
       active === $futureRefreshRange ||
-      active === $futureRefreshInput
+      active === $futureRefreshInput ||
+      active === $distanceUnit ||
+      active === $timeUnit ||
+      active === $sceneDistanceUnit
     );
     return Date.now() < tableInteractionUntil || Boolean(editingControl);
   }
@@ -1610,16 +1897,19 @@
     orbitCtx.font = "11px Cascadia Code, monospace";
     var ref = state.referenceBodyIdx == null ? "inertial" : bodyName(state.referenceBodyIdx);
     var focus = state.focusBodyIdx == null ? "none" : bodyName(state.focusBodyIdx);
-    var future = fmt(state.futureHorizon, 3);
-    if (state.futureAvailableHorizon > 0) future += "/" + fmt(state.futureAvailableHorizon, 3);
+    var timeUnit = selectedTimeUnit();
+    var distanceUnit = selectedDistanceUnit();
+    var future = fmt(rawTimeToDisplay(state.futureHorizon), 3);
+    if (state.futureAvailableHorizon > 0) future += "/" + fmt(rawTimeToDisplay(state.futureAvailableHorizon), 3);
+    future += " " + timeUnit;
     future += "  |  samples " + state.futureSamples;
-    if (state.futureDt > 0) future += " @ " + fmt(state.futureDt, 3);
+    if (state.futureDt > 0) future += " @ " + fmt(rawTimeToDisplay(state.futureDt), 3) + " " + timeUnit;
     var line =
       "ref " + ref +
       "  |  focus " + focus +
       "  |  future " + future +
-      "  |  fit " + fmt(fitExtent, 3) +
-      "  |  view " + fmt(viewportExtent, 3) +
+      "  |  fit " + fmt(rawDistanceToDisplay(fitExtent), 3) + " " + distanceUnit +
+      "  |  view " + fmt(rawDistanceToDisplay(viewportExtent), 3) + " " + distanceUnit +
       "  |  zoom " + fmt(orbitZoomFactor(), 3) + "x";
     drawTrimmedText(line, 10, height - 12, Math.max(40, width - 20));
   }
@@ -1627,7 +1917,7 @@
   // ---- Energy chart ----
   function updateEnergyChart() {
     energyChart.data.datasets[0].data = state.energyHistory.map(function (e) {
-      return { x: e.t, y: e.energy };
+      return { x: rawTimeToDisplay(e.t), y: e.energy };
     });
     energyChart.update("none");
   }

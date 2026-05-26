@@ -4,7 +4,7 @@
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>CDE2 Dashboard</title>
-<link rel="stylesheet" href="/static/style.css?v=spawn-orbit-1">
+<link rel="stylesheet" href="/static/style.css?v=spawn-units-1">
 <script src="/static/chart.umd.min.js"></script>
 </head>
 <body>
@@ -14,6 +14,39 @@
       <span id="ws-status" class="status disconnected">disconnected</span>
       <span id="sim-time">t = --</span>
       <span id="sim-info">--</span>
+      <label class="unit-control" title="Display distance unit for positions, radii, orbital distances, and create-body distance inputs">
+        <span>Dist</span>
+        <select id="distance-unit">
+          <option value="m">m</option>
+          <option value="km" selected>km</option>
+          <option value="Mm">Mm</option>
+          <option value="Gm">Gm</option>
+          <option value="AU">AU</option>
+        </select>
+      </label>
+      <label class="unit-control" title="Display time unit; velocities use Dist/Time">
+        <span>Time</span>
+        <select id="time-unit">
+          <option value="s">s</option>
+          <option value="min">min</option>
+          <option value="h">h</option>
+          <option value="d">d</option>
+          <option value="wk">wk</option>
+          <option value="mo">mo</option>
+          <option value="yr">yr</option>
+        </select>
+      </label>
+      <label class="unit-control" title="Internal dashboard distance unit after streamer position-scale; auto-filled when stream metadata is available">
+        <span>Scene</span>
+        <select id="scene-distance-unit">
+          <option value="cm">cm</option>
+          <option value="m">m</option>
+          <option value="km" selected>km</option>
+          <option value="Mm">Mm</option>
+          <option value="Gm">Gm</option>
+          <option value="AU">AU</option>
+        </select>
+      </label>
       <input id="search" type="text" placeholder="Filter bodies...">
     </div>
   </header>
@@ -36,7 +69,7 @@
               <input id="trail-length-value" type="number" min="1" max="20000" step="1" value="300">
             </label>
             <label class="future-control">
-              <span>Future s</span>
+              <span>Future</span>
               <input id="future-horizon" type="range" min="0" max="31536000" step="60" value="86400">
               <input id="future-horizon-value" type="number" min="0" max="31536000" step="60" value="86400">
             </label>
@@ -46,7 +79,7 @@
               <input id="future-samples-value" type="number" min="16" max="8192" step="1" value="720">
             </label>
             <label class="future-control">
-              <span>Refresh s</span>
+              <span>Refresh</span>
               <input id="future-refresh" type="range" min="1" max="86400" step="1" value="3600">
               <input id="future-refresh-value" type="number" min="0" max="31536000" step="1" value="3600">
             </label>
@@ -99,6 +132,6 @@
     </aside>
   </main>
 
-  <script src="/static/app.js?v=spawn-orbit-1"></script>
+  <script src="/static/app.js?v=spawn-units-1"></script>
 </body>
 </html>
