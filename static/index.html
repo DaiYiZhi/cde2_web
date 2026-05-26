@@ -4,7 +4,7 @@
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>CDE2 Dashboard</title>
-<link rel="stylesheet" href="/static/style.css?v=spawn-frame-1">
+<link rel="stylesheet" href="/static/style.css?v=spawn-fix-1">
 <script src="/static/chart.umd.min.js"></script>
 </head>
 <body>
@@ -80,8 +80,8 @@
             </label>
             <label class="future-control">
               <span>Refresh</span>
-              <input id="future-refresh" type="range" min="1" max="86400" step="1" value="3600">
-              <input id="future-refresh-value" type="number" min="0" max="31536000" step="1" value="3600">
+              <input id="future-refresh" type="range" min="60" max="86400" step="60" value="3600">
+              <input id="future-refresh-value" type="number" min="60" max="31536000" step="60" value="3600">
             </label>
             <label class="future-toggle">
               <input id="future-smooth" type="checkbox" checked>
@@ -132,6 +132,6 @@
     </aside>
   </main>
 
-  <script src="/static/app.js?v=spawn-frame-1"></script>
+  <script src="/static/app.js?v=spawn-fix-1"></script>
 </body>
 </html>

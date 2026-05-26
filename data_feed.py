@@ -96,6 +96,8 @@ def convert_create_bodies(packet: dict) -> dict:
     }
     if isinstance(packet.get("units"), dict):
         init["units"] = packet["units"]
+    if packet.get("G") is not None:
+        init["G"] = packet.get("G")
     if packet.get("position_scale") is not None:
         init["position_scale"] = packet.get("position_scale")
     if packet.get("radius_scale") is not None:

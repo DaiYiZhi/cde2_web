@@ -22,6 +22,7 @@ DEFAULT_INPUT = ROOT / "temp" / "rails" / "solar_system_de440.trk"
 DEFAULT_OUTPUT = ROOT / "temp" / "streams" / "rails_jolt_stream.jsonl"
 MAGIC = b"CDE2TRK1"
 SCHEMA = "rebound.jolt.kinematic.v1"
+MIN_FUTURE_EVERY = 60.0
 
 
 class RailTable:
@@ -328,6 +329,13 @@ def _int_setting(value: Any, fallback: int) -> int:
         return fallback
 
 
+def default_future_every(args: argparse.Namespace) -> float:
+    horizon = max(0.0, float(getattr(args, "future_horizon", 0.0) or 0.0))
+    if horizon > 0.0:
+        return max(MIN_FUTURE_EVERY, min(horizon / 24.0, 3600.0))
+    return MIN_FUTURE_EVERY
+
+
 def apply_future_settings(args: argparse.Namespace, command: dict[str, Any]) -> bool:
     if command.get("type") != "command" or command.get("command") != "future_settings":
         return False
@@ -344,7 +352,8 @@ def apply_future_settings(args: argparse.Namespace, command: dict[str, Any]) -> 
             args.future_samples = value
             changed = True
     if "future_every" in command:
-        value = max(0.0, _float_setting(command.get("future_every"), args.future_every))
+        requested = _float_setting(command.get("future_every"), args.future_every)
+        value = default_future_every(args) if requested <= 0.0 else max(MIN_FUTURE_EVERY, requested)
         if value != args.future_every:
             args.future_every = value
             changed = True
@@ -362,6 +371,12 @@ def apply_future_settings(args: argparse.Namespace, command: dict[str, Any]) -> 
             file=sys.stderr,
         )
     return changed
+
+
+def effective_future_every(args: argparse.Namespace, dt_out: float) -> float:
+    requested = float(args.future_every or 0.0)
+    cadence = default_future_every(args) if requested <= 0.0 else requested
+    return max(MIN_FUTURE_EVERY, cadence, float(dt_out or 0.0))
 
 
 def iter_times(t_end: float, dt_out: float):
@@ -386,7 +401,7 @@ def run(args: argparse.Namespace) -> None:
                 packet = future_trails_packet(table, 0.0, args)
                 if packet is not None:
                     sink.write(packet)
-                next_future_t = args.future_every if args.future_every > 0.0 else max(dt_out, 1.0)
+                next_future_t = effective_future_every(args, dt_out)
             try:
                 for t in iter_times(t_end, dt_out):
                     sink.write(snapshot_packet(table, table.sample(t), t, args))
@@ -402,7 +417,7 @@ def run(args: argparse.Namespace) -> None:
                             packet = future_trails_packet(table, t, args)
                             if packet is not None:
                                 sink.write(packet)
-                            next_future_t = t + (args.future_every if args.future_every > 0.0 else max(dt_out, 1.0))
+                            next_future_t = t + effective_future_every(args, dt_out)
                         else:
                             next_future_t = float("inf")
                     if future_worker is not None:
@@ -411,7 +426,7 @@ def run(args: argparse.Namespace) -> None:
                             sink.write(packet)
                         if t + 1.0e-9 >= next_future_t:
                             if future_worker.request(t, args):
-                                future_every = args.future_every if args.future_every > 0.0 else max(dt_out, 1.0)
+                                future_every = effective_future_every(args, dt_out)
                                 next_future_t = t + future_every
                     if args.realtime:
                         desired = t / args.time_scale

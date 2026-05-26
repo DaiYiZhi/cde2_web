@@ -112,6 +112,8 @@
   const FUTURE_HORIZON_MAX = 31536000;
   const FUTURE_HORIZON_DEFAULT_VERSION = "2";
   const OLD_DEFAULT_FUTURE_HORIZON = 3600;
+  const FUTURE_REFRESH_DEFAULT = 3600;
+  const FUTURE_REFRESH_MIN = 60;
   const FUTURE_SAMPLES_MAX = 8192;
   const FUTURE_DRAW_POINTS_MAX = 4096;
   const FUTURE_DRAW_TOTAL_POINTS_MAX = 32000;
@@ -334,7 +336,8 @@
   function syncFutureTimeControlBounds() {
     var maxDisplay = rawTimeToDisplay(FUTURE_HORIZON_MAX);
     var horizonStep = Math.max(rawTimeToDisplay(60), 1.0e-9);
-    var refreshStep = Math.max(rawTimeToDisplay(1), 1.0e-9);
+    var refreshMin = Math.max(rawTimeToDisplay(FUTURE_REFRESH_MIN), 1.0e-9);
+    var refreshStep = refreshMin;
     if ($futureRange) {
       $futureRange.min = "0";
       $futureRange.max = unitInputText(maxDisplay);
@@ -346,12 +349,12 @@
       $futureInput.step = unitInputText(horizonStep);
     }
     if ($futureRefreshRange) {
-      $futureRefreshRange.min = "0";
+      $futureRefreshRange.min = unitInputText(refreshMin);
       $futureRefreshRange.max = unitInputText(maxDisplay);
       $futureRefreshRange.step = unitInputText(refreshStep);
     }
     if ($futureRefreshInput) {
-      $futureRefreshInput.min = "0";
+      $futureRefreshInput.min = unitInputText(refreshMin);
       $futureRefreshInput.max = unitInputText(maxDisplay);
       $futureRefreshInput.step = unitInputText(refreshStep);
     }
@@ -536,7 +539,8 @@
   function setFutureRefresh(value, activeSource) {
     var parsed = Number(value);
     if (!isFinite(parsed)) parsed = state.futureRefresh;
-    var next = clamp(Math.round(parsed), 0, FUTURE_HORIZON_MAX);
+    if (!isFinite(parsed) || parsed <= 0) parsed = FUTURE_REFRESH_DEFAULT;
+    var next = clamp(Math.round(parsed), FUTURE_REFRESH_MIN, FUTURE_HORIZON_MAX);
     state.futureRefresh = next;
     var display = unitInputText(rawTimeToDisplay(next));
     if ($futureRefreshRange && activeSource !== "range") {
@@ -574,13 +578,14 @@
     if (!state.ws || state.ws.readyState !== WebSocket.OPEN) return;
     var samples = clamp(Math.round(state.futureSamples), 2, FUTURE_SAMPLES_MAX);
     var bodyCount = Math.max(1, state.bodies.length || 1);
+    var refresh = state.futureHorizon > 0 ? Math.max(FUTURE_REFRESH_MIN, Number(state.futureRefresh) || FUTURE_REFRESH_DEFAULT) : 0;
     state.ws.send(JSON.stringify({
       type: "command",
       target: "streamer",
       command: "future_settings",
       future_horizon: state.futureHorizon,
       future_samples: samples,
-      future_every: state.futureRefresh,
+      future_every: refresh,
       future_max_points: Math.min(500000, samples * bodyCount),
     }));
   }
@@ -967,6 +972,8 @@
   function handleMessage(msg) {
     if (msg.type === "init") {
       applySceneUnitFromStream(msg);
+      var previousFocus = state.focusBodyIdx;
+      var previousReference = state.referenceBodyIdx;
       state.bodies = msg.bodies;
       state.G = msg.G || 1.0;
       state.trails = {};
@@ -976,8 +983,8 @@
       state.futureDt = 0;
       state.energyHistory = [];
       state.events = [];
-      state.focusBodyIdx = null;
-      state.referenceBodyIdx = null;
+      state.focusBodyIdx = msg.bodies.some(function (b) { return b.idx === previousFocus; }) ? previousFocus : null;
+      state.referenceBodyIdx = msg.bodies.some(function (b) { return b.idx === previousReference; }) ? previousReference : null;
       state.viewExtentOverride = null;
       msg.bodies.forEach(function (b) {
         state.trails[b.idx] = [];

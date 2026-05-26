@@ -78,14 +78,17 @@ def _broadcast_with_grouping(server: DashboardServer, gravity_constant: float):
     body_meta = {}
     prev_velocities: dict[int, tuple[float, float, float]] = {}
     prev_t: float | None = None
+    current_gravity = gravity_constant
 
     def _handle(data: dict):
-        nonlocal prev_t, prev_velocities
+        nonlocal prev_t, prev_velocities, current_gravity
 
         if data["type"] == "init":
-            data["G"] = gravity_constant
+            current_gravity = _as_float(data.get("G"), gravity_constant)
+            data["G"] = current_gravity
             prev_t = None
             prev_velocities = {}
+            body_meta.clear()
             for b in data.get("bodies", []):
                 g = classify_body(b.get("m", 0.0), b.get("id", ""))
                 b["group"] = g
@@ -131,7 +134,7 @@ def _broadcast_with_grouping(server: DashboardServer, gravity_constant: float):
                     else:
                         b["ax"] = b["ay"] = b["az"] = 0.0
 
-            gravity = _compute_gravity_acceleration(bodies_list, gravity_constant)
+            gravity = _compute_gravity_acceleration(bodies_list, current_gravity)
             for b in bodies_list:
                 gx, gy, gz = gravity.get(int(b["idx"]), (0.0, 0.0, 0.0))
                 b["gax"] = gx
@@ -144,7 +147,7 @@ def _broadcast_with_grouping(server: DashboardServer, gravity_constant: float):
             # try to compute orbital elements
             try:
                 from orbital import compute_orbital_elements
-                orbits = compute_orbital_elements(gravity_constant, bodies_list, primary_index=0)
+                orbits = compute_orbital_elements(current_gravity, bodies_list, primary_index=0)
                 for b, orb in zip(bodies_list, orbits):
                     b["orbit"] = orb
             except Exception:

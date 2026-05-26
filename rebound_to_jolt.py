@@ -29,6 +29,7 @@ DEFAULT_GMAT_DIR = ROOT / "third_party" / "gmat" / "R2026a"
 rebound = None                                   # 全局缓存：已加载的 rebound 模块
 
 SCHEMA = "rebound.jolt.kinematic.v1"             # JSON 数据包协议版本标识
+MIN_FUTURE_EVERY = 60.0
 
 # ---------------- REBOUND 模块加载 ----------------
 
@@ -346,6 +347,7 @@ def create_packet(sim: Any, args: argparse.Namespace) -> dict[str, Any]:
     packet = {
         "type": "create_bodies",
         "schema": SCHEMA,
+        "G": float(sim.G) * float(args.position_scale or 1.0) ** 3,
         "position_scale": args.position_scale,
         "radius_scale": args.radius_scale,
         "bodies": bodies,
@@ -675,6 +677,13 @@ def _int_setting(value: Any, fallback: int) -> int:
         return fallback
 
 
+def default_future_every(args: argparse.Namespace) -> float:
+    horizon = max(0.0, float(getattr(args, "future_horizon", 0.0) or 0.0))
+    if horizon > 0.0:
+        return max(MIN_FUTURE_EVERY, min(horizon / 24.0, 3600.0))
+    return MIN_FUTURE_EVERY
+
+
 def apply_future_settings(args: argparse.Namespace, command: dict[str, Any]) -> bool:
     if command.get("type") != "command" or command.get("command") != "future_settings":
         return False
@@ -691,7 +700,8 @@ def apply_future_settings(args: argparse.Namespace, command: dict[str, Any]) -> 
             args.future_samples = value
             changed = True
     if "future_every" in command:
-        value = max(0.0, _float_setting(command.get("future_every"), args.future_every))
+        requested = _float_setting(command.get("future_every"), args.future_every)
+        value = default_future_every(args) if requested <= 0.0 else max(MIN_FUTURE_EVERY, requested)
         if value != args.future_every:
             args.future_every = value
             changed = True
@@ -709,6 +719,12 @@ def apply_future_settings(args: argparse.Namespace, command: dict[str, Any]) -> 
             file=sys.stderr,
         )
     return changed
+
+
+def effective_future_every(args: argparse.Namespace, dt_out: float) -> float:
+    requested = float(args.future_every or 0.0)
+    cadence = default_future_every(args) if requested <= 0.0 else requested
+    return max(MIN_FUTURE_EVERY, cadence, float(dt_out or 0.0))
 
 
 def _command_float(command: dict[str, Any], key: str, fallback: float = 0.0) -> float:
@@ -862,7 +878,7 @@ def run(args: argparse.Namespace) -> None:
         wall_start = time.perf_counter()              # 实时模式用的墙钟起点
         sim_start = float(sim.t)                       # 仿真起始时间
         lag_warning_count = 0
-        future_every = args.future_every if args.future_every > 0.0 else args.dt_out
+        future_every = effective_future_every(args, args.dt_out)
         next_future_t = float(sim.t) + future_every
         if future_worker is not None:
             packet = future_trails_packet(sim, args)
@@ -885,9 +901,10 @@ def run(args: argparse.Namespace) -> None:
                     if future_worker is not None:
                         future_worker.close()
                     future_worker = FutureTrailWorker() if args.future_horizon > 0.0 else None
-                    future_every = args.future_every if args.future_every > 0.0 else args.dt_out
+                    future_every = effective_future_every(args, args.dt_out)
                     next_future_t = float(sim.t)
                     if topology_changed:
+                        sink.write(create_packet(sim, args))
                         sink.write(snapshot_packet(sim, args))
                     if future_worker is not None and future_worker.request(sim, args):
                         next_future_t = float(sim.t) + future_every
