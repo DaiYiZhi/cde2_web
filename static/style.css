@@ -203,7 +203,7 @@ main { display: flex; height: calc(100vh - 45px); overflow: hidden; }
 
 .spawn-grid {
   display: grid;
-  grid-template-columns: repeat(4, minmax(0, 1fr)) auto;
+  grid-template-columns: repeat(5, minmax(0, 1fr)) auto;
   gap: 6px;
   align-items: end;
 }
@@ -237,6 +237,10 @@ main { display: flex; height: calc(100vh - 45px); overflow: hidden; }
 .spawn-grid button:disabled {
   opacity: .55;
   cursor: not-allowed;
+}
+#spawn-container[data-mode="orbit"] .spawn-state,
+#spawn-container[data-mode="state"] .spawn-orbit {
+  display: none;
 }
 
 @media (max-width: 900px) {

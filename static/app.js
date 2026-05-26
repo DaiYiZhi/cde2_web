@@ -56,10 +56,18 @@
   const $futureRefreshRange = document.getElementById("future-refresh");
   const $futureRefreshInput = document.getElementById("future-refresh-value");
   const $futureSmooth = document.getElementById("future-smooth");
+  const $spawnContainer = document.getElementById("spawn-container");
   const $spawnId = document.getElementById("spawn-id");
   const $spawnGroup = document.getElementById("spawn-group");
+  const $spawnMode = document.getElementById("spawn-mode");
   const $spawnFrame = document.getElementById("spawn-frame");
   const $spawnRadius = document.getElementById("spawn-radius");
+  const $spawnA = document.getElementById("spawn-a");
+  const $spawnE = document.getElementById("spawn-e");
+  const $spawnInc = document.getElementById("spawn-inc");
+  const $spawnRaan = document.getElementById("spawn-raan");
+  const $spawnArgp = document.getElementById("spawn-argp");
+  const $spawnTime = document.getElementById("spawn-time");
   const $spawnX = document.getElementById("spawn-x");
   const $spawnY = document.getElementById("spawn-y");
   const $spawnZ = document.getElementById("spawn-z");
@@ -437,6 +445,10 @@
     return isFinite(value) ? value : fallback;
   }
 
+  function spawnMode() {
+    return ($spawnMode && $spawnMode.value) || "orbit";
+  }
+
   function nextSpawnId() {
     do {
       spawnCounter += 1;
@@ -445,16 +457,120 @@
   }
 
   function selectedSpawnFrameIndex() {
-    var mode = $spawnFrame ? $spawnFrame.value : "inertial";
-    if (mode === "reference" && state.referenceBodyIdx != null) return state.referenceBodyIdx;
-    if (mode === "focus" && state.focusBodyIdx != null) return state.focusBodyIdx;
+    var frame = $spawnFrame ? $spawnFrame.value : "primary";
+    if (frame === "primary" && state.bodies.length) return state.bodies[0].idx;
+    if (frame === "reference" && state.referenceBodyIdx != null) return state.referenceBodyIdx;
+    if (frame === "focus" && state.focusBodyIdx != null) return state.focusBodyIdx;
     return -1;
+  }
+
+  function degToRad(degrees) {
+    return degrees * Math.PI / 180;
+  }
+
+  function positiveBodyMass(idx) {
+    var body = state.bodyState[idx];
+    var meta = bodyMetaByIdx(idx);
+    var mass = Number(body && body.m != null ? body.m : (meta && meta.m));
+    return isFinite(mass) && mass > 0 ? mass : 0;
+  }
+
+  function solveKeplerEllipse(meanAnomaly, eccentricity) {
+    var twoPi = Math.PI * 2;
+    var M = ((meanAnomaly % twoPi) + twoPi) % twoPi;
+    var E = eccentricity < 0.8 ? M : Math.PI;
+    for (var n = 0; n < 12; n++) {
+      var f = E - eccentricity * Math.sin(E) - M;
+      var fp = 1 - eccentricity * Math.cos(E);
+      if (Math.abs(fp) < 1.0e-14) break;
+      var dE = f / fp;
+      E -= dE;
+      if (Math.abs(dE) < 1.0e-12) break;
+    }
+    return E;
+  }
+
+  function rotatePerifocal(x, y, inc, raan, argp) {
+    var cosO = Math.cos(raan);
+    var sinO = Math.sin(raan);
+    var cosI = Math.cos(inc);
+    var sinI = Math.sin(inc);
+    var cosW = Math.cos(argp);
+    var sinW = Math.sin(argp);
+    return {
+      x: (cosO * cosW - sinO * sinW * cosI) * x + (-cosO * sinW - sinO * cosW * cosI) * y,
+      y: (sinO * cosW + cosO * sinW * cosI) * x + (-sinO * sinW + cosO * cosW * cosI) * y,
+      z: (sinW * sinI) * x + (cosW * sinI) * y,
+    };
+  }
+
+  function orbitalElementsToState(frameIdx) {
+    if (frameIdx < 0) {
+      throw new Error("orbit mode needs a central frame");
+    }
+    var centralMass = positiveBodyMass(frameIdx);
+    var mu = Number(state.G || 0) * centralMass;
+    if (!isFinite(mu) || mu <= 0) {
+      throw new Error("central body has no positive GM");
+    }
+    var a = spawnNumber($spawnA, 0);
+    var e = spawnNumber($spawnE, 0);
+    if (!isFinite(a) || a <= 0) throw new Error("a must be positive");
+    if (!isFinite(e) || e < 0 || e >= 1) throw new Error("e must be in [0, 1)");
+
+    var inc = degToRad(spawnNumber($spawnInc, 0));
+    var raan = degToRad(spawnNumber($spawnRaan, 0));
+    var argp = degToRad(spawnNumber($spawnArgp, 0));
+    var elapsed = spawnNumber($spawnTime, 0);
+    var n = Math.sqrt(mu / (a * a * a));
+    var E = solveKeplerEllipse(n * elapsed, e);
+    var cosE = Math.cos(E);
+    var sinE = Math.sin(E);
+    var root = Math.sqrt(Math.max(0, 1 - e * e));
+    var denom = Math.max(1.0e-15, 1 - e * cosE);
+    var xOrb = a * (cosE - e);
+    var yOrb = a * root * sinE;
+    var vxOrb = -a * n * sinE / denom;
+    var vyOrb = a * n * root * cosE / denom;
+    var r = rotatePerifocal(xOrb, yOrb, inc, raan, argp);
+    var v = rotatePerifocal(vxOrb, vyOrb, inc, raan, argp);
+    return { x: r.x, y: r.y, z: r.z, vx: v.x, vy: v.y, vz: v.z };
+  }
+
+  function spawnStateVector(frameIdx) {
+    if (spawnMode() === "orbit") {
+      return orbitalElementsToState(frameIdx);
+    }
+    return {
+      x: spawnNumber($spawnX, 0),
+      y: spawnNumber($spawnY, 0),
+      z: spawnNumber($spawnZ, 0),
+      vx: spawnNumber($spawnVx, 0),
+      vy: spawnNumber($spawnVy, 0),
+      vz: spawnNumber($spawnVz, 0),
+    };
+  }
+
+  function pushCommandEvent(ok, command, error) {
+    state.events.push({ type: "command_ack", ok: ok, command: command, error: error });
+    renderEvents();
   }
 
   function sendAddBodyCommand() {
     if (!state.ws || state.ws.readyState !== WebSocket.OPEN) return;
     var rawId = ($spawnId && $spawnId.value.trim()) || nextSpawnId();
     var group = ($spawnGroup && $spawnGroup.value) || "probe";
+    var frameIdx = selectedSpawnFrameIndex();
+    if (spawnMode() === "orbit" && frameIdx < 0 && state.bodies.length) {
+      frameIdx = state.bodies[0].idx;
+    }
+    var vector;
+    try {
+      vector = spawnStateVector(frameIdx);
+    } catch (err) {
+      pushCommandEvent(false, "add_body", err.message || String(err));
+      return;
+    }
     state.ws.send(JSON.stringify({
       type: "command",
       target: "streamer",
@@ -462,22 +578,28 @@
       body_id: rawId,
       display_name: rawId,
       group: group,
-      frame_idx: selectedSpawnFrameIndex(),
+      frame_idx: frameIdx,
       radius: Math.max(0, spawnNumber($spawnRadius, 0.02)),
-      x: spawnNumber($spawnX, 0),
-      y: spawnNumber($spawnY, 0),
-      z: spawnNumber($spawnZ, 0),
-      vx: spawnNumber($spawnVx, 0),
-      vy: spawnNumber($spawnVy, 0),
-      vz: spawnNumber($spawnVz, 0),
+      x: vector.x,
+      y: vector.y,
+      z: vector.z,
+      vx: vector.vx,
+      vy: vector.vy,
+      vz: vector.vz,
     }));
     if ($spawnId) $spawnId.value = nextSpawnId();
   }
 
   function initSpawnControls() {
     if (!$spawnCreate) return;
+    if ($spawnMode && $spawnContainer) {
+      $spawnContainer.dataset.mode = spawnMode();
+      $spawnMode.addEventListener("change", function () {
+        $spawnContainer.dataset.mode = spawnMode();
+      });
+    }
     $spawnCreate.addEventListener("click", sendAddBodyCommand);
-    [$spawnId, $spawnRadius, $spawnX, $spawnY, $spawnZ, $spawnVx, $spawnVy, $spawnVz].forEach(function (input) {
+    [$spawnId, $spawnRadius, $spawnA, $spawnE, $spawnInc, $spawnRaan, $spawnArgp, $spawnTime, $spawnX, $spawnY, $spawnZ, $spawnVx, $spawnVy, $spawnVz].forEach(function (input) {
       if (!input) return;
       input.addEventListener("keydown", function (e) {
         if (e.key === "Enter") sendAddBodyCommand();
