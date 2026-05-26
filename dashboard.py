@@ -90,7 +90,7 @@ def _broadcast_with_grouping(server: DashboardServer, gravity_constant: float):
             prev_velocities = {}
             body_meta.clear()
             for b in data.get("bodies", []):
-                g = classify_body(b.get("m", 0.0), b.get("id", ""))
+                g = classify_body(b.get("m", 0.0), b.get("id", ""), b.get("tags"))
                 b["group"] = g
                 body_meta[b["idx"]] = b
             server.broadcast(data)
@@ -118,6 +118,12 @@ def _broadcast_with_grouping(server: DashboardServer, gravity_constant: float):
                     body_meta[b["idx"]] = meta
                 if meta and "m" not in b:
                     b["m"] = meta.get("m", 0.0)
+                if meta and "r" not in b:
+                    b["r"] = meta.get("r", 0.0)
+                if meta and "tags" not in b:
+                    b["tags"] = meta.get("tags", {})
+                if meta and "display_name" not in b:
+                    b["display_name"] = meta.get("id", f"body {b['idx']}")
 
                 idx = int(b["idx"])
                 velocity = (

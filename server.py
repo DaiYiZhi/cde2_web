@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import math
 import threading
 from pathlib import Path
 from typing import Any, Callable
@@ -11,6 +12,19 @@ from typing import Any, Callable
 from aiohttp import web, WSMsgType
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
+
+
+def _json_safe(value: Any) -> Any:
+    # JS JSON.parse rejects NaN/Infinity tokens, so replace non-finite floats with None.
+    if isinstance(value, float):
+        return value if math.isfinite(value) else None
+    if isinstance(value, dict):
+        return {k: _json_safe(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_json_safe(v) for v in value]
+    if isinstance(value, tuple):
+        return [_json_safe(v) for v in value]
+    return value
 
 
 class DashboardServer:
@@ -33,7 +47,7 @@ class DashboardServer:
         self._thread.start()
 
     def broadcast(self, data: dict[str, Any]) -> None:
-        text = json.dumps(data, ensure_ascii=False)
+        text = json.dumps(_json_safe(data), ensure_ascii=False, allow_nan=False)
         if data.get("type") == "init":
             self._last_init = text
         elif data.get("type") == "state":
@@ -106,7 +120,7 @@ class DashboardServer:
         }
         if error:
             response["error"] = error
-        await ws.send_str(json.dumps(response, ensure_ascii=False))
+        await ws.send_str(json.dumps(_json_safe(response), ensure_ascii=False, allow_nan=False))
 
     def _run(self) -> None:
         self._loop = asyncio.new_event_loop()

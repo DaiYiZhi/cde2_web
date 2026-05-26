@@ -4,7 +4,7 @@
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>CDE2 Dashboard</title>
-<link rel="stylesheet" href="/static/style.css?v=spawn-fix-1">
+<link rel="stylesheet" href="/static/style.css?v=raw-unit-1">
 <script src="/static/chart.umd.min.js"></script>
 </head>
 <body>
@@ -17,6 +17,7 @@
       <label class="unit-control" title="Display distance unit for positions, radii, orbital distances, and create-body distance inputs">
         <span>Dist</span>
         <select id="distance-unit">
+          <option value="cm">cm</option>
           <option value="m">m</option>
           <option value="km" selected>km</option>
           <option value="Mm">Mm</option>
@@ -36,9 +37,9 @@
           <option value="yr">yr</option>
         </select>
       </label>
-      <label class="unit-control" title="Internal dashboard distance unit after streamer position-scale; auto-filled when stream metadata is available">
-        <span>Scene</span>
-        <select id="scene-distance-unit">
+      <label class="unit-control" title="Raw stream distance unit after streamer position-scale; auto-filled from stream metadata">
+        <span>Raw</span>
+        <select id="scene-distance-unit" disabled>
           <option value="cm">cm</option>
           <option value="m">m</option>
           <option value="km" selected>km</option>
@@ -115,6 +116,7 @@
           <label class="spawn-orbit"><span>i deg</span><input id="spawn-inc" type="number" step="any" value="0"></label>
           <label class="spawn-orbit"><span>Ω deg</span><input id="spawn-raan" type="number" step="any" value="0"></label>
           <label class="spawn-orbit"><span>ω deg</span><input id="spawn-argp" type="number" step="any" value="0"></label>
+          <label class="spawn-orbit"><span>φ deg</span><input id="spawn-phi" type="number" step="any" value="0"></label>
           <label class="spawn-orbit"><span>T</span><input id="spawn-time" type="number" step="any" value="0"></label>
           <label class="spawn-state"><span>x</span><input id="spawn-x" type="number" step="any" value="0"></label>
           <label class="spawn-state"><span>y</span><input id="spawn-y" type="number" step="any" value="0"></label>
@@ -132,6 +134,6 @@
     </aside>
   </main>
 
-  <script src="/static/app.js?v=spawn-fix-1"></script>
+  <script src="/static/app.js?v=raw-unit-1"></script>
 </body>
 </html>

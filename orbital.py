@@ -11,6 +11,9 @@ import math
 from typing import Any
 
 
+OrbitValue = float | None
+
+
 ORBIT_KEYS = (
     "a",
     "e",
@@ -33,7 +36,7 @@ def compute_orbital_elements(
     G: float,
     bodies: list[dict[str, Any]],
     primary_index: int = 0,
-) -> list[dict[str, float]]:
+) -> list[dict[str, OrbitValue]]:
     """Compute classical orbital elements for each body relative to a primary."""
     if not bodies:
         return []
@@ -50,7 +53,7 @@ def compute_orbital_elements(
     return results
 
 
-def _orbit_for_body(G: float, body: dict[str, Any], primary: dict[str, Any]) -> dict[str, float]:
+def _orbit_for_body(G: float, body: dict[str, Any], primary: dict[str, Any]) -> dict[str, OrbitValue]:
     try:
         px, py, pz = _vec(primary, "x", "y", "z")
         pvx, pvy, pvz = _vec(primary, "vx", "vy", "vz")
@@ -103,12 +106,12 @@ def _orbit_for_body(G: float, body: dict[str, Any], primary: dict[str, Any]) -> 
 
         if math.isfinite(semi_major) and semi_major > 0.0:
             mean_motion = math.sqrt(mu / (semi_major * semi_major * semi_major))
-            period = 2.0 * math.pi / mean_motion if mean_motion > 0.0 else math.inf
+            period = 2.0 * math.pi / mean_motion if mean_motion > 0.0 else None
             r_peri = semi_major * (1.0 - ecc)
             r_apo = semi_major * (1.0 + ecc) if ecc < 1.0 else 0.0
         else:
             mean_motion = 0.0
-            period = math.inf
+            period = None
             r_peri = 0.0
             r_apo = 0.0
 
@@ -136,12 +139,12 @@ def _orbit_for_body(G: float, body: dict[str, Any], primary: dict[str, Any]) -> 
         return _nan_orbit()
 
 
-def _primary_orbit() -> dict[str, float]:
+def _primary_orbit() -> dict[str, OrbitValue]:
     return {key: 0.0 for key in ORBIT_KEYS}
 
 
-def _nan_orbit() -> dict[str, float]:
-    return {key: float("nan") for key in ORBIT_KEYS}
+def _nan_orbit() -> dict[str, OrbitValue]:
+    return {key: None for key in ORBIT_KEYS}
 
 
 def _float(value: Any) -> float:

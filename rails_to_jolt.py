@@ -23,6 +23,11 @@ DEFAULT_OUTPUT = ROOT / "temp" / "streams" / "rails_jolt_stream.jsonl"
 MAGIC = b"CDE2TRK1"
 SCHEMA = "rebound.jolt.kinematic.v1"
 MIN_FUTURE_EVERY = 60.0
+G_BY_DISTANCE_UNIT = {
+    "cm": 6.67430e-5,
+    "m": 6.67430e-11,
+    "km": 6.67430e-20,
+}
 
 
 class RailTable:
@@ -227,6 +232,160 @@ def dynamic_state_at(body: dict[str, Any], t: float) -> tuple[float, float, floa
     return (x + vx * dt, y + vy * dt, z + vz * dt, vx, vy, vz)
 
 
+def source_gravity_constant(table: RailTable) -> float | None:
+    units = table.header.get("units", {})
+    source_unit = str(units.get("position", "")).lower() if isinstance(units, dict) else ""
+    return G_BY_DISTANCE_UNIT.get(source_unit)
+
+
+def scaled_gravity_constant(table: RailTable, args: argparse.Namespace) -> float | None:
+    source_g = source_gravity_constant(table)
+    if source_g is None:
+        return None
+    return source_g * float(args.position_scale or 1.0) ** 3
+
+
+def gravity_sources(table: RailTable) -> list[tuple[int, float]]:
+    sources: list[tuple[int, float]] = []
+    for i, body in enumerate(table.bodies):
+        try:
+            mass = float(body.get("mass_kg", 0.0))
+        except (TypeError, ValueError):
+            mass = 0.0
+        if mass > 0.0:
+            sources.append((i, mass))
+    return sources
+
+
+def dynamic_acceleration(
+    position: tuple[float, float, float],
+    rail_states: list[tuple[float, float, float, float, float, float]],
+    sources: list[tuple[int, float]],
+    G: float,
+    softening: float,
+) -> tuple[float, float, float]:
+    x, y, z = position
+    ax = ay = az = 0.0
+    eps2 = max(0.0, softening) ** 2
+    for source_index, mass in sources:
+        sx, sy, sz = rail_states[source_index][:3]
+        dx = sx - x
+        dy = sy - y
+        dz = sz - z
+        r2 = dx * dx + dy * dy + dz * dz + eps2
+        if r2 <= 0.0:
+            continue
+        inv_r = r2 ** -0.5
+        factor = G * mass * inv_r * inv_r * inv_r
+        ax += dx * factor
+        ay += dy * factor
+        az += dz * factor
+    return ax, ay, az
+
+
+def rk4_dynamic_step(
+    state: tuple[float, float, float, float, float, float],
+    dt: float,
+    rail_start: list[tuple[float, float, float, float, float, float]],
+    rail_mid: list[tuple[float, float, float, float, float, float]],
+    rail_end: list[tuple[float, float, float, float, float, float]],
+    sources: list[tuple[int, float]],
+    G: float,
+    softening: float,
+) -> tuple[float, float, float, float, float, float]:
+    def deriv(
+        rail_states: list[tuple[float, float, float, float, float, float]],
+        x: float,
+        y: float,
+        z: float,
+        vx: float,
+        vy: float,
+        vz: float,
+    ) -> tuple[float, float, float, float, float, float]:
+        ax, ay, az = dynamic_acceleration((x, y, z), rail_states, sources, G, softening)
+        return vx, vy, vz, ax, ay, az
+
+    x, y, z, vx, vy, vz = state
+    k1 = deriv(rail_start, x, y, z, vx, vy, vz)
+    k2 = deriv(
+        rail_mid,
+        x + k1[0] * dt * 0.5,
+        y + k1[1] * dt * 0.5,
+        z + k1[2] * dt * 0.5,
+        vx + k1[3] * dt * 0.5,
+        vy + k1[4] * dt * 0.5,
+        vz + k1[5] * dt * 0.5,
+    )
+    k3 = deriv(
+        rail_mid,
+        x + k2[0] * dt * 0.5,
+        y + k2[1] * dt * 0.5,
+        z + k2[2] * dt * 0.5,
+        vx + k2[3] * dt * 0.5,
+        vy + k2[4] * dt * 0.5,
+        vz + k2[5] * dt * 0.5,
+    )
+    k4 = deriv(
+        rail_end,
+        x + k3[0] * dt,
+        y + k3[1] * dt,
+        z + k3[2] * dt,
+        vx + k3[3] * dt,
+        vy + k3[4] * dt,
+        vz + k3[5] * dt,
+    )
+    values = []
+    for i, value in enumerate(state):
+        values.append(value + dt * (k1[i] + 2.0 * k2[i] + 2.0 * k3[i] + k4[i]) / 6.0)
+    return tuple(values)  # type: ignore[return-value]
+
+
+def advance_dynamic_bodies(
+    table: RailTable,
+    args: argparse.Namespace,
+    dynamic_bodies: list[dict[str, Any]],
+    t0: float,
+    t1: float,
+) -> None:
+    if not dynamic_bodies or t1 == t0:
+        return
+    if not getattr(args, "dynamic_gravity", True):
+        for body in dynamic_bodies:
+            body["state"] = dynamic_state_at(body, t1)
+            body["t0"] = float(t1)
+        return
+
+    G = source_gravity_constant(table)
+    sources = gravity_sources(table)
+    if G is None or G <= 0.0 or not sources:
+        for body in dynamic_bodies:
+            body["state"] = dynamic_state_at(body, t1)
+            body["t0"] = float(t1)
+        return
+
+    max_step = max(1.0e-9, float(getattr(args, "dynamic_max_step", 60.0) or 60.0))
+    total_dt = float(t1) - float(t0)
+    steps = max(1, int(abs(total_dt) / max_step) + (1 if abs(total_dt) % max_step > 1.0e-9 else 0))
+    dt = total_dt / steps
+    softening = float(getattr(args, "dynamic_softening", 0.0) or 0.0)
+
+    body_states = [dynamic_state_at(body, t0) for body in dynamic_bodies]
+    t = float(t0)
+    for _ in range(steps):
+        rail_start = table.sample(t)
+        rail_mid = table.sample(t + dt * 0.5)
+        rail_end = table.sample(t + dt)
+        body_states = [
+            rk4_dynamic_step(state, dt, rail_start, rail_mid, rail_end, sources, G, softening)
+            for state in body_states
+        ]
+        t += dt
+
+    for body, state in zip(dynamic_bodies, body_states):
+        body["state"] = state
+        body["t0"] = float(t1)
+
+
 def create_packet(table: RailTable, args: argparse.Namespace, dynamic_bodies: list[dict[str, Any]] | None = None) -> dict[str, Any]:
     bodies = []
     for i, body in enumerate(table.bodies):
@@ -268,6 +427,7 @@ def create_packet(table: RailTable, args: argparse.Namespace, dynamic_bodies: li
     return {
         "type": "create_bodies",
         "schema": SCHEMA,
+        "G": scaled_gravity_constant(table, args),
         "units": table.header.get("units", {}),
         "position_scale": args.position_scale,
         "radius_scale": args.radius_scale,
@@ -286,6 +446,13 @@ def snapshot_packet(
     bodies = []
     for i, state in enumerate(states):
         meta = table.bodies[i]
+        radius = float(meta.get("radius", args.default_radius)) * args.radius_scale
+        tags = {
+            "group": meta.get("group", "unknown"),
+            "source": "rail",
+            "barycenter": bool(meta.get("barycenter", False)),
+            "requires_kernel": meta.get("requires_kernel"),
+        }
         bodies.append(
             {
                 "body_id": meta.get("body_id", f"rail_{i}"),
@@ -295,6 +462,9 @@ def snapshot_packet(
                 "linear_velocity": [state[3] * scale, state[4] * scale, state[5] * scale],
                 "angular_velocity": [0.0, 0.0, 0.0],
                 "mass": float(meta.get("mass_kg", 0.0)),
+                "radius": radius,
+                "display_name": meta.get("display_name"),
+                "tags": tags,
             }
         )
     for body in dynamic_bodies or []:
@@ -308,6 +478,7 @@ def snapshot_packet(
                 "linear_velocity": [state[3] * scale, state[4] * scale, state[5] * scale],
                 "angular_velocity": [0.0, 0.0, 0.0],
                 "mass": 0.0,
+                "radius": float(body.get("radius", args.default_radius)) * args.radius_scale,
                 "display_name": body.get("display_name"),
                 "tags": body.get("tags", {}),
             }
@@ -421,6 +592,47 @@ def default_future_every(args: argparse.Namespace) -> float:
     return MIN_FUTURE_EVERY
 
 
+def _valid_frame_idx(table: RailTable, dynamic_bodies: list[dict[str, Any]], frame_idx: int) -> bool:
+    if 0 <= frame_idx < table.body_count:
+        return True
+    return any(int(body.get("source_index", -1)) == frame_idx for body in dynamic_bodies)
+
+
+def _frame_idx_by_id(table: RailTable, dynamic_bodies: list[dict[str, Any]], frame_id: Any) -> int:
+    wanted = _normalize_id(frame_id)
+    if not wanted:
+        return -1
+    for i, body in enumerate(table.bodies):
+        candidates = {
+            _normalize_id(body.get("body_id")),
+            _normalize_id(body.get("display_name")),
+        }
+        if wanted in candidates:
+            return i
+    for body in dynamic_bodies:
+        candidates = {
+            _normalize_id(body.get("body_id")),
+            _normalize_id(body.get("display_name")),
+        }
+        if wanted in candidates:
+            return int(body.get("source_index", -1))
+    return -1
+
+
+def resolve_command_frame_idx(
+    table: RailTable,
+    dynamic_bodies: list[dict[str, Any]],
+    command: dict[str, Any],
+) -> int:
+    requested = _command_int(command, "frame_idx", -1)
+    by_id = _frame_idx_by_id(table, dynamic_bodies, command.get("frame_body_id"))
+    if by_id >= 0 and (not _valid_frame_idx(table, dynamic_bodies, requested) or requested != by_id):
+        return by_id
+    if _valid_frame_idx(table, dynamic_bodies, requested):
+        return requested
+    return by_id
+
+
 def _frame_state(
     table: RailTable,
     states: list[tuple[float, float, float, float, float, float]],
@@ -461,8 +673,17 @@ def apply_add_body_command(
     if radius_scale == 0.0:
         radius_scale = 1.0
 
-    frame_idx = _command_int(command, "frame_idx", -1)
+    frame_mode = str(command.get("frame_mode") or "").strip().lower()
+    frame_idx = resolve_command_frame_idx(table, dynamic_bodies, command)
     frame = _frame_state(table, states, dynamic_bodies, frame_idx, t)
+    if frame is None and frame_mode not in ("", "inertial"):
+        print(
+            "[rails_to_jolt] rejected add_body "
+            f"{body_id!r}: frame {command.get('frame_body_id')!r}/{command.get('frame_idx')!r} "
+            f"for mode {frame_mode!r} was not found",
+            file=sys.stderr,
+        )
+        return False
     base_x, base_y, base_z, base_vx, base_vy, base_vz = frame or (0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
     state = (
         base_x + _command_float(command, "x") / position_scale,
@@ -486,10 +707,17 @@ def apply_add_body_command(
                 "source": "web",
                 "dynamic": True,
                 "rail_overlay": True,
+                "frame_mode": frame_mode or "inertial",
+                "frame_idx": frame_idx if frame is not None else None,
+                "frame_body_id": command.get("frame_body_id"),
             },
         }
     )
-    print(f"[rails_to_jolt] added dynamic overlay body {body_id!r} at index {index}", file=sys.stderr)
+    print(
+        f"[rails_to_jolt] added dynamic overlay body {body_id!r} at index {index} "
+        f"frame={frame_idx if frame is not None else 'inertial'}",
+        file=sys.stderr,
+    )
     return True
 
 
@@ -553,6 +781,7 @@ def run(args: argparse.Namespace) -> None:
             sink.write(create_packet(table, args, dynamic_bodies))
             future_worker = FutureTrailWorker(args.input) if args.future_horizon > 0.0 else None
             next_future_t = 0.0
+            last_dynamic_t = 0.0
             wall_start = time.perf_counter()
             lag_warning_count = 0
             if future_worker is not None:
@@ -563,6 +792,7 @@ def run(args: argparse.Namespace) -> None:
             try:
                 for t in iter_times(t_end, dt_out):
                     states = table.sample(t)
+                    advance_dynamic_bodies(table, args, dynamic_bodies, last_dynamic_t, t)
                     sink.write(snapshot_packet(table, states, t, args, dynamic_bodies))
                     settings_changed = False
                     topology_changed = False
@@ -601,6 +831,7 @@ def run(args: argparse.Namespace) -> None:
                         elif lag_warning_count < 5 and -delay > 1:
                             print(f"[rails_to_jolt] realtime lag {-delay:.2f}s", file=sys.stderr)
                             lag_warning_count += 1
+                    last_dynamic_t = t
             finally:
                 if future_worker is not None:
                     packet = future_worker.pop_ready(wait=True)
@@ -627,6 +858,10 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--future-samples", type=int, default=128, help="Samples per future trail packet.")
     parser.add_argument("--future-every", type=float, default=3600.0, help="Future trail recompute interval in rail seconds.")
     parser.add_argument("--future-max-points", type=int, default=6000, help="Maximum total points per future trail packet; 0 disables capping.")
+    parser.add_argument("--dynamic-max-step", type=float, default=60.0, help="Maximum integration step for web-created dynamic bodies, in seconds.")
+    parser.add_argument("--dynamic-softening", type=float, default=0.0, help="Gravity softening length for dynamic bodies, in rail distance units.")
+    parser.add_argument("--no-dynamic-gravity", dest="dynamic_gravity", action="store_false", help="Use constant-velocity overlays for web-created bodies.")
+    parser.set_defaults(dynamic_gravity=True)
     parser.add_argument("--mode", choices=("stdout", "file", "tcp", "udp"), default="stdout")
     parser.add_argument("--output", default=str(DEFAULT_OUTPUT), help="File output path.")
     parser.add_argument("--host", default="127.0.0.1", help="TCP/UDP host.")

@@ -767,6 +767,32 @@ def _unique_body_id(sim: Any, args: argparse.Namespace, requested: str) -> str:
     return candidate
 
 
+def _frame_idx_by_id(sim: Any, args: argparse.Namespace, frame_id: Any) -> int:
+    wanted = _normalize_id(frame_id)
+    if not wanted:
+        return -1
+    for i, p in enumerate(sim.particles):
+        meta = body_metadata(args, i)
+        candidates = {
+            _normalize_id(particle_name(i, p, args)),
+            _normalize_id(meta.get("body_id")),
+            _normalize_id(meta.get("display_name")),
+        }
+        if wanted in candidates:
+            return i
+    return -1
+
+
+def resolve_command_frame_idx(sim: Any, args: argparse.Namespace, command: dict[str, Any]) -> int:
+    requested = _command_int(command, "frame_idx", -1)
+    by_id = _frame_idx_by_id(sim, args, command.get("frame_body_id"))
+    if by_id >= 0 and (not (0 <= requested < len(sim.particles)) or requested != by_id):
+        return by_id
+    if 0 <= requested < len(sim.particles):
+        return requested
+    return by_id
+
+
 def apply_add_body_command(sim: Any, args: argparse.Namespace, command: dict[str, Any]) -> bool:
     if command.get("type") != "command" or command.get("command") != "add_body":
         return False
@@ -785,8 +811,17 @@ def apply_add_body_command(sim: Any, args: argparse.Namespace, command: dict[str
     if radius_scale == 0.0:
         radius_scale = 1.0
 
-    frame_idx = _command_int(command, "frame_idx", -1)
+    frame_mode = str(command.get("frame_mode") or "").strip().lower()
+    frame_idx = resolve_command_frame_idx(sim, args, command)
     frame = sim.particles[frame_idx] if 0 <= frame_idx < len(sim.particles) else None
+    if frame is None and frame_mode not in ("", "inertial"):
+        print(
+            "[rebound_to_jolt] rejected add_body "
+            f"{body_id!r}: frame {command.get('frame_body_id')!r}/{command.get('frame_idx')!r} "
+            f"for mode {frame_mode!r} was not found",
+            file=sys.stderr,
+        )
+        return False
     base_x = float(frame.x) if frame is not None else 0.0
     base_y = float(frame.y) if frame is not None else 0.0
     base_z = float(frame.z) if frame is not None else 0.0
@@ -820,11 +855,15 @@ def apply_add_body_command(sim: Any, args: argparse.Namespace, command: dict[str
                 "source": "web",
                 "dynamic": True,
                 "restricted_nbody": True,
+                "frame_mode": frame_mode or "inertial",
+                "frame_idx": frame_idx if frame is not None else None,
+                "frame_body_id": command.get("frame_body_id"),
             },
         }
     )
     print(
-        f"[rebound_to_jolt] added massless body {body_id!r} at index {index}",
+        f"[rebound_to_jolt] added massless body {body_id!r} at index {index} "
+        f"frame={frame_idx if frame is not None else 'inertial'}",
         file=sys.stderr,
     )
     return True

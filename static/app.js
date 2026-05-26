@@ -30,6 +30,7 @@
     focusBodyIdx: null,
     referenceBodyIdx: null,
     viewExtentOverride: null,
+    sceneDistanceUnit: "km",
     sortCol: null,
     sortAsc: true,
     filterText: "",
@@ -70,6 +71,7 @@
   const $spawnInc = document.getElementById("spawn-inc");
   const $spawnRaan = document.getElementById("spawn-raan");
   const $spawnArgp = document.getElementById("spawn-argp");
+  const $spawnPhi = document.getElementById("spawn-phi");
   const $spawnTime = document.getElementById("spawn-time");
   const $spawnX = document.getElementById("spawn-x");
   const $spawnY = document.getElementById("spawn-y");
@@ -241,7 +243,7 @@
   }
 
   function selectedSceneDistanceUnit() {
-    return selectedUnit($sceneDistanceUnit, DISTANCE_UNIT_KM, "km");
+    return DISTANCE_UNIT_KM[state.sceneDistanceUnit] != null ? state.sceneDistanceUnit : "km";
   }
 
   function selectedTimeUnit() {
@@ -393,19 +395,18 @@
     if (!isFinite(sourceKm) || !isFinite(scale) || scale <= 0) return;
     var inferred = findDistanceUnitForKm(sourceKm / scale);
     if (!inferred || !$sceneDistanceUnit.querySelector('option[value="' + inferred + '"]')) return;
+    state.sceneDistanceUnit = inferred;
     $sceneDistanceUnit.value = inferred;
-    try {
-      localStorage.setItem("cde2.sceneDistanceUnit", inferred);
-    } catch (_err) {
-      // Local storage can be unavailable in restricted browser contexts.
-    }
   }
 
   function initUnitControls() {
+    if ($sceneDistanceUnit) {
+      $sceneDistanceUnit.disabled = true;
+      $sceneDistanceUnit.value = state.sceneDistanceUnit;
+    }
     [
       [$distanceUnit, "cde2.distanceUnit", DISTANCE_UNIT_KM, "km"],
       [$timeUnit, "cde2.timeUnit", TIME_UNIT_SECONDS, "s"],
-      [$sceneDistanceUnit, "cde2.sceneDistanceUnit", DISTANCE_UNIT_KM, "km"],
     ].forEach(function (entry) {
       var select = entry[0];
       var key = entry[1];
@@ -702,20 +703,48 @@
   }
 
   function primaryBodyIdx() {
-    return state.bodies.length ? state.bodies[0].idx : -1;
+    if (!state.bodies.length) return -1;
+    var idx = Number(state.bodies[0].idx);
+    return isFinite(idx) ? idx : -1;
+  }
+
+  function selectedSpawnFrameKind() {
+    return ($spawnFrame && $spawnFrame.value) || "primary";
   }
 
   function selectedSpawnFrameIndex() {
-    var frame = $spawnFrame ? $spawnFrame.value : "primary";
+    var frame = selectedSpawnFrameKind();
     if (frame === "primary") return primaryBodyIdx();
     if (frame === "reference") {
-      return state.referenceBodyIdx != null ? state.referenceBodyIdx : primaryBodyIdx();
+      var referenceMeta = bodyMetaByIdx(state.referenceBodyIdx);
+      var referenceIdx = referenceMeta ? Number(referenceMeta.idx) : NaN;
+      return isFinite(referenceIdx) ? referenceIdx : -1;
     }
     if (frame === "focus") {
-      if (state.focusBodyIdx != null) return state.focusBodyIdx;
-      return state.referenceBodyIdx != null ? state.referenceBodyIdx : primaryBodyIdx();
+      var focusMeta = bodyMetaByIdx(state.focusBodyIdx);
+      var focusIdx = focusMeta ? Number(focusMeta.idx) : NaN;
+      return isFinite(focusIdx) ? focusIdx : -1;
     }
     return -1;
+  }
+
+  function validateSpawnFrame(frameIdx) {
+    var frame = selectedSpawnFrameKind();
+    if (frame === "reference" && frameIdx < 0) {
+      throw new Error("Frame is reference, but no reference body is set");
+    }
+    if (frame === "focus" && frameIdx < 0) {
+      throw new Error("Frame is focus, but no focused body is set");
+    }
+    if (frame === "primary" && frameIdx < 0) {
+      throw new Error("Frame is primary, but no primary body is available");
+    }
+    if (spawnMode() === "orbit" && frame === "inertial") {
+      throw new Error("elements mode needs a body frame; choose reference, focus, or primary");
+    }
+    if (spawnMode() === "orbit" && frameIdx < 0) {
+      throw new Error("elements mode needs a valid central body frame");
+    }
   }
 
   function degToRad(degrees) {
@@ -727,6 +756,13 @@
     var meta = bodyMetaByIdx(idx);
     var mass = Number(body && body.m != null ? body.m : (meta && meta.m));
     return isFinite(mass) && mass > 0 ? mass : 0;
+  }
+
+  function positiveBodyRadius(idx) {
+    var body = state.bodyState[idx];
+    var meta = bodyMetaByIdx(idx);
+    var radius = Number(body && body.r != null ? body.r : (meta && meta.r));
+    return isFinite(radius) && radius > 0 ? radius : 0;
   }
 
   function solveKeplerEllipse(meanAnomaly, eccentricity) {
@@ -742,6 +778,15 @@
       if (Math.abs(dE) < 1.0e-12) break;
     }
     return E;
+  }
+
+  function eccentricAnomalyFromTrue(trueAnomaly, eccentricity) {
+    var cosNu = Math.cos(trueAnomaly);
+    var sinNu = Math.sin(trueAnomaly);
+    var denom = 1 + eccentricity * cosNu;
+    if (Math.abs(denom) < 1.0e-15) return Math.PI;
+    var root = Math.sqrt(Math.max(0, 1 - eccentricity * eccentricity));
+    return Math.atan2(root * sinNu / denom, (eccentricity + cosNu) / denom);
   }
 
   function rotatePerifocal(x, y, inc, raan, argp) {
@@ -771,13 +816,24 @@
     var e = spawnNumber($spawnE, 0);
     if (!isFinite(a) || a <= 0) throw new Error("a must be positive");
     if (!isFinite(e) || e < 0 || e >= 1) throw new Error("e must be in [0, 1)");
+    var centralRadius = positiveBodyRadius(frameIdx);
+    var periapsis = a * (1 - e);
+    if (centralRadius > 0 && periapsis <= centralRadius) {
+      throw new Error(
+        "periapsis is inside " + bodyName(frameIdx) +
+        "; q must be > " + fmt(rawDistanceToDisplay(centralRadius), 5) + " " + selectedDistanceUnit()
+      );
+    }
 
     var inc = degToRad(spawnNumber($spawnInc, 0));
     var raan = degToRad(spawnNumber($spawnRaan, 0));
     var argp = degToRad(spawnNumber($spawnArgp, 0));
+    var phi = degToRad(spawnNumber($spawnPhi, 0));
     var elapsed = displayTimeToRaw(spawnNumber($spawnTime, 0));
     var n = Math.sqrt(mu / (a * a * a));
-    var E = solveKeplerEllipse(n * elapsed, e);
+    var E0 = eccentricAnomalyFromTrue(phi, e);
+    var M0 = E0 - e * Math.sin(E0);
+    var E = solveKeplerEllipse(M0 + n * elapsed, e);
     var cosE = Math.cos(E);
     var sinE = Math.sin(E);
     var root = Math.sqrt(Math.max(0, 1 - e * e));
@@ -815,11 +871,11 @@
     var rawId = ($spawnId && $spawnId.value.trim()) || nextSpawnId();
     var group = ($spawnGroup && $spawnGroup.value) || "probe";
     var frameIdx = selectedSpawnFrameIndex();
-    if (spawnMode() === "orbit" && frameIdx < 0 && state.bodies.length) {
-      frameIdx = state.bodies[0].idx;
-    }
+    var frameMode = selectedSpawnFrameKind();
+    var frameMeta = bodyMetaByIdx(frameIdx);
     var vector;
     try {
+      validateSpawnFrame(frameIdx);
       vector = spawnStateVector(frameIdx);
     } catch (err) {
       pushCommandEvent(false, "add_body", err.message || String(err));
@@ -832,7 +888,9 @@
       body_id: rawId,
       display_name: rawId,
       group: group,
+      frame_mode: frameMode,
       frame_idx: frameIdx,
+      frame_body_id: frameMeta ? frameMeta.id : null,
       radius: Math.max(0, displayDistanceToRaw(spawnNumber($spawnRadius, 0.02))),
       x: vector.x,
       y: vector.y,
@@ -853,7 +911,7 @@
       });
     }
     $spawnCreate.addEventListener("click", sendAddBodyCommand);
-    [$spawnId, $spawnRadius, $spawnA, $spawnE, $spawnInc, $spawnRaan, $spawnArgp, $spawnTime, $spawnX, $spawnY, $spawnZ, $spawnVx, $spawnVy, $spawnVz].forEach(function (input) {
+    [$spawnId, $spawnRadius, $spawnA, $spawnE, $spawnInc, $spawnRaan, $spawnArgp, $spawnPhi, $spawnTime, $spawnX, $spawnY, $spawnZ, $spawnVx, $spawnVy, $spawnVz].forEach(function (input) {
       if (!input) return;
       input.addEventListener("keydown", function (e) {
         if (e.key === "Enter") sendAddBodyCommand();
@@ -916,6 +974,7 @@
     if (!row) return;
     e.preventDefault();
     menuBodyIdx = Number(row.dataset.bodyIdx);
+    if (!isFinite(menuBodyIdx)) return;
     showBodyMenu(e.clientX, e.clientY);
   });
 
@@ -927,8 +986,11 @@
       fitOrbitToBody(menuBodyIdx);
     } else if (button.dataset.action === "reference") {
       state.referenceBodyIdx = menuBodyIdx;
-      state.focusBodyIdx = null;
-      state.viewExtentOverride = null;
+      if (state.focusBodyIdx != null) {
+        fitOrbitToBody(state.focusBodyIdx);
+      } else {
+        state.viewExtentOverride = null;
+      }
       if ($spawnFrame) $spawnFrame.value = "reference";
     }
     hideBodyMenu();
@@ -972,26 +1034,51 @@
   function handleMessage(msg) {
     if (msg.type === "init") {
       applySceneUnitFromStream(msg);
+      var hadBodies = state.bodies.length > 0;
       var previousFocus = state.focusBodyIdx;
       var previousReference = state.referenceBodyIdx;
+      var previousTrails = state.trails;
+      var previousBodyState = state.bodyState;
+      var previousBodyOrbit = state.bodyOrbit;
+      var nextTrails = {};
+      var nextBodyState = {};
+      var nextBodyOrbit = {};
       state.bodies = msg.bodies;
       state.G = msg.G || 1.0;
-      state.trails = {};
       state.futureTrails = {};
       state.futureAvailableHorizon = 0;
       state.futureSourceTime = 0;
       state.futureDt = 0;
-      state.energyHistory = [];
-      state.events = [];
-      state.focusBodyIdx = msg.bodies.some(function (b) { return b.idx === previousFocus; }) ? previousFocus : null;
-      state.referenceBodyIdx = msg.bodies.some(function (b) { return b.idx === previousReference; }) ? previousReference : null;
+      if (!hadBodies) {
+        state.energyHistory = [];
+        state.events = [];
+      }
+      var nextFocus = msg.bodies.find(function (b) { return sameBodyIndex(b.idx, previousFocus); });
+      var nextReference = msg.bodies.find(function (b) { return sameBodyIndex(b.idx, previousReference); });
+      state.focusBodyIdx = nextFocus ? Number(nextFocus.idx) : null;
+      state.referenceBodyIdx = nextReference ? Number(nextReference.idx) : null;
       state.viewExtentOverride = null;
       msg.bodies.forEach(function (b) {
-        state.trails[b.idx] = [];
+        nextTrails[b.idx] = previousTrails[b.idx] || [];
+        nextBodyState[b.idx] = Object.assign({
+          idx: b.idx,
+          id: b.id,
+          display_name: b.id,
+          m: b.m || 0,
+          r: b.r || 0,
+          tags: b.tags || {},
+          group: b.group || (b.tags && b.tags.group) || "unknown",
+        }, previousBodyState[b.idx] || {});
+        if (previousBodyOrbit[b.idx]) nextBodyOrbit[b.idx] = previousBodyOrbit[b.idx];
       });
+      state.trails = nextTrails;
+      state.bodyState = nextBodyState;
+      state.bodyOrbit = nextBodyOrbit;
       updateBodyCountLabel();
       scheduleFutureSettingsCommand();
-      requestTableRender(true);
+      if (!hadBodies) {
+        requestTableRender(true);
+      }
     } else if (msg.type === "state") {
       state.simTime = msg.t;
       updateSimTimeLabel(false);
@@ -1129,12 +1216,19 @@
   }
 
   function bodyName(idx) {
-    var found = state.bodies.find(function (body) { return body.idx === idx; });
+    var found = state.bodies.find(function (body) { return sameBodyIndex(body.idx, idx); });
     return found ? found.id : "body " + idx;
   }
 
   function bodyMetaByIdx(idx) {
-    return state.bodies.find(function (body) { return body.idx === idx; }) || null;
+    return state.bodies.find(function (body) { return sameBodyIndex(body.idx, idx); }) || null;
+  }
+
+  function sameBodyIndex(a, b) {
+    if (a == null || b == null || a === "" || b === "") return false;
+    var aa = Number(a);
+    var bb = Number(b);
+    return isFinite(aa) && isFinite(bb) && aa === bb;
   }
 
   function normalizeBodyId(value) {
@@ -1348,8 +1442,8 @@
       var s = state.bodyState[meta.idx] || {};
       var o = state.bodyOrbit[meta.idx] || {};
       var rowClasses = ["body-row"];
-      if (meta.idx === state.focusBodyIdx) rowClasses.push("is-focused");
-      if (meta.idx === state.referenceBodyIdx) rowClasses.push("is-reference");
+      if (sameBodyIndex(meta.idx, state.focusBodyIdx)) rowClasses.push("is-focused");
+      if (sameBodyIndex(meta.idx, state.referenceBodyIdx)) rowClasses.push("is-reference");
       var group = bodyGroup(meta);
       html += '<tr class="' + rowClasses.join(" ") + '" data-body-idx="' + meta.idx + '">';
       html += '<td class="name-cell" style="color:' + GROUP_COLORS[group] + '">' +
@@ -1424,8 +1518,8 @@
 
   function statusBadges(idx) {
     var html = "";
-    if (idx === state.referenceBodyIdx) html += '<span class="row-badge">REF</span>';
-    if (idx === state.focusBodyIdx) html += '<span class="row-badge">FOCUS</span>';
+    if (sameBodyIndex(idx, state.referenceBodyIdx)) html += '<span class="row-badge">REF</span>';
+    if (sameBodyIndex(idx, state.focusBodyIdx)) html += '<span class="row-badge">FOCUS</span>';
     return html;
   }
 
