@@ -4,7 +4,7 @@
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>CDE2 Dashboard</title>
-<link rel="stylesheet" href="/static/style.css?v=spawn-units-1">
+<link rel="stylesheet" href="/static/style.css?v=spawn-frame-1">
 <script src="/static/chart.umd.min.js"></script>
 </head>
 <body>
@@ -108,7 +108,7 @@
           <label><span>ID</span><input id="spawn-id" type="text" value="probe_1"></label>
           <label><span>Kind</span><select id="spawn-group"><option value="probe">probe</option><option value="ship">ship</option><option value="debris">debris</option></select></label>
           <label><span>Mode</span><select id="spawn-mode"><option value="orbit">elements</option><option value="state">state</option></select></label>
-          <label><span>Frame</span><select id="spawn-frame"><option value="primary">primary</option><option value="reference">reference</option><option value="focus">focus</option><option value="inertial">inertial</option></select></label>
+          <label><span>Frame</span><select id="spawn-frame"><option value="reference">reference</option><option value="focus">focus</option><option value="primary">primary</option><option value="inertial">inertial</option></select></label>
           <label><span>Radius</span><input id="spawn-radius" type="number" step="any" value="0.02"></label>
           <label class="spawn-orbit"><span>a</span><input id="spawn-a" type="number" step="any" value="1"></label>
           <label class="spawn-orbit"><span>e</span><input id="spawn-e" type="number" step="any" min="0" max="0.999999" value="0"></label>
@@ -132,6 +132,6 @@
     </aside>
   </main>
 
-  <script src="/static/app.js?v=spawn-units-1"></script>
+  <script src="/static/app.js?v=spawn-frame-1"></script>
 </body>
 </html>

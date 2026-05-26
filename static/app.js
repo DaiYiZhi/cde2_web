@@ -696,11 +696,20 @@
     return "probe_" + spawnCounter;
   }
 
+  function primaryBodyIdx() {
+    return state.bodies.length ? state.bodies[0].idx : -1;
+  }
+
   function selectedSpawnFrameIndex() {
     var frame = $spawnFrame ? $spawnFrame.value : "primary";
-    if (frame === "primary" && state.bodies.length) return state.bodies[0].idx;
-    if (frame === "reference" && state.referenceBodyIdx != null) return state.referenceBodyIdx;
-    if (frame === "focus" && state.focusBodyIdx != null) return state.focusBodyIdx;
+    if (frame === "primary") return primaryBodyIdx();
+    if (frame === "reference") {
+      return state.referenceBodyIdx != null ? state.referenceBodyIdx : primaryBodyIdx();
+    }
+    if (frame === "focus") {
+      if (state.focusBodyIdx != null) return state.focusBodyIdx;
+      return state.referenceBodyIdx != null ? state.referenceBodyIdx : primaryBodyIdx();
+    }
     return -1;
   }
 
@@ -915,6 +924,7 @@
       state.referenceBodyIdx = menuBodyIdx;
       state.focusBodyIdx = null;
       state.viewExtentOverride = null;
+      if ($spawnFrame) $spawnFrame.value = "reference";
     }
     hideBodyMenu();
     requestTableRender(true);
