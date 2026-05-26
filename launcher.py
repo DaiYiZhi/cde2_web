@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import os
 import queue
+import socket
 import subprocess
 import sys
 import threading
 import time
+import urllib.request
 import webbrowser
 from pathlib import Path
 from tkinter import filedialog, messagebox
@@ -34,6 +36,7 @@ DEFAULT_GMAT_EXE = DEFAULT_GMAT_DIR / "bin" / "GMAT.exe"
 DEFAULT_GMAT_CONSOLE = DEFAULT_GMAT_DIR / "bin" / "GmatConsole.exe"
 DEFAULT_GMAT_BATCH_OUTPUT = ROOT / "temp" / "gmat-batch"
 DEFAULT_GMAT_BATCH_WORKERS = max(1, min(4, (os.cpu_count() or 2) - 1))
+DEFAULT_DASH_WEB_PORT = 8788
 POWERSHELL = "powershell.exe" if os.name == "nt" else "pwsh"
 LAUNCHER_MIN_CONTENT_WIDTH = 1080
 KERNEL_BSP_FILES = {
@@ -66,6 +69,22 @@ DEFAULT_EPHEMERIS_BSPS = ";".join(
     str(DEFAULT_BSP.parent / KERNEL_BSP_FILES[key]) for key in DEFAULT_EPHEMERIS_BSP_KEYS
 )
 DEFAULT_EPHEMERIS_KERNEL_KEY_TEXT = " ".join(DEFAULT_EPHEMERIS_KERNEL_KEYS)
+
+
+def tcp_port_available(port: int, host: str = "0.0.0.0") -> bool:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        try:
+            sock.bind((host, port))
+        except OSError:
+            return False
+    return True
+
+
+def next_available_tcp_port(preferred: int, host: str = "0.0.0.0", attempts: int = 100) -> int | None:
+    for port in range(preferred, preferred + attempts):
+        if 0 < port < 65536 and tcp_port_available(port, host):
+            return port
+    return None
 
 
 class ManagedProcess:
@@ -171,7 +190,7 @@ class Launcher(tk.Tk):
             "dash_listen_port": tk.StringVar(value="7777"),
             "dash_connect": tk.StringVar(value="127.0.0.1:7777"),
             "dash_replay": tk.StringVar(value=str(ROOT / "test_data.jsonl")),
-            "dash_web_port": tk.StringVar(value="8766"),
+            "dash_web_port": tk.StringVar(value=str(DEFAULT_DASH_WEB_PORT)),
             "dash_speed": tk.StringVar(value="1"),
             "dash_g": tk.StringVar(value="1.0"),
             "stream_source": tk.StringVar(value="rebound"),
@@ -866,9 +885,33 @@ class Launcher(tk.Tk):
 
     def start_dashboard(self) -> None:
         try:
+            if not self.ensure_dashboard_web_port():
+                return
             self.dashboard.start(self.build_dashboard_command())
         except Exception as exc:
             messagebox.showerror("Dashboard 启动失败", str(exc))
+
+    def ensure_dashboard_web_port(self) -> bool:
+        try:
+            port = int(self.get("dash_web_port"))
+        except ValueError:
+            messagebox.showerror("Dashboard 启动失败", f"Web port 不是有效数字: {self.get('dash_web_port')}")
+            return False
+        if not (0 < port < 65536):
+            messagebox.showerror("Dashboard 启动失败", f"Web port 超出范围: {port}")
+            return False
+        if tcp_port_available(port):
+            return True
+        replacement = next_available_tcp_port(max(port + 1, DEFAULT_DASH_WEB_PORT))
+        if replacement is None:
+            messagebox.showerror("Dashboard 启动失败", f"Web port {port} 已被占用，并且没有找到可用替代端口。")
+            return False
+        self.vars["dash_web_port"].set(str(replacement))
+        self.refresh_command_preview()
+        self.log_queue.put(
+            f"[launcher] Web port {port} is occupied; switched dashboard web port to {replacement}"
+        )
+        return True
 
     def stop_dashboard(self) -> None:
         self.dashboard.stop()
@@ -1076,7 +1119,23 @@ class Launcher(tk.Tk):
         self.stop_dashboard()
 
     def open_dashboard(self) -> None:
-        webbrowser.open(f"http://localhost:{self.get('dash_web_port')}")
+        url = f"http://localhost:{self.get('dash_web_port')}"
+        if not self.dashboard_url_reachable(url):
+            if not self.dashboard.is_running():
+                self.log_queue.put("[launcher] Dashboard web server is not reachable; starting Dashboard before opening the page")
+                self.start_dashboard()
+                self.after(1500, self.open_dashboard)
+                return
+            messagebox.showwarning("Dashboard 未响应", f"Dashboard 进程正在运行，但网页暂时无法访问：\n{url}")
+            return
+        webbrowser.open(url)
+
+    def dashboard_url_reachable(self, url: str) -> bool:
+        try:
+            with urllib.request.urlopen(url, timeout=0.6) as response:
+                return 200 <= int(response.status) < 500
+        except Exception:
+            return False
 
     def refresh_command_preview(self) -> None:
         self._set_text(self.dashboard_cmd, format_command(self.build_dashboard_command()))

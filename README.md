@@ -78,7 +78,7 @@ Start the local launcher:
 Use `启动实时组合` to start the usual realtime path:
 
 ```text
-dashboard.py --listen 127.0.0.1:7777 --port 8766
+dashboard.py --listen 127.0.0.1:7777 --port 8788
 rebound_to_jolt.py --input temp\inputs\many_body_100.bin --mode tcp --host 127.0.0.1 --port 7777 --include-static-source --realtime
 ```
 
@@ -96,7 +96,7 @@ Open two PowerShell terminals in this directory.
 Terminal 1, start the web dashboard and listen for realtime JSONL:
 
 ```powershell
-.\.conda\python.exe dashboard.py --listen 127.0.0.1:7777 --port 8766
+.\.conda\python.exe dashboard.py --listen 127.0.0.1:7777 --port 8788
 ```
 
 Terminal 2, run REBOUND in realtime and stream to the dashboard:
@@ -116,7 +116,7 @@ Terminal 2, run REBOUND in realtime and stream to the dashboard:
 Then open:
 
 ```text
-http://localhost:8766
+http://localhost:8788
 ```
 
 The page should show `connected`, 100 bodies, realtime table updates, acceleration columns, orbital elements, and a rotatable/zoomable 3D Orbit View.
@@ -369,7 +369,7 @@ Replay the generated Jolt-format JSONL file:
 .\.conda\python.exe dashboard.py `
   --replay temp\test-output\collision_100_jolt.jsonl `
   --speed 1 `
-  --port 8766
+  --port 8788
 ```
 
 Use the `*_jolt.jsonl` file for the dashboard. The `*_rebound.jsonl` file is a lower-level REBOUND record and is not the dashboard protocol.

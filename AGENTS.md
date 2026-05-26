@@ -38,7 +38,7 @@ Unreal-specific code is intentionally out of scope here. Keep UE plugins, Unreal
 Start the web dashboard:
 
 ```powershell
-.\.conda\python.exe dashboard.py --listen 127.0.0.1:7777 --port 8766
+.\.conda\python.exe dashboard.py --listen 127.0.0.1:7777 --port 8788
 ```
 
 Start realtime REBOUND streaming:
@@ -58,7 +58,7 @@ Start realtime REBOUND streaming:
 Open:
 
 ```text
-http://localhost:8766
+http://localhost:8788
 ```
 
 ## Current Architecture

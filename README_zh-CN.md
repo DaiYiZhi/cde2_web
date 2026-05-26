@@ -59,7 +59,7 @@ cde2_web/
 终端 1，启动 dashboard：
 
 ```powershell
-.\.conda\python.exe dashboard.py --listen 127.0.0.1:7777 --port 8766
+.\.conda\python.exe dashboard.py --listen 127.0.0.1:7777 --port 8788
 ```
 
 终端 2，启动实时 streamer：
@@ -79,7 +79,7 @@ cde2_web/
 浏览器打开：
 
 ```text
-http://localhost:8766
+http://localhost:8788
 ```
 
 ## 必需的 NASA GMAT 运行时
