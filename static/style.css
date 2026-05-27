@@ -66,7 +66,7 @@ main { display: flex; height: calc(100vh - 45px); overflow: hidden; }
 #main-splitter.dragging { background: rgba(88,166,255,.35); }
 #charts-panel {
   flex: 0 0 var(--viewer-width); min-width: 260px; display: flex; flex-direction: column; gap: 8px;
-  border-left: 1px solid var(--border); overflow: hidden;
+  border-left: 1px solid var(--border); overflow-x: hidden; overflow-y: auto; scrollbar-gutter: stable;
 }
 
 /* ---- Table ---- */
