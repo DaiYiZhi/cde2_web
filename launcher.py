@@ -36,6 +36,7 @@ DEFAULT_GMAT_EXE = DEFAULT_GMAT_DIR / "bin" / "GMAT.exe"
 DEFAULT_GMAT_CONSOLE = DEFAULT_GMAT_DIR / "bin" / "GmatConsole.exe"
 DEFAULT_GMAT_BATCH_OUTPUT = ROOT / "temp" / "gmat-batch"
 DEFAULT_GMAT_BATCH_WORKERS = max(1, min(4, (os.cpu_count() or 2) - 1))
+DEFAULT_FUTURE_WORKERS = max(1, min(4, os.cpu_count() or 2))
 DEFAULT_DASH_WEB_PORT = 8788
 POWERSHELL = "powershell.exe" if os.name == "nt" else "pwsh"
 LAUNCHER_MIN_CONTENT_WIDTH = 1080
@@ -205,6 +206,7 @@ class Launcher(tk.Tk):
             "stream_future_samples": tk.StringVar(value="720"),
             "stream_future_every": tk.StringVar(value="60"),
             "stream_future_max_points": tk.StringVar(value="24000"),
+            "stream_future_workers": tk.StringVar(value=str(DEFAULT_FUTURE_WORKERS)),
             "stream_future_backend": tk.StringVar(value="native"),
             "stream_future_gmat_central_body": tk.StringVar(value="Earth"),
             "stream_future_gmat_central_index": tk.StringVar(value="-1"),
@@ -382,6 +384,7 @@ class Launcher(tk.Tk):
         self.vars["stream_future_samples"].trace_add("write", lambda *_: self._safe_refresh_command_preview())
         self.vars["stream_future_every"].trace_add("write", lambda *_: self._safe_refresh_command_preview())
         self.vars["stream_future_max_points"].trace_add("write", lambda *_: self._safe_refresh_command_preview())
+        self.vars["stream_future_workers"].trace_add("write", lambda *_: self._safe_refresh_command_preview())
         self.vars["stream_future_backend"].trace_add("write", lambda *_: self._safe_refresh_command_preview())
         self.vars["stream_future_gmat_central_body"].trace_add("write", lambda *_: self._safe_refresh_command_preview())
         self.vars["stream_future_gmat_central_index"].trace_add("write", lambda *_: self._safe_refresh_command_preview())
@@ -489,6 +492,7 @@ class Launcher(tk.Tk):
         labeled_entry(sim_box, 5, 0, "GMAT central", self.vars["stream_future_gmat_central_body"], width=12)
         labeled_entry(sim_box, 5, 2, "central-index", self.vars["stream_future_gmat_central_index"], width=12)
         labeled_entry(sim_box, 5, 4, "GMAT groups", self.vars["stream_future_gmat_groups"], width=18)
+        labeled_entry(sim_box, 6, 0, "future-workers", self.vars["stream_future_workers"], width=12)
 
         output_box = ttk.LabelFrame(tab, text="输出", padding=10)
         output_box.grid(row=2, column=0, columnspan=6, sticky="ew", pady=(0, 10))
@@ -680,6 +684,12 @@ class Launcher(tk.Tk):
             command += ["--future-every", self.get("stream_future_every")]
         if self.get("stream_future_max_points"):
             command += ["--future-max-points", self.get("stream_future_max_points")]
+        if self.get("stream_future_workers"):
+            try:
+                future_workers = max(1, int(float(self.get("stream_future_workers"))))
+            except ValueError:
+                future_workers = 1
+            command += ["--future-workers", str(future_workers)]
         if include_backend:
             command += [
                 "--future-backend",
@@ -1100,6 +1110,7 @@ class Launcher(tk.Tk):
             self.vars["stream_future_samples"].set("720")
             self.vars["stream_future_every"].set(format_number(future_every))
             self.vars["stream_future_max_points"].set("24000")
+            self.vars["stream_future_workers"].set(str(DEFAULT_FUTURE_WORKERS))
             self.vars["jolt_duration"].set(format_number(duration_seconds))
             self.vars["runtime_time_scale"].set(format_number(sample_seconds))
         finally:

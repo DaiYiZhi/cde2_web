@@ -1007,6 +1007,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--future-samples", type=int, default=128, help="Samples per future trail packet.")
     parser.add_argument("--future-every", type=float, default=60.0, help="Future trail recompute interval in simulation seconds.")
     parser.add_argument("--future-max-points", type=int, default=6000, help="Maximum total points per future trail packet; 0 disables capping.")
+    parser.add_argument("--future-workers", type=int, default=1, help="Accepted for launcher parity; native REBOUND future prediction uses one simulation copy.")
     parser.add_argument("--future-backend", choices=("native", "gmat", "auto"), default="native", help="Future trail backend for REBOUND streams.")
     parser.add_argument("--future-gmat-dir", default=str(DEFAULT_GMAT_DIR), help="GMAT install directory used by --future-backend gmat.")
     parser.add_argument("--future-gmat-central-body", default="Earth", help="GMAT central body for dynamic future prediction.")

@@ -23,6 +23,7 @@ DEFAULT_OUTPUT = ROOT / "temp" / "streams" / "rails_jolt_stream.jsonl"
 MAGIC = b"CDE2TRK1"
 SCHEMA = "rebound.jolt.kinematic.v1"
 MIN_FUTURE_EVERY = 60.0
+MAX_FUTURE_WORKERS = 128
 G_BY_DISTANCE_UNIT = {
     "cm": 6.67430e-5,
     "m": 6.67430e-11,
@@ -505,6 +506,113 @@ def clone_dynamic_bodies(dynamic_bodies: list[dict[str, Any]] | None) -> list[di
     return clones
 
 
+def future_worker_count(args: argparse.Namespace, task_count: int) -> int:
+    try:
+        requested = int(float(getattr(args, "future_workers", 1) or 1))
+    except (TypeError, ValueError):
+        requested = 1
+    requested = max(1, min(MAX_FUTURE_WORKERS, requested))
+    if task_count <= 0:
+        return 1
+    return min(requested, task_count)
+
+
+def split_evenly(items: list[dict[str, Any]], chunk_count: int) -> list[list[dict[str, Any]]]:
+    if not items:
+        return []
+    chunk_count = max(1, min(chunk_count, len(items)))
+    base, extra = divmod(len(items), chunk_count)
+    chunks = []
+    start = 0
+    for i in range(chunk_count):
+        size = base + (1 if i < extra else 0)
+        chunks.append(items[start:start + size])
+        start += size
+    return chunks
+
+
+def dynamic_future_trails_for_bodies(
+    table: RailTable,
+    t: float,
+    dt: float,
+    samples: int,
+    args: argparse.Namespace,
+    dynamic_bodies: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    dynamic_prediction = clone_dynamic_bodies(dynamic_bodies)
+    trails = []
+    for body in dynamic_prediction:
+        idx = int(body["source_index"])
+        trails.append(
+            {
+                "body_id": body.get("body_id", f"dynamic_{idx}"),
+                "idx": idx,
+                "source_index": idx,
+                "kind": "dynamic",
+                "points": [],
+            }
+        )
+    scale = args.position_scale
+    last_dynamic_t = float(t)
+    for step in range(samples):
+        sample_t = t + step * dt
+        advance_dynamic_bodies(table, args, dynamic_prediction, last_dynamic_t, sample_t)
+        for i, body in enumerate(dynamic_prediction):
+            state = dynamic_state_at(body, sample_t)
+            trails[i]["points"].append(
+                [sample_t, state[0] * scale, state[1] * scale, state[2] * scale]
+            )
+        last_dynamic_t = sample_t
+    return trails
+
+
+def dynamic_future_trails_from_path(
+    path: str,
+    t: float,
+    dt: float,
+    samples: int,
+    args: argparse.Namespace,
+    dynamic_bodies: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    table = RailTable(Path(path))
+    try:
+        return dynamic_future_trails_for_bodies(table, t, dt, samples, args, dynamic_bodies)
+    finally:
+        table.close()
+
+
+def dynamic_future_trails_parallel(
+    table: RailTable,
+    t: float,
+    dt: float,
+    samples: int,
+    args: argparse.Namespace,
+    dynamic_bodies: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    workers = future_worker_count(args, len(dynamic_bodies))
+    if workers <= 1:
+        return dynamic_future_trails_for_bodies(table, t, dt, samples, args, dynamic_bodies)
+
+    chunks = split_evenly(clone_dynamic_bodies(dynamic_bodies), workers)
+    trails: list[dict[str, Any]] = []
+    with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="future-body") as executor:
+        futures = [
+            (chunk, executor.submit(dynamic_future_trails_from_path, str(table.path), t, dt, samples, args, chunk))
+            for chunk in chunks
+        ]
+        for chunk, future in futures:
+            try:
+                trails.extend(future.result())
+            except Exception as exc:
+                print(
+                    f"[rails_to_jolt] future worker failed for {len(chunk)} bodies; "
+                    f"falling back to serial chunk: {exc}",
+                    file=sys.stderr,
+                )
+                trails.extend(dynamic_future_trails_for_bodies(table, t, dt, samples, args, chunk))
+    return trails
+
+
 def future_trails_packet(
     table: RailTable,
     t: float,
@@ -535,19 +643,7 @@ def future_trails_packet(
         }
         for i, body in enumerate(table.bodies)
     ]
-    for body in dynamic_prediction:
-        idx = int(body["source_index"])
-        trails.append(
-            {
-                "body_id": body.get("body_id", f"dynamic_{idx}"),
-                "idx": idx,
-                "source_index": idx,
-                "kind": "dynamic",
-                "points": [],
-            }
-        )
     scale = args.position_scale
-    last_dynamic_t = float(t)
     for step in range(samples):
         sample_t = t + step * dt
         states = table.sample(sample_t)
@@ -555,14 +651,8 @@ def future_trails_packet(
             trails[i]["points"].append(
                 [sample_t, state[0] * scale, state[1] * scale, state[2] * scale]
             )
-        if dynamic_prediction:
-            advance_dynamic_bodies(table, args, dynamic_prediction, last_dynamic_t, sample_t)
-            for i, body in enumerate(dynamic_prediction, start=table.body_count):
-                state = dynamic_state_at(body, sample_t)
-                trails[i]["points"].append(
-                    [sample_t, state[0] * scale, state[1] * scale, state[2] * scale]
-                )
-            last_dynamic_t = sample_t
+    if dynamic_prediction:
+        trails.extend(dynamic_future_trails_parallel(table, t, dt, samples, args, dynamic_prediction))
 
     return {
         "type": "future_trails",
@@ -614,6 +704,9 @@ class FutureTrailWorker:
             return None
         try:
             return self._pending.result()
+        except Exception as exc:
+            print(f"[rails_to_jolt] future worker failed: {exc}", file=sys.stderr)
+            return None
         finally:
             self._pending = None
 
@@ -916,6 +1009,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--future-samples", type=int, default=128, help="Samples per future trail packet.")
     parser.add_argument("--future-every", type=float, default=3600.0, help="Future trail recompute interval in rail seconds.")
     parser.add_argument("--future-max-points", type=int, default=6000, help="Maximum total points per future trail packet; 0 disables capping.")
+    parser.add_argument("--future-workers", type=int, default=1, help="Maximum worker threads for dynamic future trajectory prediction.")
     parser.add_argument("--dynamic-max-step", type=float, default=60.0, help="Maximum integration step for web-created dynamic bodies, in seconds.")
     parser.add_argument("--dynamic-softening", type=float, default=0.0, help="Gravity softening length for dynamic bodies, in rail distance units.")
     parser.add_argument("--no-dynamic-gravity", dest="dynamic_gravity", action="store_false", help="Use constant-velocity overlays for web-created bodies.")
