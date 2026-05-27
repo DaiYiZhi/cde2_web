@@ -17,6 +17,12 @@
     trails: {},         // idx -> [{x,y,z}]
     maxTrail: 300,
     trailSampleInterval: 1,
+    historyCompactEnabled: true,
+    historyNearAge: 300,
+    historyMidAge: 3600,
+    historyMidInterval: 10,
+    historyFarInterval: 60,
+    nextHistoryCompactT: 0,
     futureTrails: {},   // idx -> {points:[{t,x,y,z}]}
     futureHorizon: 86400,
     futureSamples: 720,
@@ -53,6 +59,14 @@
   const $trailInput = document.getElementById("trail-length-value");
   const $trailSampleRange = document.getElementById("trail-sample");
   const $trailSampleInput = document.getElementById("trail-sample-value");
+  const $historyPoints = document.getElementById("history-points");
+  const $historyCompactEnabled = document.getElementById("history-compact-enabled");
+  const $historyNearAge = document.getElementById("history-near-age");
+  const $historyMidAge = document.getElementById("history-mid-age");
+  const $historyMidSample = document.getElementById("history-mid-sample");
+  const $historyFarSample = document.getElementById("history-far-sample");
+  const $historyCompactNow = document.getElementById("history-compact-now");
+  const $historyClear = document.getElementById("history-clear");
   const $futureRange = document.getElementById("future-horizon");
   const $futureInput = document.getElementById("future-horizon-value");
   const $futureSamplesRange = document.getElementById("future-samples");
@@ -393,6 +407,20 @@
     if ($trailSampleInput && activeSource !== "input") $trailSampleInput.value = display;
   }
 
+  function syncHistoryTimeControlValues(activeInput) {
+    [
+      [$historyNearAge, "near", state.historyNearAge],
+      [$historyMidAge, "mid", state.historyMidAge],
+      [$historyMidSample, "mid_sample", state.historyMidInterval],
+      [$historyFarSample, "far_sample", state.historyFarInterval],
+    ].forEach(function (entry) {
+      var input = entry[0];
+      if (!input || activeInput === input) return;
+      input.value = unitInputText(rawTimeToDisplay(entry[2]));
+    });
+    if ($historyCompactEnabled) $historyCompactEnabled.checked = state.historyCompactEnabled;
+  }
+
   function findDistanceUnitForKm(kmPerRaw) {
     if (!isFinite(kmPerRaw) || kmPerRaw <= 0) return null;
     var best = null;
@@ -457,6 +485,7 @@
         }
         syncFutureTimeControlValues();
         syncTrailSampleControlValues();
+        syncHistoryTimeControlValues();
         updateSimTimeLabel(false);
         updateBodyCountLabel();
         requestTableRender(true);
@@ -484,6 +513,17 @@
     requestOrbitChartUpdate();
   }
 
+  function storedNumber(key, fallback) {
+    var stored = null;
+    try {
+      stored = localStorage.getItem(key);
+    } catch (_err) {
+      stored = null;
+    }
+    var parsed = Number(stored);
+    return isFinite(parsed) ? parsed : fallback;
+  }
+
   function trimAllTrails() {
     Object.keys(state.trails).forEach(function (key) {
       var trail = state.trails[key];
@@ -492,6 +532,18 @@
         refreshTrailSampleTime(trail);
       }
     });
+    updateHistoryStats();
+  }
+
+  function totalHistoryPoints() {
+    return Object.keys(state.trails).reduce(function (sum, key) {
+      var trail = state.trails[key];
+      return sum + (trail ? trail.length : 0);
+    }, 0);
+  }
+
+  function updateHistoryStats() {
+    if ($historyPoints) $historyPoints.textContent = totalHistoryPoints() + " pts";
   }
 
   function refreshTrailSampleTime(trail) {
@@ -566,18 +618,131 @@
     }
   }
 
+  function compactTrailByAge(trail, now, force) {
+    if (!trail || trail.length < 3 || (!force && !state.historyCompactEnabled)) return false;
+    var nearAge = Math.max(0, Number(state.historyNearAge) || 0);
+    var midAge = Math.max(nearAge, Number(state.historyMidAge) || nearAge);
+    var midInterval = Math.max(0, Number(state.historyMidInterval) || 0);
+    var farInterval = Math.max(0, Number(state.historyFarInterval) || 0);
+    var out = [];
+    var lastKeys = {};
+    var changed = false;
+    var tail = trail[trail.length - 1];
+
+    function keepPoint(p) {
+      out.push(p);
+    }
+
+    for (var i = 0; i < trail.length; i++) {
+      var p = trail[i];
+      if (!p) continue;
+      if (p === tail || p.t == null || p.sampled === false) {
+        keepPoint(p);
+        continue;
+      }
+      var t = Number(p.t);
+      if (!isFinite(t) || !isFinite(now) || now < t) {
+        keepPoint(p);
+        continue;
+      }
+      var age = now - t;
+      var interval = 0;
+      var region = "near";
+      if (age > midAge) {
+        interval = farInterval;
+        region = "far";
+      } else if (age > nearAge) {
+        interval = midInterval;
+        region = "mid";
+      }
+      if (interval <= 0) {
+        keepPoint(p);
+        continue;
+      }
+      var key = region + ":" + Math.floor(t / interval);
+      if (lastKeys[region] !== key) {
+        keepPoint(p);
+        lastKeys[region] = key;
+      } else {
+        changed = true;
+      }
+    }
+    if (changed) {
+      trail.length = 0;
+      Array.prototype.push.apply(trail, out);
+      refreshTrailSampleTime(trail);
+    }
+    return changed;
+  }
+
+  function compactHistoryNow(force) {
+    if (!force && !state.historyCompactEnabled) return;
+    var now = Number(state.simTime) || 0;
+    var changed = false;
+    Object.keys(state.trails).forEach(function (key) {
+      if (compactTrailByAge(state.trails[key], now, force)) changed = true;
+    });
+    trimAllTrails();
+    if (changed) requestOrbitChartUpdate();
+  }
+
+  function maybeCompactHistory(now) {
+    if (!state.historyCompactEnabled) return;
+    var t = Number(now);
+    if (!isFinite(t)) return;
+    if (t + 1.0e-9 < state.nextHistoryCompactT) return;
+    compactHistoryNow(false);
+    var far = Math.max(1, Number(state.historyFarInterval) || 1);
+    state.nextHistoryCompactT = t + Math.min(60, Math.max(5, far * 0.25));
+  }
+
+  function setHistoryNumber(input, key, storageKey) {
+    if (!input) return;
+    var raw = displayTimeToRaw(input.value);
+    var value = Math.max(0, Number(raw) || 0);
+    state[key] = value;
+    try {
+      localStorage.setItem(storageKey, String(value));
+    } catch (_err) {
+      // Local storage can be unavailable in restricted browser contexts.
+    }
+    syncHistoryTimeControlValues();
+    if (state.historyCompactEnabled) compactHistoryNow(true);
+  }
+
+  function clearHistoryTrails() {
+    Object.keys(state.trails).forEach(function (key) {
+      var trail = state.trails[key];
+      if (trail) {
+        trail.length = 0;
+        trail._lastSampleT = null;
+      }
+    });
+    updateHistoryStats();
+    requestOrbitChartUpdate();
+  }
+
   function initTrailControls() {
     var stored = null;
     var storedSample = null;
+    var storedCompact = null;
     try {
       stored = localStorage.getItem("cde2.trailLength");
       storedSample = localStorage.getItem("cde2.trailSampleInterval");
+      storedCompact = localStorage.getItem("cde2.historyCompactEnabled");
     } catch (_err) {
       stored = null;
       storedSample = null;
+      storedCompact = null;
     }
+    state.historyCompactEnabled = storedCompact == null ? true : storedCompact === "1";
+    state.historyNearAge = storedNumber("cde2.historyNearAge", state.historyNearAge);
+    state.historyMidAge = storedNumber("cde2.historyMidAge", state.historyMidAge);
+    state.historyMidInterval = storedNumber("cde2.historyMidInterval", state.historyMidInterval);
+    state.historyFarInterval = storedNumber("cde2.historyFarInterval", state.historyFarInterval);
     setTrailLength(stored || state.maxTrail);
     setTrailSampleInterval(storedSample != null ? storedSample : state.trailSampleInterval);
+    syncHistoryTimeControlValues();
     if ($trailRange) {
       $trailRange.addEventListener("pointerdown", function () { markTableInteraction(900); });
       $trailRange.addEventListener("input", function () {
@@ -614,6 +779,49 @@
         if (e.key === "Enter") setTrailSampleInterval(displayTimeToRaw($trailSampleInput.value), "input");
       });
     }
+    if ($historyCompactEnabled) {
+      $historyCompactEnabled.addEventListener("change", function () {
+        markTableInteraction(900);
+        state.historyCompactEnabled = Boolean($historyCompactEnabled.checked);
+        try {
+          localStorage.setItem("cde2.historyCompactEnabled", state.historyCompactEnabled ? "1" : "0");
+        } catch (_err) {
+          // Local storage can be unavailable in restricted browser contexts.
+        }
+        if (state.historyCompactEnabled) compactHistoryNow(true);
+      });
+    }
+    if ($historyCompactNow) {
+      $historyCompactNow.addEventListener("click", function () {
+        markTableInteraction(900);
+        compactHistoryNow(true);
+      });
+    }
+    [
+      [$historyNearAge, "historyNearAge", "cde2.historyNearAge"],
+      [$historyMidAge, "historyMidAge", "cde2.historyMidAge"],
+      [$historyMidSample, "historyMidInterval", "cde2.historyMidInterval"],
+      [$historyFarSample, "historyFarInterval", "cde2.historyFarInterval"],
+    ].forEach(function (entry) {
+      var input = entry[0];
+      if (!input) return;
+      input.addEventListener("focus", function () { markTableInteraction(1200); });
+      input.addEventListener("change", function () {
+        markTableInteraction(900);
+        setHistoryNumber(input, entry[1], entry[2]);
+      });
+      input.addEventListener("keydown", function (e) {
+        markTableInteraction(900);
+        if (e.key === "Enter") setHistoryNumber(input, entry[1], entry[2]);
+      });
+    });
+    if ($historyClear) {
+      $historyClear.addEventListener("click", function () {
+        markTableInteraction(900);
+        clearHistoryTrails();
+      });
+    }
+    updateHistoryStats();
   }
   initTrailControls();
 
@@ -1191,6 +1399,8 @@
       state.trails = nextTrails;
       state.bodyState = nextBodyState;
       state.bodyOrbit = nextBodyOrbit;
+      state.nextHistoryCompactT = 0;
+      updateHistoryStats();
       updateBodyCountLabel();
       scheduleFutureSettingsCommand();
       if (!hadBodies) {
@@ -1212,6 +1422,8 @@
         trailPoint.t = msg.t;
         appendTrailPoint(trail, trailPoint);
       });
+      maybeCompactHistory(msg.t);
+      updateHistoryStats();
       if (msg.energy != null) {
         state.energyHistory.push({ t: msg.t, energy: msg.energy });
         if (state.energyHistory.length > 500) state.energyHistory.shift();
@@ -1606,6 +1818,10 @@
       active === $trailInput ||
       active === $trailSampleRange ||
       active === $trailSampleInput ||
+      active === $historyNearAge ||
+      active === $historyMidAge ||
+      active === $historyMidSample ||
+      active === $historyFarSample ||
       active === $futureRange ||
       active === $futureInput ||
       active === $futureSamplesRange ||

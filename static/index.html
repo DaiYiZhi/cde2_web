@@ -4,7 +4,7 @@
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>CDE2 Dashboard</title>
-<link rel="stylesheet" href="/static/style.css?v=trail-sample-1">
+<link rel="stylesheet" href="/static/style.css?v=history-panel-1">
 <script src="/static/chart.umd.min.js"></script>
 </head>
 <body>
@@ -64,16 +64,6 @@
         <div class="chart-header">
           <span>Orbit View</span>
           <div class="orbit-controls">
-            <label class="trail-control">
-              <span>Trail</span>
-              <input id="trail-length" type="range" min="1" max="20000" step="1" value="300">
-              <input id="trail-length-value" type="number" min="1" max="20000" step="1" value="300">
-            </label>
-            <label class="trail-control" title="History trail sampling interval in the selected time unit; 0 records every frame">
-              <span>Trail dt</span>
-              <input id="trail-sample" type="range" min="0" max="31536000" step="1" value="1">
-              <input id="trail-sample-value" type="number" min="0" max="31536000" step="1" value="1">
-            </label>
             <label class="future-control">
               <span>Future</span>
               <input id="future-horizon" type="range" min="0" max="31536000" step="60" value="86400">
@@ -103,6 +93,31 @@
           </div>
         </div>
         <canvas id="orbit-chart"></canvas>
+      </div>
+      <div id="history-container">
+        <div class="chart-header">
+          <span>History</span>
+          <span id="history-points">0 pts</span>
+        </div>
+        <div class="history-grid">
+          <label class="history-control">
+            <span>Trail</span>
+            <input id="trail-length" type="range" min="1" max="20000" step="1" value="300">
+            <input id="trail-length-value" type="number" min="1" max="20000" step="1" value="300">
+          </label>
+          <label class="history-control">
+            <span>Trail dt</span>
+            <input id="trail-sample" type="range" min="0" max="31536000" step="1" value="1">
+            <input id="trail-sample-value" type="number" min="0" max="31536000" step="1" value="1">
+          </label>
+          <label title="Age kept at full sampled density"><span>Near</span><input id="history-near-age" type="number" min="0" step="any" value="300"></label>
+          <label title="Age boundary between mid and far history"><span>Mid</span><input id="history-mid-age" type="number" min="0" step="any" value="3600"></label>
+          <label title="Sampling interval for history older than Near"><span>Mid dt</span><input id="history-mid-sample" type="number" min="0" step="any" value="10"></label>
+          <label title="Sampling interval for history older than Mid"><span>Far dt</span><input id="history-far-sample" type="number" min="0" step="any" value="60"></label>
+          <label class="history-toggle" title="Automatically compact older history points"><input id="history-compact-enabled" type="checkbox" checked><span>Auto</span></label>
+          <button id="history-compact-now" type="button">Compact</button>
+          <button id="history-clear" type="button">Clear</button>
+        </div>
       </div>
       <div id="energy-container">
         <div class="chart-header"><span>Energy Drift</span></div>
@@ -139,6 +154,6 @@
     </aside>
   </main>
 
-  <script src="/static/app.js?v=trail-sample-1"></script>
+  <script src="/static/app.js?v=history-panel-1"></script>
 </body>
 </html>
