@@ -264,6 +264,7 @@ const OLD_DEFAULT_FUTURE_HORIZON = 3600;
 const FUTURE_REFRESH_DEFAULT = 3600;
 const FUTURE_REFRESH_MIN = 60;
 const FUTURE_SAMPLES_MAX = 8192;
+const VIEWER_UPDATE_INTERVAL_MS = 50;
 
 function clamp(v, min, max) {
   return Math.max(min, Math.min(max, v));
@@ -279,6 +280,8 @@ export default {
       sceneDistanceUnit: "km",
       filterText: "",
       sceneVersion: 0,
+      sceneUpdateTimer: null,
+      lastSceneUpdateAt: 0,
       splittingMain: false,
       energyChart: null,
       futureSettingsTimer: null,
@@ -436,6 +439,7 @@ export default {
   beforeUnmount() {
     document.removeEventListener("click", this.hideBodyMenu);
     document.removeEventListener("keydown", this.handleDocumentKeydown);
+    if (this.sceneUpdateTimer != null) clearTimeout(this.sceneUpdateTimer);
     if (this.state.ws) this.state.ws.close();
     if (this.energyChart) this.energyChart.destroy();
   },
@@ -609,7 +613,22 @@ export default {
       }
     },
     bumpScene() {
-      this.sceneVersion += 1;
+      const now = typeof performance !== "undefined" && performance.now ? performance.now() : Date.now();
+      const elapsed = now - this.lastSceneUpdateAt;
+      const commit = () => {
+        this.sceneUpdateTimer = null;
+        this.lastSceneUpdateAt = typeof performance !== "undefined" && performance.now ? performance.now() : Date.now();
+        this.sceneVersion += 1;
+      };
+      if (elapsed >= VIEWER_UPDATE_INTERVAL_MS) {
+        if (this.sceneUpdateTimer != null) {
+          clearTimeout(this.sceneUpdateTimer);
+          this.sceneUpdateTimer = null;
+        }
+        commit();
+      } else if (this.sceneUpdateTimer == null) {
+        this.sceneUpdateTimer = setTimeout(commit, Math.max(1, VIEWER_UPDATE_INTERVAL_MS - elapsed));
+      }
     },
     applySceneUnitFromStream(msg) {
       const sourceUnit = msg?.units?.position;

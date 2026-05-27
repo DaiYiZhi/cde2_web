@@ -47,6 +47,13 @@ let contentGroup = null;
 let gridGroup = null;
 let fitExtent = 1;
 let viewportExtent = 1;
+let gridRedrawTimer = null;
+
+const MAX_HISTORY_RENDER_POINTS = 640;
+const MAX_FUTURE_RENDER_POINTS = 960;
+const MAX_EXTENT_SAMPLE_POINTS = 192;
+const MAX_SMOOTH_RENDER_POINTS = 960;
+const GRID_REDRAW_INTERVAL_MS = 90;
 
 function sameBodyIndex(a, b) {
   if (a == null || b == null || a === "" || b === "") return false;
@@ -198,6 +205,18 @@ function sampleFutureWindow(points, first, last, maxPoints) {
   return out;
 }
 
+function sampleIndexedPoints(points, maxPoints) {
+  if (!points || points.length === 0) return [];
+  const limit = Math.max(2, Math.floor(maxPoints || points.length));
+  if (points.length <= limit) return points.map((point, index) => ({ point, index }));
+  const stride = Math.max(1, Math.ceil((points.length - 1) / Math.max(1, limit - 1)));
+  const out = [];
+  for (let index = 0; index < points.length; index += stride) out.push({ point: points[index], index });
+  const lastIndex = points.length - 1;
+  if (out[out.length - 1]?.index !== lastIndex) out.push({ point: points[lastIndex], index: lastIndex });
+  return out;
+}
+
 function visibleFuturePoints(trail, maxPoints) {
   if (!trail?.points || props.futureHorizon <= 0) return [];
   const points = trail.points;
@@ -250,8 +269,8 @@ function getOrbitExtent() {
   let extent = 1;
   for (const meta of props.bodies) {
     const trail = props.trails[meta.idx] || [];
-    trail.forEach((p, i) => {
-      const v = toViewPoint(p, trail, i);
+    sampleIndexedPoints(trail, MAX_EXTENT_SAMPLE_POINTS).forEach(({ point, index }) => {
+      const v = toViewPoint(point, trail, index);
       extent = Math.max(extent, Math.abs(v.x), Math.abs(v.y), Math.abs(v.z));
     });
     visibleFuturePointsForBody(meta.idx, 128).forEach((p) => {
@@ -294,7 +313,7 @@ function addLine(group, points, color, opacity = 1, dashed = false, smooth = fal
   let vectors = points.map(vec);
   if (smooth && vectors.length >= 4) {
     const curve = new THREE.CatmullRomCurve3(vectors, false, "centripetal", 0.35);
-    vectors = curve.getPoints(Math.min(2048, Math.max(24, vectors.length * 3)));
+    vectors = curve.getPoints(Math.min(MAX_SMOOTH_RENDER_POINTS, Math.max(24, vectors.length * 2)));
   }
   const geometry = new THREE.BufferGeometry().setFromPoints(vectors);
   const material = dashed
@@ -303,6 +322,14 @@ function addLine(group, points, color, opacity = 1, dashed = false, smooth = fal
   const line = new THREE.Line(geometry, material);
   if (dashed) line.computeLineDistances();
   group.add(line);
+}
+
+function scheduleGridRedraw() {
+  if (gridRedrawTimer != null) return;
+  gridRedrawTimer = window.setTimeout(() => {
+    gridRedrawTimer = null;
+    drawGrid();
+  }, GRID_REDRAW_INTERVAL_MS);
 }
 
 function niceGridStep(rawStep) {
@@ -373,9 +400,10 @@ function updateScene() {
     const color = new THREE.Color(props.colors[group] || "#8b949e");
     const trail = props.trails[meta.idx] || [];
     if (trail.length >= 2) {
-      addLine(contentGroup, trail.map((p, i) => toViewPoint(p, trail, i)), color, 0.46);
+      const sampledTrail = sampleIndexedPoints(trail, MAX_HISTORY_RENDER_POINTS);
+      addLine(contentGroup, sampledTrail.map(({ point, index }) => toViewPoint(point, trail, index)), color, 0.46);
     }
-    const futurePoints = visibleFuturePointsForBody(meta.idx, Math.max(8, Math.min(props.futureSamples, 4096)));
+    const futurePoints = visibleFuturePointsForBody(meta.idx, Math.max(8, Math.min(props.futureSamples, MAX_FUTURE_RENDER_POINTS)));
     if (futurePoints.length >= 2) {
       addLine(contentGroup, futurePoints.map(toFutureViewPoint), color, 0.78, true, props.futureSmooth);
     }
@@ -461,7 +489,7 @@ onMounted(async () => {
   controls.enablePan = true;
   controls.zoomSpeed = 1.1;
   controls.addEventListener("change", () => {
-    drawGrid();
+    scheduleGridRedraw();
     updateHud();
   });
 
@@ -475,6 +503,7 @@ onMounted(async () => {
 
 onBeforeUnmount(() => {
   if (animationId) cancelAnimationFrame(animationId);
+  if (gridRedrawTimer != null) window.clearTimeout(gridRedrawTimer);
   resizeObserver?.disconnect();
   controls?.dispose();
   if (contentGroup) clearGroup(contentGroup);
