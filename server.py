@@ -138,5 +138,17 @@ class DashboardServer:
         print(f"[dashboard] http://localhost:{self.port}")
         self._loop.run_forever()
 
-    async def _index(self, request: web.Request) -> web.FileResponse:
-        return web.FileResponse(STATIC_DIR / "index.html")
+    async def _index(self, request: web.Request) -> web.StreamResponse:
+        if "v" not in request.query:
+            stamp = int((STATIC_DIR / "index.html").stat().st_mtime)
+            target = request.rel_url.with_query({**request.query, "v": str(stamp)})
+            response = web.HTTPFound(str(target))
+            response.headers["Cache-Control"] = "no-store, max-age=0"
+            response.headers["Pragma"] = "no-cache"
+            response.headers["Expires"] = "0"
+            return response
+        response = web.FileResponse(STATIC_DIR / "index.html")
+        response.headers["Cache-Control"] = "no-store, max-age=0"
+        response.headers["Pragma"] = "no-cache"
+        response.headers["Expires"] = "0"
+        return response

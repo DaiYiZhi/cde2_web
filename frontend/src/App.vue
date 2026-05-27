@@ -1,0 +1,1299 @@
+<template>
+  <header>
+    <h1>CDE2 Dashboard</h1>
+    <div id="status-bar">
+      <span class="status" :class="wsStatus">{{ wsStatus }}</span>
+      <span>{{ simTimeLabel }}</span>
+      <span>{{ bodyInfoLabel }}</span>
+      <label class="unit-control">
+        <span>Dist</span>
+        <select :value="distanceUnit" @change="changeDistanceUnit($event.target.value)">
+          <option v-for="unit in distanceUnits" :key="unit" :value="unit">{{ unit }}</option>
+        </select>
+      </label>
+      <label class="unit-control">
+        <span>Time</span>
+        <select :value="timeUnit" @change="changeTimeUnit($event.target.value)">
+          <option v-for="unit in timeUnits" :key="unit" :value="unit">{{ unit }}</option>
+        </select>
+      </label>
+      <label class="unit-control">
+        <span>Raw</span>
+        <select v-model="sceneDistanceUnit" disabled>
+          <option v-for="unit in distanceUnits" :key="unit" :value="unit">{{ unit }}</option>
+        </select>
+      </label>
+      <input id="search" v-model.trim="filterText" type="text" placeholder="Filter bodies...">
+    </div>
+  </header>
+
+  <main>
+    <section id="table-panel" ref="tablePanel" @scroll="hideBodyMenu">
+      <section class="panel trajectory-panel">
+        <div class="chart-header">
+          <span>Trajectories</span>
+          <span class="muted">{{ totalHistoryPoints }} pts</span>
+        </div>
+        <div class="trajectory-grid">
+          <div class="section-title">Future</div>
+          <label class="wide-control">
+            <span>Future</span>
+            <input type="range" min="0" :max="displayFutureMax" :step="displayMinuteStep" :value="futureHorizonDisplay" @input="setFutureHorizon(displayTimeToRaw($event.target.value), 'range')">
+            <input type="number" min="0" :max="displayFutureMax" :step="displayMinuteStep" :value="futureHorizonDisplay" @change="setFutureHorizon(displayTimeToRaw($event.target.value), 'input')">
+          </label>
+          <label class="wide-control">
+            <span>Samples</span>
+            <input type="range" min="16" max="2048" step="1" :value="state.futureSamples" @input="setFutureSamples($event.target.value)">
+            <input type="number" min="16" max="8192" step="1" :value="state.futureSamples" @change="setFutureSamples($event.target.value)">
+          </label>
+          <label class="wide-control">
+            <span>Refresh</span>
+            <input type="range" :min="displayRefreshMin" :max="displayFutureMax" :step="displayRefreshMin" :value="futureRefreshDisplay" @input="setFutureRefresh(displayTimeToRaw($event.target.value))">
+            <input type="number" :min="displayRefreshMin" :max="displayFutureMax" :step="displayRefreshMin" :value="futureRefreshDisplay" @change="setFutureRefresh(displayTimeToRaw($event.target.value))">
+          </label>
+          <label class="inline-toggle">
+            <input type="checkbox" :checked="state.futureSmooth" @change="setFutureSmooth($event.target.checked)">
+            <span>Smooth</span>
+          </label>
+
+          <div class="section-title">History</div>
+          <label class="wide-control">
+            <span>Trail</span>
+            <input type="range" min="1" max="20000" step="1" :value="state.maxTrail" @input="setTrailLength($event.target.value)">
+            <input type="number" min="1" max="20000" step="1" :value="state.maxTrail" @change="setTrailLength($event.target.value)">
+          </label>
+          <label class="wide-control">
+            <span>Trail dt</span>
+            <input type="range" min="0" :max="displayFutureMax" :step="displaySecondStep" :value="trailSampleDisplay" @input="setTrailSampleInterval(displayTimeToRaw($event.target.value))">
+            <input type="number" min="0" :max="displayFutureMax" :step="displaySecondStep" :value="trailSampleDisplay" @change="setTrailSampleInterval(displayTimeToRaw($event.target.value))">
+          </label>
+          <label><span>Near</span><input type="number" min="0" step="any" :value="historyNearDisplay" @change="setHistoryNumber('historyNearAge', $event.target.value)"></label>
+          <label><span>Mid</span><input type="number" min="0" step="any" :value="historyMidDisplay" @change="setHistoryNumber('historyMidAge', $event.target.value)"></label>
+          <label><span>Mid dt</span><input type="number" min="0" step="any" :value="historyMidIntervalDisplay" @change="setHistoryNumber('historyMidInterval', $event.target.value)"></label>
+          <label><span>Far dt</span><input type="number" min="0" step="any" :value="historyFarIntervalDisplay" @change="setHistoryNumber('historyFarInterval', $event.target.value)"></label>
+          <label class="inline-toggle">
+            <input type="checkbox" :checked="state.historyCompactEnabled" @change="toggleHistoryCompact($event.target.checked)">
+            <span>Auto</span>
+          </label>
+          <button class="tool-button" type="button" @click="compactHistoryNow(true)">Compact</button>
+          <button class="tool-button" type="button" @click="clearHistoryTrails">Clear</button>
+        </div>
+      </section>
+
+      <section id="body-tables">
+        <div v-for="group in visibleGroups" :key="group.key" class="group-section">
+          <div class="group-header" :class="{ collapsed: state.groupCollapsed[group.key] }" @click="toggleGroup(group.key)">
+            <span class="arrow">&#9660;</span>
+            <span :style="{ color: group.color }">{{ group.label }}</span>
+            <span class="count">({{ group.members.length }})</span>
+          </div>
+          <div class="body-table-wrap" :class="{ hidden: state.groupCollapsed[group.key] }">
+            <table class="body-table">
+              <thead>
+                <tr>
+                  <th class="name-col">Name</th>
+                  <th v-for="header in headerGroups" :key="header.key" class="th-group col-group" :colspan="header.count">{{ header.label }}</th>
+                </tr>
+                <tr>
+                  <th class="name-col"></th>
+                  <th v-for="col in dataColumns" :key="col.key" class="col-group" @click="setSort(col.key)">{{ columnLabel(col) }}</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr
+                  v-for="meta in group.members"
+                  :key="meta.idx"
+                  class="body-row"
+                  :class="{ 'is-focused': sameBodyIndex(meta.idx, state.focusBodyIdx), 'is-reference': sameBodyIndex(meta.idx, state.referenceBodyIdx) }"
+                  @contextmenu.prevent="showBodyMenu($event, meta.idx)"
+                >
+                  <td class="name-cell" :style="{ color: groupColor(bodyGroup(meta)) }">
+                    <div>{{ meta.id }} <span v-if="sameBodyIndex(meta.idx, state.referenceBodyIdx)" class="row-badge">REF</span><span v-if="sameBodyIndex(meta.idx, state.focusBodyIdx)" class="row-badge">FOCUS</span></div>
+                    <div class="accel-lines">
+                      <div>a xyz {{ unitSuffix('acceleration') }}: {{ fmtAcceleration(bodyState(meta.idx).ax, 3) }} / {{ fmtAcceleration(bodyState(meta.idx).ay, 3) }} / {{ fmtAcceleration(bodyState(meta.idx).az, 3) }}</div>
+                      <div>nonG xyz {{ unitSuffix('acceleration') }}: {{ fmtAcceleration(bodyState(meta.idx).ngax, 3) }} / {{ fmtAcceleration(bodyState(meta.idx).ngay, 3) }} / {{ fmtAcceleration(bodyState(meta.idx).ngaz, 3) }}</div>
+                    </div>
+                  </td>
+                  <td v-for="col in dataColumns" :key="col.key">{{ formatColumn(col, meta) }}</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+    </section>
+
+    <div id="main-splitter" ref="mainSplitter" title="Resize viewer" @pointerdown="startMainSplit"></div>
+
+    <aside id="charts-panel">
+      <section class="panel orbit-panel">
+        <div class="chart-header">
+          <span>Orbit View</span>
+          <div class="orbit-controls">
+            <button class="orbit-action" type="button" title="Fit all bodies" @click="fitAll">All</button>
+            <button class="orbit-action" type="button" title="Open viewer window" @click="openPopout">Popout</button>
+            <div class="proj-toggle">
+              <button :class="{ active: state.projection === 'xy' }" @click="setProjection('xy')">XY</button>
+              <button :class="{ active: state.projection === 'xz' }" @click="setProjection('xz')">XZ</button>
+              <button :class="{ active: state.projection === 'yz' }" @click="setProjection('yz')">YZ</button>
+            </div>
+          </div>
+        </div>
+        <ThreeOrbitView
+          ref="orbitView"
+          :bodies="state.bodies"
+          :body-state="state.bodyState"
+          :trails="state.trails"
+          :future-trails="state.futureTrails"
+          :sim-time="state.simTime"
+          :focus-body-idx="state.focusBodyIdx"
+          :reference-body-idx="state.referenceBodyIdx"
+          :view-extent-override="state.viewExtentOverride"
+          :future-horizon="state.futureHorizon"
+          :future-samples="state.futureSamples"
+          :future-smooth="state.futureSmooth"
+          :future-available-horizon="state.futureAvailableHorizon"
+          :future-dt="state.futureDt"
+          :scene-version="sceneVersion"
+          :colors="groupColors"
+          :distance-unit="distanceUnit"
+          :time-unit="timeUnit"
+          :raw-distance-to-display="rawDistanceToDisplay"
+          :raw-time-to-display="rawTimeToDisplay"
+          :fmt="fmt"
+        />
+      </section>
+
+      <section class="panel energy-panel">
+        <div class="chart-header"><span>Energy Drift</span></div>
+        <canvas ref="energyCanvas"></canvas>
+      </section>
+
+      <section class="panel spawn-panel" :data-mode="spawn.mode">
+        <div class="chart-header"><span>Create Body</span></div>
+        <div class="spawn-grid">
+          <label><span>ID</span><input v-model.trim="spawn.id" type="text"></label>
+          <label><span>Kind</span><select v-model="spawn.group"><option value="probe">probe</option><option value="ship">ship</option><option value="debris">debris</option></select></label>
+          <label><span>Mode</span><select v-model="spawn.mode"><option value="orbit">elements</option><option value="state">state</option></select></label>
+          <label><span>Frame</span><select v-model="spawn.frame"><option value="reference">reference</option><option value="focus">focus</option><option value="primary">primary</option><option value="inertial">inertial</option></select></label>
+          <label><span>Radius</span><input v-model.number="spawn.radius" type="number" step="any"></label>
+          <label class="spawn-orbit"><span>a</span><input v-model.number="spawn.a" type="number" step="any"></label>
+          <label class="spawn-orbit"><span>e</span><input v-model.number="spawn.e" type="number" step="any" min="0" max="0.999999"></label>
+          <label class="spawn-orbit"><span>i deg</span><input v-model.number="spawn.inc" type="number" step="any"></label>
+          <label class="spawn-orbit"><span>RAAN deg</span><input v-model.number="spawn.raan" type="number" step="any"></label>
+          <label class="spawn-orbit"><span>argp deg</span><input v-model.number="spawn.argp" type="number" step="any"></label>
+          <label class="spawn-orbit"><span>phi deg</span><input v-model.number="spawn.phi" type="number" step="any"></label>
+          <label class="spawn-orbit"><span>T</span><input v-model.number="spawn.time" type="number" step="any"></label>
+          <label class="spawn-state"><span>x</span><input v-model.number="spawn.x" type="number" step="any"></label>
+          <label class="spawn-state"><span>y</span><input v-model.number="spawn.y" type="number" step="any"></label>
+          <label class="spawn-state"><span>z</span><input v-model.number="spawn.z" type="number" step="any"></label>
+          <label class="spawn-state"><span>vx</span><input v-model.number="spawn.vx" type="number" step="any"></label>
+          <label class="spawn-state"><span>vy</span><input v-model.number="spawn.vy" type="number" step="any"></label>
+          <label class="spawn-state"><span>vz</span><input v-model.number="spawn.vz" type="number" step="any"></label>
+          <button type="button" @click="sendAddBodyCommand">Create</button>
+        </div>
+      </section>
+
+      <section class="panel event-panel">
+        <div class="chart-header"><span>Events</span></div>
+        <div ref="eventLog" class="event-log">
+          <div v-for="(evt, index) in recentEvents" :key="index" class="evt">
+            <span class="t">{{ eventLabel(evt) }}</span>
+            <span class="detail">{{ eventDetail(evt) }}</span>
+          </div>
+        </div>
+      </section>
+    </aside>
+  </main>
+
+  <div v-if="bodyMenu.open" class="body-context-menu" :style="{ left: bodyMenu.x + 'px', top: bodyMenu.y + 'px' }">
+    <button type="button" @click="focusMenuBody">聚焦视角</button>
+    <button type="button" @click="referenceMenuBody">设置为参考系</button>
+  </div>
+</template>
+
+<script>
+import Chart from "chart.js/auto";
+import ThreeOrbitView from "./components/ThreeOrbitView.vue";
+
+const DISTANCE_UNIT_KM = {
+  cm: 1.0e-5,
+  m: 1.0e-3,
+  km: 1,
+  Mm: 1.0e3,
+  Gm: 1.0e6,
+  AU: 149597870.7,
+};
+const TIME_UNIT_SECONDS = {
+  s: 1,
+  min: 60,
+  h: 3600,
+  d: 86400,
+  wk: 604800,
+  mo: 2629800,
+  yr: 31557600,
+};
+const GROUP_COLORS = {
+  star: "#ffd700",
+  planet: "#58a6ff",
+  dwarf_planet: "#c9d1d9",
+  moon: "#a5d6ff",
+  asteroid: "#d29922",
+  kbo: "#79c0ff",
+  ship: "#f778ba",
+  probe: "#7ee787",
+  debris: "#d2a8ff",
+  unknown: "#8b949e",
+};
+const GROUP_ORDER = ["star", "planet", "dwarf_planet", "moon", "asteroid", "kbo", "ship", "probe", "debris", "unknown"];
+const GROUP_LABELS = {
+  star: "恒星 Star",
+  planet: "行星 Planet",
+  dwarf_planet: "矮行星 Dwarf Planet",
+  moon: "卫星 Moon",
+  asteroid: "小行星 Asteroid",
+  kbo: "柯伊伯带 KBO",
+  ship: "飞船 Ship",
+  probe: "探测器 Probe",
+  debris: "碎片 Debris",
+  unknown: "未知",
+};
+const FUTURE_HORIZON_MAX = 31536000;
+const FUTURE_HORIZON_DEFAULT_VERSION = "2";
+const OLD_DEFAULT_FUTURE_HORIZON = 3600;
+const FUTURE_REFRESH_DEFAULT = 3600;
+const FUTURE_REFRESH_MIN = 60;
+const FUTURE_SAMPLES_MAX = 8192;
+
+function clamp(v, min, max) {
+  return Math.max(min, Math.min(max, v));
+}
+
+export default {
+  components: { ThreeOrbitView },
+  data() {
+    return {
+      wsStatus: "disconnected",
+      distanceUnit: "km",
+      timeUnit: "s",
+      sceneDistanceUnit: "km",
+      filterText: "",
+      sceneVersion: 0,
+      splittingMain: false,
+      energyChart: null,
+      futureSettingsTimer: null,
+      spawnCounter: 1,
+      previousDistanceUnit: "km",
+      previousTimeUnit: "s",
+      bodyMenu: { open: false, x: 0, y: 0, idx: null },
+      state: {
+        bodies: [],
+        bodyState: {},
+        bodyOrbit: {},
+        simTime: 0,
+        G: 1.0,
+        projection: "xy",
+        trails: {},
+        maxTrail: 300,
+        trailSampleInterval: 1,
+        historyCompactEnabled: true,
+        historyNearAge: 300,
+        historyMidAge: 3600,
+        historyMidInterval: 10,
+        historyFarInterval: 60,
+        nextHistoryCompactT: 0,
+        futureTrails: {},
+        futureHorizon: 86400,
+        futureSamples: 720,
+        futureRefresh: 3600,
+        futureSmooth: true,
+        futureAvailableHorizon: 0,
+        futureSourceTime: 0,
+        futureDt: 0,
+        energyHistory: [],
+        events: [],
+        groupCollapsed: {},
+        focusBodyIdx: null,
+        referenceBodyIdx: null,
+        viewExtentOverride: null,
+        sortCol: null,
+        sortAsc: true,
+        ws: null,
+      },
+      spawn: {
+        id: "probe_1",
+        group: "probe",
+        mode: "orbit",
+        frame: "reference",
+        radius: 0.02,
+        a: 1,
+        e: 0,
+        inc: 0,
+        raan: 0,
+        argp: 0,
+        phi: 0,
+        time: 0,
+        x: 0,
+        y: 0,
+        z: 0,
+        vx: 0,
+        vy: 0,
+        vz: 0,
+      },
+      columns: [
+        { key: "m", label: "Mass", group: "基础", fmt: (v) => this.fmt(v, 3) },
+        { key: "r", label: "Radius", group: "基础", unit: "distance", fmt: (v) => this.fmtDistance(v, 4) },
+        { key: "x", label: "x", group: "Pos", unit: "distance", fmt: (v) => this.fmtDistance(v, 4) },
+        { key: "y", label: "y", group: "Pos", unit: "distance", fmt: (v) => this.fmtDistance(v, 4) },
+        { key: "z", label: "z", group: "Pos", unit: "distance", fmt: (v) => this.fmtDistance(v, 4) },
+        { key: "vx", label: "vx", group: "Vel", unit: "velocity", fmt: (v) => this.fmtVelocity(v, 4) },
+        { key: "vy", label: "vy", group: "Vel", unit: "velocity", fmt: (v) => this.fmtVelocity(v, 4) },
+        { key: "vz", label: "vz", group: "Vel", unit: "velocity", fmt: (v) => this.fmtVelocity(v, 4) },
+        { key: "ax", label: "a.x", group: "Acceleration", unit: "acceleration", fmt: (v) => this.fmtAcceleration(v, 4) },
+        { key: "ay", label: "a.y", group: "Acceleration", unit: "acceleration", fmt: (v) => this.fmtAcceleration(v, 4) },
+        { key: "az", label: "a.z", group: "Acceleration", unit: "acceleration", fmt: (v) => this.fmtAcceleration(v, 4) },
+        { key: "ngax", label: "a.x", group: "Non-Gravity Acc", unit: "acceleration", fmt: (v) => this.fmtAcceleration(v, 4) },
+        { key: "ngay", label: "a.y", group: "Non-Gravity Acc", unit: "acceleration", fmt: (v) => this.fmtAcceleration(v, 4) },
+        { key: "ngaz", label: "a.z", group: "Non-Gravity Acc", unit: "acceleration", fmt: (v) => this.fmtAcceleration(v, 4) },
+        { key: "a", label: "a", group: "Orbit", unit: "distance", fmt: (v) => this.fmtDistance(v, 4) },
+        { key: "e", label: "e", group: "Orbit", fmt: (v) => this.fmt(v, 4) },
+        { key: "inc", label: "i", group: "Orbit", unit: "angle", fmt: (v) => this.fmtAngle(v, 4) },
+        { key: "Omega", label: "RAAN", group: "Orbit", unit: "angle", fmt: (v) => this.fmtAngle(v, 4) },
+        { key: "omega", label: "argp", group: "Orbit", unit: "angle", fmt: (v) => this.fmtAngle(v, 4) },
+        { key: "f", label: "nu", group: "Orbit", unit: "angle", fmt: (v) => this.fmtAngle(v, 4) },
+        { key: "P", label: "Period", group: "Derived", unit: "time", fmt: (v) => this.fmtTime(v, 3) },
+        { key: "h_orb", label: "h", group: "Derived", unit: "angularMomentum", fmt: (v) => this.fmtAngularMomentum(v, 4) },
+        { key: "d", label: "d", group: "Derived", unit: "distance", fmt: (v) => this.fmtDistance(v, 4) },
+        { key: "r_peri", label: "r_peri", group: "Apsis", unit: "distance", fmt: (v) => this.fmtDistance(v, 4) },
+        { key: "r_apo", label: "r_apo", group: "Apsis", unit: "distance", fmt: (v) => this.fmtDistance(v, 4) },
+        { key: "rhill", label: "r_Hill", group: "Apsis", unit: "distance", fmt: (v) => this.fmtDistance(v, 4) },
+      ],
+    };
+  },
+  computed: {
+    groupColors() { return GROUP_COLORS; },
+    distanceUnits() { return Object.keys(DISTANCE_UNIT_KM); },
+    timeUnits() { return Object.keys(TIME_UNIT_SECONDS); },
+    dataColumns() { return this.columns; },
+    headerGroups() {
+      const out = [];
+      for (const col of this.columns) {
+        const last = out[out.length - 1];
+        if (last && last.label === col.group) last.count += 1;
+        else out.push({ key: `${col.group}-${out.length}`, label: col.group || "", count: 1 });
+      }
+      return out;
+    },
+    simTimeLabel() {
+      return Number.isFinite(this.state.simTime) ? `t = ${this.fmt(this.rawTimeToDisplay(this.state.simTime), 4)} ${this.timeUnit}` : "t = --";
+    },
+    bodyInfoLabel() {
+      return `${this.state.bodies.length} bodies | G=${this.state.G} | ${this.distanceUnit}/${this.timeUnit}`;
+    },
+    visibleGroups() {
+      const groups = {};
+      for (const meta of this.state.bodies) {
+        const group = this.bodyGroup(meta);
+        if (!groups[group]) groups[group] = [];
+        groups[group].push(meta);
+      }
+      return GROUP_ORDER.map((key) => {
+        let members = groups[key] || [];
+        if (this.filterText) {
+          const filter = this.filterText.toLowerCase();
+          members = members.filter((m) => String(m.id || "").toLowerCase().includes(filter));
+        }
+        members = this.sortedMembers(members);
+        return { key, label: GROUP_LABELS[key] || key, color: GROUP_COLORS[key] || GROUP_COLORS.unknown, members };
+      }).filter((group) => group.members.length > 0);
+    },
+    totalHistoryPoints() {
+      return Object.values(this.state.trails).reduce((sum, trail) => sum + (trail ? trail.length : 0), 0);
+    },
+    recentEvents() {
+      return this.state.events.slice(-50);
+    },
+    displayFutureMax() { return this.unitInputText(this.rawTimeToDisplay(FUTURE_HORIZON_MAX)); },
+    displayMinuteStep() { return this.unitInputText(Math.max(this.rawTimeToDisplay(60), 1.0e-9)); },
+    displaySecondStep() { return this.unitInputText(Math.max(this.rawTimeToDisplay(1), 1.0e-9)); },
+    displayRefreshMin() { return this.unitInputText(Math.max(this.rawTimeToDisplay(FUTURE_REFRESH_MIN), 1.0e-9)); },
+    futureHorizonDisplay() { return this.unitInputText(this.rawTimeToDisplay(this.state.futureHorizon)); },
+    futureRefreshDisplay() { return this.unitInputText(this.rawTimeToDisplay(this.state.futureRefresh)); },
+    trailSampleDisplay() { return this.unitInputText(this.rawTimeToDisplay(this.state.trailSampleInterval)); },
+    historyNearDisplay() { return this.unitInputText(this.rawTimeToDisplay(this.state.historyNearAge)); },
+    historyMidDisplay() { return this.unitInputText(this.rawTimeToDisplay(this.state.historyMidAge)); },
+    historyMidIntervalDisplay() { return this.unitInputText(this.rawTimeToDisplay(this.state.historyMidInterval)); },
+    historyFarIntervalDisplay() { return this.unitInputText(this.rawTimeToDisplay(this.state.historyFarInterval)); },
+  },
+  mounted() {
+    this.restoreSettings();
+    this.initEnergyChart();
+    this.initLayoutControls();
+    this.connect();
+    document.addEventListener("click", this.hideBodyMenu);
+    document.addEventListener("keydown", this.handleDocumentKeydown);
+  },
+  beforeUnmount() {
+    document.removeEventListener("click", this.hideBodyMenu);
+    document.removeEventListener("keydown", this.handleDocumentKeydown);
+    if (this.state.ws) this.state.ws.close();
+    if (this.energyChart) this.energyChart.destroy();
+  },
+  methods: {
+    clamp,
+    restoreSettings() {
+      this.distanceUnit = this.storedValue("cde2.distanceUnit", "km", DISTANCE_UNIT_KM);
+      this.timeUnit = this.storedValue("cde2.timeUnit", "s", TIME_UNIT_SECONDS);
+      this.previousDistanceUnit = this.distanceUnit;
+      this.previousTimeUnit = this.timeUnit;
+      this.state.maxTrail = clamp(Math.round(Number(localStorage.getItem("cde2.trailLength")) || this.state.maxTrail), 1, 20000);
+      this.state.trailSampleInterval = clamp(Number(localStorage.getItem("cde2.trailSampleInterval")) || this.state.trailSampleInterval, 0, FUTURE_HORIZON_MAX);
+      this.state.historyCompactEnabled = localStorage.getItem("cde2.historyCompactEnabled") == null ? true : localStorage.getItem("cde2.historyCompactEnabled") === "1";
+      this.state.historyNearAge = this.storedNumber("cde2.historyNearAge", this.state.historyNearAge);
+      this.state.historyMidAge = this.storedNumber("cde2.historyMidAge", this.state.historyMidAge);
+      this.state.historyMidInterval = this.storedNumber("cde2.historyMidInterval", this.state.historyMidInterval);
+      this.state.historyFarInterval = this.storedNumber("cde2.historyFarInterval", this.state.historyFarInterval);
+      const storedFuture = localStorage.getItem("cde2.futureHorizon");
+      const storedVersion = localStorage.getItem("cde2.futureHorizonDefaultVersion");
+      if (storedFuture != null && (storedVersion === FUTURE_HORIZON_DEFAULT_VERSION || Number(storedFuture) !== OLD_DEFAULT_FUTURE_HORIZON)) {
+        this.state.futureHorizon = clamp(Math.round(Number(storedFuture) || this.state.futureHorizon), 0, FUTURE_HORIZON_MAX);
+      }
+      localStorage.setItem("cde2.futureHorizonDefaultVersion", FUTURE_HORIZON_DEFAULT_VERSION);
+      this.state.futureSamples = clamp(Math.round(Number(localStorage.getItem("cde2.futureSamples")) || this.state.futureSamples), 16, FUTURE_SAMPLES_MAX);
+      this.state.futureRefresh = clamp(Math.round(Number(localStorage.getItem("cde2.futureRefresh")) || this.state.futureRefresh), FUTURE_REFRESH_MIN, FUTURE_HORIZON_MAX);
+      this.state.futureSmooth = localStorage.getItem("cde2.futureSmooth") == null ? true : localStorage.getItem("cde2.futureSmooth") === "1";
+    },
+    storedValue(key, fallback, table) {
+      const value = localStorage.getItem(key);
+      return table[value] != null ? value : fallback;
+    },
+    storedNumber(key, fallback) {
+      const value = Number(localStorage.getItem(key));
+      return Number.isFinite(value) ? value : fallback;
+    },
+    initEnergyChart() {
+      this.energyChart = new Chart(this.$refs.energyCanvas, {
+        type: "line",
+        data: { datasets: [{ label: "Energy", data: [], borderColor: "#58a6ff", pointRadius: 0, borderWidth: 1 }] },
+        options: {
+          responsive: true,
+          maintainAspectRatio: false,
+          animation: false,
+          plugins: { legend: { display: false } },
+          scales: {
+            x: { type: "linear", grid: { color: "#30363d" }, ticks: { color: "#8b949e", font: { size: 10 } } },
+            y: { grid: { color: "#30363d" }, ticks: { color: "#8b949e", font: { size: 10 } } },
+          },
+        },
+      });
+    },
+    initLayoutControls() {
+      const stored = Number(localStorage.getItem("cde2.viewerWidth"));
+      if (Number.isFinite(stored)) this.applyViewerWidth(stored);
+    },
+    startMainSplit(event) {
+      this.splittingMain = true;
+      event.currentTarget.classList.add("dragging");
+      event.currentTarget.setPointerCapture(event.pointerId);
+      const move = (e) => {
+        if (!this.splittingMain) return;
+        const rect = document.querySelector("main").getBoundingClientRect();
+        const width = clamp(((rect.right - e.clientX) / Math.max(1, rect.width)) * 100, 22, 82);
+        this.applyViewerWidth(width);
+      };
+      const end = (e) => {
+        this.splittingMain = false;
+        event.currentTarget.classList.remove("dragging");
+        if (event.currentTarget.hasPointerCapture(e.pointerId)) event.currentTarget.releasePointerCapture(e.pointerId);
+        window.removeEventListener("pointermove", move);
+        window.removeEventListener("pointerup", end);
+        window.removeEventListener("pointercancel", end);
+      };
+      window.addEventListener("pointermove", move);
+      window.addEventListener("pointerup", end);
+      window.addEventListener("pointercancel", end);
+    },
+    applyViewerWidth(width) {
+      const next = clamp(Number(width) || 40, 22, 82);
+      document.documentElement.style.setProperty("--viewer-width", `${next.toFixed(1)}%`);
+      localStorage.setItem("cde2.viewerWidth", String(next));
+    },
+    connect() {
+      const ws = new WebSocket(`ws://${location.host}/ws`);
+      ws.onopen = () => {
+        this.wsStatus = "connected";
+        this.sendFutureSettingsCommand();
+      };
+      ws.onclose = () => {
+        this.wsStatus = "disconnected";
+        setTimeout(() => this.connect(), 2000);
+      };
+      ws.onmessage = (event) => {
+        this.handleMessage(JSON.parse(event.data));
+      };
+      this.state.ws = ws;
+    },
+    handleMessage(msg) {
+      if (msg.type === "init") {
+        this.applySceneUnitFromStream(msg);
+        const hadBodies = this.state.bodies.length > 0;
+        const previousFocus = this.state.focusBodyIdx;
+        const previousReference = this.state.referenceBodyIdx;
+        const previousTrails = this.state.trails;
+        const previousBodyState = this.state.bodyState;
+        const previousBodyOrbit = this.state.bodyOrbit;
+        const nextTrails = {};
+        const nextBodyState = {};
+        const nextBodyOrbit = {};
+        this.state.bodies = msg.bodies || [];
+        this.state.G = msg.G || 1.0;
+        this.state.futureTrails = {};
+        this.state.futureAvailableHorizon = 0;
+        this.state.futureSourceTime = 0;
+        this.state.futureDt = 0;
+        if (!hadBodies) {
+          this.state.energyHistory = [];
+          this.state.events = [];
+        }
+        const nextFocus = this.state.bodies.find((b) => this.sameBodyIndex(b.idx, previousFocus));
+        const nextReference = this.state.bodies.find((b) => this.sameBodyIndex(b.idx, previousReference));
+        this.state.focusBodyIdx = nextFocus ? Number(nextFocus.idx) : null;
+        this.state.referenceBodyIdx = nextReference ? Number(nextReference.idx) : null;
+        this.state.viewExtentOverride = null;
+        this.state.bodies.forEach((b) => {
+          nextTrails[b.idx] = previousTrails[b.idx] || [];
+          nextBodyState[b.idx] = Object.assign({
+            idx: b.idx,
+            id: b.id,
+            display_name: b.id,
+            m: b.m || 0,
+            r: b.r || 0,
+            tags: b.tags || {},
+            group: b.group || b.tags?.group || "unknown",
+          }, previousBodyState[b.idx] || {});
+          if (previousBodyOrbit[b.idx]) nextBodyOrbit[b.idx] = previousBodyOrbit[b.idx];
+        });
+        this.state.trails = nextTrails;
+        this.state.bodyState = nextBodyState;
+        this.state.bodyOrbit = nextBodyOrbit;
+        this.state.nextHistoryCompactT = 0;
+        this.scheduleFutureSettingsCommand();
+        this.bumpScene();
+      } else if (msg.type === "state") {
+        this.state.simTime = msg.t;
+        for (const body of msg.bodies || []) {
+          this.ensureBodyMetadataFromState(body);
+          this.state.bodyState[body.idx] = body;
+          if (body.orbit) this.state.bodyOrbit[body.idx] = body.orbit;
+          if (!this.state.trails[body.idx]) this.state.trails[body.idx] = [];
+          const trailPoint = this.point3D(body);
+          trailPoint.t = msg.t;
+          this.appendTrailPoint(this.state.trails[body.idx], trailPoint);
+        }
+        this.maybeCompactHistory(msg.t);
+        if (msg.energy != null) {
+          this.state.energyHistory.push({ t: msg.t, energy: msg.energy });
+          if (this.state.energyHistory.length > 500) this.state.energyHistory.shift();
+          this.updateEnergyChart();
+        }
+        this.bumpScene();
+      } else if (msg.type === "future_trails") {
+        this.handleFutureTrails(msg);
+      } else if (msg.type === "collision" || msg.type === "command_ack") {
+        this.state.events.push(msg);
+        this.$nextTick(() => {
+          if (this.$refs.eventLog) this.$refs.eventLog.scrollTop = this.$refs.eventLog.scrollHeight;
+        });
+      } else if (msg.type === "end") {
+        this.state.simTime = msg.t;
+      }
+    },
+    bumpScene() {
+      this.sceneVersion += 1;
+    },
+    applySceneUnitFromStream(msg) {
+      const sourceUnit = msg?.units?.position;
+      const sourceKm = DISTANCE_UNIT_KM[sourceUnit];
+      const scale = Number(msg?.position_scale == null ? 1 : msg.position_scale);
+      if (!Number.isFinite(sourceKm) || !Number.isFinite(scale) || scale <= 0) return;
+      const inferred = this.findDistanceUnitForKm(sourceKm / scale);
+      if (inferred) this.sceneDistanceUnit = inferred;
+    },
+    findDistanceUnitForKm(kmPerRaw) {
+      let best = null;
+      let bestErr = Infinity;
+      for (const [unit, target] of Object.entries(DISTANCE_UNIT_KM)) {
+        const err = Math.abs(Math.log(kmPerRaw / target));
+        if (err < bestErr) {
+          bestErr = err;
+          best = unit;
+        }
+      }
+      return bestErr < 1.0e-8 ? best : null;
+    },
+    ensureBodyMetadataFromState(body) {
+      if (body == null || body.idx == null) return;
+      const existing = this.bodyMetaByIdx(body.idx);
+      if (existing) {
+        if (body.r != null) existing.r = body.r;
+        if (body.tags && !existing.tags) existing.tags = body.tags;
+        return;
+      }
+      const tags = body.tags && typeof body.tags === "object" ? body.tags : {};
+      const id = body.display_name || body.id || `body ${body.idx}`;
+      this.state.bodies.push({
+        id,
+        idx: body.idx,
+        m: body.m || 0,
+        r: body.r || 0,
+        tags,
+        group: tags.group || this.classifyBody(body.m || 0, tags),
+      });
+      this.state.bodies.sort((a, b) => a.idx - b.idx);
+      if (!this.state.trails[body.idx]) this.state.trails[body.idx] = [];
+    },
+    handleFutureTrails(msg) {
+      const next = {};
+      for (const trail of msg.trails || []) {
+        let idx = Number(trail.idx != null ? trail.idx : (trail.source_index != null ? trail.source_index : trail.sourceIndex));
+        const id = trail.id || trail.body_id || trail.bodyId;
+        if (!Number.isFinite(idx) && id) {
+          const matched = this.state.bodies.find((body) => this.sameBodyId(body.id, id));
+          if (matched) idx = matched.idx;
+        }
+        if (!Number.isFinite(idx)) continue;
+        const points = (trail.points || []).map(this.normalizeFuturePoint).filter(Boolean);
+        next[idx] = { id: id || this.bodyName(idx), kind: trail.kind || "prediction", points };
+      }
+      this.state.futureTrails = next;
+      this.state.futureAvailableHorizon = Number(msg.horizon) || 0;
+      this.state.futureDt = Number(msg.dt) || 0;
+      const sourceTime = Number(msg.t0 != null ? msg.t0 : msg.t);
+      this.state.futureSourceTime = Number.isFinite(sourceTime) ? sourceTime : this.state.simTime;
+      this.bumpScene();
+    },
+    normalizeFuturePoint(point) {
+      if (Array.isArray(point)) {
+        if (point.length >= 4) return { t: Number(point[0]) || 0, x: Number(point[1]) || 0, y: Number(point[2]) || 0, z: Number(point[3]) || 0 };
+        if (point.length >= 3) return { t: null, x: Number(point[0]) || 0, y: Number(point[1]) || 0, z: Number(point[2]) || 0 };
+        return null;
+      }
+      if (!point || typeof point !== "object") return null;
+      const pos = point.position || point.pos;
+      if (Array.isArray(pos) && pos.length >= 3) {
+        return { t: Number(point.t != null ? point.t : point.time) || 0, x: Number(pos[0]) || 0, y: Number(pos[1]) || 0, z: Number(pos[2]) || 0 };
+      }
+      return { t: Number(point.t != null ? point.t : point.time) || 0, x: Number(point.x) || 0, y: Number(point.y) || 0, z: Number(point.z) || 0 };
+    },
+    updateEnergyChart() {
+      if (!this.energyChart) return;
+      this.energyChart.data.datasets[0].data = this.state.energyHistory.map((entry) => ({ x: this.rawTimeToDisplay(entry.t), y: entry.energy }));
+      this.energyChart.update("none");
+    },
+    selectedTimeSeconds() { return TIME_UNIT_SECONDS[this.timeUnit] || 1; },
+    sceneKmPerRawUnit() { return DISTANCE_UNIT_KM[this.sceneDistanceUnit] || 1; },
+    displayKmPerUnit() { return DISTANCE_UNIT_KM[this.distanceUnit] || 1; },
+    rawDistanceToDisplay(value) { return Number(value) * this.sceneKmPerRawUnit() / this.displayKmPerUnit(); },
+    displayDistanceToRaw(value) { return Number(value) * this.displayKmPerUnit() / this.sceneKmPerRawUnit(); },
+    rawVelocityToDisplay(value) { return this.rawDistanceToDisplay(value) * this.selectedTimeSeconds(); },
+    displayVelocityToRaw(value) { return this.displayDistanceToRaw(value) / this.selectedTimeSeconds(); },
+    rawAccelerationToDisplay(value) { return this.rawDistanceToDisplay(value) * this.selectedTimeSeconds() * this.selectedTimeSeconds(); },
+    rawTimeToDisplay(value) { return Number(value) / this.selectedTimeSeconds(); },
+    displayTimeToRaw(value) { return Number(value) * this.selectedTimeSeconds(); },
+    rawAngularMomentumToDisplay(value) {
+      const distanceScale = this.sceneKmPerRawUnit() / this.displayKmPerUnit();
+      return Number(value) * distanceScale * distanceScale * this.selectedTimeSeconds();
+    },
+    unitInputText(value) {
+      if (!Number.isFinite(Number(value))) return "";
+      if (Math.abs(Number(value)) < 1.0e-12) return "0";
+      return String(Number(Number(value).toPrecision(8)));
+    },
+    changeDistanceUnit(unit) {
+      const oldDistance = this.distanceUnit;
+      const oldTime = this.timeUnit;
+      this.distanceUnit = unit;
+      localStorage.setItem("cde2.distanceUnit", unit);
+      this.convertSpawnInputsForUnitChange(oldDistance, oldTime, this.distanceUnit, this.timeUnit);
+      this.previousDistanceUnit = this.distanceUnit;
+      this.previousTimeUnit = this.timeUnit;
+      this.bumpScene();
+      this.updateEnergyChart();
+    },
+    changeTimeUnit(unit) {
+      const oldDistance = this.distanceUnit;
+      const oldTime = this.timeUnit;
+      this.timeUnit = unit;
+      localStorage.setItem("cde2.timeUnit", unit);
+      this.convertSpawnInputsForUnitChange(oldDistance, oldTime, this.distanceUnit, this.timeUnit);
+      this.previousDistanceUnit = this.distanceUnit;
+      this.previousTimeUnit = this.timeUnit;
+      this.bumpScene();
+      this.updateEnergyChart();
+    },
+    convertSpawnInputsForUnitChange(oldDistance, oldTime, nextDistance, nextTime) {
+      const distanceFactor = (DISTANCE_UNIT_KM[oldDistance] || 1) / (DISTANCE_UNIT_KM[nextDistance] || DISTANCE_UNIT_KM[oldDistance] || 1);
+      const timeFactor = (TIME_UNIT_SECONDS[oldTime] || 1) / (TIME_UNIT_SECONDS[nextTime] || TIME_UNIT_SECONDS[oldTime] || 1);
+      const velocityFactor = distanceFactor / timeFactor;
+      ["radius", "a", "x", "y", "z"].forEach((key) => { this.spawn[key] = this.scaleNumber(this.spawn[key], distanceFactor); });
+      this.spawn.time = this.scaleNumber(this.spawn.time, timeFactor);
+      ["vx", "vy", "vz"].forEach((key) => { this.spawn[key] = this.scaleNumber(this.spawn[key], velocityFactor); });
+    },
+    scaleNumber(value, factor) {
+      const parsed = Number(value);
+      if (!Number.isFinite(parsed) || !Number.isFinite(factor) || factor <= 0) return value;
+      return Number(this.unitInputText(parsed * factor));
+    },
+    fmt(value, digits = 4) {
+      const number = Number(value);
+      if (value == null || Number.isNaN(number)) return "--";
+      if (Math.abs(number) < 1e-15) return "0";
+      if (Math.abs(number) >= 1e4 || (Math.abs(number) < 1e-2 && number !== 0)) return number.toExponential(digits);
+      return number.toFixed(digits);
+    },
+    fmtDistance(v, digits = 4) { return this.fmt(this.rawDistanceToDisplay(v), digits); },
+    fmtVelocity(v, digits = 4) { return this.fmt(this.rawVelocityToDisplay(v), digits); },
+    fmtAcceleration(v, digits = 4) { return this.fmt(this.rawAccelerationToDisplay(v), digits); },
+    fmtTime(v, digits = 4) { return this.fmt(this.rawTimeToDisplay(v), digits); },
+    fmtAngle(v, digits = 4) { return this.fmt(Number(v) * 180 / Math.PI, digits); },
+    fmtAngularMomentum(v, digits = 4) { return this.fmt(this.rawAngularMomentumToDisplay(v), digits); },
+    unitSuffix(kind) {
+      if (kind === "distance") return this.distanceUnit;
+      if (kind === "velocity") return `${this.distanceUnit}/${this.timeUnit}`;
+      if (kind === "acceleration") return `${this.distanceUnit}/${this.timeUnit}^2`;
+      if (kind === "time") return this.timeUnit;
+      if (kind === "angle") return "deg";
+      if (kind === "angularMomentum") return `${this.distanceUnit}^2/${this.timeUnit}`;
+      return "";
+    },
+    columnLabel(col) {
+      return col.unit ? `${col.label} ${this.unitSuffix(col.unit)}` : col.label;
+    },
+    formatColumn(col, meta) {
+      const stateBody = this.bodyState(meta.idx);
+      const orbit = this.state.bodyOrbit[meta.idx] || {};
+      let value;
+      if (col.key === "h_orb") value = orbit.h;
+      else if (col.key === "r_peri") value = orbit.r_peri;
+      else if (col.key === "r_apo") value = orbit.r_apo;
+      else if (Object.prototype.hasOwnProperty.call(orbit, col.key)) value = orbit[col.key];
+      else value = stateBody[col.key];
+      return col.fmt(value, meta);
+    },
+    bodyState(idx) { return this.state.bodyState[idx] || {}; },
+    point3D(body) { return { x: body?.x || 0, y: body?.y || 0, z: body?.z || 0 }; },
+    sameBodyIndex(a, b) {
+      if (a == null || b == null || a === "" || b === "") return false;
+      const aa = Number(a);
+      const bb = Number(b);
+      return Number.isFinite(aa) && Number.isFinite(bb) && aa === bb;
+    },
+    normalizeBodyId(value) { return String(value || "").toLowerCase().replace(/\s+/g, "_"); },
+    sameBodyId(a, b) {
+      const aa = this.normalizeBodyId(a);
+      const bb = this.normalizeBodyId(b);
+      return aa !== "" && bb !== "" && aa === bb;
+    },
+    bodyMetaByIdx(idx) { return this.state.bodies.find((body) => this.sameBodyIndex(body.idx, idx)) || null; },
+    bodyName(idx) {
+      const found = this.bodyMetaByIdx(idx);
+      return found ? found.id : `body ${idx}`;
+    },
+    classifyBody(mass, tags) {
+      if (tags?.group) return tags.group;
+      if (mass <= 0) return "probe";
+      if (mass >= 1e28) return "star";
+      if (mass >= 1e22) return "planet";
+      if (mass >= 1e18) return "moon";
+      return "debris";
+    },
+    bodyGroup(meta) {
+      const stateBody = this.bodyState(meta.idx);
+      const mass = stateBody.m != null ? stateBody.m : (meta.m || 0);
+      return meta.group || meta.tags?.group || this.classifyBody(mass, meta.tags);
+    },
+    groupColor(group) { return GROUP_COLORS[group] || GROUP_COLORS.unknown; },
+    sortedMembers(members) {
+      if (!this.state.sortCol) return members.slice();
+      return members.slice().sort((a, b) => {
+        const av = this.sortValue(a, this.state.sortCol);
+        const bv = this.sortValue(b, this.state.sortCol);
+        if (av < bv) return this.state.sortAsc ? -1 : 1;
+        if (av > bv) return this.state.sortAsc ? 1 : -1;
+        return 0;
+      });
+    },
+    sortValue(meta, key) {
+      if (key === "name") return meta.id || "";
+      const stateBody = this.bodyState(meta.idx);
+      const orbit = this.state.bodyOrbit[meta.idx] || {};
+      if (key === "h_orb") return Number(orbit.h) || 0;
+      if (key === "r_peri") return Number(orbit.r_peri) || 0;
+      if (key === "r_apo") return Number(orbit.r_apo) || 0;
+      if (Object.prototype.hasOwnProperty.call(orbit, key)) return Number(orbit[key]) || 0;
+      return Number(stateBody[key]) || 0;
+    },
+    setSort(key) {
+      if (this.state.sortCol === key) this.state.sortAsc = !this.state.sortAsc;
+      else {
+        this.state.sortCol = key;
+        this.state.sortAsc = true;
+      }
+    },
+    toggleGroup(group) { this.state.groupCollapsed[group] = !this.state.groupCollapsed[group]; },
+    showBodyMenu(event, idx) {
+      const width = 160;
+      const height = 82;
+      this.bodyMenu = {
+        open: true,
+        idx,
+        x: Math.max(8, Math.min(event.clientX, window.innerWidth - width - 8)),
+        y: Math.max(8, Math.min(event.clientY, window.innerHeight - height - 8)),
+      };
+    },
+    hideBodyMenu() { this.bodyMenu.open = false; this.bodyMenu.idx = null; },
+    focusMenuBody() {
+      this.state.focusBodyIdx = this.bodyMenu.idx;
+      this.fitOrbitToBody(this.bodyMenu.idx);
+      this.hideBodyMenu();
+      this.bumpScene();
+    },
+    referenceMenuBody() {
+      this.state.referenceBodyIdx = this.bodyMenu.idx;
+      this.spawn.frame = "reference";
+      if (this.state.focusBodyIdx != null) this.fitOrbitToBody(this.state.focusBodyIdx);
+      else this.state.viewExtentOverride = null;
+      this.hideBodyMenu();
+      this.bumpScene();
+    },
+    handleDocumentKeydown(event) {
+      if (event.key === "Escape") this.hideBodyMenu();
+    },
+    distanceBetweenBodies(aIdx, bIdx) {
+      const a = this.currentBodyPoint(aIdx);
+      const b = this.currentBodyPoint(bIdx);
+      if (!a || !b) return null;
+      const dx = a.x - b.x;
+      const dy = a.y - b.y;
+      const dz = a.z - b.z;
+      return Math.sqrt(dx * dx + dy * dy + dz * dz);
+    },
+    currentBodyPoint(idx) {
+      const body = this.state.bodyState[idx];
+      return body ? this.point3D(body) : null;
+    },
+    fitOrbitToBody(idx) {
+      if (this.state.referenceBodyIdx != null && this.state.referenceBodyIdx !== idx) {
+        const distance = this.distanceBetweenBodies(idx, this.state.referenceBodyIdx);
+        if (distance != null && distance > 0) {
+          this.state.viewExtentOverride = distance * 1.35;
+          return;
+        }
+      }
+      let best = null;
+      for (const meta of this.state.bodies) {
+        if (meta.idx === idx) continue;
+        const distance = this.distanceBetweenBodies(idx, meta.idx);
+        if (distance == null || distance <= 0) continue;
+        if (best == null || distance < best) best = distance;
+      }
+      if (best != null) this.state.viewExtentOverride = best * 2.5;
+    },
+    fitAll() {
+      this.state.focusBodyIdx = null;
+      this.state.viewExtentOverride = null;
+      this.$refs.orbitView?.fitAll();
+      this.bumpScene();
+    },
+    setProjection(projection) {
+      this.state.projection = projection;
+      this.$refs.orbitView?.setProjection(projection);
+    },
+    openPopout() {
+      window.open(`${location.origin}${location.pathname}?viewer=1&v=${Date.now()}`, "cde2_orbit_viewer", "width=1100,height=760");
+    },
+    setTrailLength(value) {
+      this.state.maxTrail = clamp(Math.round(Number(value) || this.state.maxTrail), 1, 20000);
+      localStorage.setItem("cde2.trailLength", String(this.state.maxTrail));
+      this.trimAllTrails();
+      this.bumpScene();
+    },
+    trimAllTrails() {
+      for (const key of Object.keys(this.state.trails)) {
+        const trail = this.state.trails[key];
+        if (trail && trail.length > this.state.maxTrail) {
+          trail.splice(0, trail.length - this.state.maxTrail);
+          this.refreshTrailSampleTime(trail);
+        }
+      }
+    },
+    refreshTrailSampleTime(trail) {
+      if (!trail) return;
+      trail._lastSampleT = null;
+      for (let i = trail.length - 1; i >= 0; i -= 1) {
+        if (trail[i]?.sampled !== false && trail[i].t != null) {
+          trail._lastSampleT = Number(trail[i].t);
+          return;
+        }
+      }
+    },
+    setTrailSampleInterval(value) {
+      this.state.trailSampleInterval = clamp(Number(value) || 0, 0, FUTURE_HORIZON_MAX);
+      localStorage.setItem("cde2.trailSampleInterval", String(this.state.trailSampleInterval));
+      Object.values(this.state.trails).forEach(this.refreshTrailSampleTime);
+      this.bumpScene();
+    },
+    appendTrailPoint(trail, point) {
+      if (!trail || !point) return;
+      const currentT = Number(point.t);
+      const interval = Number(this.state.trailSampleInterval) || 0;
+      let last = trail.length ? trail[trail.length - 1] : null;
+      if (last && Number.isFinite(currentT) && Number.isFinite(Number(last.t)) && currentT < Number(last.t) - 1.0e-9) {
+        trail.length = 0;
+        trail._lastSampleT = null;
+        last = null;
+      }
+      if (!Number.isFinite(currentT) || interval <= 0 || trail.length === 0) {
+        point.sampled = true;
+        trail.push(point);
+        if (Number.isFinite(currentT)) trail._lastSampleT = currentT;
+        if (trail.length > this.state.maxTrail) {
+          trail.splice(0, trail.length - this.state.maxTrail);
+          this.refreshTrailSampleTime(trail);
+        }
+        return;
+      }
+      if (!Number.isFinite(Number(trail._lastSampleT))) this.refreshTrailSampleTime(trail);
+      const lastSampleT = Number(trail._lastSampleT);
+      if (!Number.isFinite(lastSampleT) || currentT - lastSampleT >= interval - 1.0e-9) {
+        point.sampled = true;
+        if (last?.sampled === false) trail[trail.length - 1] = point;
+        else trail.push(point);
+        trail._lastSampleT = currentT;
+      } else if (last?.sampled === false) {
+        point.sampled = false;
+        trail[trail.length - 1] = point;
+      } else {
+        point.sampled = false;
+        trail.push(point);
+      }
+      if (trail.length > this.state.maxTrail) {
+        trail.splice(0, trail.length - this.state.maxTrail);
+        this.refreshTrailSampleTime(trail);
+      }
+    },
+    compactTrailByAge(trail, now, force) {
+      if (!trail || trail.length < 3 || (!force && !this.state.historyCompactEnabled)) return false;
+      const nearAge = Math.max(0, Number(this.state.historyNearAge) || 0);
+      const midAge = Math.max(nearAge, Number(this.state.historyMidAge) || nearAge);
+      const midInterval = Math.max(0, Number(this.state.historyMidInterval) || 0);
+      const farInterval = Math.max(0, Number(this.state.historyFarInterval) || 0);
+      const out = [];
+      const lastKeys = {};
+      let changed = false;
+      const tail = trail[trail.length - 1];
+      for (const point of trail) {
+        if (!point) continue;
+        if (point === tail || point.t == null || point.sampled === false) {
+          out.push(point);
+          continue;
+        }
+        const t = Number(point.t);
+        if (!Number.isFinite(t) || !Number.isFinite(now) || now < t) {
+          out.push(point);
+          continue;
+        }
+        const age = now - t;
+        let interval = 0;
+        let region = "near";
+        if (age > midAge) {
+          interval = farInterval;
+          region = "far";
+        } else if (age > nearAge) {
+          interval = midInterval;
+          region = "mid";
+        }
+        if (interval <= 0) {
+          out.push(point);
+          continue;
+        }
+        const key = `${region}:${Math.floor(t / interval)}`;
+        if (lastKeys[region] !== key) {
+          out.push(point);
+          lastKeys[region] = key;
+        } else {
+          changed = true;
+        }
+      }
+      if (changed) {
+        trail.length = 0;
+        trail.push(...out);
+        this.refreshTrailSampleTime(trail);
+      }
+      return changed;
+    },
+    compactHistoryNow(force) {
+      if (!force && !this.state.historyCompactEnabled) return;
+      const now = Number(this.state.simTime) || 0;
+      let changed = false;
+      for (const key of Object.keys(this.state.trails)) {
+        if (this.compactTrailByAge(this.state.trails[key], now, force)) changed = true;
+      }
+      this.trimAllTrails();
+      if (changed) this.bumpScene();
+    },
+    maybeCompactHistory(now) {
+      if (!this.state.historyCompactEnabled) return;
+      const t = Number(now);
+      if (!Number.isFinite(t)) return;
+      if (t + 1.0e-9 < this.state.nextHistoryCompactT) return;
+      this.compactHistoryNow(false);
+      const far = Math.max(1, Number(this.state.historyFarInterval) || 1);
+      this.state.nextHistoryCompactT = t + Math.min(60, Math.max(5, far * 0.25));
+    },
+    setHistoryNumber(key, displayValue) {
+      this.state[key] = Math.max(0, Number(this.displayTimeToRaw(displayValue)) || 0);
+      const storageMap = {
+        historyNearAge: "cde2.historyNearAge",
+        historyMidAge: "cde2.historyMidAge",
+        historyMidInterval: "cde2.historyMidInterval",
+        historyFarInterval: "cde2.historyFarInterval",
+      };
+      localStorage.setItem(storageMap[key], String(this.state[key]));
+      if (this.state.historyCompactEnabled) this.compactHistoryNow(true);
+    },
+    toggleHistoryCompact(value) {
+      this.state.historyCompactEnabled = Boolean(value);
+      localStorage.setItem("cde2.historyCompactEnabled", this.state.historyCompactEnabled ? "1" : "0");
+      if (this.state.historyCompactEnabled) this.compactHistoryNow(true);
+    },
+    clearHistoryTrails() {
+      for (const trail of Object.values(this.state.trails)) {
+        if (trail) {
+          trail.length = 0;
+          trail._lastSampleT = null;
+        }
+      }
+      this.bumpScene();
+    },
+    setFutureHorizon(value) {
+      this.state.futureHorizon = clamp(Math.round(Number(value) || 0), 0, FUTURE_HORIZON_MAX);
+      localStorage.setItem("cde2.futureHorizon", String(this.state.futureHorizon));
+      this.scheduleFutureSettingsCommand();
+      this.bumpScene();
+    },
+    setFutureSamples(value) {
+      this.state.futureSamples = clamp(Math.round(Number(value) || this.state.futureSamples), 16, FUTURE_SAMPLES_MAX);
+      localStorage.setItem("cde2.futureSamples", String(this.state.futureSamples));
+      this.scheduleFutureSettingsCommand();
+      this.bumpScene();
+    },
+    setFutureRefresh(value) {
+      let parsed = Number(value);
+      if (!Number.isFinite(parsed) || parsed <= 0) parsed = FUTURE_REFRESH_DEFAULT;
+      this.state.futureRefresh = clamp(Math.round(parsed), FUTURE_REFRESH_MIN, FUTURE_HORIZON_MAX);
+      localStorage.setItem("cde2.futureRefresh", String(this.state.futureRefresh));
+      this.scheduleFutureSettingsCommand();
+    },
+    setFutureSmooth(value) {
+      this.state.futureSmooth = Boolean(value);
+      localStorage.setItem("cde2.futureSmooth", this.state.futureSmooth ? "1" : "0");
+      this.bumpScene();
+    },
+    scheduleFutureSettingsCommand() {
+      if (this.futureSettingsTimer != null) clearTimeout(this.futureSettingsTimer);
+      this.futureSettingsTimer = setTimeout(() => {
+        this.futureSettingsTimer = null;
+        this.sendFutureSettingsCommand();
+      }, 180);
+    },
+    sendFutureSettingsCommand() {
+      if (!this.state.ws || this.state.ws.readyState !== WebSocket.OPEN) return;
+      const samples = clamp(Math.round(this.state.futureSamples), 2, FUTURE_SAMPLES_MAX);
+      const bodyCount = Math.max(1, this.state.bodies.length || 1);
+      const refresh = this.state.futureHorizon > 0 ? Math.max(FUTURE_REFRESH_MIN, Number(this.state.futureRefresh) || FUTURE_REFRESH_DEFAULT) : 0;
+      this.state.ws.send(JSON.stringify({
+        type: "command",
+        target: "streamer",
+        command: "future_settings",
+        future_horizon: this.state.futureHorizon,
+        future_samples: samples,
+        future_every: refresh,
+        future_max_points: Math.min(500000, samples * bodyCount),
+      }));
+    },
+    primaryBodyIdx() {
+      if (!this.state.bodies.length) return -1;
+      const idx = Number(this.state.bodies[0].idx);
+      return Number.isFinite(idx) ? idx : -1;
+    },
+    selectedSpawnFrameIndex() {
+      if (this.spawn.frame === "primary") return this.primaryBodyIdx();
+      if (this.spawn.frame === "reference") {
+        const meta = this.bodyMetaByIdx(this.state.referenceBodyIdx);
+        const idx = meta ? Number(meta.idx) : NaN;
+        return Number.isFinite(idx) ? idx : -1;
+      }
+      if (this.spawn.frame === "focus") {
+        const meta = this.bodyMetaByIdx(this.state.focusBodyIdx);
+        const idx = meta ? Number(meta.idx) : NaN;
+        return Number.isFinite(idx) ? idx : -1;
+      }
+      return -1;
+    },
+    validateSpawnFrame(frameIdx) {
+      if (this.spawn.frame === "reference" && frameIdx < 0) throw new Error("Frame is reference, but no reference body is set");
+      if (this.spawn.frame === "focus" && frameIdx < 0) throw new Error("Frame is focus, but no focused body is set");
+      if (this.spawn.frame === "primary" && frameIdx < 0) throw new Error("Frame is primary, but no primary body is available");
+      if (this.spawn.mode === "orbit" && this.spawn.frame === "inertial") throw new Error("elements mode needs a body frame; choose reference, focus, or primary");
+      if (this.spawn.mode === "orbit" && frameIdx < 0) throw new Error("elements mode needs a valid central body frame");
+    },
+    positiveBodyMass(idx) {
+      const body = this.state.bodyState[idx];
+      const meta = this.bodyMetaByIdx(idx);
+      const mass = Number(body?.m != null ? body.m : meta?.m);
+      return Number.isFinite(mass) && mass > 0 ? mass : 0;
+    },
+    positiveBodyRadius(idx) {
+      const body = this.state.bodyState[idx];
+      const meta = this.bodyMetaByIdx(idx);
+      const radius = Number(body?.r != null ? body.r : meta?.r);
+      return Number.isFinite(radius) && radius > 0 ? radius : 0;
+    },
+    degToRad(degrees) { return Number(degrees) * Math.PI / 180; },
+    solveKeplerEllipse(meanAnomaly, eccentricity) {
+      const twoPi = Math.PI * 2;
+      const M = ((meanAnomaly % twoPi) + twoPi) % twoPi;
+      let E = eccentricity < 0.8 ? M : Math.PI;
+      for (let n = 0; n < 12; n += 1) {
+        const f = E - eccentricity * Math.sin(E) - M;
+        const fp = 1 - eccentricity * Math.cos(E);
+        if (Math.abs(fp) < 1.0e-14) break;
+        const dE = f / fp;
+        E -= dE;
+        if (Math.abs(dE) < 1.0e-12) break;
+      }
+      return E;
+    },
+    eccentricAnomalyFromTrue(trueAnomaly, eccentricity) {
+      const cosNu = Math.cos(trueAnomaly);
+      const sinNu = Math.sin(trueAnomaly);
+      const denom = 1 + eccentricity * cosNu;
+      if (Math.abs(denom) < 1.0e-15) return Math.PI;
+      const root = Math.sqrt(Math.max(0, 1 - eccentricity * eccentricity));
+      return Math.atan2(root * sinNu / denom, (eccentricity + cosNu) / denom);
+    },
+    rotatePerifocal(x, y, inc, raan, argp) {
+      const cosO = Math.cos(raan);
+      const sinO = Math.sin(raan);
+      const cosI = Math.cos(inc);
+      const sinI = Math.sin(inc);
+      const cosW = Math.cos(argp);
+      const sinW = Math.sin(argp);
+      return {
+        x: (cosO * cosW - sinO * sinW * cosI) * x + (-cosO * sinW - sinO * cosW * cosI) * y,
+        y: (sinO * cosW + cosO * sinW * cosI) * x + (-sinO * sinW + cosO * cosW * cosI) * y,
+        z: (sinW * sinI) * x + (cosW * sinI) * y,
+      };
+    },
+    orbitalElementsToState(frameIdx) {
+      const centralMass = this.positiveBodyMass(frameIdx);
+      const mu = Number(this.state.G || 0) * centralMass;
+      if (!Number.isFinite(mu) || mu <= 0) throw new Error("central body has no positive GM");
+      const a = this.displayDistanceToRaw(this.spawn.a);
+      const eccentricity = Number(this.spawn.e);
+      if (!Number.isFinite(a) || a <= 0) throw new Error("a must be positive");
+      if (!Number.isFinite(eccentricity) || eccentricity < 0 || eccentricity >= 1) throw new Error("e must be in [0, 1)");
+      const centralRadius = this.positiveBodyRadius(frameIdx);
+      const periapsis = a * (1 - eccentricity);
+      if (centralRadius > 0 && periapsis <= centralRadius) {
+        throw new Error(`periapsis is inside ${this.bodyName(frameIdx)}; q must be > ${this.fmt(this.rawDistanceToDisplay(centralRadius), 5)} ${this.distanceUnit}`);
+      }
+      const inc = this.degToRad(this.spawn.inc);
+      const raan = this.degToRad(this.spawn.raan);
+      const argp = this.degToRad(this.spawn.argp);
+      const phi = this.degToRad(this.spawn.phi);
+      const elapsed = this.displayTimeToRaw(this.spawn.time);
+      const n = Math.sqrt(mu / (a * a * a));
+      const E0 = this.eccentricAnomalyFromTrue(phi, eccentricity);
+      const M0 = E0 - eccentricity * Math.sin(E0);
+      const E = this.solveKeplerEllipse(M0 + n * elapsed, eccentricity);
+      const cosE = Math.cos(E);
+      const sinE = Math.sin(E);
+      const root = Math.sqrt(Math.max(0, 1 - eccentricity * eccentricity));
+      const denom = Math.max(1.0e-15, 1 - eccentricity * cosE);
+      const xOrb = a * (cosE - eccentricity);
+      const yOrb = a * root * sinE;
+      const vxOrb = -a * n * sinE / denom;
+      const vyOrb = a * n * root * cosE / denom;
+      const r = this.rotatePerifocal(xOrb, yOrb, inc, raan, argp);
+      const v = this.rotatePerifocal(vxOrb, vyOrb, inc, raan, argp);
+      return { x: r.x, y: r.y, z: r.z, vx: v.x, vy: v.y, vz: v.z };
+    },
+    spawnStateVector(frameIdx) {
+      if (this.spawn.mode === "orbit") return this.orbitalElementsToState(frameIdx);
+      return {
+        x: this.displayDistanceToRaw(this.spawn.x),
+        y: this.displayDistanceToRaw(this.spawn.y),
+        z: this.displayDistanceToRaw(this.spawn.z),
+        vx: this.displayVelocityToRaw(this.spawn.vx),
+        vy: this.displayVelocityToRaw(this.spawn.vy),
+        vz: this.displayVelocityToRaw(this.spawn.vz),
+      };
+    },
+    pushCommandEvent(ok, command, error) {
+      this.state.events.push({ type: "command_ack", ok, command, error });
+    },
+    nextSpawnId() {
+      do {
+        this.spawnCounter += 1;
+      } while (this.state.bodies.some((body) => body.id === `probe_${this.spawnCounter}`));
+      return `probe_${this.spawnCounter}`;
+    },
+    sendAddBodyCommand() {
+      if (!this.state.ws || this.state.ws.readyState !== WebSocket.OPEN) return;
+      const frameIdx = this.selectedSpawnFrameIndex();
+      const frameMode = this.spawn.frame;
+      const frameMeta = this.bodyMetaByIdx(frameIdx);
+      let vector;
+      try {
+        this.validateSpawnFrame(frameIdx);
+        vector = this.spawnStateVector(frameIdx);
+      } catch (err) {
+        this.pushCommandEvent(false, "add_body", err.message || String(err));
+        return;
+      }
+      const rawId = this.spawn.id || this.nextSpawnId();
+      this.state.ws.send(JSON.stringify({
+        type: "command",
+        target: "streamer",
+        command: "add_body",
+        body_id: rawId,
+        display_name: rawId,
+        group: this.spawn.group,
+        frame_mode: frameMode,
+        frame_idx: frameIdx,
+        frame_body_id: frameMeta ? frameMeta.id : null,
+        radius: Math.max(0, this.displayDistanceToRaw(this.spawn.radius)),
+        x: vector.x,
+        y: vector.y,
+        z: vector.z,
+        vx: vector.vx,
+        vy: vector.vy,
+        vz: vector.vz,
+      }));
+      this.spawn.id = this.nextSpawnId();
+    },
+    eventLabel(event) {
+      if (event.type === "command_ack") return "cmd";
+      return `t=${this.fmt(event.t, 3)}`;
+    },
+    eventDetail(event) {
+      if (event.type === "command_ack") {
+        return `${event.ok ? "ok" : "failed"}: ${event.command || "command"}${event.error ? ` | ${event.error}` : ""}`;
+      }
+      return `collision: body ${event.p1} -> body ${event.p2}`;
+    },
+  },
+};
+</script>

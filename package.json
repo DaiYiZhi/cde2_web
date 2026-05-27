@@ -1,0 +1,36 @@
+{
+  "name": "cde2_web",
+  "version": "1.0.0",
+  "description": "cde2_web is the web-facing CDE2 workspace. It contains the browser dashboard, the local REBOUND runtime used to compute trajectories in real time, and the JSONL/binary bridge tools used to stream those trajectories to consumers.",
+  "type": "module",
+  "directories": {
+    "doc": "docs"
+  },
+  "scripts": {
+    "dev": "vite --host 127.0.0.1",
+    "build": "vite build",
+    "check": "vite build"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/DaiYiZhi/cde2_web.git"
+  },
+  "keywords": [],
+  "author": "",
+  "license": "ISC",
+  "bugs": {
+    "url": "https://github.com/DaiYiZhi/cde2_web/issues"
+  },
+  "homepage": "https://github.com/DaiYiZhi/cde2_web#readme",
+  "dependencies": {
+    "chart.js": "^4.5.1",
+    "three": "^0.184.0",
+    "vue": "^3.5.35"
+  },
+  "devDependencies": {
+    "@vitejs/plugin-vue": "^6.0.7",
+    "playwright": "^1.60.0",
+    "pngjs": "^7.0.0",
+    "vite": "^8.0.14"
+  }
+}

@@ -44,7 +44,8 @@ cde2_web/
   orbital.py                    Orbital element calculation for the table
   grouping.py                   Body grouping/classification helpers
   gmat_future.py                GMAT-backed dynamic-object future prediction
-  static/                       Browser UI, charts, 3D orbit canvas
+  frontend/                     Vue 3 + Three.js dashboard source
+  static/                       Built browser UI assets served by aiohttp
   rebound_to_jolt.py            JSONL REBOUND trajectory streamer
   rails_to_jolt.py              JSONL streamer for baked CDE2TRK1 rail caches
   rebound_binary_stream.py      Binary REBOUND trajectory streamer for JoltConsumer
@@ -430,6 +431,7 @@ REBOUND provides trajectories and orbital integration. The dashboard may display
 Use the local `.conda` interpreter:
 
 ```powershell
+npm run build
 .\.conda\python.exe -m py_compile dashboard.py data_feed.py orbital.py gmat_future.py rebound_to_jolt.py rebound_binary_stream.py launcher.py scripts\download_gmat.py scripts\run_gmat_batch.py
 .\.conda\python.exe scripts\download_gmat.py --check
 .\.conda\python.exe test_binary_protocol.py

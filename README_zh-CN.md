@@ -7,8 +7,8 @@ Unreal 相关插件、桥接服务和 UnrealJolt 集成不放在本仓库，请�
 ## 当前进度
 
 - `launcher.py` 可以启动和管理 Dashboard、Streamer、JoltConsumer、Ephemeris Import 和 GMAT。小屏幕下支持横向/纵向滚动，日志窗口默认收起，可手动展开。
-- Dashboard 可以显示实时 JSONL、REBOUND 输出和预烘焙 SPICE rail stream。
-- Orbit View 支持右键聚焦、设置参考系、轨迹拖尾长度、预测轨迹采样参数、自适应网格/坐标轴、表格与 viewer 宽度拖拽，以及独立 viewer 窗口。
+- Dashboard 前端已经迁移到 Vue 3 + Vite；生产构建输出仍由 `server.py` 从 `static/` 提供。
+- Orbit View 已迁移到 Three.js/WebGL，支持右键聚焦、设置参考系、轨迹拖尾长度、预测轨迹采样参数、自适应网格/坐标轴、表格与 viewer 宽度拖拽，以及独立 viewer 窗口。
 - 本地 SPICE 导入支持多个 BSP 文件、断点续传下载、坏 BSP 校验，以及 `CDE2TRK1` rail cache 生成。
 - NASA GMAT 现在是项目必需的本地第三方运行时，用于后续机动控制和高保真任务分析接入；默认安装位置是 `third_party/gmat/R2026a`。
 - `rebound_to_jolt.py` 已支持用 GMAT 作为动态对象未来轨迹预测后端，同时保持浏览器收到的 `future_trails` 数据格式不变。
@@ -27,7 +27,8 @@ cde2_web/
   orbital.py                    纯 Python 轨道根数计算
   grouping.py                   天体显示分组
   gmat_future.py                基于 GMAT 的动态对象未来轨迹预测
-  static/                       浏览器 UI、表格、图表和 Orbit View
+  frontend/                     Vue 3 + Three.js 仪表盘源码，使用 Vite 构建
+  static/                       构建后的浏览器资源，由 server.py 提供
   rebound_to_jolt.py            REBOUND -> JSONL streamer
   rails_to_jolt.py              CDE2TRK1 rail cache -> JSONL streamer
   rebound_binary_stream.py      面向 JoltConsumer 的二进制轨迹 streamer
@@ -280,6 +281,7 @@ browser Maneuver panel
 默认使用本仓库的 `.conda`：
 
 ```powershell
+npm run build
 .\.conda\python.exe -m py_compile dashboard.py data_feed.py orbital.py gmat_future.py rebound_to_jolt.py rebound_binary_stream.py launcher.py scripts\download_gmat.py scripts\run_gmat_batch.py
 .\.conda\python.exe scripts\download_gmat.py --check
 .\.conda\python.exe test_binary_protocol.py

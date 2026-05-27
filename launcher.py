@@ -33,6 +33,7 @@ DEFAULT_JOLT_EXE = DEFAULT_JOLT_RELEASE_EXE if DEFAULT_JOLT_RELEASE_EXE.exists()
 DEFAULT_GMAT_VERSION = "R2026a"
 DEFAULT_GMAT_DIR = ROOT / "third_party" / "gmat" / DEFAULT_GMAT_VERSION
 DEFAULT_GMAT_EXE = DEFAULT_GMAT_DIR / "bin" / "GMAT.exe"
+DASHBOARD_CLIENT_VERSION = "vue-three-1"
 DEFAULT_GMAT_CONSOLE = DEFAULT_GMAT_DIR / "bin" / "GmatConsole.exe"
 DEFAULT_GMAT_BATCH_OUTPUT = ROOT / "temp" / "gmat-batch"
 DEFAULT_GMAT_BATCH_WORKERS = max(1, min(4, (os.cpu_count() or 2) - 1))
@@ -1139,7 +1140,8 @@ class Launcher(tk.Tk):
                 return
             messagebox.showwarning("Dashboard 未响应", f"Dashboard 进程正在运行，但网页暂时无法访问：\n{url}")
             return
-        webbrowser.open(url)
+        cache_bust = f"{DASHBOARD_CLIENT_VERSION}-{int(time.time())}"
+        webbrowser.open(f"{url}/?v={cache_bust}")
 
     def dashboard_url_reachable(self, url: str) -> bool:
         try:

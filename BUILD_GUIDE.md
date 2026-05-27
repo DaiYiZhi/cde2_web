@@ -44,12 +44,15 @@ Optional REBOUNDx:
 The dashboard uses:
 
 - Python `aiohttp`
-- local static `static/chart.umd.min.js`
-- browser canvas for the 3D Orbit View
+- Vue 3 + Vite frontend source under `frontend/`
+- Three.js/WebGL for the 3D Orbit View
+- built browser assets under `static/`
 
-Install Python dependencies if needed:
+Install dependencies if needed:
 
 ```powershell
+npm ci
+npm run build
 .\.conda\python.exe -m pip install -r requirements.txt
 ```
 

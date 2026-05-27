@@ -14,8 +14,8 @@ REBOUND input (.bin)
   -> TCP JSONL
   -> dashboard.py listener
   -> aiohttp WebSocket
-  -> static/app.js
-  -> canvas + tables
+  -> Vue dashboard
+  -> Three.js Orbit View + tables
 ```
 
 `JoltConsumer.exe` is required for the intended collision/event runtime. The current dashboard can connect directly to JSONL for visualization and debugging, but production proximity, collision, encounter, and docking-scene triggers must come from Jolt collision output through JoltConsumer or a successor Jolt-backed consumer.
@@ -49,6 +49,7 @@ The REBOUNDx install is optional and requires REBOUND first.
 Syntax checks:
 
 ```powershell
+npm run build
 .\.conda\python.exe -m py_compile dashboard.py data_feed.py orbital.py gmat_future.py rebound_to_jolt.py rebound_binary_stream.py launcher.py scripts\download_gmat.py scripts\run_gmat_batch.py
 ```
 
@@ -123,13 +124,14 @@ Use `*_jolt.jsonl` files for dashboard replay, not `*_rebound.jsonl`.
 
 ### Frontend
 
-`static/` is served as-is by aiohttp. There is no TypeScript or bundler.
+The dashboard frontend is a Vue 3 app built with Vite. Edit source under `frontend/`, run `npm run build`, and commit the refreshed static output under `static/`.
 
 | File | Role |
 |---|---|
-| `static/app.js` | WebSocket state machine, body table rendering, 3D Orbit View, Chart.js energy chart, event log |
-| `static/index.html` | Single-page dashboard shell |
-| `static/style.css` | Dashboard styling |
+| `frontend/src/App.vue` | WebSocket state, body table, trajectory/create-body/event panels, Chart.js energy chart |
+| `frontend/src/components/ThreeOrbitView.vue` | Three.js/WebGL Orbit View |
+| `frontend/src/styles.css` | Dashboard styling |
+| `static/` | Built browser assets served by `server.py` |
 
 Frontend state:
 
