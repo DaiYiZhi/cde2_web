@@ -493,9 +493,28 @@ def capped_future_samples(requested: int, body_count: int, max_points: int) -> i
     return samples
 
 
-def future_trails_packet(table: RailTable, t: float, args: argparse.Namespace) -> dict[str, Any] | None:
+def clone_dynamic_bodies(dynamic_bodies: list[dict[str, Any]] | None) -> list[dict[str, Any]]:
+    clones: list[dict[str, Any]] = []
+    for body in dynamic_bodies or []:
+        clone = dict(body)
+        clone["state"] = tuple(body["state"])
+        tags = body.get("tags")
+        if isinstance(tags, dict):
+            clone["tags"] = dict(tags)
+        clones.append(clone)
+    return clones
+
+
+def future_trails_packet(
+    table: RailTable,
+    t: float,
+    args: argparse.Namespace,
+    dynamic_bodies: list[dict[str, Any]] | None = None,
+) -> dict[str, Any] | None:
     horizon = max(0.0, float(args.future_horizon or 0.0))
-    samples = capped_future_samples(args.future_samples, table.body_count, getattr(args, "future_max_points", 6000))
+    dynamic_prediction = clone_dynamic_bodies(dynamic_bodies)
+    body_count = table.body_count + len(dynamic_prediction)
+    samples = capped_future_samples(args.future_samples, body_count, getattr(args, "future_max_points", 6000))
     if horizon <= 0.0:
         return None
 
@@ -516,7 +535,19 @@ def future_trails_packet(table: RailTable, t: float, args: argparse.Namespace) -
         }
         for i, body in enumerate(table.bodies)
     ]
+    for body in dynamic_prediction:
+        idx = int(body["source_index"])
+        trails.append(
+            {
+                "body_id": body.get("body_id", f"dynamic_{idx}"),
+                "idx": idx,
+                "source_index": idx,
+                "kind": "dynamic",
+                "points": [],
+            }
+        )
     scale = args.position_scale
+    last_dynamic_t = float(t)
     for step in range(samples):
         sample_t = t + step * dt
         states = table.sample(sample_t)
@@ -524,6 +555,14 @@ def future_trails_packet(table: RailTable, t: float, args: argparse.Namespace) -
             trails[i]["points"].append(
                 [sample_t, state[0] * scale, state[1] * scale, state[2] * scale]
             )
+        if dynamic_prediction:
+            advance_dynamic_bodies(table, args, dynamic_prediction, last_dynamic_t, sample_t)
+            for i, body in enumerate(dynamic_prediction, start=table.body_count):
+                state = dynamic_state_at(body, sample_t)
+                trails[i]["points"].append(
+                    [sample_t, state[0] * scale, state[1] * scale, state[2] * scale]
+                )
+            last_dynamic_t = sample_t
 
     return {
         "type": "future_trails",
@@ -537,10 +576,15 @@ def future_trails_packet(table: RailTable, t: float, args: argparse.Namespace) -
     }
 
 
-def future_trails_packet_from_path(path: str, t: float, args: argparse.Namespace) -> dict[str, Any] | None:
+def future_trails_packet_from_path(
+    path: str,
+    t: float,
+    args: argparse.Namespace,
+    dynamic_bodies: list[dict[str, Any]] | None = None,
+) -> dict[str, Any] | None:
     table = RailTable(Path(path))
     try:
-        return future_trails_packet(table, t, args)
+        return future_trails_packet(table, t, args, dynamic_bodies)
     finally:
         table.close()
 
@@ -551,10 +595,16 @@ class FutureTrailWorker:
         self._executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="future-rails")
         self._pending: Future[dict[str, Any] | None] | None = None
 
-    def request(self, t: float, args: argparse.Namespace) -> bool:
+    def request(self, t: float, args: argparse.Namespace, dynamic_bodies: list[dict[str, Any]] | None = None) -> bool:
         if self._pending is not None and not self._pending.done():
             return False
-        self._pending = self._executor.submit(future_trails_packet_from_path, self._rail_path, t, args)
+        self._pending = self._executor.submit(
+            future_trails_packet_from_path,
+            self._rail_path,
+            t,
+            args,
+            clone_dynamic_bodies(dynamic_bodies),
+        )
         return True
 
     def pop_ready(self, wait: bool = False) -> dict[str, Any] | None:
@@ -785,7 +835,7 @@ def run(args: argparse.Namespace) -> None:
             wall_start = time.perf_counter()
             lag_warning_count = 0
             if future_worker is not None:
-                packet = future_trails_packet(table, 0.0, args)
+                packet = future_trails_packet(table, 0.0, args, dynamic_bodies)
                 if packet is not None:
                     sink.write(packet)
                 next_future_t = effective_future_every(args, dt_out)
@@ -804,12 +854,20 @@ def run(args: argparse.Namespace) -> None:
                     if topology_changed:
                         sink.write(create_packet(table, args, dynamic_bodies))
                         sink.write(snapshot_packet(table, states, t, args, dynamic_bodies))
+                        if future_worker is not None:
+                            future_worker.close()
+                            future_worker = FutureTrailWorker(args.input) if args.future_horizon > 0.0 else None
+                        if args.future_horizon > 0.0:
+                            packet = future_trails_packet(table, t, args, dynamic_bodies)
+                            if packet is not None:
+                                sink.write(packet)
+                            next_future_t = t + effective_future_every(args, dt_out)
                     if settings_changed:
                         if future_worker is not None:
                             future_worker.close()
                         future_worker = FutureTrailWorker(args.input) if args.future_horizon > 0.0 else None
                         if future_worker is not None:
-                            packet = future_trails_packet(table, t, args)
+                            packet = future_trails_packet(table, t, args, dynamic_bodies)
                             if packet is not None:
                                 sink.write(packet)
                             next_future_t = t + effective_future_every(args, dt_out)
@@ -820,7 +878,7 @@ def run(args: argparse.Namespace) -> None:
                         if packet is not None:
                             sink.write(packet)
                         if t + 1.0e-9 >= next_future_t:
-                            if future_worker.request(t, args):
+                            if future_worker.request(t, args, dynamic_bodies):
                                 future_every = effective_future_every(args, dt_out)
                                 next_future_t = t + future_every
                     if args.realtime:
