@@ -4,7 +4,7 @@
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>CDE2 Dashboard</title>
-<link rel="stylesheet" href="/static/style.css?v=raw-unit-1">
+<link rel="stylesheet" href="/static/style.css?v=trail-sample-1">
 <script src="/static/chart.umd.min.js"></script>
 </head>
 <body>
@@ -68,6 +68,11 @@
               <span>Trail</span>
               <input id="trail-length" type="range" min="1" max="20000" step="1" value="300">
               <input id="trail-length-value" type="number" min="1" max="20000" step="1" value="300">
+            </label>
+            <label class="trail-control" title="History trail sampling interval in the selected time unit; 0 records every frame">
+              <span>Trail dt</span>
+              <input id="trail-sample" type="range" min="0" max="31536000" step="1" value="1">
+              <input id="trail-sample-value" type="number" min="0" max="31536000" step="1" value="1">
             </label>
             <label class="future-control">
               <span>Future</span>
@@ -134,6 +139,6 @@
     </aside>
   </main>
 
-  <script src="/static/app.js?v=raw-unit-1"></script>
+  <script src="/static/app.js?v=trail-sample-1"></script>
 </body>
 </html>

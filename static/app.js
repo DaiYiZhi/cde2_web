@@ -16,6 +16,7 @@
     projection: "xy",
     trails: {},         // idx -> [{x,y,z}]
     maxTrail: 300,
+    trailSampleInterval: 1,
     futureTrails: {},   // idx -> {points:[{t,x,y,z}]}
     futureHorizon: 86400,
     futureSamples: 720,
@@ -50,6 +51,8 @@
   const $search = document.getElementById("search");
   const $trailRange = document.getElementById("trail-length");
   const $trailInput = document.getElementById("trail-length-value");
+  const $trailSampleRange = document.getElementById("trail-sample");
+  const $trailSampleInput = document.getElementById("trail-sample-value");
   const $futureRange = document.getElementById("future-horizon");
   const $futureInput = document.getElementById("future-horizon-value");
   const $futureSamplesRange = document.getElementById("future-samples");
@@ -372,6 +375,24 @@
     if ($futureRefreshInput) $futureRefreshInput.value = refresh;
   }
 
+  function syncTrailSampleControlBounds() {
+    var maxDisplay = rawTimeToDisplay(FUTURE_HORIZON_MAX);
+    var step = Math.max(rawTimeToDisplay(1), 1.0e-9);
+    [$trailSampleRange, $trailSampleInput].forEach(function (input) {
+      if (!input) return;
+      input.min = "0";
+      input.max = unitInputText(maxDisplay);
+      input.step = unitInputText(step);
+    });
+  }
+
+  function syncTrailSampleControlValues(activeSource) {
+    syncTrailSampleControlBounds();
+    var display = unitInputText(rawTimeToDisplay(state.trailSampleInterval));
+    if ($trailSampleRange && activeSource !== "range") $trailSampleRange.value = display;
+    if ($trailSampleInput && activeSource !== "input") $trailSampleInput.value = display;
+  }
+
   function findDistanceUnitForKm(kmPerRaw) {
     if (!isFinite(kmPerRaw) || kmPerRaw <= 0) return null;
     var best = null;
@@ -435,6 +456,7 @@
           // Local storage can be unavailable in restricted browser contexts.
         }
         syncFutureTimeControlValues();
+        syncTrailSampleControlValues();
         updateSimTimeLabel(false);
         updateBodyCountLabel();
         requestTableRender(true);
@@ -467,18 +489,95 @@
       var trail = state.trails[key];
       if (trail && trail.length > state.maxTrail) {
         trail.splice(0, trail.length - state.maxTrail);
+        refreshTrailSampleTime(trail);
       }
     });
   }
 
+  function refreshTrailSampleTime(trail) {
+    if (!trail) return;
+    trail._lastSampleT = null;
+    for (var i = trail.length - 1; i >= 0; i--) {
+      if (trail[i] && trail[i].sampled !== false && trail[i].t != null) {
+        trail._lastSampleT = Number(trail[i].t);
+        return;
+      }
+    }
+  }
+
+  function setTrailSampleInterval(value, activeSource) {
+    var parsed = Number(value);
+    if (!isFinite(parsed)) parsed = state.trailSampleInterval;
+    var next = clamp(parsed, 0, FUTURE_HORIZON_MAX);
+    state.trailSampleInterval = next;
+    syncTrailSampleControlValues(activeSource);
+    try {
+      localStorage.setItem("cde2.trailSampleInterval", String(next));
+    } catch (_err) {
+      // Local storage can be unavailable in restricted browser contexts.
+    }
+    Object.keys(state.trails).forEach(function (key) {
+      refreshTrailSampleTime(state.trails[key]);
+    });
+    requestOrbitChartUpdate();
+  }
+
+  function appendTrailPoint(trail, point) {
+    if (!trail || !point) return;
+    var currentT = Number(point.t);
+    var interval = Number(state.trailSampleInterval) || 0;
+    var last = trail.length ? trail[trail.length - 1] : null;
+    if (last && isFinite(currentT) && isFinite(Number(last.t)) && currentT < Number(last.t) - 1.0e-9) {
+      trail.length = 0;
+      trail._lastSampleT = null;
+      last = null;
+    }
+    if (!isFinite(currentT) || interval <= 0 || trail.length === 0) {
+      point.sampled = true;
+      trail.push(point);
+      if (isFinite(currentT)) trail._lastSampleT = currentT;
+      if (trail.length > state.maxTrail) {
+        trail.splice(0, trail.length - state.maxTrail);
+        refreshTrailSampleTime(trail);
+      }
+      return;
+    }
+
+    if (!isFinite(Number(trail._lastSampleT))) refreshTrailSampleTime(trail);
+    var lastSampleT = Number(trail._lastSampleT);
+    if (!isFinite(lastSampleT) || currentT - lastSampleT >= interval - 1.0e-9) {
+      point.sampled = true;
+      if (last && last.sampled === false) {
+        trail[trail.length - 1] = point;
+      } else {
+        trail.push(point);
+      }
+      trail._lastSampleT = currentT;
+    } else if (last && last.sampled === false) {
+      point.sampled = false;
+      trail[trail.length - 1] = point;
+    } else {
+      point.sampled = false;
+      trail.push(point);
+    }
+    if (trail.length > state.maxTrail) {
+      trail.splice(0, trail.length - state.maxTrail);
+      refreshTrailSampleTime(trail);
+    }
+  }
+
   function initTrailControls() {
     var stored = null;
+    var storedSample = null;
     try {
       stored = localStorage.getItem("cde2.trailLength");
+      storedSample = localStorage.getItem("cde2.trailSampleInterval");
     } catch (_err) {
       stored = null;
+      storedSample = null;
     }
     setTrailLength(stored || state.maxTrail);
+    setTrailSampleInterval(storedSample != null ? storedSample : state.trailSampleInterval);
     if ($trailRange) {
       $trailRange.addEventListener("pointerdown", function () { markTableInteraction(900); });
       $trailRange.addEventListener("input", function () {
@@ -495,6 +594,24 @@
       $trailInput.addEventListener("keydown", function (e) {
         markTableInteraction(900);
         if (e.key === "Enter") setTrailLength($trailInput.value, "input");
+      });
+    }
+    if ($trailSampleRange) {
+      $trailSampleRange.addEventListener("pointerdown", function () { markTableInteraction(900); });
+      $trailSampleRange.addEventListener("input", function () {
+        markTableInteraction(900);
+        setTrailSampleInterval(displayTimeToRaw($trailSampleRange.value), "range");
+      });
+    }
+    if ($trailSampleInput) {
+      $trailSampleInput.addEventListener("focus", function () { markTableInteraction(1200); });
+      $trailSampleInput.addEventListener("change", function () {
+        markTableInteraction(900);
+        setTrailSampleInterval(displayTimeToRaw($trailSampleInput.value), "input");
+      });
+      $trailSampleInput.addEventListener("keydown", function (e) {
+        markTableInteraction(900);
+        if (e.key === "Enter") setTrailSampleInterval(displayTimeToRaw($trailSampleInput.value), "input");
       });
     }
   }
@@ -1093,8 +1210,7 @@
         var trail = state.trails[b.idx];
         var trailPoint = point3D(b);
         trailPoint.t = msg.t;
-        trail.push(trailPoint);
-        if (trail.length > state.maxTrail) trail.splice(0, trail.length - state.maxTrail);
+        appendTrailPoint(trail, trailPoint);
       });
       if (msg.energy != null) {
         state.energyHistory.push({ t: msg.t, energy: msg.energy });
@@ -1488,6 +1604,8 @@
     var editingControl = active && (
       active === $trailRange ||
       active === $trailInput ||
+      active === $trailSampleRange ||
+      active === $trailSampleInput ||
       active === $futureRange ||
       active === $futureInput ||
       active === $futureSamplesRange ||
