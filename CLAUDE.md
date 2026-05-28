@@ -14,8 +14,8 @@ REBOUND input (.bin)
   -> TCP JSONL
   -> dashboard.py listener
   -> aiohttp WebSocket
-  -> Vue dashboard
-  -> Three.js Orbit View + tables
+  -> Vue dashboard + streamStore Web Worker
+  -> Three.js typed-array Orbit View + throttled tables
 ```
 
 `JoltConsumer.exe` is required for the intended collision/event runtime. The current dashboard can connect directly to JSONL for visualization and debugging, but production proximity, collision, encounter, and docking-scene triggers must come from Jolt collision output through JoltConsumer or a successor Jolt-backed consumer.
@@ -124,12 +124,13 @@ Use `*_jolt.jsonl` files for dashboard replay, not `*_rebound.jsonl`.
 
 ### Frontend
 
-The dashboard frontend is a Vue 3 app built with Vite. Edit source under `frontend/`, run `npm run build`, and commit the refreshed static output under `static/`.
+The dashboard frontend is a Vue 3 app built with Vite. Edit source under `frontend/`, run `npm run build`, and commit the refreshed static output under `static/`. High-rate stream parsing and trail caching live in a Web Worker so Vue only receives throttled table snapshots and Three receives typed-array render frames.
 
 | File | Role |
 |---|---|
-| `frontend/src/App.vue` | WebSocket state, body table, trajectory/create-body/event panels, Chart.js energy chart |
-| `frontend/src/components/ThreeOrbitView.vue` | Three.js/WebGL Orbit View |
+| `frontend/src/App.vue` | WebSocket bridge, body table, trajectory/create-body/event panels, Chart.js energy chart |
+| `frontend/src/workers/streamStore.worker.js` | JSON parse, body/trail/future cache, coordinate transforms, typed-array viewer frames |
+| `frontend/src/components/ThreeOrbitView.vue` | Persistent Three.js/WebGL Orbit View consuming typed-array frames |
 | `frontend/src/styles.css` | Dashboard styling |
 | `static/` | Built browser assets served by `server.py` |
 

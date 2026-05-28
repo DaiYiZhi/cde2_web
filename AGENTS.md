@@ -14,7 +14,7 @@ Unreal-specific code is intentionally out of scope here. Keep UE plugins, Unreal
 | `orbital.py` | Pure-Python orbital element calculation |
 | `grouping.py` | Body display classification |
 | `gmat_future.py` | GMAT-backed dynamic-object future trajectory prediction |
-| `frontend/` | Vue 3 + Three.js dashboard source; build with Vite |
+| `frontend/` | Vue 3 dashboard source, Web Worker stream store, and Three.js viewer; build with Vite |
 | `static/` | Built frontend assets served by `server.py` |
 | `rebound_to_jolt.py` | JSONL REBOUND trajectory streamer used by the current dashboard path |
 | `rails_to_jolt.py` | JSONL streamer for baked `CDE2TRK1` rail caches |
@@ -71,7 +71,7 @@ The dashboard now supports both live simulation streams and baked ephemeris rail
 - NASA GMAT is a required local third-party runtime for the maneuver-control and high-fidelity mission-analysis roadmap. Keep the default install under `third_party/gmat/R2026a`, and use `scripts/download_gmat.py --check` when validating a workspace.
 - NASA TechPort project 17827, "Parallel Enhancements of the General Mission Analysis Tool", is the reference for project-level GMAT parallelization. Use `scripts/run_gmat_batch.py` for multicore batches of independent GMAT scripts such as parametric studies, Monte Carlo, dispersion analysis, launch-window sweeps, and large targeting case sets.
 - `rebound_to_jolt.py` can use `gmat_future.py` for dynamic-body future prediction with `--future-backend gmat` while preserving the browser `future_trails` packet format. Keep large SPICE/rail bodies on ephemeris rails; use GMAT future prediction for eligible metadata groups such as `ship`, `probe`, and `debris`.
-- The browser dashboard is a Vue 3 app built with Vite. Orbit View is a Three.js/WebGL scene with body focus, reference-frame switching, adjustable trail length, adaptive grid/axis scaling, table/viewer resizing, and a pop-out viewer window. Edit frontend source under `frontend/`, then run `npm run build` to refresh `static/`.
+- The browser dashboard is a Vue 3 app built with Vite. Incoming WebSocket packets are parsed and cached in `frontend/src/workers/streamStore.worker.js`; Orbit View consumes typed-array frames in `ThreeOrbitView.vue` while Vue table updates run at a manually adjustable refresh rate. Edit frontend source under `frontend/`, then run `npm run build` to refresh `static/`.
 - `launcher.py` is the primary local operator UI for starting processes, importing ephemerides, selecting generated REBOUND or rail inputs, and managing the local GMAT runtime.
 
 ## JoltConsumer Role

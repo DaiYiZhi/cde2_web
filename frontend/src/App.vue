@@ -71,6 +71,7 @@
           <label><span>Mid</span><input type="number" min="0" step="any" :value="historyMidDisplay" @change="setHistoryNumber('historyMidAge', $event.target.value)"></label>
           <label><span>Mid dt</span><input type="number" min="0" step="any" :value="historyMidIntervalDisplay" @change="setHistoryNumber('historyMidInterval', $event.target.value)"></label>
           <label><span>Far dt</span><input type="number" min="0" step="any" :value="historyFarIntervalDisplay" @change="setHistoryNumber('historyFarInterval', $event.target.value)"></label>
+          <label><span>Table Hz</span><input type="number" min="0.2" max="60" step="0.1" :value="state.tableRefreshHz" @change="setTableRefreshHz($event.target.value)"></label>
           <label class="inline-toggle">
             <input type="checkbox" :checked="state.historyCompactEnabled" @change="toggleHistoryCompact($event.target.checked)">
             <span>Auto</span>
@@ -141,17 +142,9 @@
         </div>
         <ThreeOrbitView
           ref="orbitView"
-          :bodies="state.bodies"
-          :body-state="state.bodyState"
-          :trails="state.trails"
-          :future-trails="state.futureTrails"
-          :sim-time="state.simTime"
-          :focus-body-idx="state.focusBodyIdx"
-          :reference-body-idx="state.referenceBodyIdx"
-          :view-extent-override="state.viewExtentOverride"
+          :viewer-frame="viewerFrame"
           :future-horizon="state.futureHorizon"
           :future-samples="state.futureSamples"
-          :future-smooth="state.futureSmooth"
           :future-available-horizon="state.futureAvailableHorizon"
           :future-dt="state.futureDt"
           :scene-version="sceneVersion"
@@ -215,6 +208,7 @@
 <script>
 import Chart from "chart.js/auto";
 import ThreeOrbitView from "./components/ThreeOrbitView.vue";
+import StreamStoreWorker from "./workers/streamStore.worker.js?worker";
 
 const DISTANCE_UNIT_KM = {
   cm: 1.0e-5,
@@ -265,6 +259,7 @@ const FUTURE_REFRESH_DEFAULT = 3600;
 const FUTURE_REFRESH_MIN = 60;
 const FUTURE_SAMPLES_MAX = 8192;
 const VIEWER_UPDATE_INTERVAL_MS = 50;
+const TABLE_REFRESH_HZ_DEFAULT = 4;
 
 function clamp(v, min, max) {
   return Math.max(min, Math.min(max, v));
@@ -288,6 +283,9 @@ export default {
       spawnCounter: 1,
       previousDistanceUnit: "km",
       previousTimeUnit: "s",
+      streamWorker: null,
+      viewerFrame: null,
+      lastEnergyCount: 0,
       bodyMenu: { open: false, x: 0, y: 0, idx: null },
       state: {
         bodies: [],
@@ -297,8 +295,10 @@ export default {
         G: 1.0,
         projection: "xy",
         trails: {},
+        totalHistoryPoints: 0,
         maxTrail: 300,
         trailSampleInterval: 1,
+        tableRefreshHz: TABLE_REFRESH_HZ_DEFAULT,
         historyCompactEnabled: true,
         historyNearAge: 300,
         historyMidAge: 3600,
@@ -411,7 +411,7 @@ export default {
       }).filter((group) => group.members.length > 0);
     },
     totalHistoryPoints() {
-      return Object.values(this.state.trails).reduce((sum, trail) => sum + (trail ? trail.length : 0), 0);
+      return Number(this.state.totalHistoryPoints) || 0;
     },
     recentEvents() {
       return this.state.events.slice(-50);
@@ -430,6 +430,7 @@ export default {
   },
   mounted() {
     this.restoreSettings();
+    this.initStreamWorker();
     this.initEnergyChart();
     this.initLayoutControls();
     this.connect();
@@ -441,6 +442,7 @@ export default {
     document.removeEventListener("keydown", this.handleDocumentKeydown);
     if (this.sceneUpdateTimer != null) clearTimeout(this.sceneUpdateTimer);
     if (this.state.ws) this.state.ws.close();
+    if (this.streamWorker) this.streamWorker.terminate();
     if (this.energyChart) this.energyChart.destroy();
   },
   methods: {
@@ -452,6 +454,7 @@ export default {
       this.previousTimeUnit = this.timeUnit;
       this.state.maxTrail = clamp(Math.round(Number(localStorage.getItem("cde2.trailLength")) || this.state.maxTrail), 1, 20000);
       this.state.trailSampleInterval = clamp(Number(localStorage.getItem("cde2.trailSampleInterval")) || this.state.trailSampleInterval, 0, FUTURE_HORIZON_MAX);
+      this.state.tableRefreshHz = clamp(Number(localStorage.getItem("cde2.tableRefreshHz")) || this.state.tableRefreshHz, 0.2, 60);
       this.state.historyCompactEnabled = localStorage.getItem("cde2.historyCompactEnabled") == null ? true : localStorage.getItem("cde2.historyCompactEnabled") === "1";
       this.state.historyNearAge = this.storedNumber("cde2.historyNearAge", this.state.historyNearAge);
       this.state.historyMidAge = this.storedNumber("cde2.historyMidAge", this.state.historyMidAge);
@@ -466,6 +469,37 @@ export default {
       this.state.futureSamples = clamp(Math.round(Number(localStorage.getItem("cde2.futureSamples")) || this.state.futureSamples), 16, FUTURE_SAMPLES_MAX);
       this.state.futureRefresh = clamp(Math.round(Number(localStorage.getItem("cde2.futureRefresh")) || this.state.futureRefresh), FUTURE_REFRESH_MIN, FUTURE_HORIZON_MAX);
       this.state.futureSmooth = localStorage.getItem("cde2.futureSmooth") == null ? true : localStorage.getItem("cde2.futureSmooth") === "1";
+    },
+    initStreamWorker() {
+      this.streamWorker = new StreamStoreWorker();
+      this.streamWorker.onmessage = (event) => this.handleWorkerMessage(event.data);
+      this.syncWorkerSettings(true);
+    },
+    workerConfig() {
+      return {
+        maxTrail: this.state.maxTrail,
+        trailSampleInterval: this.state.trailSampleInterval,
+        historyCompactEnabled: this.state.historyCompactEnabled,
+        historyNearAge: this.state.historyNearAge,
+        historyMidAge: this.state.historyMidAge,
+        historyMidInterval: this.state.historyMidInterval,
+        historyFarInterval: this.state.historyFarInterval,
+        futureHorizon: this.state.futureHorizon,
+        futureSamples: this.state.futureSamples,
+        focusBodyIdx: this.state.focusBodyIdx,
+        referenceBodyIdx: this.state.referenceBodyIdx,
+        viewExtentOverride: this.state.viewExtentOverride,
+        tableIntervalMs: 1000 / Math.max(0.2, Number(this.state.tableRefreshHz) || TABLE_REFRESH_HZ_DEFAULT),
+        viewerIntervalMs: VIEWER_UPDATE_INTERVAL_MS,
+      };
+    },
+    syncWorkerSettings(force = false) {
+      if (!this.streamWorker) return;
+      this.streamWorker.postMessage({ type: "configure", config: this.workerConfig() });
+      if (force) {
+        this.streamWorker.postMessage({ type: "request_table" });
+        this.streamWorker.postMessage({ type: "request_viewer" });
+      }
     },
     storedValue(key, fallback, table) {
       const value = localStorage.getItem(key);
@@ -533,9 +567,43 @@ export default {
         setTimeout(() => this.connect(), 2000);
       };
       ws.onmessage = (event) => {
-        this.handleMessage(JSON.parse(event.data));
+        if (this.streamWorker) this.streamWorker.postMessage({ type: "ingest", text: event.data });
       };
       this.state.ws = ws;
+    },
+    handleWorkerMessage(msg) {
+      if (!msg || typeof msg !== "object") return;
+      if (msg.type === "viewer_frame") {
+        this.viewerFrame = msg.frame;
+        this.sceneVersion += 1;
+      } else if (msg.type === "table_frame") {
+        const previousFocus = this.state.focusBodyIdx;
+        const previousReference = this.state.referenceBodyIdx;
+        this.applySceneUnitFromStream(msg.streamInfo || msg);
+        this.state.bodies = msg.bodies || [];
+        this.state.bodyState = msg.bodyState || {};
+        this.state.bodyOrbit = msg.bodyOrbit || {};
+        this.state.simTime = msg.simTime;
+        this.state.G = msg.G || this.state.G;
+        this.state.totalHistoryPoints = msg.totalHistoryPoints || 0;
+        this.state.futureAvailableHorizon = msg.futureAvailableHorizon || 0;
+        this.state.futureDt = msg.futureDt || 0;
+        this.state.futureSourceTime = msg.futureSourceTime || this.state.simTime;
+        if (Array.isArray(msg.energyHistory) && msg.energyHistory.length !== this.lastEnergyCount) {
+          this.state.energyHistory = msg.energyHistory;
+          this.lastEnergyCount = msg.energyHistory.length;
+          this.updateEnergyChart();
+        }
+        if (!this.state.bodies.some((body) => this.sameBodyIndex(body.idx, previousFocus))) this.state.focusBodyIdx = null;
+        if (!this.state.bodies.some((body) => this.sameBodyIndex(body.idx, previousReference))) this.state.referenceBodyIdx = null;
+      } else if (msg.type === "event") {
+        this.state.events.push(msg.event);
+        this.$nextTick(() => {
+          if (this.$refs.eventLog) this.$refs.eventLog.scrollTop = this.$refs.eventLog.scrollHeight;
+        });
+      } else if (msg.type === "parse_error") {
+        this.state.events.push({ type: "command_ack", ok: false, command: "parse", error: msg.error });
+      }
     },
     handleMessage(msg) {
       if (msg.type === "init") {
@@ -875,6 +943,7 @@ export default {
       this.state.focusBodyIdx = this.bodyMenu.idx;
       this.fitOrbitToBody(this.bodyMenu.idx);
       this.hideBodyMenu();
+      this.syncWorkerSettings(true);
       this.bumpScene();
     },
     referenceMenuBody() {
@@ -883,6 +952,7 @@ export default {
       if (this.state.focusBodyIdx != null) this.fitOrbitToBody(this.state.focusBodyIdx);
       else this.state.viewExtentOverride = null;
       this.hideBodyMenu();
+      this.syncWorkerSettings(true);
       this.bumpScene();
     },
     handleDocumentKeydown(event) {
@@ -922,6 +992,7 @@ export default {
       this.state.focusBodyIdx = null;
       this.state.viewExtentOverride = null;
       this.$refs.orbitView?.fitAll();
+      this.syncWorkerSettings(true);
       this.bumpScene();
     },
     setProjection(projection) {
@@ -934,7 +1005,7 @@ export default {
     setTrailLength(value) {
       this.state.maxTrail = clamp(Math.round(Number(value) || this.state.maxTrail), 1, 20000);
       localStorage.setItem("cde2.trailLength", String(this.state.maxTrail));
-      this.trimAllTrails();
+      this.syncWorkerSettings(true);
       this.bumpScene();
     },
     trimAllTrails() {
@@ -959,8 +1030,13 @@ export default {
     setTrailSampleInterval(value) {
       this.state.trailSampleInterval = clamp(Number(value) || 0, 0, FUTURE_HORIZON_MAX);
       localStorage.setItem("cde2.trailSampleInterval", String(this.state.trailSampleInterval));
-      Object.values(this.state.trails).forEach(this.refreshTrailSampleTime);
+      this.syncWorkerSettings(true);
       this.bumpScene();
+    },
+    setTableRefreshHz(value) {
+      this.state.tableRefreshHz = clamp(Number(value) || TABLE_REFRESH_HZ_DEFAULT, 0.2, 60);
+      localStorage.setItem("cde2.tableRefreshHz", String(this.state.tableRefreshHz));
+      this.syncWorkerSettings(true);
     },
     appendTrailPoint(trail, point) {
       if (!trail || !point) return;
@@ -1053,13 +1129,7 @@ export default {
     },
     compactHistoryNow(force) {
       if (!force && !this.state.historyCompactEnabled) return;
-      const now = Number(this.state.simTime) || 0;
-      let changed = false;
-      for (const key of Object.keys(this.state.trails)) {
-        if (this.compactTrailByAge(this.state.trails[key], now, force)) changed = true;
-      }
-      this.trimAllTrails();
-      if (changed) this.bumpScene();
+      this.streamWorker?.postMessage({ type: "compact_history" });
     },
     maybeCompactHistory(now) {
       if (!this.state.historyCompactEnabled) return;
@@ -1079,32 +1149,31 @@ export default {
         historyFarInterval: "cde2.historyFarInterval",
       };
       localStorage.setItem(storageMap[key], String(this.state[key]));
+      this.syncWorkerSettings(false);
       if (this.state.historyCompactEnabled) this.compactHistoryNow(true);
     },
     toggleHistoryCompact(value) {
       this.state.historyCompactEnabled = Boolean(value);
       localStorage.setItem("cde2.historyCompactEnabled", this.state.historyCompactEnabled ? "1" : "0");
+      this.syncWorkerSettings(false);
       if (this.state.historyCompactEnabled) this.compactHistoryNow(true);
     },
     clearHistoryTrails() {
-      for (const trail of Object.values(this.state.trails)) {
-        if (trail) {
-          trail.length = 0;
-          trail._lastSampleT = null;
-        }
-      }
+      this.streamWorker?.postMessage({ type: "clear_history" });
       this.bumpScene();
     },
     setFutureHorizon(value) {
       this.state.futureHorizon = clamp(Math.round(Number(value) || 0), 0, FUTURE_HORIZON_MAX);
       localStorage.setItem("cde2.futureHorizon", String(this.state.futureHorizon));
       this.scheduleFutureSettingsCommand();
+      this.syncWorkerSettings(true);
       this.bumpScene();
     },
     setFutureSamples(value) {
       this.state.futureSamples = clamp(Math.round(Number(value) || this.state.futureSamples), 16, FUTURE_SAMPLES_MAX);
       localStorage.setItem("cde2.futureSamples", String(this.state.futureSamples));
       this.scheduleFutureSettingsCommand();
+      this.syncWorkerSettings(true);
       this.bumpScene();
     },
     setFutureRefresh(value) {
@@ -1117,6 +1186,7 @@ export default {
     setFutureSmooth(value) {
       this.state.futureSmooth = Boolean(value);
       localStorage.setItem("cde2.futureSmooth", this.state.futureSmooth ? "1" : "0");
+      this.syncWorkerSettings(true);
       this.bumpScene();
     },
     scheduleFutureSettingsCommand() {

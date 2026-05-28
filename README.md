@@ -15,7 +15,8 @@ shape is:
 - The dashboard can visualize live JSONL streams, REBOUND-generated streams,
   and baked SPICE rail streams. Orbit View supports body focus, reference-frame
   switching, adjustable trail length, adaptive grid/axis scaling, resizable
-  table/viewer layout, and a pop-out viewer window.
+  table/viewer layout, and a pop-out viewer window. High-rate stream parsing
+  and trail caching run in a Web Worker; the table refresh rate is adjustable.
 - Local SPICE import supports multiple BSP kernels, resumable downloads,
   corrupt/incomplete BSP validation, and `CDE2TRK1` rail-cache generation.
 - NASA GMAT is now a required local third-party runtime for the maneuver and
@@ -44,7 +45,7 @@ cde2_web/
   orbital.py                    Orbital element calculation for the table
   grouping.py                   Body grouping/classification helpers
   gmat_future.py                GMAT-backed dynamic-object future prediction
-  frontend/                     Vue 3 + Three.js dashboard source
+  frontend/                     Vue 3 dashboard, stream Worker, and Three.js viewer source
   static/                       Built browser UI assets served by aiohttp
   rebound_to_jolt.py            JSONL REBOUND trajectory streamer
   rails_to_jolt.py              JSONL streamer for baked CDE2TRK1 rail caches
