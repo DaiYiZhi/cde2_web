@@ -38,44 +38,51 @@
           <div class="section-title">Future</div>
           <label class="wide-control">
             <span>Future</span>
-            <input type="range" min="0" :max="displayFutureMax" :step="displayMinuteStep" :value="futureHorizonDisplay" @input="setFutureHorizon(displayTimeToRaw($event.target.value), 'range')">
-            <input type="number" min="0" :max="displayFutureMax" :step="displayMinuteStep" :value="futureHorizonDisplay" @change="setFutureHorizon(displayTimeToRaw($event.target.value), 'input')">
+            <input v-model.number="trajectoryDraft.futureHorizon" type="range" min="0" :max="displayFutureMax" :step="displayMinuteStep">
+            <input v-model.number="trajectoryDraft.futureHorizon" type="number" min="0" :max="displayFutureMax" :step="displayMinuteStep">
           </label>
           <label class="wide-control">
             <span>Samples</span>
-            <input type="range" min="16" max="2048" step="1" :value="state.futureSamples" @input="setFutureSamples($event.target.value)">
-            <input type="number" min="16" max="8192" step="1" :value="state.futureSamples" @change="setFutureSamples($event.target.value)">
+            <input v-model.number="trajectoryDraft.futureSamples" type="range" min="16" max="2048" step="1">
+            <input v-model.number="trajectoryDraft.futureSamples" type="number" min="16" max="8192" step="1">
           </label>
           <label class="wide-control">
             <span>Refresh</span>
-            <input type="range" :min="displayRefreshMin" :max="displayFutureMax" :step="displayRefreshMin" :value="futureRefreshDisplay" @input="setFutureRefresh(displayTimeToRaw($event.target.value))">
-            <input type="number" :min="displayRefreshMin" :max="displayFutureMax" :step="displayRefreshMin" :value="futureRefreshDisplay" @change="setFutureRefresh(displayTimeToRaw($event.target.value))">
+            <input v-model.number="trajectoryDraft.futureRefresh" type="range" :min="displayRefreshMin" :max="displayFutureMax" :step="displayRefreshMin">
+            <input v-model.number="trajectoryDraft.futureRefresh" type="number" :min="displayRefreshMin" :max="displayFutureMax" :step="displayRefreshMin">
           </label>
           <label class="inline-toggle">
-            <input type="checkbox" :checked="state.futureSmooth" @change="setFutureSmooth($event.target.checked)">
+            <input v-model="trajectoryDraft.futureSmooth" type="checkbox">
             <span>Smooth</span>
           </label>
 
           <div class="section-title">History</div>
           <label class="wide-control">
             <span>Trail</span>
-            <input type="range" min="1" max="20000" step="1" :value="state.maxTrail" @input="setTrailLength($event.target.value)">
-            <input type="number" min="1" max="20000" step="1" :value="state.maxTrail" @change="setTrailLength($event.target.value)">
+            <input v-model.number="trajectoryDraft.maxTrail" type="range" min="1" max="20000" step="1">
+            <input v-model.number="trajectoryDraft.maxTrail" type="number" min="1" max="20000" step="1">
           </label>
           <label class="wide-control">
             <span>Trail dt</span>
-            <input type="range" min="0" :max="displayFutureMax" :step="displaySecondStep" :value="trailSampleDisplay" @input="setTrailSampleInterval(displayTimeToRaw($event.target.value))">
-            <input type="number" min="0" :max="displayFutureMax" :step="displaySecondStep" :value="trailSampleDisplay" @change="setTrailSampleInterval(displayTimeToRaw($event.target.value))">
+            <input v-model.number="trajectoryDraft.trailSampleInterval" type="range" min="0" :max="displayFutureMax" :step="displaySecondStep">
+            <input v-model.number="trajectoryDraft.trailSampleInterval" type="number" min="0" :max="displayFutureMax" :step="displaySecondStep">
           </label>
-          <label><span>Near</span><input type="number" min="0" step="any" :value="historyNearDisplay" @change="setHistoryNumber('historyNearAge', $event.target.value)"></label>
-          <label><span>Mid</span><input type="number" min="0" step="any" :value="historyMidDisplay" @change="setHistoryNumber('historyMidAge', $event.target.value)"></label>
-          <label><span>Mid dt</span><input type="number" min="0" step="any" :value="historyMidIntervalDisplay" @change="setHistoryNumber('historyMidInterval', $event.target.value)"></label>
-          <label><span>Far dt</span><input type="number" min="0" step="any" :value="historyFarIntervalDisplay" @change="setHistoryNumber('historyFarInterval', $event.target.value)"></label>
-          <label><span>Table Hz</span><input type="number" min="0.2" max="60" step="0.1" :value="state.tableRefreshHz" @change="setTableRefreshHz($event.target.value)"></label>
+          <label><span>Near</span><input v-model.number="trajectoryDraft.historyNearAge" type="number" min="0" step="any"></label>
+          <label><span>Mid</span><input v-model.number="trajectoryDraft.historyMidAge" type="number" min="0" step="any"></label>
+          <label><span>Mid dt</span><input v-model.number="trajectoryDraft.historyMidInterval" type="number" min="0" step="any"></label>
+          <label><span>Far dt</span><input v-model.number="trajectoryDraft.historyFarInterval" type="number" min="0" step="any"></label>
+          <label><span>Table Hz</span><input v-model.number="trajectoryDraft.tableRefreshHz" type="number" min="0.2" max="60" step="0.1"></label>
           <label class="inline-toggle">
-            <input type="checkbox" :checked="state.historyCompactEnabled" @change="toggleHistoryCompact($event.target.checked)">
+            <input v-model="trajectoryDraft.historyCompactEnabled" type="checkbox">
             <span>Auto</span>
           </label>
+          <div class="trajectory-actions">
+            <button class="tool-button" type="button" @click="selectAllTrajectoryBodies">All</button>
+            <button class="tool-button" type="button" @click="clearTrajectorySelection">Clear</button>
+            <button class="tool-button" type="button" :disabled="trajectorySelectedCount !== 1" @click="loadTrajectoryDraftFromSelected">Load</button>
+            <button class="tool-button" type="button" :disabled="trajectorySelectedCount < 1" @click="resetSelectedTrajectoryOverrides">Reset</button>
+            <button class="tool-button primary" type="button" @click="applyTrajectoryDraft">Apply {{ trajectorySelectedCount ? `(${trajectorySelectedCount})` : 'Default' }}</button>
+          </div>
           <button class="tool-button" type="button" @click="compactHistoryNow(true)">Compact</button>
           <button class="tool-button" type="button" @click="clearHistoryTrails">Clear</button>
         </div>
@@ -109,7 +116,12 @@
                   @contextmenu.prevent="showBodyMenu($event, meta.idx)"
                 >
                   <td class="name-cell" :style="{ color: groupColor(bodyGroup(meta)) }">
-                    <div>{{ meta.id }} <span v-if="sameBodyIndex(meta.idx, state.referenceBodyIdx)" class="row-badge">REF</span><span v-if="sameBodyIndex(meta.idx, state.focusBodyIdx)" class="row-badge">FOCUS</span></div>
+                    <div class="name-line">
+                      <input class="traj-check" type="checkbox" :checked="isTrajectorySelected(meta.idx)" @click.stop @change="toggleTrajectorySelection(meta.idx, $event.target.checked)">
+                      <span>{{ meta.id }}</span>
+                      <span v-if="hasTrajectoryOverride(meta.idx)" class="row-badge">TRJ</span>
+                      <span v-if="sameBodyIndex(meta.idx, state.referenceBodyIdx)" class="row-badge">REF</span><span v-if="sameBodyIndex(meta.idx, state.focusBodyIdx)" class="row-badge">FOCUS</span>
+                    </div>
                     <div class="accel-lines">
                       <div>a xyz {{ unitSuffix('acceleration') }}: {{ fmtAcceleration(bodyState(meta.idx).ax, 3) }} / {{ fmtAcceleration(bodyState(meta.idx).ay, 3) }} / {{ fmtAcceleration(bodyState(meta.idx).az, 3) }}</div>
                       <div>nonG xyz {{ unitSuffix('acceleration') }}: {{ fmtAcceleration(bodyState(meta.idx).ngax, 3) }} / {{ fmtAcceleration(bodyState(meta.idx).ngay, 3) }} / {{ fmtAcceleration(bodyState(meta.idx).ngaz, 3) }}</div>
@@ -286,6 +298,20 @@ export default {
       streamWorker: null,
       viewerFrame: null,
       lastEnergyCount: 0,
+      trajectoryDraft: {
+        futureHorizon: 0,
+        futureSamples: 720,
+        futureRefresh: 0,
+        futureSmooth: true,
+        maxTrail: 300,
+        trailSampleInterval: 1,
+        historyNearAge: 0,
+        historyMidAge: 0,
+        historyMidInterval: 0,
+        historyFarInterval: 0,
+        historyCompactEnabled: true,
+        tableRefreshHz: TABLE_REFRESH_HZ_DEFAULT,
+      },
       bodyMenu: { open: false, x: 0, y: 0, idx: null },
       state: {
         bodies: [],
@@ -316,6 +342,8 @@ export default {
         energyHistory: [],
         events: [],
         groupCollapsed: {},
+        trajectorySelection: {},
+        trajectoryOverrides: {},
         focusBodyIdx: null,
         referenceBodyIdx: null,
         viewExtentOverride: null,
@@ -413,6 +441,9 @@ export default {
     totalHistoryPoints() {
       return Number(this.state.totalHistoryPoints) || 0;
     },
+    trajectorySelectedCount() {
+      return Object.values(this.state.trajectorySelection).filter(Boolean).length;
+    },
     recentEvents() {
       return this.state.events.slice(-50);
     },
@@ -469,23 +500,24 @@ export default {
       this.state.futureSamples = clamp(Math.round(Number(localStorage.getItem("cde2.futureSamples")) || this.state.futureSamples), 16, FUTURE_SAMPLES_MAX);
       this.state.futureRefresh = clamp(Math.round(Number(localStorage.getItem("cde2.futureRefresh")) || this.state.futureRefresh), FUTURE_REFRESH_MIN, FUTURE_HORIZON_MAX);
       this.state.futureSmooth = localStorage.getItem("cde2.futureSmooth") == null ? true : localStorage.getItem("cde2.futureSmooth") === "1";
+      this.loadTrajectoryDraftFromGlobal();
     },
     initStreamWorker() {
       this.streamWorker = new StreamStoreWorker();
       this.streamWorker.onmessage = (event) => this.handleWorkerMessage(event.data);
       this.syncWorkerSettings(true);
     },
+    plainTrajectoryOverrides() {
+      const out = {};
+      for (const [idx, settings] of Object.entries(this.state.trajectoryOverrides || {})) {
+        out[idx] = { ...settings };
+      }
+      return out;
+    },
     workerConfig() {
       return {
-        maxTrail: this.state.maxTrail,
-        trailSampleInterval: this.state.trailSampleInterval,
-        historyCompactEnabled: this.state.historyCompactEnabled,
-        historyNearAge: this.state.historyNearAge,
-        historyMidAge: this.state.historyMidAge,
-        historyMidInterval: this.state.historyMidInterval,
-        historyFarInterval: this.state.historyFarInterval,
-        futureHorizon: this.state.futureHorizon,
-        futureSamples: this.state.futureSamples,
+        defaultTrajectory: { ...this.globalTrajectorySettings() },
+        bodyTrajectory: this.plainTrajectoryOverrides(),
         focusBodyIdx: this.state.focusBodyIdx,
         referenceBodyIdx: this.state.referenceBodyIdx,
         viewExtentOverride: this.state.viewExtentOverride,
@@ -508,6 +540,140 @@ export default {
     storedNumber(key, fallback) {
       const value = Number(localStorage.getItem(key));
       return Number.isFinite(value) ? value : fallback;
+    },
+    globalTrajectorySettings() {
+      return {
+        futureHorizon: this.state.futureHorizon,
+        futureSamples: this.state.futureSamples,
+        futureSmooth: this.state.futureSmooth,
+        maxTrail: this.state.maxTrail,
+        trailSampleInterval: this.state.trailSampleInterval,
+        historyCompactEnabled: this.state.historyCompactEnabled,
+        historyNearAge: this.state.historyNearAge,
+        historyMidAge: this.state.historyMidAge,
+        historyMidInterval: this.state.historyMidInterval,
+        historyFarInterval: this.state.historyFarInterval,
+      };
+    },
+    displayTrajectorySettings(raw) {
+      return {
+        futureHorizon: Number(this.unitInputText(this.rawTimeToDisplay(raw.futureHorizon))),
+        futureSamples: Number(raw.futureSamples) || 720,
+        futureRefresh: Number(this.unitInputText(this.rawTimeToDisplay(this.state.futureRefresh))),
+        futureSmooth: raw.futureSmooth !== false,
+        maxTrail: Number(raw.maxTrail) || 300,
+        trailSampleInterval: Number(this.unitInputText(this.rawTimeToDisplay(raw.trailSampleInterval))),
+        historyNearAge: Number(this.unitInputText(this.rawTimeToDisplay(raw.historyNearAge))),
+        historyMidAge: Number(this.unitInputText(this.rawTimeToDisplay(raw.historyMidAge))),
+        historyMidInterval: Number(this.unitInputText(this.rawTimeToDisplay(raw.historyMidInterval))),
+        historyFarInterval: Number(this.unitInputText(this.rawTimeToDisplay(raw.historyFarInterval))),
+        historyCompactEnabled: raw.historyCompactEnabled !== false,
+        tableRefreshHz: Number(this.state.tableRefreshHz) || TABLE_REFRESH_HZ_DEFAULT,
+      };
+    },
+    rawTrajectoryDraft() {
+      return {
+        futureHorizon: clamp(Math.round(Number(this.displayTimeToRaw(this.trajectoryDraft.futureHorizon)) || 0), 0, FUTURE_HORIZON_MAX),
+        futureSamples: clamp(Math.round(Number(this.trajectoryDraft.futureSamples) || this.state.futureSamples), 16, FUTURE_SAMPLES_MAX),
+        futureSmooth: Boolean(this.trajectoryDraft.futureSmooth),
+        maxTrail: clamp(Math.round(Number(this.trajectoryDraft.maxTrail) || this.state.maxTrail), 1, 20000),
+        trailSampleInterval: clamp(Number(this.displayTimeToRaw(this.trajectoryDraft.trailSampleInterval)) || 0, 0, FUTURE_HORIZON_MAX),
+        historyCompactEnabled: Boolean(this.trajectoryDraft.historyCompactEnabled),
+        historyNearAge: Math.max(0, Number(this.displayTimeToRaw(this.trajectoryDraft.historyNearAge)) || 0),
+        historyMidAge: Math.max(0, Number(this.displayTimeToRaw(this.trajectoryDraft.historyMidAge)) || 0),
+        historyMidInterval: Math.max(0, Number(this.displayTimeToRaw(this.trajectoryDraft.historyMidInterval)) || 0),
+        historyFarInterval: Math.max(0, Number(this.displayTimeToRaw(this.trajectoryDraft.historyFarInterval)) || 0),
+      };
+    },
+    loadTrajectoryDraftFromGlobal() {
+      this.trajectoryDraft = this.displayTrajectorySettings(this.globalTrajectorySettings());
+    },
+    loadTrajectoryDraftFromSelected() {
+      const selected = this.trajectorySelectedIndexes();
+      if (selected.length !== 1) return;
+      const settings = this.state.trajectoryOverrides[selected[0]] || this.globalTrajectorySettings();
+      this.trajectoryDraft = this.displayTrajectorySettings(settings);
+    },
+    trajectorySelectedIndexes() {
+      return Object.entries(this.state.trajectorySelection)
+        .filter(([, selected]) => Boolean(selected))
+        .map(([idx]) => Number(idx))
+        .filter((idx) => Number.isFinite(idx));
+    },
+    isTrajectorySelected(idx) {
+      return Boolean(this.state.trajectorySelection[idx]);
+    },
+    hasTrajectoryOverride(idx) {
+      return Boolean(this.state.trajectoryOverrides[idx]);
+    },
+    toggleTrajectorySelection(idx, selected) {
+      if (selected) this.state.trajectorySelection[idx] = true;
+      else delete this.state.trajectorySelection[idx];
+    },
+    selectAllTrajectoryBodies() {
+      const next = {};
+      for (const body of this.state.bodies) next[body.idx] = true;
+      this.state.trajectorySelection = next;
+    },
+    clearTrajectorySelection() {
+      this.state.trajectorySelection = {};
+    },
+    resetSelectedTrajectoryOverrides() {
+      const selected = this.trajectorySelectedIndexes();
+      if (!selected.length) return;
+      const overrides = { ...this.state.trajectoryOverrides };
+      for (const idx of selected) delete overrides[idx];
+      this.state.trajectoryOverrides = overrides;
+      this.syncWorkerSettings(true);
+      this.sendFutureSettingsCommand();
+      this.compactHistoryNow(true);
+      this.bumpScene();
+    },
+    applyTrajectoryDraft() {
+      const settings = this.rawTrajectoryDraft();
+      const selected = this.trajectorySelectedIndexes();
+      const tableHz = clamp(Number(this.trajectoryDraft.tableRefreshHz) || TABLE_REFRESH_HZ_DEFAULT, 0.2, 60);
+      const futureRefresh = clamp(Math.round(Number(this.displayTimeToRaw(this.trajectoryDraft.futureRefresh)) || this.state.futureRefresh), FUTURE_REFRESH_MIN, FUTURE_HORIZON_MAX);
+      this.state.tableRefreshHz = tableHz;
+      this.state.futureRefresh = futureRefresh;
+      localStorage.setItem("cde2.tableRefreshHz", String(tableHz));
+      localStorage.setItem("cde2.futureRefresh", String(futureRefresh));
+
+      if (selected.length > 0) {
+        const overrides = { ...this.state.trajectoryOverrides };
+        for (const idx of selected) overrides[idx] = { ...settings };
+        this.state.trajectoryOverrides = overrides;
+      } else {
+        this.state.futureHorizon = settings.futureHorizon;
+        this.state.futureSamples = settings.futureSamples;
+        this.state.futureSmooth = settings.futureSmooth;
+        this.state.maxTrail = settings.maxTrail;
+        this.state.trailSampleInterval = settings.trailSampleInterval;
+        this.state.historyCompactEnabled = settings.historyCompactEnabled;
+        this.state.historyNearAge = settings.historyNearAge;
+        this.state.historyMidAge = settings.historyMidAge;
+        this.state.historyMidInterval = settings.historyMidInterval;
+        this.state.historyFarInterval = settings.historyFarInterval;
+        this.saveGlobalTrajectorySettings();
+      }
+
+      this.syncWorkerSettings(true);
+      this.sendFutureSettingsCommand();
+      this.compactHistoryNow(true);
+      this.bumpScene();
+    },
+    saveGlobalTrajectorySettings() {
+      localStorage.setItem("cde2.futureHorizon", String(this.state.futureHorizon));
+      localStorage.setItem("cde2.futureSamples", String(this.state.futureSamples));
+      localStorage.setItem("cde2.futureRefresh", String(this.state.futureRefresh));
+      localStorage.setItem("cde2.futureSmooth", this.state.futureSmooth ? "1" : "0");
+      localStorage.setItem("cde2.trailLength", String(this.state.maxTrail));
+      localStorage.setItem("cde2.trailSampleInterval", String(this.state.trailSampleInterval));
+      localStorage.setItem("cde2.historyCompactEnabled", this.state.historyCompactEnabled ? "1" : "0");
+      localStorage.setItem("cde2.historyNearAge", String(this.state.historyNearAge));
+      localStorage.setItem("cde2.historyMidAge", String(this.state.historyMidAge));
+      localStorage.setItem("cde2.historyMidInterval", String(this.state.historyMidInterval));
+      localStorage.setItem("cde2.historyFarInterval", String(this.state.historyFarInterval));
     },
     initEnergyChart() {
       this.energyChart = new Chart(this.$refs.energyCanvas, {
@@ -589,6 +755,9 @@ export default {
         this.state.futureAvailableHorizon = msg.futureAvailableHorizon || 0;
         this.state.futureDt = msg.futureDt || 0;
         this.state.futureSourceTime = msg.futureSourceTime || this.state.simTime;
+        const live = new Set(this.state.bodies.map((body) => String(body.idx)));
+        for (const key of Object.keys(this.state.trajectorySelection)) if (!live.has(String(key))) delete this.state.trajectorySelection[key];
+        for (const key of Object.keys(this.state.trajectoryOverrides)) if (!live.has(String(key))) delete this.state.trajectoryOverrides[key];
         if (Array.isArray(msg.energyHistory) && msg.energyHistory.length !== this.lastEnergyCount) {
           this.state.energyHistory = msg.energyHistory;
           this.lastEnergyCount = msg.energyHistory.length;
@@ -802,6 +971,7 @@ export default {
       this.distanceUnit = unit;
       localStorage.setItem("cde2.distanceUnit", unit);
       this.convertSpawnInputsForUnitChange(oldDistance, oldTime, this.distanceUnit, this.timeUnit);
+      this.loadTrajectoryDraftFromGlobal();
       this.previousDistanceUnit = this.distanceUnit;
       this.previousTimeUnit = this.timeUnit;
       this.bumpScene();
@@ -813,6 +983,7 @@ export default {
       this.timeUnit = unit;
       localStorage.setItem("cde2.timeUnit", unit);
       this.convertSpawnInputsForUnitChange(oldDistance, oldTime, this.distanceUnit, this.timeUnit);
+      this.loadTrajectoryDraftFromGlobal();
       this.previousDistanceUnit = this.distanceUnit;
       this.previousTimeUnit = this.timeUnit;
       this.bumpScene();
@@ -1198,18 +1369,28 @@ export default {
     },
     sendFutureSettingsCommand() {
       if (!this.state.ws || this.state.ws.readyState !== WebSocket.OPEN) return;
-      const samples = clamp(Math.round(this.state.futureSamples), 2, FUTURE_SAMPLES_MAX);
+      const request = this.effectiveFutureRequest();
+      const samples = clamp(Math.round(request.samples), 2, FUTURE_SAMPLES_MAX);
       const bodyCount = Math.max(1, this.state.bodies.length || 1);
-      const refresh = this.state.futureHorizon > 0 ? Math.max(FUTURE_REFRESH_MIN, Number(this.state.futureRefresh) || FUTURE_REFRESH_DEFAULT) : 0;
+      const refresh = request.horizon > 0 ? Math.max(FUTURE_REFRESH_MIN, Number(this.state.futureRefresh) || FUTURE_REFRESH_DEFAULT) : 0;
       this.state.ws.send(JSON.stringify({
         type: "command",
         target: "streamer",
         command: "future_settings",
-        future_horizon: this.state.futureHorizon,
+        future_horizon: request.horizon,
         future_samples: samples,
         future_every: refresh,
         future_max_points: Math.min(500000, samples * bodyCount),
       }));
+    },
+    effectiveFutureRequest() {
+      let horizon = Number(this.state.futureHorizon) || 0;
+      let samples = Number(this.state.futureSamples) || 2;
+      for (const settings of Object.values(this.state.trajectoryOverrides)) {
+        horizon = Math.max(horizon, Number(settings.futureHorizon) || 0);
+        samples = Math.max(samples, Number(settings.futureSamples) || 2);
+      }
+      return { horizon, samples };
     },
     primaryBodyIdx() {
       if (!this.state.bodies.length) return -1;

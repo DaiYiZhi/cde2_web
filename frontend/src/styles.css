@@ -133,6 +133,24 @@ main { display: flex; height: calc(100vh - 45px); overflow: hidden; }
   white-space: nowrap;
 }
 .inline-toggle input { accent-color: var(--accent); }
+.trajectory-actions {
+  grid-column: 1 / -1;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  justify-content: flex-end;
+  align-items: center;
+}
+.tool-button.primary { border-color: var(--accent); color: var(--text); }
+.tool-button:disabled {
+  opacity: .45;
+  cursor: not-allowed;
+}
+.tool-button:disabled:hover {
+  background: var(--bg);
+  color: var(--text-dim);
+  border-color: var(--border);
+}
 
 .energy-panel { flex: 0 0 220px; min-height: 160px; }
 .energy-panel canvas { width: 100% !important; height: calc(100% - 22px) !important; }
@@ -200,6 +218,12 @@ main { display: flex; height: calc(100vh - 45px); overflow: hidden; }
 .body-table th.name-col { text-align: left; }
 .body-table td { padding: 3px 8px; text-align: right; white-space: nowrap; }
 .body-table td.name-cell { text-align: left; font-weight: 500; }
+.name-line { display: flex; align-items: center; gap: 6px; }
+.traj-check {
+  flex: 0 0 auto;
+  accent-color: var(--accent);
+  cursor: pointer;
+}
 .body-row { cursor: context-menu; }
 .body-row.is-reference { background: rgba(88,166,255,.10); }
 .body-row.is-focused { outline: 1px solid rgba(126,231,135,.45); outline-offset: -1px; }

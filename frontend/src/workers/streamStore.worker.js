@@ -16,16 +16,20 @@ const state = {
 };
 
 const config = {
-  maxTrail: 300,
-  trailSampleInterval: 1,
-  historyCompactEnabled: true,
-  historyNearAge: 300,
-  historyMidAge: 3600,
-  historyMidInterval: 10,
-  historyFarInterval: 60,
   nextHistoryCompactT: 0,
-  futureHorizon: 86400,
-  futureSamples: 720,
+  defaultTrajectory: {
+    maxTrail: 300,
+    trailSampleInterval: 1,
+    historyCompactEnabled: true,
+    historyNearAge: 300,
+    historyMidAge: 3600,
+    historyMidInterval: 10,
+    historyFarInterval: 60,
+    futureHorizon: 86400,
+    futureSamples: 720,
+    futureSmooth: true,
+  },
+  bodyTrajectory: {},
   focusBodyIdx: null,
   referenceBodyIdx: null,
   viewExtentOverride: null,
@@ -37,6 +41,26 @@ let viewerTimer = null;
 let tableTimer = null;
 let lastViewerPostAt = 0;
 let lastTablePostAt = 0;
+
+function sanitizeTrajectorySettings(settings, fallback = config.defaultTrajectory) {
+  const source = settings || {};
+  return {
+    maxTrail: Math.max(1, Math.floor(num(source.maxTrail, fallback.maxTrail))),
+    trailSampleInterval: Math.max(0, num(source.trailSampleInterval, fallback.trailSampleInterval)),
+    historyCompactEnabled: source.historyCompactEnabled == null ? fallback.historyCompactEnabled !== false : Boolean(source.historyCompactEnabled),
+    historyNearAge: Math.max(0, num(source.historyNearAge, fallback.historyNearAge)),
+    historyMidAge: Math.max(0, num(source.historyMidAge, fallback.historyMidAge)),
+    historyMidInterval: Math.max(0, num(source.historyMidInterval, fallback.historyMidInterval)),
+    historyFarInterval: Math.max(0, num(source.historyFarInterval, fallback.historyFarInterval)),
+    futureHorizon: Math.max(0, num(source.futureHorizon, fallback.futureHorizon)),
+    futureSamples: Math.max(2, Math.floor(num(source.futureSamples, fallback.futureSamples))),
+    futureSmooth: source.futureSmooth == null ? fallback.futureSmooth !== false : Boolean(source.futureSmooth),
+  };
+}
+
+function trajectorySettingsForBody(idx) {
+  return config.bodyTrajectory[String(idx)] || config.defaultTrajectory;
+}
 
 function num(value, fallback = 0) {
   const parsed = Number(value);
@@ -216,12 +240,13 @@ function sampleWindow(points, first, last, maxPoints) {
 
 function visibleFuturePoints(idx) {
   const trail = futureTrailForBody(idx);
-  if (!trail?.points || config.futureHorizon <= 0) return [];
+  const settings = trajectorySettingsForBody(idx);
+  if (!trail?.points || settings.futureHorizon <= 0) return [];
   const points = trail.points;
   if (points.length === 0) return [];
-  if (points[0].t == null) return sampleWindow(points, 0, points.length - 1, config.futureSamples);
+  if (points[0].t == null) return sampleWindow(points, 0, points.length - 1, settings.futureSamples);
   const start = num(state.simTime);
-  const end = start + num(config.futureHorizon);
+  const end = start + num(settings.futureHorizon);
   let first = futureLowerBound(points, start - 1.0e-9);
   let last = futureUpperBound(points, end + 1.0e-9) - 1;
   if (last - first + 1 < 2 && points.length >= 2) {
@@ -230,7 +255,7 @@ function visibleFuturePoints(idx) {
     last = anchor;
   }
   const current = currentBodyPoint(idx);
-  const windowPoints = sampleWindow(points, first, last, config.futureSamples);
+  const windowPoints = sampleWindow(points, first, last, settings.futureSamples);
   if (!current) return windowPoints;
   const currentTime = num(state.simTime);
   const tolerance = Math.max(1, Math.abs(currentTime)) * 1.0e-9;
@@ -253,10 +278,11 @@ function normalizeFuturePoint(point) {
   return { t: num(point.t != null ? point.t : point.time), x: num(point.x), y: num(point.y), z: num(point.z) };
 }
 
-function appendTrailPoint(trail, point) {
+function appendTrailPoint(idx, trail, point) {
   if (!trail || !point) return;
+  const settings = trajectorySettingsForBody(idx);
   const currentT = Number(point.t);
-  const interval = Number(config.trailSampleInterval) || 0;
+  const interval = Number(settings.trailSampleInterval) || 0;
   let last = trail.length ? trail[trail.length - 1] : null;
   if (last && Number.isFinite(currentT) && Number.isFinite(Number(last.t)) && currentT < Number(last.t) - 1.0e-9) {
     state.totalHistoryPoints -= trail.length;
@@ -272,7 +298,7 @@ function appendTrailPoint(trail, point) {
     point.sampled = true;
     pushPoint(point);
     if (Number.isFinite(currentT)) trail._lastSampleT = currentT;
-    trimTrail(trail);
+    trimTrail(idx, trail);
     return;
   }
   if (!Number.isFinite(Number(trail._lastSampleT))) refreshTrailSampleTime(trail);
@@ -289,12 +315,13 @@ function appendTrailPoint(trail, point) {
     point.sampled = false;
     pushPoint(point);
   }
-  trimTrail(trail);
+  trimTrail(idx, trail);
 }
 
-function trimTrail(trail) {
-  if (trail && trail.length > config.maxTrail) {
-    const removed = trail.length - config.maxTrail;
+function trimTrail(idx, trail) {
+  const settings = trajectorySettingsForBody(idx);
+  if (trail && trail.length > settings.maxTrail) {
+    const removed = trail.length - settings.maxTrail;
     trail.splice(0, removed);
     state.totalHistoryPoints -= removed;
     refreshTrailSampleTime(trail);
@@ -312,12 +339,13 @@ function refreshTrailSampleTime(trail) {
   }
 }
 
-function compactTrailByAge(trail, now, force) {
-  if (!trail || trail.length < 3 || (!force && !config.historyCompactEnabled)) return false;
-  const nearAge = Math.max(0, num(config.historyNearAge));
-  const midAge = Math.max(nearAge, num(config.historyMidAge, nearAge));
-  const midInterval = Math.max(0, num(config.historyMidInterval));
-  const farInterval = Math.max(0, num(config.historyFarInterval));
+function compactTrailByAge(idx, trail, now, force) {
+  const settings = trajectorySettingsForBody(idx);
+  if (!trail || trail.length < 3 || (!force && !settings.historyCompactEnabled)) return false;
+  const nearAge = Math.max(0, num(settings.historyNearAge));
+  const midAge = Math.max(nearAge, num(settings.historyMidAge, nearAge));
+  const midInterval = Math.max(0, num(settings.historyMidInterval));
+  const farInterval = Math.max(0, num(settings.historyFarInterval));
   const out = [];
   const lastKeys = {};
   let changed = false;
@@ -367,9 +395,9 @@ function compactTrailByAge(trail, now, force) {
 function compactHistory(force) {
   const now = num(state.simTime);
   let changed = false;
-  for (const trail of state.trails.values()) {
-    if (compactTrailByAge(trail, now, force)) changed = true;
-    trimTrail(trail);
+  for (const [idx, trail] of state.trails.entries()) {
+    if (compactTrailByAge(idx, trail, now, force)) changed = true;
+    trimTrail(idx, trail);
   }
   if (changed) {
     scheduleViewer(true);
@@ -378,12 +406,11 @@ function compactHistory(force) {
 }
 
 function maybeCompactHistory(now) {
-  if (!config.historyCompactEnabled) return;
   const t = Number(now);
   if (!Number.isFinite(t)) return;
   if (t + 1.0e-9 < config.nextHistoryCompactT) return;
   compactHistory(false);
-  const far = Math.max(1, num(config.historyFarInterval, 1));
+  const far = Math.max(1, num(config.defaultTrajectory.historyFarInterval, 1));
   config.nextHistoryCompactT = t + Math.min(60, Math.max(5, far * 0.25));
 }
 
@@ -448,7 +475,7 @@ function applyState(packet) {
     state.trails.set(String(raw.idx), trail);
     const point = point3D(raw);
     point.t = state.simTime;
-    appendTrailPoint(trail, point);
+    appendTrailPoint(raw.idx, trail, point);
   }
   rebuildBodiesFromMeta();
   maybeCompactHistory(state.simTime);
@@ -675,14 +702,21 @@ function clearHistory() {
 }
 
 function configure(next) {
-  Object.assign(config, next || {});
-  config.maxTrail = Math.max(1, Math.floor(num(config.maxTrail, 300)));
-  config.trailSampleInterval = Math.max(0, num(config.trailSampleInterval));
-  config.futureSamples = Math.max(2, Math.floor(num(config.futureSamples, 720)));
+  if (next?.defaultTrajectory) config.defaultTrajectory = sanitizeTrajectorySettings(next.defaultTrajectory, config.defaultTrajectory);
+  if (next?.bodyTrajectory && typeof next.bodyTrajectory === "object") {
+    const nextBody = {};
+    for (const [idx, settings] of Object.entries(next.bodyTrajectory)) nextBody[idx] = sanitizeTrajectorySettings(settings, config.defaultTrajectory);
+    config.bodyTrajectory = nextBody;
+  }
+  if ("focusBodyIdx" in (next || {})) config.focusBodyIdx = next.focusBodyIdx;
+  if ("referenceBodyIdx" in (next || {})) config.referenceBodyIdx = next.referenceBodyIdx;
+  if ("viewExtentOverride" in (next || {})) config.viewExtentOverride = next.viewExtentOverride;
+  if ("tableIntervalMs" in (next || {})) config.tableIntervalMs = next.tableIntervalMs;
+  if ("viewerIntervalMs" in (next || {})) config.viewerIntervalMs = next.viewerIntervalMs;
   config.tableIntervalMs = Math.max(16, Math.floor(num(config.tableIntervalMs, 250)));
   config.viewerIntervalMs = Math.max(16, Math.floor(num(config.viewerIntervalMs, 50)));
-  for (const trail of state.trails.values()) {
-    trimTrail(trail);
+  for (const [idx, trail] of state.trails.entries()) {
+    trimTrail(idx, trail);
     refreshTrailSampleTime(trail);
   }
   scheduleViewer(true);
