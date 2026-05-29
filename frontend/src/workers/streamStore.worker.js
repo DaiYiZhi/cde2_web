@@ -101,10 +101,9 @@ function bodyGroup(meta) {
   return meta.group || meta.tags?.group || classifyBody(mass, meta.tags);
 }
 
-function currentRadius(body, meta) {
-  const mass = body?.m != null ? Math.abs(num(body.m)) : Math.abs(num(meta?.m));
-  if (mass <= 0) return 0.026;
-  return Math.min(Math.max(0.02 + Math.log10(mass + 1) * 0.0022, 0.026), 0.065);
+function currentRadius(body, meta, scale) {
+  const radius = body?.r != null ? num(body.r) : num(meta?.r);
+  return radius > 0 ? radius * scale : 0;
 }
 
 function point3D(body) {
@@ -584,7 +583,7 @@ function buildViewerFrame() {
     bodyIdx[i] = meta.idx;
     bodyIds[i] = meta.id;
     bodyGroups[i] = group;
-    bodyRadii[i] = currentRadius(current, meta);
+    bodyRadii[i] = currentRadius(current, meta, scale);
     if (point) writeVec(bodyPositions, i * 3, toViewPoint(point), scale);
 
     if (trail.length >= 2) {

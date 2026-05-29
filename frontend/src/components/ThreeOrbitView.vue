@@ -117,9 +117,9 @@ function updateBodyMeshes(frame) {
     live.add(key);
     const mesh = ensureBodyMesh(key, frame.bodyGroups[i]);
     mesh.position.set(positions[i * 3], positions[i * 3 + 1], positions[i * 3 + 2]);
-    const radius = Number(radii[i]) || 0.026;
+    const radius = Math.max(0, Number.isFinite(Number(radii[i])) ? Number(radii[i]) : 0);
     mesh.scale.setScalar(radius);
-    mesh.visible = true;
+    mesh.visible = radius > 0;
   }
   removeMissing(bodyMeshes, live);
 }
