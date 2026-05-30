@@ -28,8 +28,9 @@
   </header>
 
   <main>
-    <section id="table-panel" ref="tablePanel" @scroll="hideBodyMenu">
-      <section class="panel trajectory-panel">
+    <section ref="layoutGrid" class="dashboard-grid" @scroll="hideBodyMenu">
+      <div class="grid-stack-item" gs-id="trajectory" gs-x="0" gs-y="0" gs-w="7" gs-h="3" gs-min-w="4" gs-min-h="2">
+        <section class="grid-stack-item-content panel trajectory-panel">
         <div class="chart-header">
           <span>Trajectories</span>
           <span class="muted">{{ totalHistoryPoints }} pts</span>
@@ -86,9 +87,11 @@
           <button class="tool-button" type="button" @click="compactHistoryNow(true)">Compact</button>
           <button class="tool-button" type="button" @click="clearHistoryTrails">Clear</button>
         </div>
-      </section>
+        </section>
+      </div>
 
-      <section id="body-tables">
+      <div class="grid-stack-item" gs-id="bodies" gs-x="0" gs-y="3" gs-w="7" gs-h="9" gs-min-w="4" gs-min-h="4">
+        <section id="body-tables" class="grid-stack-item-content panel table-panel" ref="tablePanel" @scroll="hideBodyMenu">
         <div v-for="group in visibleGroups" :key="group.key" class="group-section">
           <div class="group-header" :class="{ collapsed: state.groupCollapsed[group.key] }" @click="toggleGroup(group.key)">
             <span class="arrow">&#9660;</span>
@@ -133,16 +136,15 @@
             </table>
           </div>
         </div>
-      </section>
-    </section>
+        </section>
+      </div>
 
-    <div id="main-splitter" ref="mainSplitter" title="Resize viewer" @pointerdown="startMainSplit"></div>
-
-    <aside id="charts-panel">
-      <section class="panel orbit-panel">
+      <div class="grid-stack-item" gs-id="orbit" gs-x="7" gs-y="0" gs-w="5" gs-h="7" gs-min-w="4" gs-min-h="4">
+        <section class="grid-stack-item-content panel orbit-panel">
         <div class="chart-header">
           <span>Orbit View</span>
           <div class="orbit-controls">
+            <button class="orbit-action" type="button" title="Reset tile layout" @click="resetPanelLayout">Layout</button>
             <button class="orbit-action" type="button" title="Fit all bodies" @click="fitAll">All</button>
             <button class="orbit-action" type="button" title="Open viewer window" @click="openPopout">Popout</button>
             <div class="proj-toggle">
@@ -166,15 +168,21 @@
           :raw-distance-to-display="rawDistanceToDisplay"
           :raw-time-to-display="rawTimeToDisplay"
           :fmt="fmt"
+          :camera-state="cameraState"
+          @camera-change="handleViewerCameraChange"
         />
-      </section>
+        </section>
+      </div>
 
-      <section class="panel energy-panel">
+      <div class="grid-stack-item" gs-id="energy" gs-x="7" gs-y="7" gs-w="5" gs-h="3" gs-min-w="3" gs-min-h="2">
+        <section class="grid-stack-item-content panel energy-panel">
         <div class="chart-header"><span>Energy Drift</span></div>
         <canvas ref="energyCanvas"></canvas>
-      </section>
+        </section>
+      </div>
 
-      <section class="panel spawn-panel" :data-mode="spawn.mode">
+      <div class="grid-stack-item" gs-id="spawn" gs-x="0" gs-y="12" gs-w="7" gs-h="3" gs-min-w="4" gs-min-h="2">
+        <section class="grid-stack-item-content panel spawn-panel" :data-mode="spawn.mode">
         <div class="chart-header"><span>Create Body</span></div>
         <div class="spawn-grid">
           <label><span>ID</span><input v-model.trim="spawn.id" type="text"></label>
@@ -197,9 +205,11 @@
           <label class="spawn-state"><span>vz</span><input v-model.number="spawn.vz" type="number" step="any"></label>
           <button type="button" @click="sendAddBodyCommand">Create</button>
         </div>
-      </section>
+        </section>
+      </div>
 
-      <section class="panel event-panel">
+      <div class="grid-stack-item" gs-id="events" gs-x="7" gs-y="10" gs-w="5" gs-h="5" gs-min-w="3" gs-min-h="2">
+        <section class="grid-stack-item-content panel event-panel">
         <div class="chart-header"><span>Events</span></div>
         <div ref="eventLog" class="event-log">
           <div v-for="(evt, index) in recentEvents" :key="index" class="evt">
@@ -207,8 +217,9 @@
             <span class="detail">{{ eventDetail(evt) }}</span>
           </div>
         </div>
-      </section>
-    </aside>
+        </section>
+      </div>
+    </section>
   </main>
 
   <div v-if="bodyMenu.open" class="body-context-menu" :style="{ left: bodyMenu.x + 'px', top: bodyMenu.y + 'px' }">
@@ -219,6 +230,8 @@
 
 <script>
 import Chart from "chart.js/auto";
+import { GridStack } from "gridstack";
+import "gridstack/dist/gridstack.min.css";
 import ThreeOrbitView from "./components/ThreeOrbitView.vue";
 import StreamStoreWorker from "./workers/streamStore.worker.js?worker";
 
@@ -272,9 +285,31 @@ const FUTURE_REFRESH_MIN = 60;
 const FUTURE_SAMPLES_MAX = 8192;
 const VIEWER_UPDATE_INTERVAL_MS = 50;
 const TABLE_REFRESH_HZ_DEFAULT = 4;
+const SYNC_CHANNEL_NAME = "cde2.dashboard.sync.v1";
+const SYNC_THROTTLE_MS = 80;
+const CAMERA_SYNC_THROTTLE_MS = 80;
+const SNAPSHOT_RESPONSE_WAIT_MS = 1500;
+const PANEL_LAYOUT_STORAGE_KEY = "cde2.panelLayout.v1";
+const DEFAULT_PANEL_LAYOUT = [
+  { id: "trajectory", x: 0, y: 0, w: 7, h: 3 },
+  { id: "bodies", x: 0, y: 3, w: 7, h: 9 },
+  { id: "orbit", x: 7, y: 0, w: 5, h: 7 },
+  { id: "energy", x: 7, y: 7, w: 5, h: 3 },
+  { id: "spawn", x: 0, y: 12, w: 7, h: 3 },
+  { id: "events", x: 7, y: 10, w: 5, h: 5 },
+];
 
 function clamp(v, min, max) {
   return Math.max(min, Math.min(max, v));
+}
+
+function makeWindowId() {
+  const random = Math.random().toString(36).slice(2);
+  return `win_${Date.now().toString(36)}_${random}`;
+}
+
+function isViewerMode() {
+  return new URLSearchParams(window.location.search).get("viewer") === "1";
 }
 
 export default {
@@ -289,7 +324,8 @@ export default {
       sceneVersion: 0,
       sceneUpdateTimer: null,
       lastSceneUpdateAt: 0,
-      splittingMain: false,
+      layoutGrid: null,
+      layoutSaveTimer: null,
       energyChart: null,
       futureSettingsTimer: null,
       spawnCounter: 1,
@@ -298,6 +334,22 @@ export default {
       streamWorker: null,
       viewerFrame: null,
       lastEnergyCount: 0,
+      isViewerWindow: isViewerMode(),
+      syncChannel: null,
+      syncWindowId: makeWindowId(),
+      syncVersion: 0,
+      syncPeerVersions: {},
+      pendingSnapshotRequestId: null,
+      pendingSnapshotResponderId: null,
+      pendingSnapshotTimer: null,
+      pendingExportRequestId: null,
+      pendingExportTargetId: null,
+      lastBroadcastAt: 0,
+      syncBroadcastTimer: null,
+      applyingRemoteSync: false,
+      cameraState: null,
+      lastCameraBroadcastAt: 0,
+      cameraBroadcastTimer: null,
       trajectoryDraft: {
         futureHorizon: 0,
         futureSamples: 720,
@@ -463,7 +515,8 @@ export default {
     this.restoreSettings();
     this.initStreamWorker();
     this.initEnergyChart();
-    this.initLayoutControls();
+    this.initPanelLayout();
+    this.initWindowSync();
     this.connect();
     document.addEventListener("click", this.hideBodyMenu);
     document.addEventListener("keydown", this.handleDocumentKeydown);
@@ -472,7 +525,13 @@ export default {
     document.removeEventListener("click", this.hideBodyMenu);
     document.removeEventListener("keydown", this.handleDocumentKeydown);
     if (this.sceneUpdateTimer != null) clearTimeout(this.sceneUpdateTimer);
+    if (this.layoutSaveTimer != null) clearTimeout(this.layoutSaveTimer);
+    if (this.syncBroadcastTimer != null) clearTimeout(this.syncBroadcastTimer);
+    if (this.cameraBroadcastTimer != null) clearTimeout(this.cameraBroadcastTimer);
+    if (this.pendingSnapshotTimer != null) clearTimeout(this.pendingSnapshotTimer);
+    if (this.syncChannel) this.syncChannel.close();
     if (this.state.ws) this.state.ws.close();
+    if (this.layoutGrid) this.layoutGrid.destroy(false);
     if (this.streamWorker) this.streamWorker.terminate();
     if (this.energyChart) this.energyChart.destroy();
   },
@@ -506,6 +565,302 @@ export default {
       this.streamWorker = new StreamStoreWorker();
       this.streamWorker.onmessage = (event) => this.handleWorkerMessage(event.data);
       this.syncWorkerSettings(true);
+    },
+    initPanelLayout() {
+      if (this.isViewerWindow || !this.$refs.layoutGrid) return;
+      this.layoutGrid = GridStack.init({
+        column: 12,
+        cellHeight: 84,
+        margin: 8,
+        float: false,
+        animate: true,
+        draggable: { handle: ".chart-header" },
+        resizable: { handles: "e,se,s,sw,w" },
+        disableOneColumnMode: false,
+        oneColumnSize: 760,
+      }, this.$refs.layoutGrid);
+      this.restorePanelLayout();
+      this.layoutGrid.on("change dragstop resizestop", () => {
+        this.schedulePanelLayoutSave();
+        this.bumpScene();
+        this.$nextTick(() => this.$refs.orbitView?.updateScene());
+      });
+    },
+    normalizePanelLayout(layout) {
+      if (!Array.isArray(layout)) return DEFAULT_PANEL_LAYOUT;
+      const defaults = new Map(DEFAULT_PANEL_LAYOUT.map((item) => [item.id, item]));
+      const out = [];
+      for (const raw of layout) {
+        if (!raw || !defaults.has(raw.id)) continue;
+        const fallback = defaults.get(raw.id);
+        out.push({
+          id: raw.id,
+          x: Math.max(0, Number(raw.x ?? fallback.x) || 0),
+          y: Math.max(0, Number(raw.y ?? fallback.y) || 0),
+          w: clamp(Math.round(Number(raw.w ?? fallback.w) || fallback.w), 1, 12),
+          h: Math.max(1, Math.round(Number(raw.h ?? fallback.h) || fallback.h)),
+        });
+      }
+      for (const item of DEFAULT_PANEL_LAYOUT) {
+        if (!out.some((candidate) => candidate.id === item.id)) out.push({ ...item });
+      }
+      return out;
+    },
+    restorePanelLayout() {
+      if (!this.layoutGrid) return;
+      let layout = DEFAULT_PANEL_LAYOUT;
+      try {
+        layout = this.normalizePanelLayout(JSON.parse(localStorage.getItem(PANEL_LAYOUT_STORAGE_KEY) || "null"));
+      } catch {
+        layout = DEFAULT_PANEL_LAYOUT;
+      }
+      this.applyPanelLayout(layout);
+    },
+    applyPanelLayout(layout) {
+      if (!this.layoutGrid) return;
+      for (const item of this.normalizePanelLayout(layout)) {
+        const element = this.$refs.layoutGrid.querySelector(`.grid-stack-item[gs-id="${item.id}"]`);
+        if (element) this.layoutGrid.update(element, { x: item.x, y: item.y, w: item.w, h: item.h });
+      }
+    },
+    currentPanelLayout() {
+      if (!this.layoutGrid || !this.$refs.layoutGrid) return DEFAULT_PANEL_LAYOUT;
+      return Array.from(this.$refs.layoutGrid.querySelectorAll(".grid-stack-item")).map((element) => ({
+        id: element.getAttribute("gs-id"),
+        x: Number(element.getAttribute("gs-x")) || 0,
+        y: Number(element.getAttribute("gs-y")) || 0,
+        w: Number(element.getAttribute("gs-w")) || 1,
+        h: Number(element.getAttribute("gs-h")) || 1,
+      })).filter((item) => item.id);
+    },
+    schedulePanelLayoutSave() {
+      if (this.layoutSaveTimer != null) clearTimeout(this.layoutSaveTimer);
+      this.layoutSaveTimer = setTimeout(() => {
+        this.layoutSaveTimer = null;
+        localStorage.setItem(PANEL_LAYOUT_STORAGE_KEY, JSON.stringify(this.currentPanelLayout()));
+      }, 120);
+    },
+    resetPanelLayout() {
+      if (!this.layoutGrid) return;
+      this.applyPanelLayout(DEFAULT_PANEL_LAYOUT);
+      localStorage.removeItem(PANEL_LAYOUT_STORAGE_KEY);
+      this.bumpScene();
+      this.$nextTick(() => this.$refs.orbitView?.updateScene());
+    },
+    initWindowSync() {
+      if (typeof BroadcastChannel === "undefined") return;
+      this.syncChannel = new BroadcastChannel(SYNC_CHANNEL_NAME);
+      this.syncChannel.onmessage = (event) => this.handleSyncMessage(event.data || {});
+      this.postSyncMessage({ kind: "hello" });
+      if (this.isViewerWindow) {
+        setTimeout(() => this.requestPeerSnapshot(), 50);
+      }
+    },
+    postSyncMessage(payload) {
+      if (!this.syncChannel) return;
+      this.syncChannel.postMessage({
+        ...payload,
+        sourceWindowId: this.syncWindowId,
+        sourceIsViewer: this.isViewerWindow,
+        sentAt: Date.now(),
+      });
+    },
+    sharedSettingsSnapshot() {
+      return {
+        distanceUnit: this.distanceUnit,
+        timeUnit: this.timeUnit,
+        sceneDistanceUnit: this.sceneDistanceUnit,
+        projection: this.state.projection,
+        focusBodyIdx: this.state.focusBodyIdx,
+        referenceBodyIdx: this.state.referenceBodyIdx,
+        viewExtentOverride: this.state.viewExtentOverride,
+        trajectoryOverrides: this.plainTrajectoryOverrides(),
+        tableRefreshHz: this.state.tableRefreshHz,
+        futureRefresh: this.state.futureRefresh,
+        cameraState: this.cameraState ? { ...this.cameraState } : null,
+        globalTrajectory: { ...this.globalTrajectorySettings() },
+      };
+    },
+    applySharedSettings(settings, options = {}) {
+      if (!settings || typeof settings !== "object") return;
+      this.applyingRemoteSync = true;
+      try {
+        if (DISTANCE_UNIT_KM[settings.distanceUnit] != null) this.distanceUnit = settings.distanceUnit;
+        if (TIME_UNIT_SECONDS[settings.timeUnit] != null) this.timeUnit = settings.timeUnit;
+        if (DISTANCE_UNIT_KM[settings.sceneDistanceUnit] != null) this.sceneDistanceUnit = settings.sceneDistanceUnit;
+        if (["xy", "xz", "yz"].includes(settings.projection)) this.state.projection = settings.projection;
+        if ("focusBodyIdx" in settings) this.state.focusBodyIdx = settings.focusBodyIdx;
+        if ("referenceBodyIdx" in settings) this.state.referenceBodyIdx = settings.referenceBodyIdx;
+        if ("viewExtentOverride" in settings) this.state.viewExtentOverride = settings.viewExtentOverride;
+        if (settings.globalTrajectory) {
+          const global = settings.globalTrajectory;
+          this.state.futureHorizon = clamp(Math.round(Number(global.futureHorizon) || 0), 0, FUTURE_HORIZON_MAX);
+          this.state.futureSamples = clamp(Math.round(Number(global.futureSamples) || this.state.futureSamples), 16, FUTURE_SAMPLES_MAX);
+          this.state.futureSmooth = global.futureSmooth !== false;
+          this.state.maxTrail = clamp(Math.round(Number(global.maxTrail) || this.state.maxTrail), 1, 20000);
+          this.state.trailSampleInterval = clamp(Number(global.trailSampleInterval) || 0, 0, FUTURE_HORIZON_MAX);
+          this.state.historyCompactEnabled = global.historyCompactEnabled !== false;
+          this.state.historyNearAge = Math.max(0, Number(global.historyNearAge) || 0);
+          this.state.historyMidAge = Math.max(0, Number(global.historyMidAge) || 0);
+          this.state.historyMidInterval = Math.max(0, Number(global.historyMidInterval) || 0);
+          this.state.historyFarInterval = Math.max(0, Number(global.historyFarInterval) || 0);
+        }
+        if (settings.trajectoryOverrides && typeof settings.trajectoryOverrides === "object") {
+          const next = {};
+          for (const [idx, value] of Object.entries(settings.trajectoryOverrides)) next[idx] = { ...value };
+          this.state.trajectoryOverrides = next;
+        }
+        if (settings.tableRefreshHz != null) {
+          this.state.tableRefreshHz = clamp(Number(settings.tableRefreshHz) || TABLE_REFRESH_HZ_DEFAULT, 0.2, 60);
+        }
+        if (settings.futureRefresh != null) {
+          this.state.futureRefresh = clamp(Math.round(Number(settings.futureRefresh) || this.state.futureRefresh), FUTURE_REFRESH_MIN, FUTURE_HORIZON_MAX);
+        }
+        if (settings.cameraState) this.cameraState = { ...settings.cameraState };
+        this.previousDistanceUnit = this.distanceUnit;
+        this.previousTimeUnit = this.timeUnit;
+        this.loadTrajectoryDraftFromGlobal();
+        this.syncWorkerSettings(options.forceWorker !== false && this.state.bodies.length > 0);
+        if (["xy", "xz", "yz"].includes(settings.projection) && !settings.cameraState) {
+          this.$nextTick(() => {
+            const previous = this.applyingRemoteSync;
+            this.applyingRemoteSync = true;
+            try {
+              this.$refs.orbitView?.setProjection(settings.projection);
+            } finally {
+              this.applyingRemoteSync = previous;
+            }
+          });
+        }
+        this.bumpScene();
+      } finally {
+        this.applyingRemoteSync = false;
+      }
+      if (options.persist) this.saveGlobalTrajectorySettings();
+    },
+    requestPeerSnapshot() {
+      if (!this.syncChannel || this.pendingSnapshotRequestId) return;
+      const requestId = `${this.syncWindowId}_${Date.now().toString(36)}`;
+      this.pendingSnapshotRequestId = requestId;
+      this.pendingSnapshotResponderId = null;
+      this.postSyncMessage({ kind: "snapshot_request", requestId });
+      this.pendingSnapshotTimer = setTimeout(() => {
+        this.pendingSnapshotTimer = null;
+        this.pendingSnapshotRequestId = null;
+        this.pendingSnapshotResponderId = null;
+      }, SNAPSHOT_RESPONSE_WAIT_MS);
+    },
+    handleSyncMessage(message) {
+      if (!message || message.sourceWindowId === this.syncWindowId) return;
+      if (message.targetWindowId && message.targetWindowId !== this.syncWindowId) return;
+      if (message.kind === "snapshot_request") {
+        this.handleSnapshotRequest(message);
+      } else if (message.kind === "snapshot_response") {
+        this.handleSnapshotResponse(message);
+      } else if (message.kind === "shared_settings") {
+        this.handleSharedSettings(message);
+      } else if (message.kind === "camera_state") {
+        this.handleRemoteCameraState(message);
+      } else if (message.kind === "clear_history") {
+        this.handleRemoteClearHistory(message);
+      }
+    },
+    handleSnapshotRequest(message) {
+      if (!this.streamWorker || !message.requestId) return;
+      this.pendingExportRequestId = message.requestId;
+      this.pendingExportTargetId = message.sourceWindowId;
+      this.streamWorker.postMessage({ type: "export_state", requestId: message.requestId });
+    },
+    handleSnapshotResponse(message) {
+      if (!this.pendingSnapshotRequestId || message.requestId !== this.pendingSnapshotRequestId) return;
+      if (this.pendingSnapshotResponderId && message.sourceIsViewer) return;
+      this.pendingSnapshotResponderId = message.sourceWindowId;
+      if (!message.sourceIsViewer) {
+        if (this.pendingSnapshotTimer != null) clearTimeout(this.pendingSnapshotTimer);
+        this.pendingSnapshotTimer = null;
+        this.pendingSnapshotRequestId = null;
+      }
+      this.applySharedSettings(message.settings, { persist: false, forceWorker: false });
+      if (message.workerSnapshot) {
+        this.streamWorker?.postMessage({ type: "import_state", snapshot: message.workerSnapshot });
+      }
+      this.rememberPeerVersion(message);
+    },
+    handleSharedSettings(message) {
+      if (!this.shouldApplyPeerMessage(message)) return;
+      this.applySharedSettings(message.settings, { persist: false });
+    },
+    handleRemoteCameraState(message) {
+      if (!this.shouldApplyPeerMessage(message)) return;
+      if (message.cameraState) this.cameraState = { ...message.cameraState };
+    },
+    handleRemoteClearHistory(message) {
+      if (!this.shouldApplyPeerMessage(message)) return;
+      this.streamWorker?.postMessage({ type: "clear_history" });
+      this.bumpScene();
+    },
+    shouldApplyPeerMessage(message) {
+      const source = message.sourceWindowId;
+      const version = Number(message.syncVersion) || 0;
+      if (!source || version <= 0) return false;
+      const previous = Number(this.syncPeerVersions[source]) || 0;
+      if (version <= previous) return false;
+      this.syncPeerVersions[source] = version;
+      return true;
+    },
+    rememberPeerVersion(message) {
+      const source = message.sourceWindowId;
+      const version = Number(message.syncVersion) || 0;
+      if (source && version > 0) this.syncPeerVersions[source] = Math.max(Number(this.syncPeerVersions[source]) || 0, version);
+    },
+    broadcastSharedSettings(immediate = false) {
+      if (!this.syncChannel || this.applyingRemoteSync) return;
+      const post = () => {
+        this.syncBroadcastTimer = null;
+        this.lastBroadcastAt = Date.now();
+        this.syncVersion += 1;
+        this.postSyncMessage({
+          kind: "shared_settings",
+          syncVersion: this.syncVersion,
+          settings: this.sharedSettingsSnapshot(),
+        });
+      };
+      if (immediate || Date.now() - this.lastBroadcastAt >= SYNC_THROTTLE_MS) {
+        if (this.syncBroadcastTimer != null) {
+          clearTimeout(this.syncBroadcastTimer);
+          this.syncBroadcastTimer = null;
+        }
+        post();
+      } else if (this.syncBroadcastTimer == null) {
+        this.syncBroadcastTimer = setTimeout(post, SYNC_THROTTLE_MS);
+      }
+    },
+    broadcastCameraState(immediate = false) {
+      if (!this.syncChannel || this.applyingRemoteSync || !this.cameraState) return;
+      const post = () => {
+        this.cameraBroadcastTimer = null;
+        this.lastCameraBroadcastAt = Date.now();
+        this.syncVersion += 1;
+        this.postSyncMessage({
+          kind: "camera_state",
+          syncVersion: this.syncVersion,
+          cameraState: { ...this.cameraState },
+        });
+      };
+      if (immediate || Date.now() - this.lastCameraBroadcastAt >= CAMERA_SYNC_THROTTLE_MS) {
+        if (this.cameraBroadcastTimer != null) {
+          clearTimeout(this.cameraBroadcastTimer);
+          this.cameraBroadcastTimer = null;
+        }
+        post();
+      } else if (this.cameraBroadcastTimer == null) {
+        this.cameraBroadcastTimer = setTimeout(post, CAMERA_SYNC_THROTTLE_MS);
+      }
+    },
+    handleViewerCameraChange(next) {
+      if (!next || this.applyingRemoteSync) return;
+      this.cameraState = { ...next };
+      this.broadcastCameraState(false);
     },
     plainTrajectoryOverrides() {
       const out = {};
@@ -628,6 +983,7 @@ export default {
       this.sendFutureSettingsCommand();
       this.compactHistoryNow(true);
       this.bumpScene();
+      this.broadcastSharedSettings(true);
     },
     applyTrajectoryDraft() {
       const settings = this.rawTrajectoryDraft();
@@ -661,6 +1017,7 @@ export default {
       this.sendFutureSettingsCommand();
       this.compactHistoryNow(true);
       this.bumpScene();
+      this.broadcastSharedSettings(true);
     },
     saveGlobalTrajectorySettings() {
       localStorage.setItem("cde2.futureHorizon", String(this.state.futureHorizon));
@@ -691,42 +1048,11 @@ export default {
         },
       });
     },
-    initLayoutControls() {
-      const stored = Number(localStorage.getItem("cde2.viewerWidth"));
-      if (Number.isFinite(stored)) this.applyViewerWidth(stored);
-    },
-    startMainSplit(event) {
-      this.splittingMain = true;
-      event.currentTarget.classList.add("dragging");
-      event.currentTarget.setPointerCapture(event.pointerId);
-      const move = (e) => {
-        if (!this.splittingMain) return;
-        const rect = document.querySelector("main").getBoundingClientRect();
-        const width = clamp(((rect.right - e.clientX) / Math.max(1, rect.width)) * 100, 22, 82);
-        this.applyViewerWidth(width);
-      };
-      const end = (e) => {
-        this.splittingMain = false;
-        event.currentTarget.classList.remove("dragging");
-        if (event.currentTarget.hasPointerCapture(e.pointerId)) event.currentTarget.releasePointerCapture(e.pointerId);
-        window.removeEventListener("pointermove", move);
-        window.removeEventListener("pointerup", end);
-        window.removeEventListener("pointercancel", end);
-      };
-      window.addEventListener("pointermove", move);
-      window.addEventListener("pointerup", end);
-      window.addEventListener("pointercancel", end);
-    },
-    applyViewerWidth(width) {
-      const next = clamp(Number(width) || 40, 22, 82);
-      document.documentElement.style.setProperty("--viewer-width", `${next.toFixed(1)}%`);
-      localStorage.setItem("cde2.viewerWidth", String(next));
-    },
     connect() {
       const ws = new WebSocket(`ws://${location.host}/ws`);
       ws.onopen = () => {
         this.wsStatus = "connected";
-        this.sendFutureSettingsCommand();
+        if (!this.isViewerWindow) this.sendFutureSettingsCommand();
       };
       ws.onclose = () => {
         this.wsStatus = "disconnected";
@@ -772,7 +1098,23 @@ export default {
         });
       } else if (msg.type === "parse_error") {
         this.state.events.push({ type: "command_ack", ok: false, command: "parse", error: msg.error });
+      } else if (msg.type === "export_state") {
+        this.handleWorkerExportState(msg);
       }
+    },
+    handleWorkerExportState(msg) {
+      if (!this.pendingExportRequestId || msg.requestId !== this.pendingExportRequestId) return;
+      this.syncVersion += 1;
+      this.postSyncMessage({
+        kind: "snapshot_response",
+        targetWindowId: this.pendingExportTargetId,
+        requestId: this.pendingExportRequestId,
+        syncVersion: this.syncVersion,
+        settings: this.sharedSettingsSnapshot(),
+        workerSnapshot: msg.snapshot,
+      });
+      this.pendingExportRequestId = null;
+      this.pendingExportTargetId = null;
     },
     handleMessage(msg) {
       if (msg.type === "init") {
@@ -976,6 +1318,7 @@ export default {
       this.previousTimeUnit = this.timeUnit;
       this.bumpScene();
       this.updateEnergyChart();
+      this.broadcastSharedSettings(true);
     },
     changeTimeUnit(unit) {
       const oldDistance = this.distanceUnit;
@@ -988,6 +1331,7 @@ export default {
       this.previousTimeUnit = this.timeUnit;
       this.bumpScene();
       this.updateEnergyChart();
+      this.broadcastSharedSettings(true);
     },
     convertSpawnInputsForUnitChange(oldDistance, oldTime, nextDistance, nextTime) {
       const distanceFactor = (DISTANCE_UNIT_KM[oldDistance] || 1) / (DISTANCE_UNIT_KM[nextDistance] || DISTANCE_UNIT_KM[oldDistance] || 1);
@@ -1116,6 +1460,7 @@ export default {
       this.hideBodyMenu();
       this.syncWorkerSettings(true);
       this.bumpScene();
+      this.broadcastSharedSettings(true);
     },
     referenceMenuBody() {
       this.state.referenceBodyIdx = this.bodyMenu.idx;
@@ -1125,6 +1470,7 @@ export default {
       this.hideBodyMenu();
       this.syncWorkerSettings(true);
       this.bumpScene();
+      this.broadcastSharedSettings(true);
     },
     handleDocumentKeydown(event) {
       if (event.key === "Escape") this.hideBodyMenu();
@@ -1165,10 +1511,12 @@ export default {
       this.$refs.orbitView?.fitAll();
       this.syncWorkerSettings(true);
       this.bumpScene();
+      this.broadcastSharedSettings(true);
     },
     setProjection(projection) {
       this.state.projection = projection;
       this.$refs.orbitView?.setProjection(projection);
+      this.broadcastSharedSettings(true);
     },
     openPopout() {
       window.open(`${location.origin}${location.pathname}?viewer=1&v=${Date.now()}`, "cde2_orbit_viewer", "width=1100,height=760");
@@ -1178,6 +1526,7 @@ export default {
       localStorage.setItem("cde2.trailLength", String(this.state.maxTrail));
       this.syncWorkerSettings(true);
       this.bumpScene();
+      this.broadcastSharedSettings();
     },
     trimAllTrails() {
       for (const key of Object.keys(this.state.trails)) {
@@ -1203,11 +1552,13 @@ export default {
       localStorage.setItem("cde2.trailSampleInterval", String(this.state.trailSampleInterval));
       this.syncWorkerSettings(true);
       this.bumpScene();
+      this.broadcastSharedSettings();
     },
     setTableRefreshHz(value) {
       this.state.tableRefreshHz = clamp(Number(value) || TABLE_REFRESH_HZ_DEFAULT, 0.2, 60);
       localStorage.setItem("cde2.tableRefreshHz", String(this.state.tableRefreshHz));
       this.syncWorkerSettings(true);
+      this.broadcastSharedSettings();
     },
     appendTrailPoint(trail, point) {
       if (!trail || !point) return;
@@ -1322,16 +1673,22 @@ export default {
       localStorage.setItem(storageMap[key], String(this.state[key]));
       this.syncWorkerSettings(false);
       if (this.state.historyCompactEnabled) this.compactHistoryNow(true);
+      this.broadcastSharedSettings();
     },
     toggleHistoryCompact(value) {
       this.state.historyCompactEnabled = Boolean(value);
       localStorage.setItem("cde2.historyCompactEnabled", this.state.historyCompactEnabled ? "1" : "0");
       this.syncWorkerSettings(false);
       if (this.state.historyCompactEnabled) this.compactHistoryNow(true);
+      this.broadcastSharedSettings();
     },
     clearHistoryTrails() {
       this.streamWorker?.postMessage({ type: "clear_history" });
       this.bumpScene();
+      if (this.syncChannel && !this.applyingRemoteSync) {
+        this.syncVersion += 1;
+        this.postSyncMessage({ kind: "clear_history", syncVersion: this.syncVersion });
+      }
     },
     setFutureHorizon(value) {
       this.state.futureHorizon = clamp(Math.round(Number(value) || 0), 0, FUTURE_HORIZON_MAX);
@@ -1339,6 +1696,7 @@ export default {
       this.scheduleFutureSettingsCommand();
       this.syncWorkerSettings(true);
       this.bumpScene();
+      this.broadcastSharedSettings();
     },
     setFutureSamples(value) {
       this.state.futureSamples = clamp(Math.round(Number(value) || this.state.futureSamples), 16, FUTURE_SAMPLES_MAX);
@@ -1346,6 +1704,7 @@ export default {
       this.scheduleFutureSettingsCommand();
       this.syncWorkerSettings(true);
       this.bumpScene();
+      this.broadcastSharedSettings();
     },
     setFutureRefresh(value) {
       let parsed = Number(value);
@@ -1353,12 +1712,14 @@ export default {
       this.state.futureRefresh = clamp(Math.round(parsed), FUTURE_REFRESH_MIN, FUTURE_HORIZON_MAX);
       localStorage.setItem("cde2.futureRefresh", String(this.state.futureRefresh));
       this.scheduleFutureSettingsCommand();
+      this.broadcastSharedSettings();
     },
     setFutureSmooth(value) {
       this.state.futureSmooth = Boolean(value);
       localStorage.setItem("cde2.futureSmooth", this.state.futureSmooth ? "1" : "0");
       this.syncWorkerSettings(true);
       this.bumpScene();
+      this.broadcastSharedSettings();
     },
     scheduleFutureSettingsCommand() {
       if (this.futureSettingsTimer != null) clearTimeout(this.futureSettingsTimer);

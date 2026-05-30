@@ -22,9 +22,10 @@ const props = defineProps({
   rawDistanceToDisplay: { type: Function, required: true },
   rawTimeToDisplay: { type: Function, required: true },
   fmt: { type: Function, required: true },
+  cameraState: { type: Object, default: null },
 });
 
-const emit = defineEmits(["ready"]);
+const emit = defineEmits(["ready", "camera-change"]);
 
 const root = ref(null);
 const hudText = ref("");
@@ -41,12 +42,16 @@ let sphereGeometry = null;
 let fitExtent = 1;
 let viewportExtent = 1;
 let gridRedrawTimer = null;
+let applyingCameraState = false;
+let lastCameraEmitAt = 0;
+let cameraEmitTimer = null;
 
 const bodyMeshes = new Map();
 const historyLines = new Map();
 const futureLines = new Map();
 const materialCache = new Map();
 const GRID_REDRAW_INTERVAL_MS = 90;
+const CAMERA_EMIT_INTERVAL_MS = 80;
 
 function colorForGroup(group) {
   return props.colors[group] || props.colors.unknown || "#8b949e";
@@ -213,6 +218,55 @@ function updateHud() {
     ` | zoom ${props.fmt(camera?.zoom || 1, 3)}x`;
 }
 
+function currentCameraState() {
+  if (!camera || !controls) return null;
+  return {
+    position: camera.position.toArray(),
+    target: controls.target.toArray(),
+    zoom: camera.zoom,
+    up: camera.up.toArray(),
+  };
+}
+
+function emitCameraChange(force = false) {
+  if (applyingCameraState) return;
+  const post = () => {
+    cameraEmitTimer = null;
+    lastCameraEmitAt = Date.now();
+    const next = currentCameraState();
+    if (next) emit("camera-change", next);
+  };
+  if (force || Date.now() - lastCameraEmitAt >= CAMERA_EMIT_INTERVAL_MS) {
+    if (cameraEmitTimer != null) {
+      window.clearTimeout(cameraEmitTimer);
+      cameraEmitTimer = null;
+    }
+    post();
+  } else if (cameraEmitTimer == null) {
+    cameraEmitTimer = window.setTimeout(post, CAMERA_EMIT_INTERVAL_MS);
+  }
+}
+
+function applyCameraState(next) {
+  if (!next || !camera || !controls) return;
+  const position = Array.isArray(next.position) ? next.position : null;
+  const target = Array.isArray(next.target) ? next.target : null;
+  const up = Array.isArray(next.up) ? next.up : null;
+  applyingCameraState = true;
+  try {
+    if (position && position.length >= 3) camera.position.fromArray(position);
+    if (target && target.length >= 3) controls.target.fromArray(target);
+    if (up && up.length >= 3) camera.up.fromArray(up);
+    if (Number.isFinite(Number(next.zoom)) && Number(next.zoom) > 0) camera.zoom = Number(next.zoom);
+    camera.updateProjectionMatrix();
+    controls.update();
+    scheduleGridRedraw();
+    updateHud();
+  } finally {
+    applyingCameraState = false;
+  }
+}
+
 function applyFrame(frame) {
   if (!frame || !contentGroup || !gridGroup) return;
   fitExtent = Math.max(1, Number(frame.fitExtent) || 1);
@@ -253,6 +307,7 @@ function fitAll() {
   camera.updateProjectionMatrix();
   controls.target.set(0, 0, 0);
   controls.update();
+  emitCameraChange(true);
 }
 
 function setProjection(proj) {
@@ -264,6 +319,7 @@ function setProjection(proj) {
   camera.updateProjectionMatrix();
   controls.target.set(0, 0, 0);
   controls.update();
+  emitCameraChange(true);
 }
 
 defineExpose({ fitAll, setProjection, updateScene: () => applyFrame(props.viewerFrame) });
@@ -296,12 +352,14 @@ onMounted(async () => {
   controls.addEventListener("change", () => {
     scheduleGridRedraw();
     updateHud();
+    emitCameraChange(false);
   });
 
   resizeObserver = new ResizeObserver(() => resize());
   resizeObserver.observe(root.value);
   resize();
   applyFrame(props.viewerFrame);
+  applyCameraState(props.cameraState);
   animate();
   emit("ready");
 });
@@ -309,6 +367,7 @@ onMounted(async () => {
 onBeforeUnmount(() => {
   if (animationId) cancelAnimationFrame(animationId);
   if (gridRedrawTimer != null) window.clearTimeout(gridRedrawTimer);
+  if (cameraEmitTimer != null) window.clearTimeout(cameraEmitTimer);
   resizeObserver?.disconnect();
   controls?.dispose();
   disposeGroupChildren(gridGroup);
@@ -328,4 +387,5 @@ onBeforeUnmount(() => {
 watch(() => props.viewerFrame, (frame) => applyFrame(frame));
 watch(() => props.sceneVersion, () => applyFrame(props.viewerFrame));
 watch(() => [props.distanceUnit, props.timeUnit, props.futureHorizon, props.futureSamples, props.futureAvailableHorizon, props.futureDt], () => updateHud());
+watch(() => props.cameraState, (next) => applyCameraState(next));
 </script>

@@ -628,6 +628,111 @@ function plainObjectFromMap(map) {
   return out;
 }
 
+function exportTrailMap() {
+  const out = {};
+  for (const [key, trail] of state.trails.entries()) {
+    out[key] = {
+      points: Array.isArray(trail) ? trail.map((point) => ({ ...point })) : [],
+      lastSampleT: trail?._lastSampleT ?? null,
+    };
+  }
+  return out;
+}
+
+function exportFutureTrailMap() {
+  const out = {};
+  for (const [key, trail] of state.futureTrails.entries()) {
+    out[key] = {
+      ...trail,
+      points: Array.isArray(trail?.points) ? trail.points.map((point) => ({ ...point })) : [],
+    };
+  }
+  return out;
+}
+
+function exportState(requestId = null) {
+  self.postMessage({
+    type: "export_state",
+    requestId,
+    snapshot: {
+      bodies: state.bodies.map((body) => ({ ...body })),
+      bodyMeta: plainObjectFromMap(state.bodyMeta),
+      bodyState: plainObjectFromMap(state.bodyState),
+      bodyOrbit: plainObjectFromMap(state.bodyOrbit),
+      trails: exportTrailMap(),
+      futureTrails: exportFutureTrailMap(),
+      simTime: state.simTime,
+      G: state.G,
+      streamInfo: state.streamInfo,
+      energyHistory: state.energyHistory.map((entry) => ({ ...entry })),
+      futureAvailableHorizon: state.futureAvailableHorizon || 0,
+      futureDt: state.futureDt || 0,
+      futureSourceTime: state.futureSourceTime || state.simTime,
+      version: state.version,
+    },
+  });
+}
+
+function importPlainMap(target, source) {
+  target.clear();
+  if (!source || typeof source !== "object") return;
+  for (const [key, value] of Object.entries(source)) target.set(String(key), value);
+}
+
+function importTrails(source) {
+  state.trails.clear();
+  state.totalHistoryPoints = 0;
+  if (!source || typeof source !== "object") return;
+  for (const [key, encoded] of Object.entries(source)) {
+    const points = Array.isArray(encoded) ? encoded : encoded?.points;
+    const trail = (points || []).map((point) => ({ ...point }));
+    trail._lastSampleT = encoded && !Array.isArray(encoded) ? encoded.lastSampleT : null;
+    state.trails.set(String(key), trail);
+    const settings = trajectorySettingsForBody(key);
+    if (trail.length > settings.maxTrail) {
+      trail.splice(0, trail.length - settings.maxTrail);
+    }
+    refreshTrailSampleTime(trail);
+    state.totalHistoryPoints += trail.length;
+  }
+}
+
+function importFutureTrails(source) {
+  state.futureTrails.clear();
+  if (!source || typeof source !== "object") return;
+  for (const [key, trail] of Object.entries(source)) {
+    state.futureTrails.set(String(key), {
+      id: trail?.id || bodyName(key),
+      kind: trail?.kind || "prediction",
+      points: Array.isArray(trail?.points) ? trail.points.map((point) => ({ ...point })) : [],
+    });
+  }
+}
+
+function importState(snapshot) {
+  if (!snapshot || typeof snapshot !== "object") return;
+  state.bodies = Array.isArray(snapshot.bodies) ? snapshot.bodies.map((body) => ({ ...body })) : [];
+  importPlainMap(state.bodyMeta, snapshot.bodyMeta);
+  if (state.bodyMeta.size === 0) {
+    for (const body of state.bodies) upsertBodyMeta(body);
+  }
+  importPlainMap(state.bodyState, snapshot.bodyState);
+  importPlainMap(state.bodyOrbit, snapshot.bodyOrbit);
+  importTrails(snapshot.trails);
+  importFutureTrails(snapshot.futureTrails);
+  state.simTime = num(snapshot.simTime, state.simTime);
+  state.G = num(snapshot.G, state.G);
+  state.streamInfo = snapshot.streamInfo && typeof snapshot.streamInfo === "object" ? { ...snapshot.streamInfo } : {};
+  state.energyHistory = Array.isArray(snapshot.energyHistory) ? snapshot.energyHistory.map((entry) => ({ ...entry })) : [];
+  state.futureAvailableHorizon = num(snapshot.futureAvailableHorizon);
+  state.futureDt = num(snapshot.futureDt);
+  state.futureSourceTime = num(snapshot.futureSourceTime, state.simTime);
+  state.version += 1;
+  rebuildBodiesFromMeta();
+  scheduleViewer(true);
+  scheduleTable(true);
+}
+
 function postViewer(force = false) {
   if (viewerTimer != null) {
     clearTimeout(viewerTimer);
@@ -726,6 +831,8 @@ self.onmessage = (event) => {
   const message = event.data || {};
   if (message.type === "configure") configure(message.config || {});
   else if (message.type === "ingest") ingestText(message.text);
+  else if (message.type === "export_state") exportState(message.requestId || null);
+  else if (message.type === "import_state") importState(message.snapshot);
   else if (message.type === "clear_history") clearHistory();
   else if (message.type === "compact_history") compactHistory(true);
   else if (message.type === "request_table") postTable(true);
