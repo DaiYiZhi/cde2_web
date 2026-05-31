@@ -52,7 +52,7 @@ const materialCache = new Map();
 const geometryCache = new Map();
 const GRID_REDRAW_INTERVAL_MS = 90;
 const CAMERA_EMIT_INTERVAL_MS = 80;
-const LOCAL_FORWARD = new THREE.Vector3(0, 1, 0);
+const LOCAL_FORWARD = new THREE.Vector3(0, 0, 1);
 const VIEW_UP = new THREE.Vector3(0, 1, 0);
 
 function colorForGroup(group) {
@@ -94,6 +94,9 @@ function getGeometry(visual) {
   else if (key === "cylinder" || key === "disk") geometry = new THREE.CylinderGeometry(1, 1, 1, 24);
   else if (key === "capsule") geometry = new THREE.CapsuleGeometry(1, 1, 12, 24);
   else geometry = new THREE.SphereGeometry(1, 12, 8);
+  if (key === "cone" || key === "cylinder" || key === "capsule" || key === "disk") {
+    geometry.rotateX(Math.PI / 2);
+  }
   geometryCache.set(key, geometry);
   return geometry;
 }
@@ -127,8 +130,8 @@ function applyVisualScale(mesh, visual, scale, fallbackRadius) {
   const kind = visual?.geometry || "sphere";
   const dims = visualDimensions(visual, fallbackRadius);
   if (kind === "box") mesh.scale.set(dims.width * scale, dims.height * scale, dims.depth * scale);
-  else if (kind === "cone" || kind === "cylinder" || kind === "capsule") mesh.scale.set(dims.radius * scale, dims.height * scale, dims.radius * scale);
-  else if (kind === "disk") mesh.scale.set(dims.radius * scale, dims.thickness * scale, dims.radius * scale);
+  else if (kind === "cone" || kind === "cylinder" || kind === "capsule") mesh.scale.set(dims.radius * scale, dims.radius * scale, dims.height * scale);
+  else if (kind === "disk") mesh.scale.set(dims.radius * scale, dims.radius * scale, dims.thickness * scale);
   else mesh.scale.setScalar(dims.radius * scale);
 }
 

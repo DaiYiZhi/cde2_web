@@ -1045,13 +1045,14 @@ def run(args: argparse.Namespace) -> None:
                     sink.write(snapshot_packet(table, states, t, args, dynamic_bodies))
                     settings_changed = False
                     topology_changed = False
+                    visual_changed = False
                     for command in sink.pop_commands():
                         if apply_future_settings(args, command):
                             settings_changed = True
                         elif apply_add_body_command(table, args, command, t, states, dynamic_bodies):
                             topology_changed = True
                         elif apply_set_visual_command(table, args, command, dynamic_bodies):
-                            topology_changed = True
+                            visual_changed = True
                     if topology_changed:
                         sink.write(create_packet(table, args, dynamic_bodies))
                         sink.write(snapshot_packet(table, states, t, args, dynamic_bodies))
@@ -1074,6 +1075,8 @@ def run(args: argparse.Namespace) -> None:
                             next_future_t = t + effective_future_every(args, dt_out)
                         else:
                             next_future_t = float("inf")
+                    if visual_changed and not topology_changed:
+                        sink.write(snapshot_packet(table, states, t, args, dynamic_bodies))
                     if future_worker is not None:
                         packet = future_worker.pop_ready()
                         if packet is not None:

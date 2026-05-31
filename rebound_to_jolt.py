@@ -1024,13 +1024,14 @@ def run(args: argparse.Namespace) -> None:
                 sink.write(snapshot_packet(sim, args))    # 输出该时间步状态
                 settings_changed = False
                 topology_changed = False
+                visual_changed = False
                 for command in sink.pop_commands():
                     if apply_future_settings(args, command):
                         settings_changed = True
                     elif apply_add_body_command(sim, args, command):
                         topology_changed = True
                     elif apply_set_visual_command(sim, args, command):
-                        topology_changed = True
+                        visual_changed = True
                 if settings_changed or topology_changed:
                     if future_worker is not None:
                         future_worker.close()
@@ -1042,6 +1043,8 @@ def run(args: argparse.Namespace) -> None:
                         sink.write(snapshot_packet(sim, args))
                     if future_worker is not None and future_worker.request(sim, args):
                         next_future_t = float(sim.t) + future_every
+                if visual_changed and not topology_changed:
+                    sink.write(snapshot_packet(sim, args))
                 if future_worker is not None:
                     packet = future_worker.pop_ready()
                     if packet is not None:
