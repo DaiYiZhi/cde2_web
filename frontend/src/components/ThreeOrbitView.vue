@@ -52,8 +52,15 @@ const materialCache = new Map();
 const geometryCache = new Map();
 const GRID_REDRAW_INTERVAL_MS = 90;
 const CAMERA_EMIT_INTERVAL_MS = 80;
-const LOCAL_FORWARD = new THREE.Vector3(0, 0, 1);
 const VIEW_UP = new THREE.Vector3(0, 1, 0);
+const AXIS_VECTORS = {
+  "+x": new THREE.Vector3(1, 0, 0),
+  "-x": new THREE.Vector3(-1, 0, 0),
+  "+y": new THREE.Vector3(0, 1, 0),
+  "-y": new THREE.Vector3(0, -1, 0),
+  "+z": new THREE.Vector3(0, 0, 1),
+  "-z": new THREE.Vector3(0, 0, -1),
+};
 
 function colorForGroup(group) {
   return props.colors[group] || props.colors.unknown || "#8b949e";
@@ -99,6 +106,12 @@ function getGeometry(visual) {
   }
   geometryCache.set(key, geometry);
   return geometry;
+}
+
+function localForwardAxis(visual) {
+  const axis = String(visual?.orientation?.forward_axis || visual?.orientation?.forwardAxis || "").toLowerCase();
+  if (AXIS_VECTORS[axis]) return AXIS_VECTORS[axis];
+  return visual?.geometry === "cone" ? AXIS_VECTORS["-z"] : AXIS_VECTORS["+z"];
 }
 
 function ensureBodyMesh(key, group, visual) {
@@ -164,7 +177,7 @@ function applyVisualOrientation(mesh, visual, velocity, relativePosition) {
   }
   if (!validDirection(direction)) return;
   direction.normalize();
-  mesh.quaternion.setFromUnitVectors(LOCAL_FORWARD, direction);
+  mesh.quaternion.setFromUnitVectors(localForwardAxis(visual), direction);
   if (Math.abs(direction.dot(VIEW_UP)) < 0.98) mesh.up.copy(VIEW_UP);
 }
 

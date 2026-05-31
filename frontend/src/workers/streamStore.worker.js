@@ -141,7 +141,7 @@ function defaultVisual(radius = 0) {
   return {
     geometry: "sphere",
     dimensions: { radius: r },
-    orientation: { mode: "velocity", yaw: 0, pitch: 0, roll: 0 },
+    orientation: { mode: "velocity", forward_axis: "+z", yaw: 0, pitch: 0, roll: 0 },
   };
 }
 
@@ -177,6 +177,24 @@ function currentBodyPoint(idx) {
 function currentReferencePoint() {
   if (config.referenceBodyIdx == null) return null;
   return currentBodyPoint(config.referenceBodyIdx);
+}
+
+function currentBodyVelocity(idx) {
+  const body = state.bodyState.get(String(idx));
+  return body ? velocity3D(body) : null;
+}
+
+function currentReferenceVelocity() {
+  if (config.referenceBodyIdx == null) return null;
+  return currentBodyVelocity(config.referenceBodyIdx);
+}
+
+function relativeVelocityForBody(body) {
+  return subtractPoint(velocity3D(body), currentReferenceVelocity());
+}
+
+function vectorLengthSq(vec) {
+  return num(vec?.x) * num(vec?.x) + num(vec?.y) * num(vec?.y) + num(vec?.z) * num(vec?.z);
 }
 
 function sameTime(a, b) {
@@ -246,6 +264,27 @@ function toReferencePoint(point, trail = null, index = 0) {
 
 function toViewPoint(point, trail = null, index = 0) {
   return subtractPoint(toReferencePoint(point, trail, index), focusCenterPoint());
+}
+
+function motionVectorFromTrail(point, trail) {
+  if (!point || !Array.isArray(trail) || trail.length < 2) return null;
+  const currentT = Number(point.t != null ? point.t : state.simTime);
+  if (!Number.isFinite(currentT)) return null;
+  let previous = null;
+  let previousIndex = -1;
+  for (let i = trail.length - 1; i >= 0; i -= 1) {
+    const candidate = trail[i];
+    const candidateT = Number(candidate?.t);
+    if (!candidate || !Number.isFinite(candidateT) || candidateT >= currentT - 1.0e-9) continue;
+    previous = candidate;
+    previousIndex = i;
+    break;
+  }
+  if (!previous) return null;
+  const currentRel = toReferencePoint(point);
+  const previousRel = toReferencePoint(previous, trail, previousIndex);
+  const motion = subtractPoint(currentRel, previousRel);
+  return vectorLengthSq(motion) > 1.0e-30 ? motion : null;
 }
 
 function futureTrailForBody(idx) {
@@ -741,7 +780,10 @@ function buildViewerFrame() {
       writeVec(bodyPositions, i * 3, toViewPoint(point), scale);
       writeVec(bodyRelativePositions, i * 3, toReferencePoint(point), scale);
     }
-    if (currentBody) writeVec(bodyVelocities, i * 3, velocity3D(currentBody), scale);
+    if (currentBody) {
+      const motion = motionVectorFromTrail(point, trail) || relativeVelocityForBody(currentBody);
+      writeVec(bodyVelocities, i * 3, motion, scale);
+    }
 
     if (trail.length >= 2) {
       const points = buildLineArray(trail, (trailPoint, index) => toViewPoint(trailPoint, trail, index), scale);

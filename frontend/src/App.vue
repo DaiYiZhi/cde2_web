@@ -207,6 +207,7 @@
           <label class="spawn-visual"><span>Visual</span><select v-model="spawn.visual.geometry"><option v-for="item in visualGeometries" :key="item.value" :value="item.value">{{ item.label }}</option></select></label>
           <label v-for="field in spawnVisualFields" :key="`spawn-visual-${field}`" class="spawn-visual"><span>{{ field }}</span><input v-model.number="spawn.visual.dimensions[field]" type="number" min="0" step="any"></label>
           <label class="spawn-visual"><span>Orient</span><select v-model="spawn.visual.orientation.mode"><option v-for="item in visualOrientationModes" :key="item.value" :value="item.value">{{ item.label }}</option></select></label>
+          <label class="spawn-visual"><span>Axis</span><select v-model="spawn.visual.orientation.forward_axis"><option v-for="item in visualForwardAxes" :key="item.value" :value="item.value">{{ item.label }}</option></select></label>
           <label v-if="spawnVisualNeedsEuler" class="spawn-visual"><span>Yaw deg</span><input v-model.number="spawn.visual.orientation.yaw" type="number" step="any"></label>
           <label v-if="spawnVisualNeedsEuler" class="spawn-visual"><span>Pitch deg</span><input v-model.number="spawn.visual.orientation.pitch" type="number" step="any"></label>
           <label v-if="spawnVisualNeedsEuler" class="spawn-visual"><span>Roll deg</span><input v-model.number="spawn.visual.orientation.roll" type="number" step="any"></label>
@@ -245,6 +246,7 @@
         <label><span>Geometry</span><select v-model="visualEditor.draft.geometry"><option v-for="item in visualGeometries" :key="item.value" :value="item.value">{{ item.label }}</option></select></label>
         <label v-for="field in editorVisualFields" :key="`editor-visual-${field}`"><span>{{ field }} {{ distanceUnit }}</span><input v-model.number="visualEditor.draft.dimensions[field]" type="number" min="0" step="any"></label>
         <label><span>Orient</span><select v-model="visualEditor.draft.orientation.mode"><option v-for="item in visualOrientationModes" :key="item.value" :value="item.value">{{ item.label }}</option></select></label>
+        <label><span>Axis</span><select v-model="visualEditor.draft.orientation.forward_axis"><option v-for="item in visualForwardAxes" :key="item.value" :value="item.value">{{ item.label }}</option></select></label>
         <label v-if="visualEditorNeedsEuler"><span>Yaw deg</span><input v-model.number="visualEditor.draft.orientation.yaw" type="number" step="any"></label>
         <label v-if="visualEditorNeedsEuler"><span>Pitch deg</span><input v-model.number="visualEditor.draft.orientation.pitch" type="number" step="any"></label>
         <label v-if="visualEditorNeedsEuler"><span>Roll deg</span><input v-model.number="visualEditor.draft.orientation.roll" type="number" step="any"></label>
@@ -307,6 +309,14 @@ const VISUAL_ORIENTATION_MODES = [
   { value: "orbit_normal", label: "orbit normal" },
   { value: "orbit_normal_reverse", label: "normal reverse" },
   { value: "euler", label: "euler" },
+];
+const VISUAL_FORWARD_AXES = [
+  { value: "+z", label: "+Z" },
+  { value: "-z", label: "-Z" },
+  { value: "+x", label: "+X" },
+  { value: "-x", label: "-X" },
+  { value: "+y", label: "+Y" },
+  { value: "-y", label: "-Y" },
 ];
 const VISUAL_DIMENSION_FIELDS = {
   sphere: ["radius"],
@@ -492,6 +502,7 @@ export default {
           },
           orientation: {
             mode: "velocity",
+            forward_axis: "+z",
             yaw: 0,
             pitch: 0,
             roll: 0,
@@ -534,6 +545,7 @@ export default {
     timeUnits() { return Object.keys(TIME_UNIT_SECONDS); },
     visualGeometries() { return VISUAL_GEOMETRIES; },
     visualOrientationModes() { return VISUAL_ORIENTATION_MODES; },
+    visualForwardAxes() { return VISUAL_FORWARD_AXES; },
     spawnVisualFields() { return this.visualDimensionFields(this.spawn.visual?.geometry); },
     editorVisualFields() { return this.visualDimensionFields(this.visualEditor.draft?.geometry); },
     visualEditorNeedsEuler() { return this.visualEditor.draft?.orientation?.mode === "euler"; },
@@ -1497,19 +1509,29 @@ export default {
           depth: r * 2,
           thickness: r * 0.2,
         },
-        orientation: { mode: "velocity", yaw: 0, pitch: 0, roll: 0 },
+        orientation: { mode: "velocity", forward_axis: "auto", yaw: 0, pitch: 0, roll: 0 },
       };
+    },
+    defaultForwardAxis(geometry) {
+      return geometry === "cone" ? "-z" : "+z";
+    },
+    normalizeForwardAxis(axis, geometry) {
+      const value = String(axis || "").toLowerCase();
+      if (value === "auto") return this.defaultForwardAxis(geometry);
+      return VISUAL_FORWARD_AXES.some((item) => item.value === value) ? value : this.defaultForwardAxis(geometry);
     },
     cloneVisual(visual, fallbackRadius = 0.02) {
       const defaults = this.defaultVisual(fallbackRadius);
       const source = visual && typeof visual === "object" ? visual : {};
       const dimensions = Object.assign({}, defaults.dimensions, source.dimensions || {});
       const orientation = Object.assign({}, defaults.orientation, source.orientation || {});
+      const geometry = VISUAL_DIMENSION_FIELDS[source.geometry] ? source.geometry : defaults.geometry;
       return {
-        geometry: VISUAL_DIMENSION_FIELDS[source.geometry] ? source.geometry : defaults.geometry,
+        geometry,
         dimensions,
         orientation: {
           mode: VISUAL_ORIENTATION_MODES.some((item) => item.value === orientation.mode) ? orientation.mode : defaults.orientation.mode,
+          forward_axis: this.normalizeForwardAxis(orientation.forward_axis || orientation.forwardAxis, geometry),
           yaw: Number(orientation.yaw) || 0,
           pitch: Number(orientation.pitch) || 0,
           roll: Number(orientation.roll) || 0,

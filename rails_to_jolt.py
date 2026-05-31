@@ -977,6 +977,7 @@ def default_future_every(args: argparse.Namespace) -> float:
 
 VISUAL_GEOMETRIES = {"sphere", "box", "cone", "cylinder", "capsule", "disk"}
 VISUAL_ORIENTATION_MODES = {"velocity", "velocity_reverse", "orbit_normal", "orbit_normal_reverse", "euler"}
+VISUAL_FORWARD_AXES = {"+x", "-x", "+y", "-y", "+z", "-z"}
 VISUAL_DIMENSION_KEYS = ("radius", "width", "height", "depth", "thickness")
 
 
@@ -1025,7 +1026,16 @@ def normalize_visual(value: Any, radius: float) -> dict[str, Any]:
     mode = str(orientation_source.get("mode") or source.get("orientation_mode") or "velocity").strip().lower()
     if mode not in VISUAL_ORIENTATION_MODES:
         mode = "velocity"
-    orientation = {"mode": mode}
+    axis = str(
+        orientation_source.get("forward_axis")
+        or orientation_source.get("forwardAxis")
+        or source.get("forward_axis")
+        or source.get("forwardAxis")
+        or ("-z" if geometry == "cone" else "+z")
+    ).strip().lower()
+    if axis not in VISUAL_FORWARD_AXES:
+        axis = "-z" if geometry == "cone" else "+z"
+    orientation = {"mode": mode, "forward_axis": axis}
     for key in ("yaw", "pitch", "roll"):
         try:
             orientation[key] = float(orientation_source.get(key, source.get(key, 0.0)))
