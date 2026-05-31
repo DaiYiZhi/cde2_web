@@ -335,6 +335,7 @@ const OLD_DEFAULT_FUTURE_HORIZON = 3600;
 const FUTURE_REFRESH_DEFAULT = 3600;
 const FUTURE_REFRESH_MIN = 60;
 const FUTURE_SAMPLES_MAX = 8192;
+const FUTURE_MAX_POINTS_DEFAULT = 24000;
 const VIEWER_UPDATE_INTERVAL_MS = 50;
 const TABLE_REFRESH_HZ_DEFAULT = 4;
 const SYNC_CHANNEL_NAME = "cde2.dashboard.sync.v1";
@@ -1130,6 +1131,7 @@ export default {
     },
     connect() {
       const ws = new WebSocket(`ws://${location.host}/ws`);
+      ws.binaryType = "arraybuffer";
       ws.onopen = () => {
         this.wsStatus = "connected";
         if (!this.isViewerWindow) this.sendFutureSettingsCommand();
@@ -1139,7 +1141,12 @@ export default {
         setTimeout(() => this.connect(), 2000);
       };
       ws.onmessage = (event) => {
-        if (this.streamWorker) this.streamWorker.postMessage({ type: "ingest", text: event.data });
+        if (!this.streamWorker) return;
+        if (event.data instanceof ArrayBuffer) {
+          this.streamWorker.postMessage({ type: "ingest_binary", buffer: event.data }, [event.data]);
+        } else {
+          this.streamWorker.postMessage({ type: "ingest", text: event.data });
+        }
       };
       this.state.ws = ws;
     },
@@ -1924,6 +1931,7 @@ export default {
       const samples = clamp(Math.round(request.samples), 2, FUTURE_SAMPLES_MAX);
       const bodyCount = Math.max(1, this.state.bodies.length || 1);
       const refresh = request.horizon > 0 ? Math.max(FUTURE_REFRESH_MIN, Number(this.state.futureRefresh) || FUTURE_REFRESH_DEFAULT) : 0;
+      const maxPoints = Math.min(FUTURE_MAX_POINTS_DEFAULT, samples * bodyCount);
       this.state.ws.send(JSON.stringify({
         type: "command",
         target: "streamer",
@@ -1931,7 +1939,7 @@ export default {
         future_horizon: request.horizon,
         future_samples: samples,
         future_every: refresh,
-        future_max_points: Math.min(500000, samples * bodyCount),
+        future_max_points: maxPoints,
       }));
     },
     sendSetVisualCommand(idx, bodyId, visual) {

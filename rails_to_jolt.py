@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+from array import array
 import json
 import queue
 import socket
@@ -15,6 +16,8 @@ from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import AbstractContextManager
 from pathlib import Path
 from typing import Any
+
+from future_wire import binary_envelope, encode_future_trails_arrays, maybe_encode_future_packet, should_write_binary_future
 
 
 ROOT = Path(__file__).resolve().parent
@@ -83,6 +86,9 @@ class Sink(AbstractContextManager):
     def write(self, packet: dict[str, Any]) -> None:
         raise NotImplementedError
 
+    def write_future(self, packet: dict[str, Any] | bytes, args: argparse.Namespace) -> None:
+        self.write(packet)
+
     def pop_commands(self) -> list[dict[str, Any]]:
         return []
 
@@ -122,8 +128,22 @@ class TCPSink(Sink):
     def write(self, packet: dict[str, Any]) -> None:
         self._socket.sendall(json.dumps(packet, separators=(",", ":")).encode("utf-8") + b"\n")
 
+    def write_future(self, packet: dict[str, Any] | bytes, args: argparse.Namespace) -> None:
+        if isinstance(packet, bytes):
+            self._socket.sendall(binary_envelope(packet))
+            return
+        payload = maybe_encode_future_packet(
+            packet,
+            mode=getattr(args, "mode", "tcp"),
+            future_wire_format=getattr(args, "future_wire_format", "auto"),
+        )
+        if payload is None:
+            self.write(packet)
+            return
+        self._socket.sendall(binary_envelope(payload))
+
     def _read_commands(self) -> None:
-        buf = b""
+        buf = bytearray()
         while not self._closed:
             try:
                 data = self._socket.recv(4096)
@@ -131,9 +151,13 @@ class TCPSink(Sink):
                 break
             if not data:
                 break
-            buf += data
-            while b"\n" in buf:
-                line, buf = buf.split(b"\n", 1)
+            buf.extend(data)
+            while True:
+                newline = buf.find(b"\n")
+                if newline < 0:
+                    break
+                line = bytes(buf[:newline])
+                del buf[:newline + 1]
                 try:
                     packet = json.loads(line.decode("utf-8", errors="replace"))
                 except json.JSONDecodeError:
@@ -675,6 +699,67 @@ def future_trails_packet(
     }
 
 
+def future_trails_binary_packet(
+    table: RailTable,
+    t: float,
+    args: argparse.Namespace,
+    dynamic_bodies: list[dict[str, Any]] | None = None,
+) -> bytes | None:
+    horizon = max(0.0, float(args.future_horizon or 0.0))
+    dynamic_prediction = clone_dynamic_bodies(dynamic_bodies)
+    body_count = table.body_count + len(dynamic_prediction)
+    samples = capped_future_samples(args.future_samples, body_count, getattr(args, "future_max_points", 6000))
+    if horizon <= 0.0:
+        return None
+
+    duration = float(table.header.get("duration_seconds", 0.0))
+    if duration > 0.0:
+        horizon = max(0.0, min(horizon, duration - t))
+    if horizon <= 0.0:
+        return None
+
+    dt = horizon / (samples - 1)
+    scale = args.position_scale
+    values_by_body = [array("d") for _ in table.bodies]
+    for step in range(samples):
+        sample_t = t + step * dt
+        states = table.sample(sample_t)
+        for i, state in enumerate(states):
+            values_by_body[i].extend((sample_t, state[0] * scale, state[1] * scale, state[2] * scale))
+    trails = [
+        {
+            "idx": i,
+            "id": body.get("body_id", f"rail_{i}"),
+            "kind": "rail",
+            "values": values_by_body[i],
+        }
+        for i, body in enumerate(table.bodies)
+    ]
+    if dynamic_prediction:
+        for trail in dynamic_future_trails_parallel(table, t, dt, samples, args, dynamic_prediction):
+            values = array("d")
+            for point in trail.get("points", []) or []:
+                if len(point) >= 4:
+                    values.extend((float(point[0]), float(point[1]), float(point[2]), float(point[3])))
+            trails.append(
+                {
+                    "idx": trail.get("source_index", trail.get("idx", 0)),
+                    "id": trail.get("body_id", trail.get("id", "")),
+                    "kind": trail.get("kind", "dynamic"),
+                    "values": values,
+                }
+            )
+    return encode_future_trails_arrays(
+        schema=SCHEMA,
+        source="rail",
+        time_value=t,
+        t0=t,
+        horizon=horizon,
+        dt=dt,
+        trail_arrays=trails,
+    )
+
+
 def future_trails_packet_from_path(
     path: str,
     t: float,
@@ -683,6 +768,8 @@ def future_trails_packet_from_path(
 ) -> dict[str, Any] | None:
     table = RailTable(Path(path))
     try:
+        if should_write_binary_future(getattr(args, "mode", "stdout"), getattr(args, "future_wire_format", "auto")):
+            return future_trails_binary_packet(table, t, args, dynamic_bodies)
         return future_trails_packet(table, t, args, dynamic_bodies)
     finally:
         table.close()
@@ -692,7 +779,7 @@ class FutureTrailWorker:
     def __init__(self, rail_path: str) -> None:
         self._rail_path = rail_path
         self._executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="future-rails")
-        self._pending: Future[dict[str, Any] | None] | None = None
+        self._pending: Future[dict[str, Any] | bytes | None] | None = None
 
     def request(self, t: float, args: argparse.Namespace, dynamic_bodies: list[dict[str, Any]] | None = None) -> bool:
         if self._pending is not None and not self._pending.done():
@@ -1034,9 +1121,7 @@ def run(args: argparse.Namespace) -> None:
             wall_start = time.perf_counter()
             lag_warning_count = 0
             if future_worker is not None:
-                packet = future_trails_packet(table, 0.0, args, dynamic_bodies)
-                if packet is not None:
-                    sink.write(packet)
+                future_worker.request(0.0, args, dynamic_bodies)
                 next_future_t = effective_future_every(args, dt_out)
             try:
                 for t in iter_times(t_end, dt_out):
@@ -1058,21 +1143,17 @@ def run(args: argparse.Namespace) -> None:
                         sink.write(snapshot_packet(table, states, t, args, dynamic_bodies))
                         if future_worker is not None:
                             future_worker.close()
-                            future_worker = FutureTrailWorker(args.input) if args.future_horizon > 0.0 else None
+                        future_worker = FutureTrailWorker(args.input) if args.future_horizon > 0.0 else None
                         if args.future_horizon > 0.0:
-                            packet = future_trails_packet(table, t, args, dynamic_bodies)
-                            if packet is not None:
-                                sink.write(packet)
-                            next_future_t = t + effective_future_every(args, dt_out)
+                            if future_worker is not None and future_worker.request(t, args, dynamic_bodies):
+                                next_future_t = t + effective_future_every(args, dt_out)
                     if settings_changed:
                         if future_worker is not None:
                             future_worker.close()
                         future_worker = FutureTrailWorker(args.input) if args.future_horizon > 0.0 else None
                         if future_worker is not None:
-                            packet = future_trails_packet(table, t, args, dynamic_bodies)
-                            if packet is not None:
-                                sink.write(packet)
-                            next_future_t = t + effective_future_every(args, dt_out)
+                            if future_worker.request(t, args, dynamic_bodies):
+                                next_future_t = t + effective_future_every(args, dt_out)
                         else:
                             next_future_t = float("inf")
                     if visual_changed and not topology_changed:
@@ -1080,7 +1161,7 @@ def run(args: argparse.Namespace) -> None:
                     if future_worker is not None:
                         packet = future_worker.pop_ready()
                         if packet is not None:
-                            sink.write(packet)
+                            sink.write_future(packet, args)
                         if t + 1.0e-9 >= next_future_t:
                             if future_worker.request(t, args, dynamic_bodies):
                                 future_every = effective_future_every(args, dt_out)
@@ -1098,7 +1179,7 @@ def run(args: argparse.Namespace) -> None:
                 if future_worker is not None:
                     packet = future_worker.pop_ready(wait=True)
                     if packet is not None:
-                        sink.write(packet)
+                        sink.write_future(packet, args)
                     future_worker.close()
             sink.write({"type": "end", "schema": SCHEMA, "time": t_end})
     finally:
@@ -1121,6 +1202,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--future-every", type=float, default=3600.0, help="Future trail recompute interval in rail seconds.")
     parser.add_argument("--future-max-points", type=int, default=6000, help="Maximum total points per future trail packet; 0 disables capping.")
     parser.add_argument("--future-workers", type=int, default=1, help="Maximum worker threads for dynamic future trajectory prediction.")
+    parser.add_argument("--future-wire-format", choices=("auto", "json", "binary"), default="json", help="Wire format for future_trails on TCP.")
     parser.add_argument("--dynamic-max-step", type=float, default=60.0, help="Maximum integration step for web-created dynamic bodies, in seconds.")
     parser.add_argument("--dynamic-softening", type=float, default=0.0, help="Gravity softening length for dynamic bodies, in rail distance units.")
     parser.add_argument("--no-dynamic-gravity", dest="dynamic_gravity", action="store_false", help="Use constant-velocity overlays for web-created bodies.")

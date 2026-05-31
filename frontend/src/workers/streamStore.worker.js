@@ -41,6 +41,9 @@ let viewerTimer = null;
 let tableTimer = null;
 let lastViewerPostAt = 0;
 let lastTablePostAt = 0;
+const FUTURE_MAGIC = "CDE2FT1\u0000";
+const FUTURE_PREFIX_BYTES = 16;
+const decoder = new TextDecoder();
 
 function sanitizeTrajectorySettings(settings, fallback = config.defaultTrajectory) {
   const source = settings || {};
@@ -84,6 +87,33 @@ function bodyMetaByIdx(idx) {
 
 function bodyName(idx) {
   return bodyMetaByIdx(idx)?.id || `body ${idx}`;
+}
+
+function futureTrailLength(trail) {
+  if (!trail) return 0;
+  if (trail.data instanceof Float64Array) return Math.max(0, Number(trail.count) || 0);
+  return Array.isArray(trail.points) ? trail.points.length : 0;
+}
+
+function futurePointAt(trail, index) {
+  if (!trail) return null;
+  if (trail.data instanceof Float64Array) {
+    const count = futureTrailLength(trail);
+    if (index < 0 || index >= count) return null;
+    const offset = ((Number(trail.offset) || 0) + index) * 4;
+    return {
+      t: trail.data[offset],
+      x: trail.data[offset + 1],
+      y: trail.data[offset + 2],
+      z: trail.data[offset + 3],
+    };
+  }
+  return Array.isArray(trail.points) ? trail.points[index] || null : null;
+}
+
+function futurePointTime(trail, index) {
+  const point = futurePointAt(trail, index);
+  return point ? point.t : null;
 }
 
 function classifyBody(mass, tags) {
@@ -182,11 +212,11 @@ function toViewPoint(point, trail = null, index = 0) {
 function futureTrailForBody(idx) {
   const direct = state.futureTrails.get(String(idx));
   const meta = bodyMetaByIdx(idx);
-  if (direct?.points && (!meta || !direct.id || normalizeBodyId(direct.id) === normalizeBodyId(meta.id))) return direct;
+  if (futureTrailLength(direct) > 0 && (!meta || !direct.id || normalizeBodyId(direct.id) === normalizeBodyId(meta.id))) return direct;
   if (!meta) return direct || null;
   const targetId = normalizeBodyId(meta.id);
   for (const trail of state.futureTrails.values()) {
-    if (trail?.points && normalizeBodyId(trail.id) === targetId) return trail;
+    if (futureTrailLength(trail) > 0 && normalizeBodyId(trail.id) === targetId) return trail;
   }
   return direct || null;
 }
@@ -199,19 +229,19 @@ function sameFutureTime(a, b) {
 
 function futurePointForBodyAt(idx, time) {
   const trail = futureTrailForBody(idx);
-  if (!trail?.points || time == null) return null;
-  const points = trail.points;
+  const length = futureTrailLength(trail);
+  if (length <= 0 || time == null) return null;
   let lo = 0;
-  let hi = points.length - 1;
+  let hi = length - 1;
   while (lo <= hi) {
     const mid = (lo + hi) >> 1;
-    const mt = points[mid].t;
-    if (sameFutureTime(mt, time)) return points[mid];
+    const mt = futurePointTime(trail, mid);
+    if (sameFutureTime(mt, time)) return futurePointAt(trail, mid);
     if (mt < time) lo = mid + 1;
     else hi = mid - 1;
   }
-  if (lo < points.length && sameFutureTime(points[lo].t, time)) return points[lo];
-  if (hi >= 0 && sameFutureTime(points[hi].t, time)) return points[hi];
+  if (lo < length && sameFutureTime(futurePointTime(trail, lo), time)) return futurePointAt(trail, lo);
+  if (hi >= 0 && sameFutureTime(futurePointTime(trail, hi), time)) return futurePointAt(trail, hi);
   return null;
 }
 
@@ -224,57 +254,63 @@ function toFutureViewPoint(point) {
   return subtractPoint(subtractPoint(point, referencePointForFuture(point)), focusCenterPoint());
 }
 
-function futureLowerBound(points, time) {
+function futureLowerBound(trail, time) {
   let lo = 0;
-  let hi = points.length;
+  let hi = futureTrailLength(trail);
   while (lo < hi) {
     const mid = (lo + hi) >> 1;
-    if ((points[mid].t == null ? -Infinity : points[mid].t) < time) lo = mid + 1;
+    const mt = futurePointTime(trail, mid);
+    if ((mt == null ? -Infinity : mt) < time) lo = mid + 1;
     else hi = mid;
   }
   return lo;
 }
 
-function futureUpperBound(points, time) {
+function futureUpperBound(trail, time) {
   let lo = 0;
-  let hi = points.length;
+  let hi = futureTrailLength(trail);
   while (lo < hi) {
     const mid = (lo + hi) >> 1;
-    if ((points[mid].t == null ? Infinity : points[mid].t) <= time) lo = mid + 1;
+    const mt = futurePointTime(trail, mid);
+    if ((mt == null ? Infinity : mt) <= time) lo = mid + 1;
     else hi = mid;
   }
   return lo;
 }
 
-function sampleWindow(points, first, last, maxPoints) {
+function sampleWindow(source, first, last, maxPoints) {
   const count = last - first + 1;
   if (count <= 0) return [];
   const limit = Math.max(2, Math.floor(maxPoints || count));
   const stride = Math.max(1, Math.ceil(count / limit));
   const out = [];
-  for (let i = first; i <= last; i += stride) out.push(points[i]);
-  if (out[out.length - 1] !== points[last]) out.push(points[last]);
+  const getPoint = Array.isArray(source) ? (index) => source[index] : (index) => futurePointAt(source, index);
+  for (let i = first; i <= last; i += stride) {
+    const point = getPoint(i);
+    if (point) out.push(point);
+  }
+  const lastPoint = getPoint(last);
+  if (lastPoint && out[out.length - 1] !== lastPoint) out.push(lastPoint);
   return out;
 }
 
 function visibleFuturePoints(idx) {
   const trail = futureTrailForBody(idx);
   const settings = trajectorySettingsForBody(idx);
-  if (!trail?.points || settings.futureHorizon <= 0) return [];
-  const points = trail.points;
-  if (points.length === 0) return [];
-  if (points[0].t == null) return sampleWindow(points, 0, points.length - 1, settings.futureSamples);
+  const length = futureTrailLength(trail);
+  if (length <= 0 || settings.futureHorizon <= 0) return [];
+  if (futurePointTime(trail, 0) == null) return sampleWindow(trail, 0, length - 1, settings.futureSamples);
   const start = num(state.simTime);
   const end = start + num(settings.futureHorizon);
-  let first = futureLowerBound(points, start - 1.0e-9);
-  let last = futureUpperBound(points, end + 1.0e-9) - 1;
-  if (last - first + 1 < 2 && points.length >= 2) {
-    const anchor = Math.min(Math.max(first, 1), points.length - 1);
+  let first = futureLowerBound(trail, start - 1.0e-9);
+  let last = futureUpperBound(trail, end + 1.0e-9) - 1;
+  if (last - first + 1 < 2 && length >= 2) {
+    const anchor = Math.min(Math.max(first, 1), length - 1);
     first = anchor - 1;
     last = anchor;
   }
   const current = currentBodyPoint(idx);
-  const windowPoints = sampleWindow(points, first, last, settings.futureSamples);
+  const windowPoints = sampleWindow(trail, first, last, settings.futureSamples);
   if (!current) return windowPoints;
   const currentTime = num(state.simTime);
   const tolerance = Math.max(1, Math.abs(currentTime)) * 1.0e-9;
@@ -295,6 +331,57 @@ function normalizeFuturePoint(point) {
     return { t: num(point.t != null ? point.t : point.time), x: num(pos[0]), y: num(pos[1]), z: num(pos[2]) };
   }
   return { t: num(point.t != null ? point.t : point.time), x: num(point.x), y: num(point.y), z: num(point.z) };
+}
+
+function applyFutureMetadata(packet) {
+  state.futureAvailableHorizon = num(packet.horizon);
+  state.futureDt = num(packet.dt);
+  state.futureSourceTime = num(packet.t0 != null ? packet.t0 : packet.t, state.simTime);
+  state.version += 1;
+  scheduleViewer(true);
+  scheduleTable(true);
+}
+
+function decodeFutureTrailsBinary(buffer) {
+  const bytes = buffer instanceof ArrayBuffer ? new Uint8Array(buffer) : new Uint8Array(buffer.buffer, buffer.byteOffset || 0, buffer.byteLength);
+  if (bytes.byteLength < FUTURE_PREFIX_BYTES) return null;
+  const magic = decoder.decode(bytes.subarray(0, 8));
+  if (magic !== FUTURE_MAGIC) return null;
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const headerLen = view.getUint32(8, true);
+  const dataOffset = view.getUint32(12, true);
+  if (headerLen <= 0 || dataOffset < FUTURE_PREFIX_BYTES + headerLen || dataOffset > bytes.byteLength) return null;
+  const headerText = decoder.decode(bytes.subarray(FUTURE_PREFIX_BYTES, FUTURE_PREFIX_BYTES + headerLen));
+  const header = JSON.parse(headerText);
+  if ((bytes.byteOffset + dataOffset) % 8 !== 0) return null;
+  const valueCount = Math.floor((bytes.byteLength - dataOffset) / 8);
+  const data = new Float64Array(bytes.buffer, bytes.byteOffset + dataOffset, valueCount);
+  return { header, data };
+}
+
+function applyFutureTrailsBinary(buffer) {
+  const decoded = decodeFutureTrailsBinary(buffer);
+  if (!decoded) return false;
+  const { header, data } = decoded;
+  state.futureTrails.clear();
+  for (const trail of header.trails || []) {
+    let idx = Number(trail.idx != null ? trail.idx : (trail.source_index != null ? trail.source_index : trail.sourceIndex));
+    const id = trail.id || trail.body_id || trail.bodyId;
+    if (!Number.isFinite(idx) && id) {
+      const matched = state.bodies.find((body) => normalizeBodyId(body.id) === normalizeBodyId(id));
+      if (matched) idx = matched.idx;
+    }
+    if (!Number.isFinite(idx)) continue;
+    state.futureTrails.set(String(idx), {
+      id: id || bodyName(idx),
+      kind: trail.kind || "prediction",
+      offset: Math.max(0, Math.floor(num(trail.offset))),
+      count: Math.max(0, Math.floor(num(trail.count))),
+      data,
+    });
+  }
+  applyFutureMetadata(header);
+  return true;
 }
 
 function appendTrailPoint(idx, trail, point) {
@@ -524,12 +611,13 @@ function applyFutureTrails(packet) {
       points: (trail.points || []).map(normalizeFuturePoint).filter(Boolean),
     });
   }
-  state.futureAvailableHorizon = num(packet.horizon);
-  state.futureDt = num(packet.dt);
-  state.futureSourceTime = num(packet.t0 != null ? packet.t0 : packet.t, state.simTime);
-  state.version += 1;
-  scheduleViewer(true);
-  scheduleTable(true);
+  applyFutureMetadata(packet);
+}
+
+function handleBinaryPacket(buffer) {
+  if (!applyFutureTrailsBinary(buffer)) {
+    self.postMessage({ type: "parse_error", error: "Unsupported binary stream packet" });
+  }
 }
 
 function handlePacket(packet) {
@@ -675,9 +763,16 @@ function exportTrailMap() {
 function exportFutureTrailMap() {
   const out = {};
   for (const [key, trail] of state.futureTrails.entries()) {
+    const points = [];
+    const length = futureTrailLength(trail);
+    for (let i = 0; i < length; i += 1) {
+      const point = futurePointAt(trail, i);
+      if (point) points.push(point);
+    }
     out[key] = {
-      ...trail,
-      points: Array.isArray(trail?.points) ? trail.points.map((point) => ({ ...point })) : [],
+      id: trail?.id || bodyName(key),
+      kind: trail?.kind || "prediction",
+      points,
     };
   }
   return out;
@@ -864,6 +959,7 @@ self.onmessage = (event) => {
   const message = event.data || {};
   if (message.type === "configure") configure(message.config || {});
   else if (message.type === "ingest") ingestText(message.text);
+  else if (message.type === "ingest_binary") handleBinaryPacket(message.buffer);
   else if (message.type === "export_state") exportState(message.requestId || null);
   else if (message.type === "import_state") importState(message.snapshot);
   else if (message.type === "clear_history") clearHistory();

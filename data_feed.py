@@ -9,6 +9,8 @@ import time
 from pathlib import Path
 from typing import Any, Callable
 
+from future_wire import binary_payload_length
+
 
 class StreamCommandChannel:
     """Thread-safe command bridge back to the active TCP streamer."""
@@ -222,16 +224,45 @@ def replay_jsonl(
                 break
 
 
-def _read_jsonl_socket(sock: socket.socket, broadcast: Callable[[dict], None]) -> None:
+def _read_exact(sock: socket.socket, size: int, initial: bytes = b"") -> tuple[bytes, bytes] | None:
+    chunks = [initial] if initial else []
+    remaining = size - len(initial)
+    while remaining > 0:
+        data = sock.recv(min(65536, remaining))
+        if not data:
+            return None
+        chunks.append(data)
+        remaining -= len(data)
+    payload = b"".join(chunks)
+    return payload[:size], payload[size:]
+
+
+def _read_jsonl_socket(sock: socket.socket, broadcast: Callable[[dict | bytes], None]) -> None:
     """Read newline-delimited CDE2 JSON packets from a connected socket."""
-    buf = b""
+    buf = bytearray()
     while True:
         data = sock.recv(65536)
         if not data:
             break
-        buf += data
-        while b"\n" in buf:
-            line, buf = buf.split(b"\n", 1)
+        buf.extend(data)
+        while True:
+            newline = buf.find(b"\n")
+            if newline < 0:
+                break
+            line = bytes(buf[:newline])
+            del buf[:newline + 1]
+            payload_size = binary_payload_length(line)
+            if payload_size is not None:
+                initial = bytes(buf[:payload_size])
+                del buf[:min(len(buf), payload_size)]
+                result = _read_exact(sock, payload_size, initial)
+                if result is None:
+                    return
+                payload, extra = result
+                if extra:
+                    buf[:0] = extra
+                broadcast(payload)
+                continue
             text = line.decode("utf-8", errors="replace").strip()
             if not text:
                 continue

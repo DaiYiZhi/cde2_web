@@ -9,6 +9,7 @@
 from __future__ import annotations
 
 import argparse
+from array import array
 import json
 import queue
 import socket
@@ -19,6 +20,8 @@ from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import AbstractContextManager
 from pathlib import Path
 from typing import Any, Iterable
+
+from future_wire import binary_envelope, encode_future_trails_arrays, maybe_encode_future_packet, should_write_binary_future
 
 # ---------------- 路径与全局变量 ----------------
 
@@ -85,6 +88,9 @@ class Sink(AbstractContextManager):
         """写入一个数据包（dict），由子类负责 JSON 序列化和传输。"""
         raise NotImplementedError
 
+    def write_future(self, packet: dict[str, Any] | bytes, args: argparse.Namespace) -> None:
+        self.write(packet)
+
     def pop_commands(self) -> list[dict[str, Any]]:
         return []
 
@@ -134,8 +140,22 @@ class TCPSink(Sink):
         payload = json.dumps(packet, separators=(",", ":")).encode("utf-8") + b"\n"
         self._socket.sendall(payload)
 
+    def write_future(self, packet: dict[str, Any] | bytes, args: argparse.Namespace) -> None:
+        if isinstance(packet, bytes):
+            self._socket.sendall(binary_envelope(packet))
+            return
+        payload = maybe_encode_future_packet(
+            packet,
+            mode=getattr(args, "mode", "tcp"),
+            future_wire_format=getattr(args, "future_wire_format", "auto"),
+        )
+        if payload is None:
+            self.write(packet)
+            return
+        self._socket.sendall(binary_envelope(payload))
+
     def _read_commands(self) -> None:
-        buf = b""
+        buf = bytearray()
         while not self._closed:
             try:
                 data = self._socket.recv(4096)
@@ -143,9 +163,13 @@ class TCPSink(Sink):
                 break
             if not data:
                 break
-            buf += data
-            while b"\n" in buf:
-                line, buf = buf.split(b"\n", 1)
+            buf.extend(data)
+            while True:
+                newline = buf.find(b"\n")
+                if newline < 0:
+                    break
+                line = bytes(buf[:newline])
+                del buf[:newline + 1]
                 try:
                     packet = json.loads(line.decode("utf-8", errors="replace"))
                 except json.JSONDecodeError:
@@ -521,6 +545,47 @@ def native_future_trails_packet(sim: Any, args: argparse.Namespace, copy_sim: bo
     }
 
 
+def native_future_trails_binary_packet(sim: Any, args: argparse.Namespace, copy_sim: bool = True) -> bytes | None:
+    horizon = max(0.0, float(args.future_horizon or 0.0))
+    if horizon <= 0.0:
+        return None
+
+    t0 = float(sim.t)
+    body_count = len(sim.particles) - (0 if args.include_static_source else 1)
+    samples = capped_future_samples(args.future_samples, body_count, getattr(args, "future_max_points", 6000))
+    dt = horizon / (samples - 1)
+    scale = args.position_scale
+    future_sim = sim.copy() if copy_sim else sim
+    trails = []
+    values_by_index: dict[int, array] = {}
+    for i, p in enumerate(future_sim.particles):
+        if not args.include_static_source and i == 0:
+            continue
+        values = array("d")
+        values_by_index[i] = values
+        trails.append({"idx": i, "id": particle_name(i, p, args), "kind": "rebound", "values": values})
+
+    for step in range(samples):
+        target_t = t0 + step * dt
+        if step > 0:
+            future_sim.integrate(target_t)
+        for i, p in enumerate(future_sim.particles):
+            values = values_by_index.get(i)
+            if values is None:
+                continue
+            values.extend((target_t, float(p.x) * scale, float(p.y) * scale, float(p.z) * scale))
+
+    return encode_future_trails_arrays(
+        schema=SCHEMA,
+        source="rebound",
+        time_value=t0,
+        t0=t0,
+        horizon=horizon,
+        dt=dt,
+        trail_arrays=trails,
+    )
+
+
 def _normalize_id(value: Any) -> str:
     return str(value or "").strip().lower().replace(" ", "_")
 
@@ -704,16 +769,24 @@ def future_trails_packet(sim: Any, args: argparse.Namespace, copy_sim: bool = Tr
     return native_future_trails_packet(sim, args, copy_sim=copy_sim)
 
 
+def future_trails_payload(sim: Any, args: argparse.Namespace, copy_sim: bool = True) -> dict[str, Any] | bytes | None:
+    if should_write_binary_future(getattr(args, "mode", "stdout"), getattr(args, "future_wire_format", "auto")):
+        backend = str(getattr(args, "future_backend", "native") or "native").lower()
+        if backend == "native":
+            return native_future_trails_binary_packet(sim, args, copy_sim=copy_sim)
+    return future_trails_packet(sim, args, copy_sim=copy_sim)
+
+
 class FutureTrailWorker:
     def __init__(self) -> None:
         self._executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="future-trails")
-        self._pending: Future[dict[str, Any] | None] | None = None
+        self._pending: Future[dict[str, Any] | bytes | None] | None = None
 
     def request(self, sim: Any, args: argparse.Namespace) -> bool:
         if self._pending is not None and not self._pending.done():
             return False
         sim_copy = sim.copy()
-        self._pending = self._executor.submit(future_trails_packet, sim_copy, args, False)
+        self._pending = self._executor.submit(future_trails_payload, sim_copy, args, False)
         return True
 
     def pop_ready(self, wait: bool = False) -> dict[str, Any] | None:
@@ -1013,9 +1086,9 @@ def run(args: argparse.Namespace) -> None:
         future_every = effective_future_every(args, args.dt_out)
         next_future_t = float(sim.t) + future_every
         if future_worker is not None:
-            packet = future_trails_packet(sim, args)
+            packet = future_trails_payload(sim, args)
             if packet is not None:
-                sink.write(packet)
+                sink.write_future(packet, args)
 
         try:
             # 以固定 cadence 推进仿真
@@ -1048,7 +1121,7 @@ def run(args: argparse.Namespace) -> None:
                 if future_worker is not None:
                     packet = future_worker.pop_ready()
                     if packet is not None:
-                        sink.write(packet)
+                        sink.write_future(packet, args)
                     if float(sim.t) + 1.0e-9 >= next_future_t:
                         if future_worker.request(sim, args):
                             next_future_t = float(sim.t) + future_every
@@ -1070,7 +1143,7 @@ def run(args: argparse.Namespace) -> None:
             if future_worker is not None:
                 packet = future_worker.pop_ready(wait=True)
                 if packet is not None:
-                    sink.write(packet)
+                    sink.write_future(packet, args)
                 future_worker.close()
 
         # 仿真结束标记
@@ -1106,6 +1179,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--future-every", type=float, default=60.0, help="Future trail recompute interval in simulation seconds.")
     parser.add_argument("--future-max-points", type=int, default=6000, help="Maximum total points per future trail packet; 0 disables capping.")
     parser.add_argument("--future-workers", type=int, default=1, help="Accepted for launcher parity; native REBOUND future prediction uses one simulation copy.")
+    parser.add_argument("--future-wire-format", choices=("auto", "json", "binary"), default="json", help="Wire format for future_trails on TCP.")
     parser.add_argument("--future-backend", choices=("native", "gmat", "auto"), default="native", help="Future trail backend for REBOUND streams.")
     parser.add_argument("--future-gmat-dir", default=str(DEFAULT_GMAT_DIR), help="GMAT install directory used by --future-backend gmat.")
     parser.add_argument("--future-gmat-central-body", default="Earth", help="GMAT central body for dynamic future prediction.")

@@ -35,6 +35,7 @@ class DashboardServer:
         self._last_init: str | None = None
         self._last_state: str | None = None
         self._last_future: str | None = None
+        self._last_future_binary: bytes | None = None
         self._app: web.Application | None = None
         self._runner: web.AppRunner | None = None
         self._loop: asyncio.AbstractEventLoop | None = None
@@ -46,7 +47,14 @@ class DashboardServer:
         self._thread = threading.Thread(target=self._run, daemon=True)
         self._thread.start()
 
-    def broadcast(self, data: dict[str, Any]) -> None:
+    def broadcast(self, data: dict[str, Any] | bytes) -> None:
+        if isinstance(data, bytes):
+            self._last_future_binary = data
+            self._last_future = None
+            if self._loop is None or not self.clients:
+                return
+            asyncio.run_coroutine_threadsafe(self._do_broadcast_binary(data), self._loop)
+            return
         text = json.dumps(_json_safe(data), ensure_ascii=False, allow_nan=False)
         if data.get("type") == "init":
             self._last_init = text
@@ -54,6 +62,7 @@ class DashboardServer:
             self._last_state = text
         elif data.get("type") == "future_trails":
             self._last_future = text
+            self._last_future_binary = None
         if self._loop is None:
             return
         if not self.clients:
@@ -75,6 +84,16 @@ class DashboardServer:
         for ws in dead:
             self.clients.discard(ws)
 
+    async def _do_broadcast_binary(self, payload: bytes) -> None:
+        dead: list[web.WebSocketResponse] = []
+        for ws in self.clients:
+            try:
+                await ws.send_bytes(payload)
+            except Exception:
+                dead.append(ws)
+        for ws in dead:
+            self.clients.discard(ws)
+
     async def _ws_handler(self, request: web.Request) -> web.WebSocketResponse:
         ws = web.WebSocketResponse()
         await ws.prepare(request)
@@ -84,7 +103,9 @@ class DashboardServer:
             await ws.send_str(self._last_init)
         if self._last_state:
             await ws.send_str(self._last_state)
-        if self._last_future:
+        if self._last_future_binary:
+            await ws.send_bytes(self._last_future_binary)
+        elif self._last_future:
             await ws.send_str(self._last_future)
         try:
             async for msg in ws:
