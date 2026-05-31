@@ -213,6 +213,7 @@ class Launcher(tk.Tk):
             "stream_future_gmat_central_index": tk.StringVar(value="-1"),
             "stream_future_gmat_units": tk.StringVar(value="auto"),
             "stream_future_gmat_groups": tk.StringVar(value="ship,probe,debris"),
+            "stream_dynamic_backend": tk.StringVar(value="rebound"),
             "stream_position_scale": tk.StringVar(value="1.0"),
             "stream_radius_scale": tk.StringVar(value="1.0"),
             "stream_default_radius": tk.StringVar(value="0.02"),
@@ -391,6 +392,7 @@ class Launcher(tk.Tk):
         self.vars["stream_future_gmat_central_index"].trace_add("write", lambda *_: self._safe_refresh_command_preview())
         self.vars["stream_future_gmat_units"].trace_add("write", lambda *_: self._safe_refresh_command_preview())
         self.vars["stream_future_gmat_groups"].trace_add("write", lambda *_: self._safe_refresh_command_preview())
+        self.vars["stream_dynamic_backend"].trace_add("write", lambda *_: self._safe_refresh_command_preview())
 
     def _sync_dt_out_from_fps(self) -> None:
         if self._syncing_timing:
@@ -494,6 +496,8 @@ class Launcher(tk.Tk):
         labeled_entry(sim_box, 5, 2, "central-index", self.vars["stream_future_gmat_central_index"], width=12)
         labeled_entry(sim_box, 5, 4, "GMAT groups", self.vars["stream_future_gmat_groups"], width=18)
         labeled_entry(sim_box, 6, 0, "future-workers", self.vars["stream_future_workers"], width=12)
+        ttk.Label(sim_box, text="dynamic-backend").grid(row=6, column=2, sticky="w", padx=(0, 6), pady=4)
+        ttk.Combobox(sim_box, textvariable=self.vars["stream_dynamic_backend"], values=("rebound", "rk4", "constant"), width=10, state="readonly").grid(row=6, column=3, sticky="w", padx=(0, 12), pady=4)
 
         output_box = ttk.LabelFrame(tab, text="输出", padding=10)
         output_box.grid(row=2, column=0, columnspan=6, sticky="ew", pady=(0, 10))
@@ -719,6 +723,7 @@ class Launcher(tk.Tk):
                 "--radius-scale", self.get("stream_radius_scale"),
                 "--default-radius", self.get("stream_default_radius"),
                 "--object-layer", self.get("stream_object_layer"),
+                "--dynamic-backend", self.get("stream_dynamic_backend") or "rebound",
                 "--time-scale", self.get("stream_time_scale"),
                 "--mode", self.get("stream_mode"),
             ]

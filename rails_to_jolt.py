@@ -21,17 +21,49 @@ from future_wire import binary_envelope, encode_future_trails_arrays, maybe_enco
 
 
 ROOT = Path(__file__).resolve().parent
+LOCAL_REBOUND = ROOT / "rebound-main"
 DEFAULT_INPUT = ROOT / "temp" / "rails" / "solar_system_de440.trk"
 DEFAULT_OUTPUT = ROOT / "temp" / "streams" / "rails_jolt_stream.jsonl"
 MAGIC = b"CDE2TRK1"
 SCHEMA = "rebound.jolt.kinematic.v1"
 MIN_FUTURE_EVERY = 60.0
 MAX_FUTURE_WORKERS = 128
+RAIL_FRAME_CACHE_SIZE = 8
 G_BY_DISTANCE_UNIT = {
     "cm": 6.67430e-5,
     "m": 6.67430e-11,
     "km": 6.67430e-20,
 }
+rebound = None
+
+
+class ReboundUnavailableError(RuntimeError):
+    pass
+
+
+def load_rebound_module() -> Any:
+    global rebound
+    if rebound is not None:
+        return rebound
+
+    try:
+        import rebound as rebound_module
+    except Exception as first_exc:  # pragma: no cover - depends on local environment
+        if LOCAL_REBOUND.exists():
+            sys.path.insert(0, str(LOCAL_REBOUND))
+            try:
+                import rebound as rebound_module
+            except Exception as second_exc:
+                raise ReboundUnavailableError(
+                    "Could not import rebound. Install it with `pip install rebound` or build "
+                    "the local rebound-main Python package first. The local source tree exists "
+                    "but its compiled library was not loadable."
+                ) from second_exc
+        else:
+            raise ReboundUnavailableError("Could not import rebound. Install it with `pip install rebound`.") from first_exc
+
+    rebound = rebound_module
+    return rebound_module
 
 
 class RailTable:
@@ -54,17 +86,28 @@ class RailTable:
         if actual != expected:
             raise ValueError(f"Rail data size mismatch: {actual} != {expected}")
         self._file = path.open("rb")
+        self._frame_cache: dict[int, list[tuple[float, float, float, float, float, float]]] = {}
+        self._frame_cache_order: list[int] = []
 
     def close(self) -> None:
         self._file.close()
 
     def _read_frame(self, frame_index: int) -> list[tuple[float, float, float, float, float, float]]:
         frame_index = max(0, min(frame_index, self.frame_count - 1))
+        cached = self._frame_cache.get(frame_index)
+        if cached is not None:
+            return cached
         offset = self.data_offset + frame_index * self.body_count * 6 * 8
         self._file.seek(offset)
         raw = self._file.read(self.body_count * 6 * 8)
         values = struct.unpack("<" + "6d" * self.body_count, raw)
-        return [tuple(values[i * 6:(i + 1) * 6]) for i in range(self.body_count)]
+        frame = [tuple(values[i * 6:(i + 1) * 6]) for i in range(self.body_count)]
+        self._frame_cache[frame_index] = frame
+        self._frame_cache_order.append(frame_index)
+        while len(self._frame_cache_order) > RAIL_FRAME_CACHE_SIZE:
+            old = self._frame_cache_order.pop(0)
+            self._frame_cache.pop(old, None)
+        return frame
 
     def sample(self, t_seconds: float) -> list[tuple[float, float, float, float, float, float]]:
         if self.frame_count <= 1 or self.sample_dt <= 0:
@@ -257,6 +300,15 @@ def dynamic_state_at(body: dict[str, Any], t: float) -> tuple[float, float, floa
     return (x + vx * dt, y + vy * dt, z + vz * dt, vx, vy, vz)
 
 
+def dynamic_backend(args: argparse.Namespace) -> str:
+    backend = str(getattr(args, "dynamic_backend", "rebound") or "rebound").strip().lower()
+    if not getattr(args, "dynamic_gravity", True):
+        return "constant"
+    if backend not in {"rebound", "rk4", "constant"}:
+        return "rebound"
+    return backend
+
+
 def source_gravity_constant(table: RailTable) -> float | None:
     units = table.header.get("units", {})
     source_unit = str(units.get("position", "")).lower() if isinstance(units, dict) else ""
@@ -365,7 +417,82 @@ def rk4_dynamic_step(
     return tuple(values)  # type: ignore[return-value]
 
 
-def advance_dynamic_bodies(
+class RailDrivenReboundRuntime:
+    def __init__(self, table: RailTable, args: argparse.Namespace, dynamic_bodies: list[dict[str, Any]], t: float) -> None:
+        rb = load_rebound_module()
+        self.table = table
+        self.args = args
+        self.sources = gravity_sources(table)
+        self.G = source_gravity_constant(table)
+        self.softening = float(getattr(args, "dynamic_softening", 0.0) or 0.0)
+        self.body_ids = [int(body["source_index"]) for body in dynamic_bodies]
+        self.sim = rb.Simulation()
+        self.sim.G = 0.0
+        self.sim.integrator = "ias15"
+        self.sim.t = float(t)
+        for body in dynamic_bodies:
+            x, y, z, vx, vy, vz = dynamic_state_at(body, t)
+            self.sim.add(m=0.0, x=x, y=y, z=z, vx=vx, vy=vy, vz=vz)
+        if self.G is not None and self.G > 0.0 and self.sources:
+            self.sim.additional_forces = self._additional_forces
+
+    def _additional_forces(self, reb_sim: Any) -> None:
+        sim = reb_sim.contents if hasattr(reb_sim, "contents") else reb_sim
+        particles = sim.particles
+        rail_states = self.table.sample(float(sim.t))
+        eps2 = max(0.0, self.softening) ** 2
+        G = float(self.G or 0.0)
+        for p in particles:
+            ax = ay = az = 0.0
+            px, py, pz = float(p.x), float(p.y), float(p.z)
+            for source_index, mass in self.sources:
+                sx, sy, sz = rail_states[source_index][:3]
+                dx = sx - px
+                dy = sy - py
+                dz = sz - pz
+                r2 = dx * dx + dy * dy + dz * dz + eps2
+                if r2 <= 0.0:
+                    continue
+                inv_r = r2 ** -0.5
+                factor = G * mass * inv_r * inv_r * inv_r
+                ax += dx * factor
+                ay += dy * factor
+                az += dz * factor
+            p.ax += ax
+            p.ay += ay
+            p.az += az
+
+    def matches(self, dynamic_bodies: list[dict[str, Any]]) -> bool:
+        return self.body_ids == [int(body["source_index"]) for body in dynamic_bodies]
+
+    def integrate(self, t: float) -> None:
+        target = float(t)
+        if self.sim.N <= 0:
+            self.sim.t = target
+            return
+        if target != float(self.sim.t):
+            self.sim.integrate(target)
+
+    def write_back(self, dynamic_bodies: list[dict[str, Any]], t: float) -> None:
+        for body, p in zip(dynamic_bodies, self.sim.particles):
+            body["state"] = (float(p.x), float(p.y), float(p.z), float(p.vx), float(p.vy), float(p.vz))
+            body["t0"] = float(t)
+
+    def advance(self, dynamic_bodies: list[dict[str, Any]], t: float) -> None:
+        self.integrate(t)
+        self.write_back(dynamic_bodies, t)
+
+
+def advance_dynamic_bodies_constant(
+    dynamic_bodies: list[dict[str, Any]],
+    t1: float,
+) -> None:
+    for body in dynamic_bodies:
+        body["state"] = dynamic_state_at(body, t1)
+        body["t0"] = float(t1)
+
+
+def advance_dynamic_bodies_rk4(
     table: RailTable,
     args: argparse.Namespace,
     dynamic_bodies: list[dict[str, Any]],
@@ -374,18 +501,10 @@ def advance_dynamic_bodies(
 ) -> None:
     if not dynamic_bodies or t1 == t0:
         return
-    if not getattr(args, "dynamic_gravity", True):
-        for body in dynamic_bodies:
-            body["state"] = dynamic_state_at(body, t1)
-            body["t0"] = float(t1)
-        return
-
     G = source_gravity_constant(table)
     sources = gravity_sources(table)
     if G is None or G <= 0.0 or not sources:
-        for body in dynamic_bodies:
-            body["state"] = dynamic_state_at(body, t1)
-            body["t0"] = float(t1)
+        advance_dynamic_bodies_constant(dynamic_bodies, t1)
         return
 
     max_step = max(1.0e-9, float(getattr(args, "dynamic_max_step", 60.0) or 60.0))
@@ -409,6 +528,30 @@ def advance_dynamic_bodies(
     for body, state in zip(dynamic_bodies, body_states):
         body["state"] = state
         body["t0"] = float(t1)
+
+
+def advance_dynamic_bodies(
+    table: RailTable,
+    args: argparse.Namespace,
+    dynamic_bodies: list[dict[str, Any]],
+    t0: float,
+    t1: float,
+    runtime: RailDrivenReboundRuntime | None = None,
+) -> RailDrivenReboundRuntime | None:
+    if not dynamic_bodies:
+        return runtime
+    backend = dynamic_backend(args)
+    if backend == "constant":
+        advance_dynamic_bodies_constant(dynamic_bodies, t1)
+        return None
+    if backend == "rk4":
+        advance_dynamic_bodies_rk4(table, args, dynamic_bodies, t0, t1)
+        return None
+
+    if runtime is None or not runtime.matches(dynamic_bodies):
+        runtime = RailDrivenReboundRuntime(table, args, dynamic_bodies, t0)
+    runtime.advance(dynamic_bodies, t1)
+    return runtime
 
 
 def create_packet(table: RailTable, args: argparse.Namespace, dynamic_bodies: list[dict[str, Any]] | None = None) -> dict[str, Any]:
@@ -587,9 +730,10 @@ def dynamic_future_trails_for_bodies(
         )
     scale = args.position_scale
     last_dynamic_t = float(t)
+    runtime: RailDrivenReboundRuntime | None = None
     for step in range(samples):
         sample_t = t + step * dt
-        advance_dynamic_bodies(table, args, dynamic_prediction, last_dynamic_t, sample_t)
+        runtime = advance_dynamic_bodies(table, args, dynamic_prediction, last_dynamic_t, sample_t, runtime)
         for i, body in enumerate(dynamic_prediction):
             state = dynamic_state_at(body, sample_t)
             trails[i]["points"].append(
@@ -1110,9 +1254,15 @@ def iter_times(t_end: float, dt_out: float):
 def run(args: argparse.Namespace) -> None:
     table = RailTable(Path(args.input))
     try:
+        if dynamic_backend(args) == "rebound":
+            try:
+                load_rebound_module()
+            except ReboundUnavailableError as exc:
+                raise SystemExit(str(exc))
         t_end = args.t_end if args.t_end is not None else float(table.header["duration_seconds"])
         dt_out = args.dt_out if args.dt_out is not None else table.sample_dt
         dynamic_bodies: list[dict[str, Any]] = []
+        dynamic_runtime: RailDrivenReboundRuntime | None = None
         with make_sink(args) as sink:
             sink.write(create_packet(table, args, dynamic_bodies))
             future_worker = FutureTrailWorker(args.input) if args.future_horizon > 0.0 else None
@@ -1126,7 +1276,14 @@ def run(args: argparse.Namespace) -> None:
             try:
                 for t in iter_times(t_end, dt_out):
                     states = table.sample(t)
-                    advance_dynamic_bodies(table, args, dynamic_bodies, last_dynamic_t, t)
+                    dynamic_runtime = advance_dynamic_bodies(
+                        table,
+                        args,
+                        dynamic_bodies,
+                        last_dynamic_t,
+                        t,
+                        dynamic_runtime,
+                    )
                     sink.write(snapshot_packet(table, states, t, args, dynamic_bodies))
                     settings_changed = False
                     topology_changed = False
@@ -1139,6 +1296,8 @@ def run(args: argparse.Namespace) -> None:
                         elif apply_set_visual_command(table, args, command, dynamic_bodies):
                             visual_changed = True
                     if topology_changed:
+                        dynamic_runtime = None
+                        dynamic_runtime = advance_dynamic_bodies(table, args, dynamic_bodies, t, t, dynamic_runtime)
                         sink.write(create_packet(table, args, dynamic_bodies))
                         sink.write(snapshot_packet(table, states, t, args, dynamic_bodies))
                         if future_worker is not None:
@@ -1203,6 +1362,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--future-max-points", type=int, default=6000, help="Maximum total points per future trail packet; 0 disables capping.")
     parser.add_argument("--future-workers", type=int, default=1, help="Maximum worker threads for dynamic future trajectory prediction.")
     parser.add_argument("--future-wire-format", choices=("auto", "json", "binary"), default="json", help="Wire format for future_trails on TCP.")
+    parser.add_argument("--dynamic-backend", choices=("rebound", "rk4", "constant"), default="rebound", help="Backend for web-created dynamic bodies in rail mode.")
     parser.add_argument("--dynamic-max-step", type=float, default=60.0, help="Maximum integration step for web-created dynamic bodies, in seconds.")
     parser.add_argument("--dynamic-softening", type=float, default=0.0, help="Gravity softening length for dynamic bodies, in rail distance units.")
     parser.add_argument("--no-dynamic-gravity", dest="dynamic_gravity", action="store_false", help="Use constant-velocity overlays for web-created bodies.")

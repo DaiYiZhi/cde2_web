@@ -179,6 +179,48 @@ function currentReferencePoint() {
   return currentBodyPoint(config.referenceBodyIdx);
 }
 
+function sameTime(a, b) {
+  if (a == null || b == null) return false;
+  const aa = Number(a);
+  const bb = Number(b);
+  if (!Number.isFinite(aa) || !Number.isFinite(bb)) return false;
+  const scale = Math.max(1, Math.abs(aa), Math.abs(bb));
+  return Math.abs(aa - bb) <= scale * 1.0e-9;
+}
+
+function interpolatePoint(a, b, time) {
+  const t0 = Number(a?.t);
+  const t1 = Number(b?.t);
+  const target = Number(time);
+  if (!Number.isFinite(t0) || !Number.isFinite(t1) || !Number.isFinite(target) || sameTime(t0, t1)) return null;
+  const alpha = (target - t0) / (t1 - t0);
+  if (alpha < -1.0e-9 || alpha > 1.0 + 1.0e-9) return null;
+  return {
+    x: num(a.x) + (num(b.x) - num(a.x)) * alpha,
+    y: num(a.y) + (num(b.y) - num(a.y)) * alpha,
+    z: num(a.z) + (num(b.z) - num(a.z)) * alpha,
+    t: target,
+  };
+}
+
+function trailPointAtTime(trail, time) {
+  if (!Array.isArray(trail) || trail.length === 0 || time == null) return null;
+  let lo = 0;
+  let hi = trail.length - 1;
+  while (lo <= hi) {
+    const mid = (lo + hi) >> 1;
+    const mt = Number(trail[mid]?.t);
+    if (!Number.isFinite(mt)) break;
+    if (sameTime(mt, time)) return trail[mid];
+    if (mt < time) lo = mid + 1;
+    else hi = mid - 1;
+  }
+  if (hi >= 0 && lo < trail.length) return interpolatePoint(trail[hi], trail[lo], time);
+  if (lo < trail.length && sameTime(trail[lo]?.t, time)) return trail[lo];
+  if (hi >= 0 && sameTime(trail[hi]?.t, time)) return trail[hi];
+  return null;
+}
+
 function focusCenterPoint() {
   if (config.focusBodyIdx == null) return { x: 0, y: 0, z: 0 };
   const focus = currentBodyPoint(config.focusBodyIdx);
@@ -191,12 +233,9 @@ function referencePointForTrail(trail, index) {
   const refTrail = state.trails.get(String(config.referenceBodyIdx)) || [];
   const point = trail?.[index];
   if (point && point.t != null) {
-    for (let j = refTrail.length - 1; j >= 0; j -= 1) {
-      if (refTrail[j].t === point.t) return refTrail[j];
-    }
+    const matched = trailPointAtTime(refTrail, point.t);
+    if (matched) return matched;
   }
-  const alignedIndex = refTrail.length - (trail ? trail.length : 0) + index;
-  if (alignedIndex >= 0 && alignedIndex < refTrail.length) return refTrail[alignedIndex];
   return currentReferencePoint();
 }
 
