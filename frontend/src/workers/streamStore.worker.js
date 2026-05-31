@@ -106,8 +106,28 @@ function currentRadius(body, meta, scale) {
   return radius > 0 ? radius * scale : 0;
 }
 
+function defaultVisual(radius = 0) {
+  const r = Math.max(num(radius), 1.0e-9);
+  return {
+    geometry: "sphere",
+    dimensions: { radius: r },
+    orientation: { mode: "velocity", yaw: 0, pitch: 0, roll: 0 },
+  };
+}
+
+function bodyVisual(body, meta) {
+  const visual = body?.visual && typeof body.visual === "object" ? body.visual : meta?.visual;
+  if (visual && typeof visual === "object") return visual;
+  const radius = body?.r != null ? body.r : meta?.r;
+  return defaultVisual(radius);
+}
+
 function point3D(body) {
   return { x: num(body?.x), y: num(body?.y), z: num(body?.z), t: body?.t };
+}
+
+function velocity3D(body) {
+  return { x: num(body?.vx), y: num(body?.vy), z: num(body?.vz) };
 }
 
 function subtractPoint(a, b) {
@@ -424,6 +444,7 @@ function upsertBodyMeta(raw) {
     m: raw.m != null ? raw.m : (previous?.m || 0),
     r: raw.r != null ? raw.r : (previous?.r || 0),
     tags,
+    visual: raw.visual && typeof raw.visual === "object" ? raw.visual : previous?.visual,
     group: raw.group || tags.group || previous?.group || classifyBody(num(raw.m != null ? raw.m : previous?.m), tags),
   };
   state.bodyMeta.set(String(idx), meta);
@@ -566,25 +587,34 @@ function buildViewerFrame() {
   const count = state.bodies.length;
   const bodyPositions = new Float32Array(count * 3);
   const bodyRadii = new Float32Array(count);
+  const bodyVelocities = new Float32Array(count * 3);
+  const bodyRelativePositions = new Float32Array(count * 3);
   const bodyIdx = new Array(count);
   const bodyIds = new Array(count);
   const bodyGroups = new Array(count);
+  const bodyVisuals = new Array(count);
   const historySegments = [];
   const futureSegments = [];
-  const transfers = [bodyPositions.buffer, bodyRadii.buffer];
+  const transfers = [bodyPositions.buffer, bodyRadii.buffer, bodyVelocities.buffer, bodyRelativePositions.buffer];
 
   for (let i = 0; i < count; i += 1) {
     const meta = state.bodies[i];
     const key = String(meta.idx);
     const group = bodyGroup(meta);
+    const currentBody = state.bodyState.get(key);
     const current = currentBodyPoint(meta.idx);
     const trail = state.trails.get(key) || [];
     const point = current || trail[trail.length - 1];
     bodyIdx[i] = meta.idx;
     bodyIds[i] = meta.id;
     bodyGroups[i] = group;
+    bodyVisuals[i] = bodyVisual(currentBody, meta);
     bodyRadii[i] = currentRadius(current, meta, scale);
-    if (point) writeVec(bodyPositions, i * 3, toViewPoint(point), scale);
+    if (point) {
+      writeVec(bodyPositions, i * 3, toViewPoint(point), scale);
+      writeVec(bodyRelativePositions, i * 3, toReferencePoint(point), scale);
+    }
+    if (currentBody) writeVec(bodyVelocities, i * 3, velocity3D(currentBody), scale);
 
     if (trail.length >= 2) {
       const points = buildLineArray(trail, (trailPoint, index) => toViewPoint(trailPoint, trail, index), scale);
@@ -611,8 +641,11 @@ function buildViewerFrame() {
     bodyIdx,
     bodyIds,
     bodyGroups,
+    bodyVisuals,
     bodyPositions,
     bodyRadii,
+    bodyVelocities,
+    bodyRelativePositions,
     historySegments,
     futureSegments,
     totalHistoryPoints: state.totalHistoryPoints,

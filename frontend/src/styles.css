@@ -176,6 +176,54 @@ main { height: calc(100vh - 45px); overflow: hidden; }
 .spawn-panel[data-mode="orbit"] .spawn-state,
 .spawn-panel[data-mode="state"] .spawn-orbit { display: none; }
 
+.spawn-visual {
+  border-top: 1px solid var(--border);
+  padding-top: 5px;
+}
+
+.modal-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 1100;
+  display: grid;
+  place-items: center;
+  padding: 18px;
+  background: rgba(0, 0, 0, .5);
+}
+.visual-modal {
+  width: min(560px, calc(100vw - 36px));
+  max-height: calc(100vh - 36px);
+  overflow: auto;
+}
+.visual-form {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 8px;
+}
+.visual-form label {
+  display: grid;
+  gap: 4px;
+  color: var(--text-dim);
+  font: 11px var(--font-mono);
+}
+.visual-form input,
+.visual-form select {
+  width: 100%;
+  min-width: 0;
+  padding: 4px 6px;
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  background: var(--bg);
+  color: var(--text);
+  font: 11px var(--font-mono);
+}
+.visual-actions {
+  grid-column: 1 / -1;
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+}
+
 .event-panel { min-height: 0; overflow: hidden; display: flex; flex-direction: column; }
 .event-log { flex: 1; overflow-y: auto; font-size: 11px; font-family: var(--font-mono); color: var(--text-dim); }
 .event-log .evt { padding: 2px 0; border-bottom: 1px solid var(--border); }

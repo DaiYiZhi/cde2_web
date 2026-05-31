@@ -90,7 +90,7 @@
         </section>
       </div>
 
-      <div class="grid-stack-item" gs-id="bodies" gs-x="0" gs-y="3" gs-w="7" gs-h="9" gs-min-w="4" gs-min-h="4">
+      <div class="grid-stack-item" gs-id="bodies" gs-x="0" gs-y="3" gs-w="7" gs-h="7" gs-min-w="4" gs-min-h="4">
         <section id="body-tables" class="grid-stack-item-content panel table-panel" ref="tablePanel" @scroll="hideBodyMenu">
         <div v-for="group in visibleGroups" :key="group.key" class="group-section">
           <div class="group-header" :class="{ collapsed: state.groupCollapsed[group.key] }" @click="toggleGroup(group.key)">
@@ -123,6 +123,7 @@
                       <input class="traj-check" type="checkbox" :checked="isTrajectorySelected(meta.idx)" @click.stop @change="toggleTrajectorySelection(meta.idx, $event.target.checked)">
                       <span>{{ meta.id }}</span>
                       <span v-if="hasTrajectoryOverride(meta.idx)" class="row-badge">TRJ</span>
+                      <span class="row-badge">{{ visualLabel(meta) }}</span>
                       <span v-if="sameBodyIndex(meta.idx, state.referenceBodyIdx)" class="row-badge">REF</span><span v-if="sameBodyIndex(meta.idx, state.focusBodyIdx)" class="row-badge">FOCUS</span>
                     </div>
                     <div class="accel-lines">
@@ -139,7 +140,7 @@
         </section>
       </div>
 
-      <div class="grid-stack-item" gs-id="orbit" gs-x="7" gs-y="0" gs-w="5" gs-h="7" gs-min-w="4" gs-min-h="4">
+      <div class="grid-stack-item" gs-id="orbit" gs-x="7" gs-y="0" gs-w="5" gs-h="5" gs-min-w="4" gs-min-h="4">
         <section class="grid-stack-item-content panel orbit-panel">
         <div class="chart-header">
           <span>Orbit View</span>
@@ -174,14 +175,14 @@
         </section>
       </div>
 
-      <div class="grid-stack-item" gs-id="energy" gs-x="7" gs-y="7" gs-w="5" gs-h="3" gs-min-w="3" gs-min-h="2">
+      <div class="grid-stack-item" gs-id="energy" gs-x="0" gs-y="10" gs-w="7" gs-h="3" gs-min-w="3" gs-min-h="2">
         <section class="grid-stack-item-content panel energy-panel">
         <div class="chart-header"><span>Energy Drift</span></div>
         <canvas ref="energyCanvas"></canvas>
         </section>
       </div>
 
-      <div class="grid-stack-item" gs-id="spawn" gs-x="0" gs-y="12" gs-w="7" gs-h="3" gs-min-w="4" gs-min-h="2">
+      <div class="grid-stack-item" gs-id="spawn" gs-x="7" gs-y="5" gs-w="5" gs-h="5" gs-min-w="4" gs-min-h="4">
         <section class="grid-stack-item-content panel spawn-panel" :data-mode="spawn.mode">
         <div class="chart-header"><span>Create Body</span></div>
         <div class="spawn-grid">
@@ -203,12 +204,18 @@
           <label class="spawn-state"><span>vx</span><input v-model.number="spawn.vx" type="number" step="any"></label>
           <label class="spawn-state"><span>vy</span><input v-model.number="spawn.vy" type="number" step="any"></label>
           <label class="spawn-state"><span>vz</span><input v-model.number="spawn.vz" type="number" step="any"></label>
+          <label class="spawn-visual"><span>Visual</span><select v-model="spawn.visual.geometry"><option v-for="item in visualGeometries" :key="item.value" :value="item.value">{{ item.label }}</option></select></label>
+          <label v-for="field in spawnVisualFields" :key="`spawn-visual-${field}`" class="spawn-visual"><span>{{ field }}</span><input v-model.number="spawn.visual.dimensions[field]" type="number" min="0" step="any"></label>
+          <label class="spawn-visual"><span>Orient</span><select v-model="spawn.visual.orientation.mode"><option v-for="item in visualOrientationModes" :key="item.value" :value="item.value">{{ item.label }}</option></select></label>
+          <label v-if="spawnVisualNeedsEuler" class="spawn-visual"><span>Yaw deg</span><input v-model.number="spawn.visual.orientation.yaw" type="number" step="any"></label>
+          <label v-if="spawnVisualNeedsEuler" class="spawn-visual"><span>Pitch deg</span><input v-model.number="spawn.visual.orientation.pitch" type="number" step="any"></label>
+          <label v-if="spawnVisualNeedsEuler" class="spawn-visual"><span>Roll deg</span><input v-model.number="spawn.visual.orientation.roll" type="number" step="any"></label>
           <button type="button" @click="sendAddBodyCommand">Create</button>
         </div>
         </section>
       </div>
 
-      <div class="grid-stack-item" gs-id="events" gs-x="7" gs-y="10" gs-w="5" gs-h="5" gs-min-w="3" gs-min-h="2">
+      <div class="grid-stack-item" gs-id="events" gs-x="7" gs-y="10" gs-w="5" gs-h="3" gs-min-w="3" gs-min-h="2">
         <section class="grid-stack-item-content panel event-panel">
         <div class="chart-header"><span>Events</span></div>
         <div ref="eventLog" class="event-log">
@@ -225,6 +232,28 @@
   <div v-if="bodyMenu.open" class="body-context-menu" :style="{ left: bodyMenu.x + 'px', top: bodyMenu.y + 'px' }">
     <button type="button" @click="focusMenuBody">聚焦视角</button>
     <button type="button" @click="referenceMenuBody">设置为参考系</button>
+    <button type="button" @click="openVisualEditorFromMenu">Edit Visual</button>
+  </div>
+
+  <div v-if="visualEditor.open" class="modal-backdrop" @click.self="closeVisualEditor">
+    <section class="visual-modal panel">
+      <div class="chart-header">
+        <span>Visual {{ visualEditor.bodyId }}</span>
+        <button class="tool-button" type="button" @click="closeVisualEditor">Close</button>
+      </div>
+      <div v-if="visualEditor.draft" class="visual-form">
+        <label><span>Geometry</span><select v-model="visualEditor.draft.geometry"><option v-for="item in visualGeometries" :key="item.value" :value="item.value">{{ item.label }}</option></select></label>
+        <label v-for="field in editorVisualFields" :key="`editor-visual-${field}`"><span>{{ field }} {{ distanceUnit }}</span><input v-model.number="visualEditor.draft.dimensions[field]" type="number" min="0" step="any"></label>
+        <label><span>Orient</span><select v-model="visualEditor.draft.orientation.mode"><option v-for="item in visualOrientationModes" :key="item.value" :value="item.value">{{ item.label }}</option></select></label>
+        <label v-if="visualEditorNeedsEuler"><span>Yaw deg</span><input v-model.number="visualEditor.draft.orientation.yaw" type="number" step="any"></label>
+        <label v-if="visualEditorNeedsEuler"><span>Pitch deg</span><input v-model.number="visualEditor.draft.orientation.pitch" type="number" step="any"></label>
+        <label v-if="visualEditorNeedsEuler"><span>Roll deg</span><input v-model.number="visualEditor.draft.orientation.roll" type="number" step="any"></label>
+        <div class="visual-actions">
+          <button class="tool-button" type="button" @click="resetVisualDraft">Sphere</button>
+          <button class="tool-button primary" type="button" @click="saveVisualEditor">Save</button>
+        </div>
+      </div>
+    </section>
   </div>
 </template>
 
@@ -264,6 +293,29 @@ const GROUP_COLORS = {
   debris: "#d2a8ff",
   unknown: "#8b949e",
 };
+const VISUAL_GEOMETRIES = [
+  { value: "sphere", label: "sphere" },
+  { value: "box", label: "box" },
+  { value: "cone", label: "cone" },
+  { value: "cylinder", label: "cylinder" },
+  { value: "capsule", label: "capsule" },
+  { value: "disk", label: "disk" },
+];
+const VISUAL_ORIENTATION_MODES = [
+  { value: "velocity", label: "velocity" },
+  { value: "velocity_reverse", label: "reverse" },
+  { value: "orbit_normal", label: "orbit normal" },
+  { value: "orbit_normal_reverse", label: "normal reverse" },
+  { value: "euler", label: "euler" },
+];
+const VISUAL_DIMENSION_FIELDS = {
+  sphere: ["radius"],
+  box: ["width", "height", "depth"],
+  cone: ["radius", "height"],
+  cylinder: ["radius", "height"],
+  capsule: ["radius", "height"],
+  disk: ["radius", "thickness"],
+};
 const GROUP_ORDER = ["star", "planet", "dwarf_planet", "moon", "asteroid", "kbo", "ship", "probe", "debris", "unknown"];
 const GROUP_LABELS = {
   star: "恒星 Star",
@@ -289,14 +341,14 @@ const SYNC_CHANNEL_NAME = "cde2.dashboard.sync.v1";
 const SYNC_THROTTLE_MS = 80;
 const CAMERA_SYNC_THROTTLE_MS = 80;
 const SNAPSHOT_RESPONSE_WAIT_MS = 1500;
-const PANEL_LAYOUT_STORAGE_KEY = "cde2.panelLayout.v1";
+const PANEL_LAYOUT_STORAGE_KEY = "cde2.panelLayout.v2";
 const DEFAULT_PANEL_LAYOUT = [
   { id: "trajectory", x: 0, y: 0, w: 7, h: 3 },
-  { id: "bodies", x: 0, y: 3, w: 7, h: 9 },
-  { id: "orbit", x: 7, y: 0, w: 5, h: 7 },
-  { id: "energy", x: 7, y: 7, w: 5, h: 3 },
-  { id: "spawn", x: 0, y: 12, w: 7, h: 3 },
-  { id: "events", x: 7, y: 10, w: 5, h: 5 },
+  { id: "bodies", x: 0, y: 3, w: 7, h: 7 },
+  { id: "orbit", x: 7, y: 0, w: 5, h: 5 },
+  { id: "spawn", x: 7, y: 5, w: 5, h: 5 },
+  { id: "energy", x: 0, y: 10, w: 7, h: 3 },
+  { id: "events", x: 7, y: 10, w: 5, h: 3 },
 ];
 
 function clamp(v, min, max) {
@@ -365,6 +417,12 @@ export default {
         tableRefreshHz: TABLE_REFRESH_HZ_DEFAULT,
       },
       bodyMenu: { open: false, x: 0, y: 0, idx: null },
+      visualEditor: {
+        open: false,
+        idx: null,
+        bodyId: "",
+        draft: null,
+      },
       state: {
         bodies: [],
         bodyState: {},
@@ -422,6 +480,22 @@ export default {
         vx: 0,
         vy: 0,
         vz: 0,
+        visual: {
+          geometry: "sphere",
+          dimensions: {
+            radius: 0.02,
+            width: 0.04,
+            height: 0.08,
+            depth: 0.04,
+            thickness: 0.004,
+          },
+          orientation: {
+            mode: "velocity",
+            yaw: 0,
+            pitch: 0,
+            roll: 0,
+          },
+        },
       },
       columns: [
         { key: "m", label: "Mass", group: "基础", fmt: (v) => this.fmt(v, 3) },
@@ -457,6 +531,12 @@ export default {
     groupColors() { return GROUP_COLORS; },
     distanceUnits() { return Object.keys(DISTANCE_UNIT_KM); },
     timeUnits() { return Object.keys(TIME_UNIT_SECONDS); },
+    visualGeometries() { return VISUAL_GEOMETRIES; },
+    visualOrientationModes() { return VISUAL_ORIENTATION_MODES; },
+    spawnVisualFields() { return this.visualDimensionFields(this.spawn.visual?.geometry); },
+    editorVisualFields() { return this.visualDimensionFields(this.visualEditor.draft?.geometry); },
+    visualEditorNeedsEuler() { return this.visualEditor.draft?.orientation?.mode === "euler"; },
+    spawnVisualNeedsEuler() { return this.spawn.visual?.orientation?.mode === "euler"; },
     dataColumns() { return this.columns; },
     headerGroups() {
       const out = [];
@@ -1235,6 +1315,7 @@ export default {
       if (existing) {
         if (body.r != null) existing.r = body.r;
         if (body.tags && !existing.tags) existing.tags = body.tags;
+        if (body.visual && typeof body.visual === "object") existing.visual = body.visual;
         return;
       }
       const tags = body.tags && typeof body.tags === "object" ? body.tags : {};
@@ -1245,6 +1326,7 @@ export default {
         m: body.m || 0,
         r: body.r || 0,
         tags,
+        visual: body.visual && typeof body.visual === "object" ? body.visual : null,
         group: tags.group || this.classifyBody(body.m || 0, tags),
       });
       this.state.bodies.sort((a, b) => a.idx - b.idx);
@@ -1338,6 +1420,16 @@ export default {
       const timeFactor = (TIME_UNIT_SECONDS[oldTime] || 1) / (TIME_UNIT_SECONDS[nextTime] || TIME_UNIT_SECONDS[oldTime] || 1);
       const velocityFactor = distanceFactor / timeFactor;
       ["radius", "a", "x", "y", "z"].forEach((key) => { this.spawn[key] = this.scaleNumber(this.spawn[key], distanceFactor); });
+      if (this.spawn.visual?.dimensions) {
+        for (const key of Object.keys(this.spawn.visual.dimensions)) {
+          this.spawn.visual.dimensions[key] = this.scaleNumber(this.spawn.visual.dimensions[key], distanceFactor);
+        }
+      }
+      if (this.visualEditor.open && this.visualEditor.draft?.dimensions) {
+        for (const key of Object.keys(this.visualEditor.draft.dimensions)) {
+          this.visualEditor.draft.dimensions[key] = this.scaleNumber(this.visualEditor.draft.dimensions[key], distanceFactor);
+        }
+      }
       this.spawn.time = this.scaleNumber(this.spawn.time, timeFactor);
       ["vx", "vy", "vz"].forEach((key) => { this.spawn[key] = this.scaleNumber(this.spawn[key], velocityFactor); });
     },
@@ -1384,6 +1476,67 @@ export default {
     },
     bodyState(idx) { return this.state.bodyState[idx] || {}; },
     point3D(body) { return { x: body?.x || 0, y: body?.y || 0, z: body?.z || 0 }; },
+    visualDimensionFields(geometry) {
+      return VISUAL_DIMENSION_FIELDS[geometry] || VISUAL_DIMENSION_FIELDS.sphere;
+    },
+    defaultVisual(radius = 0.02) {
+      const r = Math.max(Number(radius) || 0.02, 1.0e-9);
+      return {
+        geometry: "sphere",
+        dimensions: {
+          radius: r,
+          width: r * 2,
+          height: r * 4,
+          depth: r * 2,
+          thickness: r * 0.2,
+        },
+        orientation: { mode: "velocity", yaw: 0, pitch: 0, roll: 0 },
+      };
+    },
+    cloneVisual(visual, fallbackRadius = 0.02) {
+      const defaults = this.defaultVisual(fallbackRadius);
+      const source = visual && typeof visual === "object" ? visual : {};
+      const dimensions = Object.assign({}, defaults.dimensions, source.dimensions || {});
+      const orientation = Object.assign({}, defaults.orientation, source.orientation || {});
+      return {
+        geometry: VISUAL_DIMENSION_FIELDS[source.geometry] ? source.geometry : defaults.geometry,
+        dimensions,
+        orientation: {
+          mode: VISUAL_ORIENTATION_MODES.some((item) => item.value === orientation.mode) ? orientation.mode : defaults.orientation.mode,
+          yaw: Number(orientation.yaw) || 0,
+          pitch: Number(orientation.pitch) || 0,
+          roll: Number(orientation.roll) || 0,
+        },
+      };
+    },
+    visualDisplayToRaw(visual) {
+      const draft = this.cloneVisual(visual, this.spawn.radius || 0.02);
+      const out = {
+        geometry: draft.geometry,
+        dimensions: {},
+        orientation: { ...draft.orientation },
+      };
+      for (const key of this.visualDimensionFields(draft.geometry)) {
+        out.dimensions[key] = Math.max(0, this.displayDistanceToRaw(draft.dimensions[key]));
+      }
+      return out;
+    },
+    visualRawToDisplay(visual, fallbackRawRadius = 0.02) {
+      const draft = this.cloneVisual(visual, fallbackRawRadius);
+      for (const key of Object.keys(draft.dimensions)) {
+        draft.dimensions[key] = this.rawDistanceToDisplay(draft.dimensions[key]);
+      }
+      return draft;
+    },
+    visualForMeta(meta) {
+      const stateBody = meta ? this.bodyState(meta.idx) : {};
+      const rawRadius = Number(stateBody?.r != null ? stateBody.r : meta?.r) || 0.02;
+      return this.visualRawToDisplay(stateBody?.visual || meta?.visual, rawRadius);
+    },
+    visualLabel(meta) {
+      const visual = meta?.visual || this.bodyState(meta?.idx)?.visual;
+      return visual?.geometry || "sphere";
+    },
     sameBodyIndex(a, b) {
       if (a == null || b == null || a === "" || b === "") return false;
       const aa = Number(a);
@@ -1444,8 +1597,8 @@ export default {
     },
     toggleGroup(group) { this.state.groupCollapsed[group] = !this.state.groupCollapsed[group]; },
     showBodyMenu(event, idx) {
-      const width = 160;
-      const height = 82;
+      const width = 170;
+      const height = 120;
       this.bodyMenu = {
         open: true,
         idx,
@@ -1454,6 +1607,43 @@ export default {
       };
     },
     hideBodyMenu() { this.bodyMenu.open = false; this.bodyMenu.idx = null; },
+    openVisualEditorFromMenu() {
+      const idx = this.bodyMenu.idx;
+      this.hideBodyMenu();
+      this.openVisualEditor(idx);
+    },
+    openVisualEditor(idx) {
+      const meta = this.bodyMetaByIdx(idx);
+      if (!meta) return;
+      this.visualEditor = {
+        open: true,
+        idx,
+        bodyId: meta.id || `body ${idx}`,
+        draft: this.visualForMeta(meta),
+      };
+    },
+    closeVisualEditor() {
+      this.visualEditor.open = false;
+      this.visualEditor.idx = null;
+      this.visualEditor.bodyId = "";
+      this.visualEditor.draft = null;
+    },
+    resetVisualDraft() {
+      if (!this.visualEditor.open) return;
+      const meta = this.bodyMetaByIdx(this.visualEditor.idx);
+      const rawRadius = Number(this.bodyState(this.visualEditor.idx)?.r ?? meta?.r) || 0.02;
+      this.visualEditor.draft = this.visualRawToDisplay(null, rawRadius);
+    },
+    saveVisualEditor() {
+      if (!this.visualEditor.open || this.visualEditor.idx == null || !this.visualEditor.draft) return;
+      const meta = this.bodyMetaByIdx(this.visualEditor.idx);
+      const visual = this.visualDisplayToRaw(this.visualEditor.draft);
+      if (meta) meta.visual = visual;
+      if (this.state.bodyState[this.visualEditor.idx]) this.state.bodyState[this.visualEditor.idx].visual = visual;
+      this.sendSetVisualCommand(this.visualEditor.idx, meta?.id, visual);
+      this.bumpScene();
+      this.closeVisualEditor();
+    },
     focusMenuBody() {
       this.state.focusBodyIdx = this.bodyMenu.idx;
       this.fitOrbitToBody(this.bodyMenu.idx);
@@ -1744,6 +1934,21 @@ export default {
         future_max_points: Math.min(500000, samples * bodyCount),
       }));
     },
+    sendSetVisualCommand(idx, bodyId, visual) {
+      if (!this.state.ws || this.state.ws.readyState !== WebSocket.OPEN) {
+        this.pushCommandEvent(false, "set_visual", "websocket is not connected");
+        return;
+      }
+      this.state.ws.send(JSON.stringify({
+        type: "command",
+        target: "streamer",
+        command: "set_visual",
+        idx,
+        source_index: idx,
+        body_id: bodyId,
+        visual,
+      }));
+    },
     effectiveFutureRequest() {
       let horizon = Number(this.state.futureHorizon) || 0;
       let samples = Number(this.state.futureSamples) || 2;
@@ -1906,6 +2111,7 @@ export default {
         frame_idx: frameIdx,
         frame_body_id: frameMeta ? frameMeta.id : null,
         radius: Math.max(0, this.displayDistanceToRaw(this.spawn.radius)),
+        visual: this.visualDisplayToRaw(this.spawn.visual),
         x: vector.x,
         y: vector.y,
         z: vector.z,

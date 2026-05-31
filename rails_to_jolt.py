@@ -391,6 +391,7 @@ def create_packet(table: RailTable, args: argparse.Namespace, dynamic_bodies: li
     bodies = []
     for i, body in enumerate(table.bodies):
         radius = float(body.get("radius", args.default_radius)) * args.radius_scale
+        visual = normalize_visual(body.get("visual"), radius)
         bodies.append(
             {
                 "body_id": body.get("body_id", f"rail_{i}"),
@@ -398,6 +399,7 @@ def create_packet(table: RailTable, args: argparse.Namespace, dynamic_bodies: li
                 "motion_type": "kinematic",
                 "object_layer": args.object_layer,
                 "shape": {"type": "sphere", "radius": radius},
+                "visual": visual,
                 "mass": float(body.get("mass_kg", 0.0)),
                 "display_name": body.get("display_name"),
                 "tags": {
@@ -412,6 +414,7 @@ def create_packet(table: RailTable, args: argparse.Namespace, dynamic_bodies: li
     for body in dynamic_bodies or []:
         idx = int(body["source_index"])
         radius = float(body.get("radius", args.default_radius)) * args.radius_scale
+        visual = normalize_visual(body.get("visual"), radius)
         bodies.append(
             {
                 "body_id": body.get("body_id", f"dynamic_{idx}"),
@@ -419,6 +422,7 @@ def create_packet(table: RailTable, args: argparse.Namespace, dynamic_bodies: li
                 "motion_type": "kinematic",
                 "object_layer": args.object_layer,
                 "shape": {"type": "sphere", "radius": radius},
+                "visual": visual,
                 "mass": 0.0,
                 "display_name": body.get("display_name"),
                 "tags": body.get("tags", {}),
@@ -464,6 +468,7 @@ def snapshot_packet(
                 "angular_velocity": [0.0, 0.0, 0.0],
                 "mass": float(meta.get("mass_kg", 0.0)),
                 "radius": radius,
+                "visual": normalize_visual(meta.get("visual"), radius),
                 "display_name": meta.get("display_name"),
                 "tags": tags,
             }
@@ -480,6 +485,10 @@ def snapshot_packet(
                 "angular_velocity": [0.0, 0.0, 0.0],
                 "mass": 0.0,
                 "radius": float(body.get("radius", args.default_radius)) * args.radius_scale,
+                "visual": normalize_visual(
+                    body.get("visual"),
+                    float(body.get("radius", args.default_radius)) * args.radius_scale,
+                ),
                 "display_name": body.get("display_name"),
                 "tags": body.get("tags", {}),
             }
@@ -735,6 +744,66 @@ def default_future_every(args: argparse.Namespace) -> float:
     return MIN_FUTURE_EVERY
 
 
+VISUAL_GEOMETRIES = {"sphere", "box", "cone", "cylinder", "capsule", "disk"}
+VISUAL_ORIENTATION_MODES = {"velocity", "velocity_reverse", "orbit_normal", "orbit_normal_reverse", "euler"}
+VISUAL_DIMENSION_KEYS = ("radius", "width", "height", "depth", "thickness")
+
+
+def _positive_float(value: Any, fallback: float) -> float:
+    try:
+        parsed = float(value)
+    except (TypeError, ValueError):
+        return fallback
+    return parsed if parsed > 0.0 else fallback
+
+
+def normalize_visual(value: Any, radius: float) -> dict[str, Any]:
+    source = value if isinstance(value, dict) else {}
+    geometry = str(source.get("geometry") or source.get("type") or "sphere").strip().lower()
+    if geometry not in VISUAL_GEOMETRIES:
+        geometry = "sphere"
+
+    default_radius = max(float(radius or 0.0), 1.0e-9)
+    dims_source = source.get("dimensions") if isinstance(source.get("dimensions"), dict) else source
+    dimensions: dict[str, float] = {}
+    for key in VISUAL_DIMENSION_KEYS:
+        if key in dims_source:
+            dimensions[key] = _positive_float(dims_source.get(key), default_radius)
+
+    if geometry == "sphere":
+        dimensions = {"radius": dimensions.get("radius", default_radius)}
+    elif geometry == "box":
+        edge = default_radius * 2.0
+        dimensions = {
+            "width": dimensions.get("width", edge),
+            "height": dimensions.get("height", edge),
+            "depth": dimensions.get("depth", edge),
+        }
+    elif geometry in {"cone", "cylinder", "capsule"}:
+        dimensions = {
+            "radius": dimensions.get("radius", default_radius),
+            "height": dimensions.get("height", default_radius * 4.0),
+        }
+    elif geometry == "disk":
+        dimensions = {
+            "radius": dimensions.get("radius", default_radius),
+            "thickness": dimensions.get("thickness", default_radius * 0.2),
+        }
+
+    orientation_source = source.get("orientation") if isinstance(source.get("orientation"), dict) else {}
+    mode = str(orientation_source.get("mode") or source.get("orientation_mode") or "velocity").strip().lower()
+    if mode not in VISUAL_ORIENTATION_MODES:
+        mode = "velocity"
+    orientation = {"mode": mode}
+    for key in ("yaw", "pitch", "roll"):
+        try:
+            orientation[key] = float(orientation_source.get(key, source.get(key, 0.0)))
+        except (TypeError, ValueError):
+            orientation[key] = 0.0
+
+    return {"geometry": geometry, "dimensions": dimensions, "orientation": orientation}
+
+
 def _valid_frame_idx(table: RailTable, dynamic_bodies: list[dict[str, Any]], frame_idx: int) -> bool:
     if 0 <= frame_idx < table.body_count:
         return True
@@ -774,6 +843,14 @@ def resolve_command_frame_idx(
     if _valid_frame_idx(table, dynamic_bodies, requested):
         return requested
     return by_id
+
+
+def resolve_command_body_idx(table: RailTable, dynamic_bodies: list[dict[str, Any]], command: dict[str, Any]) -> int:
+    for key in ("idx", "source_index", "frame_idx"):
+        requested = _command_int(command, key, -1)
+        if _valid_frame_idx(table, dynamic_bodies, requested):
+            return requested
+    return _frame_idx_by_id(table, dynamic_bodies, command.get("body_id"))
 
 
 def _frame_state(
@@ -843,6 +920,7 @@ def apply_add_body_command(
             "body_id": body_id,
             "display_name": display_name,
             "radius": radius,
+            "visual": normalize_visual(command.get("visual"), radius),
             "t0": float(t),
             "state": state,
             "tags": {
@@ -862,6 +940,34 @@ def apply_add_body_command(
         file=sys.stderr,
     )
     return True
+
+
+def apply_set_visual_command(
+    table: RailTable,
+    args: argparse.Namespace,
+    command: dict[str, Any],
+    dynamic_bodies: list[dict[str, Any]],
+) -> bool:
+    if command.get("type") != "command" or command.get("command") != "set_visual":
+        return False
+    idx = resolve_command_body_idx(table, dynamic_bodies, command)
+    if 0 <= idx < table.body_count:
+        body = table.bodies[idx]
+        radius = float(body.get("radius", args.default_radius)) * args.radius_scale
+        body["visual"] = normalize_visual(command.get("visual"), radius)
+        print(f"[rails_to_jolt] updated visual for {body.get('body_id', f'rail_{idx}')!r}", file=sys.stderr)
+        return True
+    for body in dynamic_bodies:
+        if int(body.get("source_index", -1)) == idx:
+            radius = float(body.get("radius", args.default_radius)) * args.radius_scale
+            body["visual"] = normalize_visual(command.get("visual"), radius)
+            print(f"[rails_to_jolt] updated visual for {body.get('body_id', f'dynamic_{idx}')!r}", file=sys.stderr)
+            return True
+    print(
+        f"[rails_to_jolt] rejected set_visual for {command.get('body_id')!r}/{command.get('idx')!r}: body not found",
+        file=sys.stderr,
+    )
+    return False
 
 
 def apply_future_settings(args: argparse.Namespace, command: dict[str, Any]) -> bool:
@@ -943,6 +1049,8 @@ def run(args: argparse.Namespace) -> None:
                         if apply_future_settings(args, command):
                             settings_changed = True
                         elif apply_add_body_command(table, args, command, t, states, dynamic_bodies):
+                            topology_changed = True
+                        elif apply_set_visual_command(table, args, command, dynamic_bodies):
                             topology_changed = True
                     if topology_changed:
                         sink.write(create_packet(table, args, dynamic_bodies))

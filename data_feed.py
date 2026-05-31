@@ -39,9 +39,13 @@ class StreamCommandChannel:
             "future_every",
             "future_max_points",
             "body_id",
+            "idx",
+            "source_index",
             "display_name",
             "group",
+            "frame_mode",
             "frame_idx",
+            "frame_body_id",
             "x",
             "y",
             "z",
@@ -49,6 +53,7 @@ class StreamCommandChannel:
             "vy",
             "vz",
             "radius",
+            "visual",
         )
         for key in allowed_fields:
             if key in command:
@@ -80,15 +85,16 @@ def convert_create_bodies(packet: dict) -> dict:
     """Convert rebound.jolt.kinematic.v1 create_bodies to dashboard init frame."""
     bodies = []
     for b in packet.get("bodies", []):
-        bodies.append(
-            {
-                "id": b.get("display_name") or b.get("body_id", ""),
-                "idx": b.get("source_index", 0),
-                "m": b.get("mass", 0.0),
-                "r": b.get("shape", {}).get("radius", 0.0),
-                "tags": b.get("tags", {}),
-            }
-        )
+        body = {
+            "id": b.get("display_name") or b.get("body_id", ""),
+            "idx": b.get("source_index", 0),
+            "m": b.get("mass", 0.0),
+            "r": b.get("shape", {}).get("radius", 0.0),
+            "tags": b.get("tags", {}),
+        }
+        if isinstance(b.get("visual"), dict):
+            body["visual"] = b["visual"]
+        bodies.append(body)
     init = {
         "type": "init",
         "schema": packet.get("schema", ""),
@@ -131,6 +137,8 @@ def convert_snapshot(packet: dict) -> dict:
             body["display_name"] = b["display_name"]
         if isinstance(b.get("tags"), dict):
             body["tags"] = b["tags"]
+        if isinstance(b.get("visual"), dict):
+            body["visual"] = b["visual"]
 
         accel = b.get("acceleration", b.get("acceleration_cm_s2"))
         if isinstance(accel, (list, tuple)) and len(accel) == 3:

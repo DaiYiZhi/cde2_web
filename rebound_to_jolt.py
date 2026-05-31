@@ -269,6 +269,70 @@ def metadata_radius(args: argparse.Namespace, index: int) -> float | None:
 
 # ---------------- 仿真构建 ----------------
 
+VISUAL_GEOMETRIES = {"sphere", "box", "cone", "cylinder", "capsule", "disk"}
+VISUAL_ORIENTATION_MODES = {"velocity", "velocity_reverse", "orbit_normal", "orbit_normal_reverse", "euler"}
+VISUAL_DIMENSION_KEYS = ("radius", "width", "height", "depth", "thickness")
+
+
+def _positive_float(value: Any, fallback: float) -> float:
+    try:
+        parsed = float(value)
+    except (TypeError, ValueError):
+        return fallback
+    return parsed if parsed > 0.0 else fallback
+
+
+def normalize_visual(value: Any, radius: float) -> dict[str, Any]:
+    source = value if isinstance(value, dict) else {}
+    geometry = str(source.get("geometry") or source.get("type") or "sphere").strip().lower()
+    if geometry not in VISUAL_GEOMETRIES:
+        geometry = "sphere"
+
+    default_radius = max(float(radius or 0.0), 1.0e-9)
+    dims_source = source.get("dimensions") if isinstance(source.get("dimensions"), dict) else source
+    dimensions: dict[str, float] = {}
+    for key in VISUAL_DIMENSION_KEYS:
+        if key in dims_source:
+            dimensions[key] = _positive_float(dims_source.get(key), default_radius)
+
+    if geometry == "sphere":
+        dimensions = {"radius": dimensions.get("radius", default_radius)}
+    elif geometry == "box":
+        edge = default_radius * 2.0
+        dimensions = {
+            "width": dimensions.get("width", edge),
+            "height": dimensions.get("height", edge),
+            "depth": dimensions.get("depth", edge),
+        }
+    elif geometry in {"cone", "cylinder", "capsule"}:
+        dimensions = {
+            "radius": dimensions.get("radius", default_radius),
+            "height": dimensions.get("height", default_radius * 4.0),
+        }
+    elif geometry == "disk":
+        dimensions = {
+            "radius": dimensions.get("radius", default_radius),
+            "thickness": dimensions.get("thickness", default_radius * 0.2),
+        }
+
+    orientation_source = source.get("orientation") if isinstance(source.get("orientation"), dict) else {}
+    mode = str(orientation_source.get("mode") or source.get("orientation_mode") or "velocity").strip().lower()
+    if mode not in VISUAL_ORIENTATION_MODES:
+        mode = "velocity"
+    orientation = {"mode": mode}
+    for key in ("yaw", "pitch", "roll"):
+        try:
+            orientation[key] = float(orientation_source.get(key, source.get(key, 0.0)))
+        except (TypeError, ValueError):
+            orientation[key] = 0.0
+
+    return {"geometry": geometry, "dimensions": dimensions, "orientation": orientation}
+
+
+def body_visual(args: argparse.Namespace, index: int, radius: float) -> dict[str, Any]:
+    return normalize_visual(body_metadata(args, index).get("visual"), radius)
+
+
 def ensure_metadata_slot(args: argparse.Namespace, index: int) -> dict[str, Any]:
     metadata = getattr(args, "_body_metadata", None)
     if not isinstance(metadata, list):
@@ -331,6 +395,7 @@ def create_packet(sim: Any, args: argparse.Namespace) -> dict[str, Any]:
             continue
         radius = (metadata_radius(args, i) or particle_radius(p, args.default_radius)) * args.radius_scale
         meta = body_metadata(args, i)
+        visual = body_visual(args, i, radius)
         bodies.append(
             {
                 "body_id": particle_name(i, p, args),       # Jolt 端唯一标识
@@ -338,6 +403,7 @@ def create_packet(sim: Any, args: argparse.Namespace) -> dict[str, Any]:
                 "motion_type": "kinematic",            # 运动学类型：位置由外部驱动
                 "object_layer": args.object_layer,     # 碰撞层
                 "shape": {"type": "sphere", "radius": radius},  # 球体碰撞形状
+                "visual": visual,
                 "mass": float(p.m),                    # 质量
                 "display_name": meta.get("display_name"),
                 "tags": meta.get("tags", {}),
@@ -376,6 +442,7 @@ def body_state(index: int, particle: Any, args: argparse.Namespace) -> dict[str,
         "angular_velocity": [0.0, 0.0, 0.0],       # 无角速度（粒子是点质量）
         "mass": float(particle.m),
         "radius": radius,
+        "visual": body_visual(args, index, radius),
         "display_name": meta.get("display_name"),
         "tags": meta.get("tags", {}),
     }
@@ -793,6 +860,14 @@ def resolve_command_frame_idx(sim: Any, args: argparse.Namespace, command: dict[
     return by_id
 
 
+def resolve_command_body_idx(sim: Any, args: argparse.Namespace, command: dict[str, Any]) -> int:
+    for key in ("idx", "source_index", "frame_idx"):
+        requested = _command_int(command, key, -1)
+        if 0 <= requested < len(sim.particles):
+            return requested
+    return _frame_idx_by_id(sim, args, command.get("body_id"))
+
+
 def apply_add_body_command(sim: Any, args: argparse.Namespace, command: dict[str, Any]) -> bool:
     if command.get("type") != "command" or command.get("command") != "add_body":
         return False
@@ -850,6 +925,7 @@ def apply_add_body_command(sim: Any, args: argparse.Namespace, command: dict[str
             "display_name": display_name,
             "mass_kg": 0.0,
             "radius": radius,
+            "visual": normalize_visual(command.get("visual"), radius),
             "tags": {
                 "group": group,
                 "source": "web",
@@ -866,6 +942,23 @@ def apply_add_body_command(sim: Any, args: argparse.Namespace, command: dict[str
         f"frame={frame_idx if frame is not None else 'inertial'}",
         file=sys.stderr,
     )
+    return True
+
+
+def apply_set_visual_command(sim: Any, args: argparse.Namespace, command: dict[str, Any]) -> bool:
+    if command.get("type") != "command" or command.get("command") != "set_visual":
+        return False
+    index = resolve_command_body_idx(sim, args, command)
+    if not (0 <= index < len(sim.particles)):
+        print(
+            f"[rebound_to_jolt] rejected set_visual for {command.get('body_id')!r}/{command.get('idx')!r}: body not found",
+            file=sys.stderr,
+        )
+        return False
+    radius = (metadata_radius(args, index) or particle_radius(sim.particles[index], args.default_radius)) * args.radius_scale
+    meta = ensure_metadata_slot(args, index)
+    meta["visual"] = normalize_visual(command.get("visual"), radius)
+    print(f"[rebound_to_jolt] updated visual for {particle_name(index, sim.particles[index], args)!r}", file=sys.stderr)
     return True
 
 
@@ -935,6 +1028,8 @@ def run(args: argparse.Namespace) -> None:
                     if apply_future_settings(args, command):
                         settings_changed = True
                     elif apply_add_body_command(sim, args, command):
+                        topology_changed = True
+                    elif apply_set_visual_command(sim, args, command):
                         topology_changed = True
                 if settings_changed or topology_changed:
                     if future_worker is not None:

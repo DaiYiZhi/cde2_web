@@ -38,7 +38,6 @@ let animationId = 0;
 let resizeObserver = null;
 let contentGroup = null;
 let gridGroup = null;
-let sphereGeometry = null;
 let fitExtent = 1;
 let viewportExtent = 1;
 let gridRedrawTimer = null;
@@ -50,8 +49,11 @@ const bodyMeshes = new Map();
 const historyLines = new Map();
 const futureLines = new Map();
 const materialCache = new Map();
+const geometryCache = new Map();
 const GRID_REDRAW_INTERVAL_MS = 90;
 const CAMERA_EMIT_INTERVAL_MS = 80;
+const LOCAL_FORWARD = new THREE.Vector3(0, 1, 0);
+const VIEW_UP = new THREE.Vector3(0, 1, 0);
 
 function colorForGroup(group) {
   return props.colors[group] || props.colors.unknown || "#8b949e";
@@ -70,26 +72,97 @@ function getMaterial(kind, group, opacity = 1) {
   return material;
 }
 
-function removeMissing(map, liveKeys) {
+function removeMissing(map, liveKeys, disposeGeometry = true) {
   for (const [key, object] of map.entries()) {
     if (liveKeys.has(key)) continue;
-    object.geometry?.dispose();
+    if (disposeGeometry) object.geometry?.dispose();
     contentGroup?.remove(object);
     map.delete(key);
   }
 }
 
-function ensureBodyMesh(key, group) {
+function geometryKey(visual) {
+  return visual?.geometry || "sphere";
+}
+
+function getGeometry(visual) {
+  const key = geometryKey(visual);
+  if (geometryCache.has(key)) return geometryCache.get(key);
+  let geometry;
+  if (key === "box") geometry = new THREE.BoxGeometry(1, 1, 1);
+  else if (key === "cone") geometry = new THREE.ConeGeometry(1, 1, 20);
+  else if (key === "cylinder" || key === "disk") geometry = new THREE.CylinderGeometry(1, 1, 1, 24);
+  else if (key === "capsule") geometry = new THREE.CapsuleGeometry(1, 1, 12, 24);
+  else geometry = new THREE.SphereGeometry(1, 12, 8);
+  geometryCache.set(key, geometry);
+  return geometry;
+}
+
+function ensureBodyMesh(key, group, visual) {
   let mesh = bodyMeshes.get(key);
   const material = getMaterial("mesh", group, 1);
+  const geometry = getGeometry(visual);
   if (!mesh) {
-    mesh = new THREE.Mesh(sphereGeometry, material);
+    mesh = new THREE.Mesh(geometry, material);
     bodyMeshes.set(key, mesh);
     contentGroup.add(mesh);
   } else if (mesh.material !== material) {
     mesh.material = material;
   }
+  if (mesh.geometry !== geometry) mesh.geometry = geometry;
   return mesh;
+}
+
+function visualDimensions(visual, fallbackRadius) {
+  const dims = visual?.dimensions && typeof visual.dimensions === "object" ? visual.dimensions : {};
+  const radius = Math.max(0, Number(dims.radius ?? fallbackRadius) || 0);
+  const width = Math.max(0, Number(dims.width ?? radius * 2) || 0);
+  const height = Math.max(0, Number(dims.height ?? radius * 2) || 0);
+  const depth = Math.max(0, Number(dims.depth ?? radius * 2) || 0);
+  const thickness = Math.max(0, Number(dims.thickness ?? radius * 0.2) || 0);
+  return { radius, width, height, depth, thickness };
+}
+
+function applyVisualScale(mesh, visual, scale, fallbackRadius) {
+  const kind = visual?.geometry || "sphere";
+  const dims = visualDimensions(visual, fallbackRadius);
+  if (kind === "box") mesh.scale.set(dims.width * scale, dims.height * scale, dims.depth * scale);
+  else if (kind === "cone" || kind === "cylinder" || kind === "capsule") mesh.scale.set(dims.radius * scale, dims.height * scale, dims.radius * scale);
+  else if (kind === "disk") mesh.scale.set(dims.radius * scale, dims.thickness * scale, dims.radius * scale);
+  else mesh.scale.setScalar(dims.radius * scale);
+}
+
+function vecFromArray(array, offset) {
+  return new THREE.Vector3(Number(array?.[offset]) || 0, Number(array?.[offset + 1]) || 0, Number(array?.[offset + 2]) || 0);
+}
+
+function validDirection(vec) {
+  return Number.isFinite(vec.x) && Number.isFinite(vec.y) && Number.isFinite(vec.z) && vec.lengthSq() > 1.0e-18;
+}
+
+function applyVisualOrientation(mesh, visual, velocity, relativePosition) {
+  const orientation = visual?.orientation && typeof visual.orientation === "object" ? visual.orientation : {};
+  const mode = orientation.mode || "velocity";
+  mesh.quaternion.identity();
+  if (mode === "euler") {
+    const yaw = THREE.MathUtils.degToRad(Number(orientation.yaw) || 0);
+    const pitch = THREE.MathUtils.degToRad(Number(orientation.pitch) || 0);
+    const roll = THREE.MathUtils.degToRad(Number(orientation.roll) || 0);
+    mesh.quaternion.setFromEuler(new THREE.Euler(pitch, yaw, roll, "YXZ"));
+    return;
+  }
+  let direction = null;
+  if (mode === "orbit_normal" || mode === "orbit_normal_reverse") {
+    direction = relativePosition.clone().cross(velocity);
+    if (mode === "orbit_normal_reverse") direction.multiplyScalar(-1);
+  } else {
+    direction = velocity.clone();
+    if (mode === "velocity_reverse") direction.multiplyScalar(-1);
+  }
+  if (!validDirection(direction)) return;
+  direction.normalize();
+  mesh.quaternion.setFromUnitVectors(LOCAL_FORWARD, direction);
+  if (Math.abs(direction.dot(VIEW_UP)) < 0.98) mesh.up.copy(VIEW_UP);
 }
 
 function ensureLine(map, key, group, opacity) {
@@ -117,16 +190,23 @@ function updateBodyMeshes(frame) {
   const live = new Set();
   const positions = frame.bodyPositions;
   const radii = frame.bodyRadii;
+  const velocities = frame.bodyVelocities;
+  const relativePositions = frame.bodyRelativePositions;
+  const visuals = frame.bodyVisuals || [];
+  const frameScale = Math.max(0, Number(frame.scale) || 0);
   for (let i = 0; i < frame.bodyIdx.length; i += 1) {
     const key = String(frame.bodyIdx[i]);
     live.add(key);
-    const mesh = ensureBodyMesh(key, frame.bodyGroups[i]);
+    const visual = visuals[i] || null;
+    const mesh = ensureBodyMesh(key, frame.bodyGroups[i], visual);
     mesh.position.set(positions[i * 3], positions[i * 3 + 1], positions[i * 3 + 2]);
     const radius = Math.max(0, Number.isFinite(Number(radii[i])) ? Number(radii[i]) : 0);
-    mesh.scale.setScalar(radius);
-    mesh.visible = radius > 0;
+    const rawFallbackRadius = frameScale > 0 ? radius / frameScale : radius;
+    applyVisualScale(mesh, visual, frameScale || 1, rawFallbackRadius);
+    applyVisualOrientation(mesh, visual, vecFromArray(velocities, i * 3), vecFromArray(relativePositions, i * 3));
+    mesh.visible = mesh.scale.x > 0 && mesh.scale.y > 0 && mesh.scale.z > 0;
   }
-  removeMissing(bodyMeshes, live);
+  removeMissing(bodyMeshes, live, false);
 }
 
 function updateLineMap(map, segments, opacity) {
@@ -332,8 +412,6 @@ onMounted(async () => {
   gridGroup = new THREE.Group();
   scene.add(gridGroup);
   scene.add(contentGroup);
-  sphereGeometry = new THREE.SphereGeometry(1, 12, 8);
-
   const rect = root.value.getBoundingClientRect();
   const aspect = Math.max(1, rect.width) / Math.max(1, rect.height);
   camera = new THREE.OrthographicCamera(-10 * aspect, 10 * aspect, 10, -10, 0.001, 1000);
@@ -371,15 +449,15 @@ onBeforeUnmount(() => {
   resizeObserver?.disconnect();
   controls?.dispose();
   disposeGroupChildren(gridGroup);
-  for (const object of [...bodyMeshes.values(), ...historyLines.values(), ...futureLines.values()]) {
-    object.geometry?.dispose();
-  }
+  for (const object of [...bodyMeshes.values()]) contentGroup?.remove(object);
+  for (const object of [...historyLines.values(), ...futureLines.values()]) object.geometry?.dispose();
   bodyMeshes.clear();
   historyLines.clear();
   futureLines.clear();
   for (const material of materialCache.values()) material.dispose();
   materialCache.clear();
-  sphereGeometry?.dispose();
+  for (const geometry of geometryCache.values()) geometry.dispose();
+  geometryCache.clear();
   renderer?.dispose();
   renderer?.domElement?.remove();
 });
