@@ -22,7 +22,8 @@ For cde2_web, source build work means:
 - optionally building REBOUNDx from `reboundx-main/`
 - building JoltConsumer from `JoltPhysics-master/Build` for collision/event runtime work
 - validating the JSONL and binary stream protocols
-- running the web dashboard against live REBOUND output
+- running the web dashboard against live REBOUND output or `CDE2TRK1` rail
+  streams
 
 It does not mean building an Unreal host project.
 
@@ -95,6 +96,11 @@ Expected:
 - body count is 100
 - table updates continuously
 - Orbit View draws 3D trajectories
+
+Current web runtime features include GridStack panel drag/resize layout,
+synchronized popout viewer windows, retained history/future snapshot hydration,
+session-local visual geometry metadata, and rail-mode dynamic overlay bodies
+driven by `rails_to_jolt.py --dynamic-backend rebound`.
 
 ## Files To Avoid In This Repo
 

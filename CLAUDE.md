@@ -22,6 +22,21 @@ REBOUND input (.bin)
 
 GMAT should be used where its mature mission-analysis model replaces local custom code: maneuver design and validation, targeting, optimization, high-fidelity propagation, Monte Carlo, dispersion studies, and external mission script verification. NASA TechPort project 17827, "Parallel Enhancements of the General Mission Analysis Tool", is the project reference for GMAT parallelization. `scripts/run_gmat_batch.py` provides process-level parallelism over independent `GmatConsole.exe --run` jobs. `gmat_future.py` is the first runtime integration point: `rebound_to_jolt.py --future-backend gmat` uses GMAT for dynamic-object future trails while preserving the existing browser `future_trails` protocol.
 
+Current rail-mode dynamic overlay path:
+
+```text
+CDE2TRK1 rail cache
+  -> rails_to_jolt.py samples large rail bodies
+  -> web-created dynamic bodies use --dynamic-backend rebound by default
+  -> dashboard.py listener
+  -> browser worker + Orbit View
+```
+
+Rail bodies stay kinematic and authoritative. Browser-created `ship`, `probe`,
+and `debris` overlays are the first maneuver-control target because they already
+have WebSocket command intake, source-index lookup, runtime-owned state, and a
+rail-driven REBOUND backend.
+
 ## Event And Collision Policy
 
 Physical contact events must be triggered by Jolt collision output.
@@ -50,7 +65,7 @@ Syntax checks:
 
 ```powershell
 npm run build
-.\.conda\python.exe -m py_compile dashboard.py data_feed.py orbital.py gmat_future.py rebound_to_jolt.py rebound_binary_stream.py launcher.py scripts\download_gmat.py scripts\run_gmat_batch.py
+.\.conda\python.exe -m py_compile dashboard.py data_feed.py orbital.py gmat_future.py rebound_to_jolt.py rails_to_jolt.py rebound_binary_stream.py launcher.py future_wire.py scripts\download_gmat.py scripts\run_gmat_batch.py
 ```
 
 Validate the required local GMAT runtime:
@@ -117,6 +132,7 @@ Use `*_jolt.jsonl` files for dashboard replay, not `*_rebound.jsonl`.
 | `grouping.py` | Body classification by mass/name |
 | `gmat_future.py` | GMAT-backed dynamic-object future trajectory prediction |
 | `rebound_to_jolt.py` | REBOUND to JSONL streamer |
+| `rails_to_jolt.py` | CDE2TRK1 rail-cache streamer; default REBOUND backend for web-created dynamic overlays |
 | `rebound_binary_stream.py` | Binary protocol streamer for the JoltConsumer runtime path |
 | `scripts/download_gmat.py` | Downloads and validates the required local GMAT runtime |
 | `scripts/run_gmat_batch.py` | Parallel runner for independent GMAT scripts |
@@ -140,6 +156,22 @@ Frontend state:
 - `state.bodyState[idx]`: current position/velocity/acceleration state
 - `state.bodyOrbit[idx]`: orbital elements
 - `state.trails[idx]`: recent 3D trail history
+
+Current dashboard features to preserve:
+
+- GridStack panel drag/resize layout with local persistence.
+- Popout viewer synchronization through same-origin `BroadcastChannel`
+  snapshots, including focus/reference body, trajectory settings, retained
+  history, future trails, units, projection, and camera state.
+- Viewer-only `visual` metadata decoupled from collision shape. Geometries:
+  sphere, box, cone, cylinder, capsule, disk. Orientation modes: velocity,
+  reverse velocity, orbit normal, reverse normal, Euler. `forward_axis`
+  (`+x/-x/+y/-y/+z/-z`) exists for online geometry-axis debugging.
+- Historical trails in the worker align reference-frame history by timestamp
+  and interpolation; do not go back to length-based trail alignment.
+
+Read `docs/current_progress.md` for the current handoff before starting
+browser-driven maneuver work.
 
 ## Vendored Libraries
 

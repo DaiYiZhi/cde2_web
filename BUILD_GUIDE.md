@@ -86,6 +86,25 @@ Validate that `rebound_to_jolt.py` can produce JSONL:
 
 Expected result: a JSONL file containing `create_bodies`, two `snapshot` frames, and `end`.
 
+Validate a rail-cache stream with the current dynamic overlay backend:
+
+```powershell
+.\.conda\python.exe rails_to_jolt.py `
+  --input temp\rails\solar_system_de440.trk `
+  --mode file `
+  --output temp\streams\rails_probe.jsonl `
+  --t-end 3600 `
+  --dt-out 600 `
+  --future-horizon 3600 `
+  --future-samples 64 `
+  --future-max-points 24000 `
+  --dynamic-backend rebound
+```
+
+`--dynamic-backend rebound` applies only to web-created dynamic overlay bodies.
+Rail bodies remain kinematic samples from the `.trk` file. Use `rk4` or
+`constant` only for fallback/debug comparison.
+
 ## 5. JoltConsumer Build
 
 JoltConsumer is required for the intended collision/event runtime. The dashboard can currently connect directly to JSONL for visualization, but encounter, proximity, collision, and docking-scene events must come from Jolt collision output through JoltConsumer or a successor Jolt-backed consumer.
@@ -146,7 +165,7 @@ For TCP validation, start `JoltConsumer.exe` first, then run:
 Quick protocol and script checks:
 
 ```powershell
-.\.conda\python.exe -m py_compile dashboard.py data_feed.py orbital.py rebound_to_jolt.py rebound_binary_stream.py
+.\.conda\python.exe -m py_compile dashboard.py data_feed.py orbital.py gmat_future.py rebound_to_jolt.py rails_to_jolt.py rebound_binary_stream.py launcher.py future_wire.py
 .\.conda\python.exe test_binary_protocol.py
 .\.conda\python.exe test_collision.py --scenario two_groups --n 10 --t-end 1 --dt-out 0.2
 ```

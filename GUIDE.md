@@ -17,6 +17,21 @@ REBOUND input file
 
 The browser does not run the N-body simulation. Realtime physics is computed by `rebound_to_jolt.py`; the dashboard receives and displays the latest frames.
 
+The dashboard can also use baked SPICE rail caches:
+
+```text
+CDE2TRK1 rail cache
+  -> rails_to_jolt.py samples rail bodies
+  -> web-created dynamic overlay bodies use REBOUND/rk4/constant backend
+  -> TCP JSONL stream
+  -> dashboard.py listener
+  -> browser WebSocket
+```
+
+In rail mode, large solar-system bodies stay authoritative rail samples. Dynamic
+objects created from the browser are separate overlay entities and default to
+`--dynamic-backend rebound`.
+
 For the intended encounter/docking architecture, JoltConsumer is required:
 
 ```text
@@ -81,6 +96,28 @@ Expected state:
 - body count appears in `sim-info`
 - table updates position, velocity, acceleration, non-gravity acceleration, and orbital elements
 - Orbit View supports drag-to-rotate and wheel-to-zoom
+
+### 2.4 Rail Cache Streamer
+
+For generated SPICE rail caches:
+
+```powershell
+.\.conda\python.exe rails_to_jolt.py `
+  --input temp\rails\solar_system_de440.trk `
+  --mode tcp `
+  --host 127.0.0.1 `
+  --port 7777 `
+  --realtime `
+  --dt-out 120 `
+  --future-horizon 15552000 `
+  --future-samples 720 `
+  --future-max-points 24000 `
+  --dynamic-backend rebound
+```
+
+`--dynamic-backend rebound` keeps rail bodies kinematic but integrates
+web-created dynamic bodies with REBOUND under rail-body gravity. `rk4` and
+`constant` are available for comparison or fallback.
 
 ## 3. Generate Test Inputs
 
@@ -193,10 +230,33 @@ Orbit View is a frontend canvas 3D orthographic projection.
 | `XY` | top-down preset |
 | `XZ` | X-Z preset |
 | `YZ` | Y-Z preset |
+| `Popout` | open a synchronized viewer-only window |
 
 The frontend stores recent trails in memory. The default trail length is 300 frames per body.
 
-## 8. Troubleshooting
+Popout windows use same-origin `BroadcastChannel` snapshots. They inherit the
+current focus/reference body, camera, units, trajectory settings, retained
+history, and future predictions, then keep their own live WebSocket connection.
+
+## 8. Visual Appearance Controls
+
+Viewer visual metadata is separate from collision shape. Changing visual
+geometry does not change Jolt collision/event authority.
+
+Create Body and the body-row context menu `Edit Visual` support:
+
+| Field | Meaning |
+|---|---|
+| `geometry` | sphere, box, cone, cylinder, capsule, or disk |
+| dimensions | geometry-specific display dimensions |
+| `orientation.mode` | velocity, reverse velocity, orbit normal, reverse normal, or Euler |
+| `orientation.forward_axis` | local geometry axis used as "front": `+x`, `-x`, `+y`, `-y`, `+z`, `-z` |
+| yaw/pitch/roll | Euler angles in degrees |
+
+The cone default forward axis is `-z`, so the tip points along velocity. Use the
+Axis dropdown to debug any geometry that appears rotated or reversed.
+
+## 9. Troubleshooting
 
 ### Browser Shows `disconnected`
 

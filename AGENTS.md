@@ -71,7 +71,11 @@ The dashboard now supports both live simulation streams and baked ephemeris rail
 - NASA GMAT is a required local third-party runtime for the maneuver-control and high-fidelity mission-analysis roadmap. Keep the default install under `third_party/gmat/R2026a`, and use `scripts/download_gmat.py --check` when validating a workspace.
 - NASA TechPort project 17827, "Parallel Enhancements of the General Mission Analysis Tool", is the reference for project-level GMAT parallelization. Use `scripts/run_gmat_batch.py` for multicore batches of independent GMAT scripts such as parametric studies, Monte Carlo, dispersion analysis, launch-window sweeps, and large targeting case sets.
 - `rebound_to_jolt.py` can use `gmat_future.py` for dynamic-body future prediction with `--future-backend gmat` while preserving the browser `future_trails` packet format. Keep large SPICE/rail bodies on ephemeris rails; use GMAT future prediction for eligible metadata groups such as `ship`, `probe`, and `debris`.
+- In rail mode, `rails_to_jolt.py --dynamic-backend rebound` is the default path for web-created dynamic overlay bodies. Rail bodies remain sampled kinematic ephemeris bodies; only dynamic overlays are propagated by REBOUND under rail-body external gravity. `rk4` and `constant` remain fallback/debug backends.
+- Future-trail settings are live commands. Keep `future_max_points` caps and asynchronous rail future workers in place; do not reintroduce synchronous long-horizon RK4 prediction on the main stream loop.
 - The browser dashboard is a Vue 3 app built with Vite. Incoming WebSocket packets are parsed and cached in `frontend/src/workers/streamStore.worker.js`; Orbit View consumes typed-array frames in `ThreeOrbitView.vue` while Vue table updates run at a manually adjustable refresh rate. Edit frontend source under `frontend/`, then run `npm run build` to refresh `static/`.
+- Dashboard panels use GridStack drag/resize layout. Popout viewer windows synchronize state through same-origin `BroadcastChannel` snapshots, including retained history, future trails, focus/reference body, units, projection, and camera state.
+- Body viewer appearance is stored in `visual` metadata and is decoupled from collision shape. Supported geometries are sphere, box, cone, cylinder, capsule, and disk. Orientation supports velocity, reverse velocity, orbit normal, reverse normal, Euler angles, and `forward_axis` (`+x/-x/+y/-y/+z/-z`) for online geometry-axis debugging.
 - `launcher.py` is the primary local operator UI for starting processes, importing ephemerides, selecting generated REBOUND or rail inputs, and managing the local GMAT runtime.
 
 ## JoltConsumer Role
@@ -118,6 +122,8 @@ Initial implementation guidance:
 - Expose command input in the browser, but route the command through the dashboard to a runtime authority instead of mutating frontend state only.
 - Support maneuver frames in this order: inertial first, selected-body-relative second, RTN radial/tangential/normal third.
 - Keep large ephemeris rail bodies kinematic; do not apply maneuver commands to SPICE rail bodies.
+- Use `rails_to_jolt.py` dynamic overlay bodies as the first backend target: they already have WebSocket command intake, source-index lookup, runtime state, and a REBOUND dynamic backend.
+- A committed maneuver should update the runtime-owned dynamic state and then stream the updated state back to the dashboard. Frontend-only previews are allowed, but the committed burn must not live only in Vue/Three state.
 - Preserve Jolt as the authority for collision/contact events after maneuvers.
 
 Planned command flow:
@@ -143,6 +149,8 @@ rebound_to_jolt.py -> TCP JSONL -> dashboard.py -> browser WebSocket
 
 Future trajectory visualization is carried by optional `future_trails` JSONL packets. The native predictor uses a copied REBOUND simulation; the GMAT predictor uses `gmat_future.py` and should be enabled through `--future-backend gmat` only for dynamic entities with known physical units and a clear central body.
 
+The current dashboard/runtime handoff is summarized in `docs/current_progress.md`; read it before starting maneuver-control work.
+
 The required collision/event runtime path uses JoltConsumer:
 
 ```text
@@ -155,7 +163,7 @@ Use the local `.conda` interpreter by default:
 
 ```powershell
 npm run build
-.\.conda\python.exe -m py_compile dashboard.py data_feed.py orbital.py gmat_future.py rebound_to_jolt.py rebound_binary_stream.py launcher.py scripts\download_gmat.py scripts\run_gmat_batch.py
+.\.conda\python.exe -m py_compile dashboard.py data_feed.py orbital.py gmat_future.py rebound_to_jolt.py rails_to_jolt.py rebound_binary_stream.py launcher.py future_wire.py scripts\download_gmat.py scripts\run_gmat_batch.py
 .\.conda\python.exe scripts\download_gmat.py --check
 .\.conda\python.exe test_binary_protocol.py
 .\.conda\python.exe test_collision.py --scenario two_groups --n 10 --t-end 1 --dt-out 0.2

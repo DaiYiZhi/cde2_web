@@ -15,8 +15,21 @@ shape is:
 - The dashboard can visualize live JSONL streams, REBOUND-generated streams,
   and baked SPICE rail streams. Orbit View supports body focus, reference-frame
   switching, adjustable trail length, adaptive grid/axis scaling, resizable
-  table/viewer layout, and a pop-out viewer window. High-rate stream parsing
-  and trail caching run in a Web Worker; the table refresh rate is adjustable.
+  draggable panels, and a synchronized pop-out viewer window. High-rate stream
+  parsing and trail caching run in a Web Worker; the table refresh rate is
+  adjustable.
+- Pop-out viewers hydrate through same-origin `BroadcastChannel` snapshots and
+  stay synchronized with focus/reference body, trajectory settings, history,
+  future trails, units, projection, and camera state.
+- The dashboard supports session-local visual appearance metadata for bodies:
+  sphere, box, cone, cylinder, capsule, and disk geometry; velocity/orbit-normal
+  or Euler orientation; and a `forward_axis` debug control for geometry axes.
+- Rail-stream dynamic overlays can now use REBOUND for runtime propagation and
+  future trails with `rails_to_jolt.py --dynamic-backend rebound`, while large
+  SPICE bodies remain authoritative kinematic rail samples.
+- Future-trail traffic has a `future_max_points` cap, bytearray TCP buffering,
+  asynchronous rail future workers, and optional binary future packets. JSON
+  remains the default future wire format unless explicitly changed.
 - Local SPICE import supports multiple BSP kernels, resumable downloads,
   corrupt/incomplete BSP validation, and `CDE2TRK1` rail-cache generation.
 - NASA GMAT is now a required local third-party runtime for the maneuver and
@@ -127,9 +140,14 @@ Orbit View notes:
 
 - Right-click a body row to focus the view or set the reference frame to that
   body.
+- Right-click a body row and choose `Edit Visual` to change viewer-only geometry,
+  dimensions, orientation mode, Euler angles, or local forward axis. These fields
+  are visual metadata only and do not change collision shapes.
 - Use the Trail slider/number input to control retained trajectory length.
-- Drag the splitter between table and viewer to adjust layout.
-- Use `Popout` to open a dedicated viewer window at `/?viewer=1`.
+- Drag and resize dashboard panels to adjust the workspace.
+- Use `Popout` to open a dedicated viewer window at `/?viewer=1`; the popout
+  receives a retained-history/future snapshot and continues following live
+  updates.
 - Use `All` to clear focus and fit the full scene again.
 
 ## Required NASA GMAT Runtime
@@ -340,6 +358,11 @@ Initial scope:
   radial/tangential/normal frame.
 - Apply an immediate impulsive `delta-v`.
 - Display current relative state, command vector, and resulting stream updates.
+- First backend target should be `rails_to_jolt.py` dynamic overlay bodies:
+  they already have WebSocket command intake, source-index lookup, runtime state,
+  and the rail-driven REBOUND dynamic backend.
+- Large rail/SPICE bodies remain kinematic and should reject committed maneuver
+  commands.
 
 Later scope:
 
@@ -391,6 +414,17 @@ Frame types:
 | `future_trails` | Optional predicted trajectory polylines for visualization |
 | `end` | Stream end marker |
 
+Runtime dashboard commands sent back to streamers include:
+
+| Command | Purpose |
+|---|---|
+| `future_settings` | Change future horizon, samples, refresh cadence, and max total future points |
+| `add_body` | Create a dynamic overlay body from the browser |
+| `set_visual` | Update session-local viewer appearance metadata without changing collision shape |
+
+`visual.orientation.forward_axis` controls which local geometry axis is treated
+as the mesh front. It is a viewer/debug field, not a physics attitude model.
+
 ### Binary: `rebound.jolt.kinematic.binary.v1`
 
 Used by `rebound_binary_stream.py` and the C++ `JoltConsumer`. The current dashboard can connect directly to JSONL for visualization, but the intended collision/event runtime requires JoltConsumer or a successor Jolt-backed consumer.
@@ -433,11 +467,14 @@ Use the local `.conda` interpreter:
 
 ```powershell
 npm run build
-.\.conda\python.exe -m py_compile dashboard.py data_feed.py orbital.py gmat_future.py rebound_to_jolt.py rebound_binary_stream.py launcher.py scripts\download_gmat.py scripts\run_gmat_batch.py
+.\.conda\python.exe -m py_compile dashboard.py data_feed.py orbital.py gmat_future.py rebound_to_jolt.py rails_to_jolt.py rebound_binary_stream.py launcher.py future_wire.py scripts\download_gmat.py scripts\run_gmat_batch.py
 .\.conda\python.exe scripts\download_gmat.py --check
 .\.conda\python.exe test_binary_protocol.py
 .\.conda\python.exe test_collision.py --scenario two_groups --n 10 --t-end 1 --dt-out 0.2
 ```
+
+For a compact handoff of the latest dashboard/runtime state, read
+`docs/current_progress.md`.
 
 ## Git Notes
 
