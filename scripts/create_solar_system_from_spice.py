@@ -157,14 +157,24 @@ def bsp_load_order(paths: list[Path]) -> list[Path]:
     return sorted(paths, key=lambda path: (spk_load_rank(path), path.name.lower()))
 
 
+def portable_path(value: Path | str) -> str:
+    path = Path(value)
+    if not path.is_absolute():
+        return path.as_posix()
+    try:
+        return path.resolve().relative_to(ROOT.resolve()).as_posix()
+    except ValueError:
+        return str(path)
+
+
 def source_metadata(args: argparse.Namespace) -> dict[str, Any]:
     metadata = {
-        "bsp": [str(path) for path in args.bsp_paths],
-        "tls": str(Path(args.tls)),
-        "body_config": str(Path(args.body_config)),
+        "bsp": [portable_path(path) for path in args.bsp_paths],
+        "tls": portable_path(args.tls),
+        "body_config": portable_path(args.body_config),
     }
     if hasattr(args, "bsp_load_paths"):
-        metadata["bsp_load_order"] = [str(path) for path in args.bsp_load_paths]
+        metadata["bsp_load_order"] = [portable_path(path) for path in args.bsp_load_paths]
     return metadata
 
 

@@ -37,15 +37,30 @@ if ($consumer) {
     Write-Host "[tests] JoltConsumer: $consumer"
 }
 & $Python -m py_compile `
+    (Join-Path $WorkspaceRoot "dashboard.py") `
+    (Join-Path $WorkspaceRoot "data_feed.py") `
+    (Join-Path $WorkspaceRoot "future_wire.py") `
+    (Join-Path $WorkspaceRoot "gmat_future.py") `
+    (Join-Path $WorkspaceRoot "grouping.py") `
+    (Join-Path $WorkspaceRoot "launcher.py") `
+    (Join-Path $WorkspaceRoot "orbital.py") `
+    (Join-Path $WorkspaceRoot "rails_to_jolt.py") `
+    (Join-Path $WorkspaceRoot "rebound_binary_stream.py") `
     (Join-Path $WorkspaceRoot "rebound_ephemeris.py") `
-    (Join-Path $WorkspaceRoot "rebound_unreal_bridge.py") `
+    (Join-Path $WorkspaceRoot "rebound_to_jolt.py") `
+    (Join-Path $WorkspaceRoot "server.py") `
+    (Join-Path $WorkspaceRoot "scripts\create_many_body_input.py") `
+    (Join-Path $WorkspaceRoot "scripts\create_solar_system_from_spice.py") `
+    (Join-Path $WorkspaceRoot "scripts\download_gmat.py") `
+    (Join-Path $WorkspaceRoot "scripts\download_spice_kernels.py") `
+    (Join-Path $WorkspaceRoot "scripts\run_gmat_batch.py") `
+    (Join-Path $WorkspaceRoot "test_binary_protocol.py") `
+    (Join-Path $WorkspaceRoot "test_collision.py") `
     (Join-Path $WorkspaceRoot "test_rebound_ephemeris.py") `
-    (Join-Path $WorkspaceRoot "test_rebound_unreal_bridge.py") `
-    (Join-Path $WorkspaceRoot "test_rebound_unreal_bridge_tcp.py")
+    (Join-Path $WorkspaceRoot "test_gravity_mixed.py") `
+    (Join-Path $WorkspaceRoot "test_rebound_threads.py")
 
 & $Python (Join-Path $WorkspaceRoot "test_rebound_ephemeris.py")
-& $Python (Join-Path $WorkspaceRoot "test_rebound_unreal_bridge.py")
-& $Python (Join-Path $WorkspaceRoot "test_rebound_unreal_bridge_tcp.py")
 
 if ($Full) {
     & $Python (Join-Path $WorkspaceRoot "test_binary_protocol.py")

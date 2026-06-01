@@ -30,7 +30,7 @@ It does not mean building an Unreal host project.
 ## Minimal Local Build
 
 ```powershell
-cd C:\Users\29863\OneDrive\Desktop\cde2_web
+cd path\to\cde2_web
 .\.conda\python.exe -m pip install -r requirements.txt
 .\.conda\python.exe -m pip install -e rebound-main
 ```

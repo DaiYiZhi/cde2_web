@@ -50,7 +50,7 @@ The direct JSONL dashboard path is still useful for visualization and debugging,
 ### 2.1 Start Dashboard
 
 ```powershell
-cd C:\Users\29863\OneDrive\Desktop\cde2_web
+cd path\to\cde2_web
 .\.conda\python.exe dashboard.py --listen 127.0.0.1:7777 --port 8766
 ```
 
@@ -62,7 +62,7 @@ cd C:\Users\29863\OneDrive\Desktop\cde2_web
 ### 2.2 Start REBOUND Realtime Integration
 
 ```powershell
-cd C:\Users\29863\OneDrive\Desktop\cde2_web
+cd path\to\cde2_web
 .\.conda\python.exe rebound_to_jolt.py `
   --input temp\inputs\many_body_100.bin `
   --mode tcp `

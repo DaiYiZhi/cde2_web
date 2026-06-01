@@ -18,6 +18,7 @@ from pathlib import Path
 from typing import Any
 
 from future_wire import binary_envelope, encode_future_trails_arrays, maybe_encode_future_packet, should_write_binary_future
+from gmat_maneuver import GMATManeuverError, GmatFiniteBurnRequest, plan_finite_burn
 
 
 ROOT = Path(__file__).resolve().parent
@@ -264,6 +265,21 @@ def _command_int(command: dict[str, Any], key: str, fallback: int = -1) -> int:
         return int(float(command.get(key, fallback)))
     except (TypeError, ValueError):
         return fallback
+
+
+def _command_vector3(command: dict[str, Any], key: str, fallback: tuple[float, float, float]) -> tuple[float, float, float]:
+    value = command.get(key)
+    if isinstance(value, (list, tuple)) and len(value) >= 3:
+        try:
+            return (float(value[0]), float(value[1]), float(value[2]))
+        except (TypeError, ValueError):
+            return fallback
+    if isinstance(value, dict):
+        try:
+            return (float(value.get("x", fallback[0])), float(value.get("y", fallback[1])), float(value.get("z", fallback[2])))
+        except (TypeError, ValueError):
+            return fallback
+    return fallback
 
 
 def _normalize_id(value: Any) -> str:
@@ -1211,6 +1227,100 @@ def apply_set_visual_command(
     return False
 
 
+def maneuver_plan_packet(
+    table: RailTable,
+    args: argparse.Namespace,
+    command: dict[str, Any],
+    dynamic_bodies: list[dict[str, Any]],
+    t: float,
+) -> dict[str, Any] | None:
+    if command.get("type") != "command" or command.get("command") != "plan_finite_burn":
+        return None
+    idx = resolve_command_body_idx(table, dynamic_bodies, command)
+    body = next((item for item in dynamic_bodies if int(item.get("source_index", -1)) == idx), None)
+    if body is None:
+        return {
+            "type": "maneuver_plan",
+            "schema": "cde2.maneuver_plan.v1",
+            "ok": False,
+            "command": "plan_finite_burn",
+            "body_id": command.get("body_id"),
+            "source_index": idx,
+            "time": t,
+            "error": "finite-burn planning requires a dynamic overlay body",
+        }
+
+    position_scale = float(args.position_scale or 1.0)
+    if position_scale == 0.0:
+        position_scale = 1.0
+    x, y, z, vx, vy, vz = dynamic_state_at(body, t)
+    request = GmatFiniteBurnRequest(
+        body_id=str(body.get("body_id", f"dynamic_{idx}")),
+        x_km=x * position_scale / 100000.0,
+        y_km=y * position_scale / 100000.0,
+        z_km=z * position_scale / 100000.0,
+        vx_km_s=vx * position_scale / 100000.0,
+        vy_km_s=vy * position_scale / 100000.0,
+        vz_km_s=vz * position_scale / 100000.0,
+        dry_mass_kg=max(1.0, _command_float(command, "dry_mass_kg", 850.0)),
+        fuel_mass_kg=max(0.0, _command_float(command, "fuel_mass_kg", 100.0)),
+        thrust_n=max(1.0e-12, _command_float(command, "thrust_n", 1000.0)),
+        isp_s=max(1.0e-12, _command_float(command, "isp_s", 300.0)),
+        duration_s=max(1.0e-9, _command_float(command, "duration_s", 60.0)),
+        direction=_command_vector3(command, "direction", (1.0, 0.0, 0.0)),
+        axes=str(command.get("axes") or "VNB").strip() or "VNB",
+        central_body=str(command.get("central_body") or "Earth").strip() or "Earth",
+        coordinate_system=str(command.get("coordinate_system") or "").strip(),
+        samples=max(2, min(4096, _command_int(command, "samples", 64))),
+    )
+    try:
+        result = plan_finite_burn(request)
+    except (GMATManeuverError, RuntimeError) as exc:
+        return {
+            "type": "maneuver_plan",
+            "schema": "cde2.maneuver_plan.v1",
+            "ok": False,
+            "command": "plan_finite_burn",
+            "body_id": request.body_id,
+            "source_index": idx,
+            "time": t,
+            "error": str(exc),
+        }
+
+    points = [[sample.x_km * 100000.0 / position_scale, sample.y_km * 100000.0 / position_scale, sample.z_km * 100000.0 / position_scale] for sample in result.samples]
+    final = result.final
+    return {
+        "type": "maneuver_plan",
+        "schema": "cde2.maneuver_plan.v1",
+        "ok": True,
+        "command": "plan_finite_burn",
+        "body_id": result.body_id,
+        "source_index": idx,
+        "time": t,
+        "central_body": result.central_body,
+        "coordinate_system": result.coordinate_system,
+        "axes": result.axes,
+        "duration_s": result.duration_s,
+        "thrust_n": result.thrust_n,
+        "isp_s": result.isp_s,
+        "fuel_used_kg": result.fuel_used_kg,
+        "final_state": {
+            "x": final.x_km * 100000.0 / position_scale,
+            "y": final.y_km * 100000.0 / position_scale,
+            "z": final.z_km * 100000.0 / position_scale,
+            "vx": final.vx_km_s * 100000.0 / position_scale,
+            "vy": final.vy_km_s * 100000.0 / position_scale,
+            "vz": final.vz_km_s * 100000.0 / position_scale,
+            "mass_kg": final.mass_kg,
+        },
+        "trail": {
+            "kind": "finite_burn_preview",
+            "points": points,
+            "dt": result.duration_s / max(1, len(result.samples) - 1),
+        },
+    }
+
+
 def apply_future_settings(args: argparse.Namespace, command: dict[str, Any]) -> bool:
     if command.get("type") != "command" or command.get("command") != "future_settings":
         return False
@@ -1305,6 +1415,10 @@ def run(args: argparse.Namespace) -> None:
                             topology_changed = True
                         elif apply_set_visual_command(table, args, command, dynamic_bodies):
                             visual_changed = True
+                        else:
+                            plan_packet = maneuver_plan_packet(table, args, command, dynamic_bodies, t)
+                            if plan_packet is not None:
+                                sink.write(plan_packet)
                     if topology_changed:
                         dynamic_runtime = None
                         dynamic_runtime = advance_dynamic_bodies(table, args, dynamic_bodies, t, t, dynamic_runtime)

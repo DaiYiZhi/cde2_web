@@ -3,22 +3,22 @@
   "source_schema": "cde2.solar_system.snapshot.v1",
   "source": {
     "bsp": [
-      "C:\\Users\\29863\\OneDrive\\Desktop\\cde2_web\\data\\ephemeris\\mar099s.bsp",
-      "C:\\Users\\29863\\OneDrive\\Desktop\\cde2_web\\data\\ephemeris\\jup365.bsp",
-      "C:\\Users\\29863\\OneDrive\\Desktop\\cde2_web\\data\\ephemeris\\sat441.bsp",
-      "C:\\Users\\29863\\OneDrive\\Desktop\\cde2_web\\data\\ephemeris\\codes_300ast_20100725.bsp",
-      "C:\\Users\\29863\\OneDrive\\Desktop\\cde2_web\\data\\ephemeris\\plu060.bsp",
-      "C:\\Users\\29863\\OneDrive\\Desktop\\cde2_web\\data\\ephemeris\\de440.bsp"
+      "data/ephemeris/mar099s.bsp",
+      "data/ephemeris/jup365.bsp",
+      "data/ephemeris/sat441.bsp",
+      "data/ephemeris/codes_300ast_20100725.bsp",
+      "data/ephemeris/plu060.bsp",
+      "data/ephemeris/de440.bsp"
     ],
-    "tls": "C:\\Users\\29863\\OneDrive\\Desktop\\cde2_web\\data\\ephemeris\\naif0012.tls",
-    "body_config": "C:\\Users\\29863\\OneDrive\\Desktop\\cde2_web\\data\\ephemeris\\body_constants.json",
+    "tls": "data/ephemeris/naif0012.tls",
+    "body_config": "data/ephemeris/body_constants.json",
     "bsp_load_order": [
-      "C:\\Users\\29863\\OneDrive\\Desktop\\cde2_web\\data\\ephemeris\\codes_300ast_20100725.bsp",
-      "C:\\Users\\29863\\OneDrive\\Desktop\\cde2_web\\data\\ephemeris\\jup365.bsp",
-      "C:\\Users\\29863\\OneDrive\\Desktop\\cde2_web\\data\\ephemeris\\mar099s.bsp",
-      "C:\\Users\\29863\\OneDrive\\Desktop\\cde2_web\\data\\ephemeris\\plu060.bsp",
-      "C:\\Users\\29863\\OneDrive\\Desktop\\cde2_web\\data\\ephemeris\\sat441.bsp",
-      "C:\\Users\\29863\\OneDrive\\Desktop\\cde2_web\\data\\ephemeris\\de440.bsp"
+      "data/ephemeris/codes_300ast_20100725.bsp",
+      "data/ephemeris/jup365.bsp",
+      "data/ephemeris/mar099s.bsp",
+      "data/ephemeris/plu060.bsp",
+      "data/ephemeris/sat441.bsp",
+      "data/ephemeris/de440.bsp"
     ]
   },
   "epoch": "2026-05-21 00:00:00 UTC",

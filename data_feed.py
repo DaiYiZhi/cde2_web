@@ -56,6 +56,16 @@ class StreamCommandChannel:
             "vz",
             "radius",
             "visual",
+            "duration_s",
+            "thrust_n",
+            "isp_s",
+            "dry_mass_kg",
+            "fuel_mass_kg",
+            "direction",
+            "axes",
+            "central_body",
+            "coordinate_system",
+            "samples",
         )
         for key in allowed_fields:
             if key in command:
@@ -193,6 +203,8 @@ def dispatch_packet(packet: dict, broadcast: Callable[[dict], None]) -> bool:
         broadcast(convert_snapshot(packet))
     elif ptype == "future_trails":
         broadcast(convert_future_trails(packet))
+    elif ptype == "maneuver_plan":
+        broadcast(packet)
     elif ptype == "end":
         broadcast({"type": "end", "t": packet.get("time", 0.0)})
         return True

@@ -8,7 +8,6 @@ import json
 from pathlib import Path
 
 from rebound_ephemeris import EphemerisTable, precompute
-from rebound_unreal_bridge import EphemerisEngine, handle_packet
 
 
 ROOT = Path(__file__).resolve().parent
@@ -95,50 +94,12 @@ def test_precompute_collision_warning_and_sampling() -> None:
     check_precompute_collision_warning_and_sampling(output_path, header, sample)
 
 
-def check_ephemeris_engine_response(cache_path: Path) -> None:
-    print("\n-- test_ephemeris_engine_response --")
-    args = argparse.Namespace(
-        engine="ephemeris",
-        ephemeris_cache=str(cache_path),
-        default_dt=0.0,
-        gravity_constant=1.0,
-        gravity_scale=1.0,
-        softening_cm=0.0,
-        response_state="auto",
-    )
-    args._orbital_engine = EphemerisEngine(args)
-    response = handle_packet(
-        {
-            "type": "post_jolt_state",
-            "sequence": 11,
-            "fixed_dt": 0.0,
-            "sim_time_seconds": 0.0,
-            "bodies": [
-                {"body_id": "planet_a", "mass_kg": 10.0, "position_cm": [0, 0, 0], "velocity_cm_s": [0, 0, 0]},
-                {"body_id": "ship", "mass_kg": 0.0, "position_cm": [5, 0, 0], "velocity_cm_s": [0, 0, 0]},
-            ],
-        },
-        args,
-    )
-    bodies = {body["body_id"]: body for body in response["bodies"]}
-    check(response["engine"] == "ephemeris", "response is served by ephemeris engine")
-    check(bodies["ship"]["acceleration_cm_s2"][0] < 0.0, "massless ship receives cached-source gravity")
-    check("position_cm" in bodies["planet_a"], "cached massive body returns authoritative state")
-    check("position_cm" not in bodies["ship"], "uncached massless body only returns acceleration")
-
-
-def test_ephemeris_engine_response() -> None:
-    cache_path, _, _ = make_collision_cache()
-    check_ephemeris_engine_response(cache_path)
-
-
 def main() -> None:
     print("=" * 60)
     print("REBOUND ephemeris tests")
     print("=" * 60)
     cache_path, header, sample = make_collision_cache()
     check_precompute_collision_warning_and_sampling(cache_path, header, sample)
-    check_ephemeris_engine_response(cache_path)
     print("\nAll ephemeris tests passed.")
 
 
