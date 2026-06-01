@@ -1676,12 +1676,22 @@ export default {
       } else if (event.type === "maneuver_commit") {
         this.maneuver.status = "active";
         this.maneuver.error = "";
+        this.syncManeuverMassFromEvent(event);
       } else if (event.type === "maneuver_complete") {
         this.maneuver.status = "complete";
         this.maneuver.error = "";
+        this.syncManeuverMassFromEvent(event);
       } else {
         this.maneuver.status = "ready";
         this.maneuver.error = "";
+      }
+    },
+    syncManeuverMassFromEvent(event) {
+      const remaining = Number(event.remaining_fuel_kg);
+      if (Number.isFinite(remaining)) this.maneuver.fuelMass = Math.max(0, remaining);
+      const finalMass = Number(event.final_state?.mass_kg);
+      if (Number.isFinite(finalMass) && Number.isFinite(this.maneuver.fuelMass)) {
+        this.maneuver.dryMass = Math.max(1, finalMass - this.maneuver.fuelMass);
       }
     },
     visualDimensionFields(geometry) {

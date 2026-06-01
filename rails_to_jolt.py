@@ -18,7 +18,12 @@ from pathlib import Path
 from typing import Any
 
 from future_wire import binary_envelope, encode_future_trails_arrays, maybe_encode_future_packet, should_write_binary_future
-from gmat_maneuver import GMATManeuverError, GmatFiniteBurnRequest, plan_finite_burn
+from gmat_maneuver import (
+    GMATManeuverError,
+    GmatFiniteBurnRequest,
+    finite_burn_required_fuel_kg,
+    plan_finite_burn_subprocess,
+)
 
 
 ROOT = Path(__file__).resolve().parent
@@ -287,6 +292,30 @@ def _command_vector3(command: dict[str, Any], key: str, fallback: tuple[float, f
         except (TypeError, ValueError):
             return fallback
     return fallback
+
+
+def _body_tag_float(body: dict[str, Any], key: str, fallback: float) -> float:
+    tags = body.get("tags")
+    if isinstance(tags, dict):
+        try:
+            value = float(tags.get(key, fallback))
+            if value == value:
+                return value
+        except (TypeError, ValueError):
+            pass
+    return fallback
+
+
+def _body_tag_optional_float(body: dict[str, Any], key: str) -> float | None:
+    tags = body.get("tags")
+    if isinstance(tags, dict) and key in tags:
+        try:
+            value = float(tags.get(key))
+            if value == value:
+                return value
+        except (TypeError, ValueError):
+            pass
+    return None
 
 
 def _normalize_id(value: Any) -> str:
@@ -770,6 +799,118 @@ def capped_future_samples(requested: int, body_count: int, max_points: int) -> i
     return samples
 
 
+def future_sample_counts(
+    requested: int,
+    rail_count: int,
+    dynamic_count: int,
+    max_points: int,
+    protected_rail_count: int = 0,
+) -> tuple[int, int]:
+    requested_samples = max(2, int(requested or 2))
+    protected_rail_count = max(0, min(rail_count, protected_rail_count))
+    high_priority_count = dynamic_count + protected_rail_count
+    if max_points <= 0 or high_priority_count <= 0:
+        samples = capped_future_samples(requested_samples, rail_count + dynamic_count, max_points)
+        return samples, samples
+
+    high_priority_samples = min(
+        requested_samples,
+        max(2, max_points // high_priority_count),
+    )
+    background_rail_count = max(0, rail_count - protected_rail_count)
+    remaining = max_points - high_priority_samples * high_priority_count
+    if background_rail_count <= 0 or remaining < background_rail_count * 2:
+        background_rail_samples = 0
+    else:
+        background_rail_samples = min(requested_samples, max(2, remaining // background_rail_count))
+    return background_rail_samples, high_priority_samples
+
+
+def dynamic_reference_rail_indices(table: RailTable, dynamic_bodies: list[dict[str, Any]]) -> set[int]:
+    indices: set[int] = set()
+    for body in dynamic_bodies:
+        tags = body.get("tags") if isinstance(body.get("tags"), dict) else {}
+        for value in (tags.get("frame_idx"), body.get("frame_idx")):
+            try:
+                idx = int(value)
+            except (TypeError, ValueError):
+                continue
+            if 0 <= idx < table.body_count:
+                indices.add(idx)
+        wanted = _normalize_id(tags.get("frame_body_id") or body.get("frame_body_id"))
+        if wanted:
+            for idx, rail_body in enumerate(table.bodies):
+                candidates = {
+                    _normalize_id(rail_body.get("body_id")),
+                    _normalize_id(rail_body.get("display_name")),
+                }
+                if wanted in candidates:
+                    indices.add(idx)
+                    break
+    return indices
+
+
+def rail_future_trails_for_indices(
+    table: RailTable,
+    indices: list[int],
+    t: float,
+    horizon: float,
+    samples: int,
+    scale: float,
+) -> list[dict[str, Any]]:
+    if samples < 2 or not indices:
+        return []
+    dt = horizon / (samples - 1)
+    trails = [
+        {
+            "body_id": table.bodies[i].get("body_id", f"rail_{i}"),
+            "idx": i,
+            "source_index": i,
+            "kind": "rail",
+            "points": [],
+        }
+        for i in indices
+    ]
+    for step in range(samples):
+        sample_t = t + step * dt
+        states = table.sample(sample_t)
+        for trail, i in zip(trails, indices):
+            state = states[i]
+            trail["points"].append(
+                [sample_t, state[0] * scale, state[1] * scale, state[2] * scale]
+            )
+    return trails
+
+
+def rail_future_arrays_for_indices(
+    table: RailTable,
+    indices: list[int],
+    t: float,
+    horizon: float,
+    samples: int,
+    scale: float,
+) -> list[dict[str, Any]]:
+    if samples < 2 or not indices:
+        return []
+    dt = horizon / (samples - 1)
+    values_by_index = {i: array("d") for i in indices}
+    for step in range(samples):
+        sample_t = t + step * dt
+        states = table.sample(sample_t)
+        for i, values in values_by_index.items():
+            state = states[i]
+            values.extend((sample_t, state[0] * scale, state[1] * scale, state[2] * scale))
+    return [
+        {
+            "idx": i,
+            "id": table.bodies[i].get("body_id", f"rail_{i}"),
+            "kind": "rail",
+            "values": values_by_index[i],
+        }
+        for i in indices
+    ]
+
+
 def clone_dynamic_bodies(dynamic_bodies: list[dict[str, Any]] | None) -> list[dict[str, Any]]:
     clones: list[dict[str, Any]] = []
     for body in dynamic_bodies or []:
@@ -778,8 +919,19 @@ def clone_dynamic_bodies(dynamic_bodies: list[dict[str, Any]] | None) -> list[di
         tags = body.get("tags")
         if isinstance(tags, dict):
             clone["tags"] = dict(tags)
+        active_burn = body.get("active_burn")
+        if isinstance(active_burn, dict):
+            cloned_burn = dict(active_burn)
+            samples = active_burn.get("samples")
+            if isinstance(samples, list):
+                cloned_burn["samples"] = [dict(sample) for sample in samples if isinstance(sample, dict)]
+            clone["active_burn"] = cloned_burn
         clones.append(clone)
     return clones
+
+
+def any_active_burn(dynamic_bodies: list[dict[str, Any]] | None) -> bool:
+    return any(isinstance(body.get("active_burn"), dict) for body in dynamic_bodies or [])
 
 
 def future_worker_count(args: argparse.Namespace, task_count: int) -> int:
@@ -791,6 +943,17 @@ def future_worker_count(args: argparse.Namespace, task_count: int) -> int:
     if task_count <= 0:
         return 1
     return min(requested, task_count)
+
+
+def request_future_if_idle(
+    future_worker: FutureTrailWorker | None,
+    t: float,
+    args: argparse.Namespace,
+    dynamic_bodies: list[dict[str, Any]],
+) -> bool:
+    if future_worker is None or any_active_burn(dynamic_bodies):
+        return False
+    return future_worker.request(t, args, dynamic_bodies)
 
 
 def split_evenly(items: list[dict[str, Any]], chunk_count: int) -> list[list[dict[str, Any]]]:
@@ -898,8 +1061,6 @@ def future_trails_packet(
 ) -> dict[str, Any] | None:
     horizon = max(0.0, float(args.future_horizon or 0.0))
     dynamic_prediction = clone_dynamic_bodies(dynamic_bodies)
-    body_count = table.body_count + len(dynamic_prediction)
-    samples = capped_future_samples(args.future_samples, body_count, getattr(args, "future_max_points", 6000))
     if horizon <= 0.0:
         return None
 
@@ -909,27 +1070,24 @@ def future_trails_packet(
     if horizon <= 0.0:
         return None
 
-    dt = horizon / (samples - 1)
-    trails = [
-        {
-            "body_id": body.get("body_id", f"rail_{i}"),
-            "idx": i,
-            "source_index": i,
-            "kind": "rail",
-            "points": [],
-        }
-        for i, body in enumerate(table.bodies)
-    ]
+    protected_indices = dynamic_reference_rail_indices(table, dynamic_prediction) if dynamic_prediction else set()
+    rail_samples, dynamic_samples = future_sample_counts(
+        args.future_samples,
+        table.body_count,
+        len(dynamic_prediction),
+        getattr(args, "future_max_points", 6000),
+        len(protected_indices),
+    )
+    rail_dt = horizon / (rail_samples - 1) if rail_samples >= 2 else 0.0
+    dynamic_dt = horizon / (dynamic_samples - 1)
     scale = args.position_scale
-    for step in range(samples):
-        sample_t = t + step * dt
-        states = table.sample(sample_t)
-        for i, state in enumerate(states):
-            trails[i]["points"].append(
-                [sample_t, state[0] * scale, state[1] * scale, state[2] * scale]
-            )
+    protected = sorted(protected_indices)
+    background = [i for i in range(table.body_count) if i not in protected_indices]
+    trails = []
+    trails.extend(rail_future_trails_for_indices(table, protected, t, horizon, dynamic_samples, scale))
+    trails.extend(rail_future_trails_for_indices(table, background, t, horizon, rail_samples, scale))
     if dynamic_prediction:
-        trails.extend(dynamic_future_trails_parallel(table, t, dt, samples, args, dynamic_prediction))
+        trails.extend(dynamic_future_trails_parallel(table, t, dynamic_dt, dynamic_samples, args, dynamic_prediction))
 
     return {
         "type": "future_trails",
@@ -938,7 +1096,11 @@ def future_trails_packet(
         "time": t,
         "t0": t,
         "horizon": horizon,
-        "dt": dt,
+        "dt": min(value for value in (rail_dt, dynamic_dt) if value > 0.0),
+        "rail_dt": rail_dt,
+        "dynamic_dt": dynamic_dt if dynamic_prediction else None,
+        "rail_samples": rail_samples,
+        "dynamic_samples": dynamic_samples if dynamic_prediction else 0,
         "trails": trails,
     }
 
@@ -951,8 +1113,6 @@ def future_trails_binary_packet(
 ) -> bytes | None:
     horizon = max(0.0, float(args.future_horizon or 0.0))
     dynamic_prediction = clone_dynamic_bodies(dynamic_bodies)
-    body_count = table.body_count + len(dynamic_prediction)
-    samples = capped_future_samples(args.future_samples, body_count, getattr(args, "future_max_points", 6000))
     if horizon <= 0.0:
         return None
 
@@ -962,25 +1122,24 @@ def future_trails_binary_packet(
     if horizon <= 0.0:
         return None
 
-    dt = horizon / (samples - 1)
+    protected_indices = dynamic_reference_rail_indices(table, dynamic_prediction) if dynamic_prediction else set()
+    rail_samples, dynamic_samples = future_sample_counts(
+        args.future_samples,
+        table.body_count,
+        len(dynamic_prediction),
+        getattr(args, "future_max_points", 6000),
+        len(protected_indices),
+    )
+    rail_dt = horizon / (rail_samples - 1) if rail_samples >= 2 else 0.0
+    dynamic_dt = horizon / (dynamic_samples - 1)
     scale = args.position_scale
-    values_by_body = [array("d") for _ in table.bodies]
-    for step in range(samples):
-        sample_t = t + step * dt
-        states = table.sample(sample_t)
-        for i, state in enumerate(states):
-            values_by_body[i].extend((sample_t, state[0] * scale, state[1] * scale, state[2] * scale))
-    trails = [
-        {
-            "idx": i,
-            "id": body.get("body_id", f"rail_{i}"),
-            "kind": "rail",
-            "values": values_by_body[i],
-        }
-        for i, body in enumerate(table.bodies)
-    ]
+    protected = sorted(protected_indices)
+    background = [i for i in range(table.body_count) if i not in protected_indices]
+    trails = []
+    trails.extend(rail_future_arrays_for_indices(table, protected, t, horizon, dynamic_samples, scale))
+    trails.extend(rail_future_arrays_for_indices(table, background, t, horizon, rail_samples, scale))
     if dynamic_prediction:
-        for trail in dynamic_future_trails_parallel(table, t, dt, samples, args, dynamic_prediction):
+        for trail in dynamic_future_trails_parallel(table, t, dynamic_dt, dynamic_samples, args, dynamic_prediction):
             values = array("d")
             for point in trail.get("points", []) or []:
                 if len(point) >= 4:
@@ -999,7 +1158,7 @@ def future_trails_binary_packet(
         time_value=t,
         t0=t,
         horizon=horizon,
-        dt=dt,
+        dt=min(value for value in (rail_dt, dynamic_dt) if value > 0.0),
         trail_arrays=trails,
     )
 
@@ -1050,8 +1209,9 @@ class FutureTrailWorker:
         finally:
             self._pending = None
 
-    def close(self) -> None:
-        self._executor.shutdown(wait=False, cancel_futures=True)
+    def close(self, wait: bool = False) -> None:
+        self._executor.shutdown(wait=wait, cancel_futures=True)
+        self._pending = None
 
 
 def _float_setting(value: Any, fallback: float) -> float:
@@ -1209,6 +1369,29 @@ def _frame_state(
     return None
 
 
+def _central_body_frame_idx(table: RailTable, dynamic_bodies: list[dict[str, Any]], central_body: str) -> int:
+    aliases = {
+        "luna": "moon",
+        "jupiter": "jupiter_barycenter",
+        "saturn": "saturn_barycenter",
+        "uranus": "uranus_barycenter",
+        "neptune": "neptune_barycenter",
+    }
+    candidates = [central_body, aliases.get(_normalize_id(central_body), "")]
+    for candidate in candidates:
+        idx = _frame_idx_by_id(table, dynamic_bodies, candidate)
+        if idx >= 0:
+            return idx
+    return -1
+
+
+def _relative_to_frame_state(
+    state: tuple[float, float, float, float, float, float],
+    frame: tuple[float, float, float, float, float, float],
+) -> tuple[float, float, float, float, float, float]:
+    return tuple(value - origin for value, origin in zip(state, frame))  # type: ignore[return-value]
+
+
 def active_burn_packets(dynamic_bodies: list[dict[str, Any]], t: float) -> list[dict[str, Any]]:
     packets: list[dict[str, Any]] = []
     for body in dynamic_bodies:
@@ -1229,6 +1412,10 @@ def active_burn_packets(dynamic_bodies: list[dict[str, Any]], t: float) -> list[
             tags.pop("maneuver_active", None)
             if active_burn.get("final_mass_kg") is not None:
                 tags["maneuver_last_mass_kg"] = active_burn.get("final_mass_kg")
+            if active_burn.get("dry_mass_kg") is not None:
+                tags["maneuver_dry_mass_kg"] = active_burn.get("dry_mass_kg")
+            if active_burn.get("remaining_fuel_kg") is not None:
+                tags["maneuver_fuel_mass_kg"] = active_burn.get("remaining_fuel_kg")
         body.pop("active_burn", None)
         packets.append(
             {
@@ -1250,6 +1437,7 @@ def active_burn_packets(dynamic_bodies: list[dict[str, Any]], t: float) -> list[
                     "mass_kg": active_burn.get("final_mass_kg"),
                 },
                 "fuel_used_kg": active_burn.get("fuel_used_kg"),
+                "remaining_fuel_kg": active_burn.get("remaining_fuel_kg"),
             }
         )
     return packets
@@ -1318,6 +1506,8 @@ def apply_add_body_command(
                 "frame_mode": frame_mode or "inertial",
                 "frame_idx": frame_idx if frame is not None else None,
                 "frame_body_id": command.get("frame_body_id"),
+                "maneuver_dry_mass_kg": max(1.0, _command_float(command, "dry_mass_kg", 850.0)),
+                "maneuver_fuel_mass_kg": max(0.0, _command_float(command, "fuel_mass_kg", 100.0)),
             },
         }
     )
@@ -1384,7 +1574,20 @@ def maneuver_plan_packet(
     position_scale = float(args.position_scale or 1.0)
     if position_scale == 0.0:
         position_scale = 1.0
-    x, y, z, vx, vy, vz = dynamic_state_at(body, t)
+    central_body = str(command.get("central_body") or "Earth").strip() or "Earth"
+    states = table.sample(t)
+    central_idx = _central_body_frame_idx(table, dynamic_bodies, central_body)
+    central_state = _frame_state(table, states, dynamic_bodies, central_idx, t)
+    body_state = dynamic_state_at(body, t)
+    if central_state is None:
+        central_state = (0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
+    x, y, z, vx, vy, vz = _relative_to_frame_state(body_state, central_state)
+    saved_dry_mass = _body_tag_optional_float(body, "maneuver_dry_mass_kg")
+    saved_fuel_mass = _body_tag_optional_float(body, "maneuver_fuel_mass_kg")
+    requested_dry_mass = max(1.0, _command_float(command, "dry_mass_kg", saved_dry_mass if saved_dry_mass is not None else 850.0))
+    requested_fuel_mass = max(0.0, _command_float(command, "fuel_mass_kg", saved_fuel_mass if saved_fuel_mass is not None else 100.0))
+    if saved_fuel_mass is not None:
+        requested_fuel_mass = min(requested_fuel_mass, max(0.0, saved_fuel_mass))
     request = GmatFiniteBurnRequest(
         body_id=str(body.get("body_id", f"dynamic_{idx}")),
         x_km=x * position_scale / 100000.0,
@@ -1393,19 +1596,19 @@ def maneuver_plan_packet(
         vx_km_s=vx * position_scale / 100000.0,
         vy_km_s=vy * position_scale / 100000.0,
         vz_km_s=vz * position_scale / 100000.0,
-        dry_mass_kg=max(1.0, _command_float(command, "dry_mass_kg", 850.0)),
-        fuel_mass_kg=max(0.0, _command_float(command, "fuel_mass_kg", 100.0)),
+        dry_mass_kg=requested_dry_mass,
+        fuel_mass_kg=requested_fuel_mass,
         thrust_n=max(1.0e-12, _command_float(command, "thrust_n", 1000.0)),
         isp_s=max(1.0e-12, _command_float(command, "isp_s", 300.0)),
         duration_s=max(1.0e-9, _command_float(command, "duration_s", 60.0)),
         direction=_command_vector3(command, "direction", (1.0, 0.0, 0.0)),
         axes=str(command.get("axes") or "VNB").strip() or "VNB",
-        central_body=str(command.get("central_body") or "Earth").strip() or "Earth",
+        central_body=central_body,
         coordinate_system=str(command.get("coordinate_system") or "").strip(),
         samples=max(2, min(4096, _command_int(command, "samples", 64))),
     )
     try:
-        result = plan_finite_burn(request)
+        result = plan_finite_burn_subprocess(request, timeout=getattr(args, "gmat_maneuver_timeout", 180.0))
     except (GMATManeuverError, RuntimeError) as exc:
         return {
             "type": "maneuver_plan" if command_name == "plan_finite_burn" else "maneuver_commit",
@@ -1421,12 +1624,12 @@ def maneuver_plan_packet(
     raw_samples = [
         {
             "t_s": sample.t_s,
-            "x": sample.x_km * 100000.0 / position_scale,
-            "y": sample.y_km * 100000.0 / position_scale,
-            "z": sample.z_km * 100000.0 / position_scale,
-            "vx": sample.vx_km_s * 100000.0 / position_scale,
-            "vy": sample.vy_km_s * 100000.0 / position_scale,
-            "vz": sample.vz_km_s * 100000.0 / position_scale,
+            "x": sample.x_km * 100000.0 / position_scale + central_state[0],
+            "y": sample.y_km * 100000.0 / position_scale + central_state[1],
+            "z": sample.z_km * 100000.0 / position_scale + central_state[2],
+            "vx": sample.vx_km_s * 100000.0 / position_scale + central_state[3],
+            "vy": sample.vy_km_s * 100000.0 / position_scale + central_state[4],
+            "vz": sample.vz_km_s * 100000.0 / position_scale + central_state[5],
             "mass_kg": sample.mass_kg,
         }
         for sample in result.samples
@@ -1451,14 +1654,16 @@ def maneuver_plan_packet(
         "isp_s": result.isp_s,
         "fuel_used_kg": result.fuel_used_kg,
         "final_state": {
-            "x": final.x_km * 100000.0 / position_scale,
-            "y": final.y_km * 100000.0 / position_scale,
-            "z": final.z_km * 100000.0 / position_scale,
-            "vx": final.vx_km_s * 100000.0 / position_scale,
-            "vy": final.vy_km_s * 100000.0 / position_scale,
-            "vz": final.vz_km_s * 100000.0 / position_scale,
+            "x": final.x_km * 100000.0 / position_scale + central_state[0],
+            "y": final.y_km * 100000.0 / position_scale + central_state[1],
+            "z": final.z_km * 100000.0 / position_scale + central_state[2],
+            "vx": final.vx_km_s * 100000.0 / position_scale + central_state[3],
+            "vy": final.vy_km_s * 100000.0 / position_scale + central_state[4],
+            "vz": final.vz_km_s * 100000.0 / position_scale + central_state[5],
             "mass_kg": final.mass_kg,
         },
+        "required_fuel_kg": finite_burn_required_fuel_kg(request),
+        "remaining_fuel_kg": max(0.0, request.fuel_mass_kg - result.fuel_used_kg),
         "trail": {
             "kind": "finite_burn_preview",
             "points": points,
@@ -1469,13 +1674,18 @@ def maneuver_plan_packet(
         return packet
 
     burn_id = str(command.get("burn_id") or next_burn_id())
+    remaining_fuel_kg = max(0.0, request.fuel_mass_kg - result.fuel_used_kg)
+    final_mass_kg = request.dry_mass_kg + remaining_fuel_kg
     body["active_burn"] = {
         "burn_id": burn_id,
         "start_t": float(t),
         "end_t": float(t) + result.duration_s,
         "samples": raw_samples,
         "fuel_used_kg": result.fuel_used_kg,
-        "final_mass_kg": final.mass_kg,
+        "final_mass_kg": final_mass_kg,
+        "dry_mass_kg": request.dry_mass_kg,
+        "initial_fuel_kg": request.fuel_mass_kg,
+        "remaining_fuel_kg": remaining_fuel_kg,
     }
     body["state"] = dynamic_state_at(body, t)
     body["t0"] = float(t)
@@ -1483,6 +1693,8 @@ def maneuver_plan_packet(
     if isinstance(tags, dict):
         tags["active_burn_id"] = burn_id
         tags["maneuver_active"] = True
+        tags["maneuver_dry_mass_kg"] = request.dry_mass_kg
+        tags["maneuver_fuel_mass_kg"] = remaining_fuel_kg
     packet.update(
         {
             "type": "maneuver_commit",
@@ -1568,7 +1780,7 @@ def run(args: argparse.Namespace) -> None:
             wall_start = time.perf_counter()
             lag_warning_count = 0
             if future_worker is not None:
-                future_worker.request(0.0, args, dynamic_bodies)
+                request_future_if_idle(future_worker, 0.0, args, dynamic_bodies)
                 next_future_t = effective_future_every(args, dt_out)
             try:
                 for t in iter_times(t_end, dt_out):
@@ -1621,30 +1833,31 @@ def run(args: argparse.Namespace) -> None:
                             future_worker.close()
                         future_worker = FutureTrailWorker(args.input) if args.future_horizon > 0.0 else None
                         if args.future_horizon > 0.0:
-                            if future_worker is not None and future_worker.request(t, args, dynamic_bodies):
+                            if request_future_if_idle(future_worker, t, args, dynamic_bodies):
                                 next_future_t = t + effective_future_every(args, dt_out)
                     if settings_changed:
                         if future_worker is not None:
                             future_worker.close()
                         future_worker = FutureTrailWorker(args.input) if args.future_horizon > 0.0 else None
                         if future_worker is not None:
-                            if future_worker.request(t, args, dynamic_bodies):
+                            if request_future_if_idle(future_worker, t, args, dynamic_bodies):
                                 next_future_t = t + effective_future_every(args, dt_out)
                         else:
                             next_future_t = float("inf")
                     if maneuver_changed and not topology_changed:
                         dynamic_runtime = None
                         sink.write(snapshot_packet(table, states, t, args, dynamic_bodies))
-                        if future_worker is not None and future_worker.request(t, args, dynamic_bodies):
+                        if request_future_if_idle(future_worker, t, args, dynamic_bodies):
                             next_future_t = t + effective_future_every(args, dt_out)
                     elif visual_changed and not topology_changed:
                         sink.write(snapshot_packet(table, states, t, args, dynamic_bodies))
                     if future_worker is not None:
                         packet = future_worker.pop_ready()
                         if packet is not None:
-                            sink.write_future(packet, args)
+                            if not any_active_burn(dynamic_bodies):
+                                sink.write_future(packet, args)
                         if t + 1.0e-9 >= next_future_t:
-                            if future_worker.request(t, args, dynamic_bodies):
+                            if request_future_if_idle(future_worker, t, args, dynamic_bodies):
                                 future_every = effective_future_every(args, dt_out)
                                 next_future_t = t + future_every
                     if args.realtime:
@@ -1661,7 +1874,7 @@ def run(args: argparse.Namespace) -> None:
                     packet = future_worker.pop_ready(wait=True)
                     if packet is not None:
                         sink.write_future(packet, args)
-                    future_worker.close()
+                    future_worker.close(wait=True)
             sink.write({"type": "end", "schema": SCHEMA, "time": t_end})
     finally:
         table.close()
@@ -1688,6 +1901,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--dynamic-max-step", type=float, default=60.0, help="Maximum integration step for web-created dynamic bodies, in seconds.")
     parser.add_argument("--dynamic-softening", type=float, default=0.0, help="Gravity softening length for dynamic bodies, in rail distance units.")
     parser.add_argument("--no-dynamic-gravity", dest="dynamic_gravity", action="store_false", help="Use constant-velocity overlays for web-created bodies.")
+    parser.add_argument("--gmat-maneuver-timeout", type=float, default=180.0, help="GMAT finite-burn subprocess timeout in seconds.")
     parser.set_defaults(dynamic_gravity=True)
     parser.add_argument("--mode", choices=("stdout", "file", "tcp", "udp"), default="stdout")
     parser.add_argument("--output", default=str(DEFAULT_OUTPUT), help="File output path.")

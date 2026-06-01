@@ -318,6 +318,26 @@ function sameFutureTime(a, b) {
   return Math.abs(a - b) <= scale * 1.0e-9;
 }
 
+function interpolateFuturePoint(left, right, time) {
+  if (!left || !right || time == null) return null;
+  const leftTime = Number(left.t);
+  const rightTime = Number(right.t);
+  const targetTime = Number(time);
+  if (!Number.isFinite(leftTime) || !Number.isFinite(rightTime) || !Number.isFinite(targetTime)) return null;
+  if (sameFutureTime(leftTime, targetTime)) return left;
+  if (sameFutureTime(rightTime, targetTime)) return right;
+  const span = rightTime - leftTime;
+  if (!Number.isFinite(span) || Math.abs(span) <= 1.0e-12) return null;
+  const alpha = (targetTime - leftTime) / span;
+  if (alpha < 0 || alpha > 1) return null;
+  return {
+    t: targetTime,
+    x: left.x + (right.x - left.x) * alpha,
+    y: left.y + (right.y - left.y) * alpha,
+    z: left.z + (right.z - left.z) * alpha,
+  };
+}
+
 function futurePointForBodyAt(idx, time) {
   const trail = futureTrailForBody(idx);
   const length = futureTrailLength(trail);
@@ -333,6 +353,7 @@ function futurePointForBodyAt(idx, time) {
   }
   if (lo < length && sameFutureTime(futurePointTime(trail, lo), time)) return futurePointAt(trail, lo);
   if (hi >= 0 && sameFutureTime(futurePointTime(trail, hi), time)) return futurePointAt(trail, hi);
+  if (hi >= 0 && lo < length) return interpolateFuturePoint(futurePointAt(trail, hi), futurePointAt(trail, lo), time);
   return null;
 }
 

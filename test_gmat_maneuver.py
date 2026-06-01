@@ -8,6 +8,7 @@ import math
 from gmat_maneuver import (
     GMATManeuverError,
     GmatFiniteBurnRequest,
+    finite_burn_required_fuel_kg,
     plan_finite_burn,
 )
 
@@ -61,12 +62,43 @@ def test_plan_finite_burn_rejects_zero_direction() -> None:
         raise AssertionError("zero direction should fail")
 
 
+def test_plan_finite_burn_rejects_insufficient_fuel_before_gmat() -> None:
+    print("\n-- test_plan_finite_burn_rejects_insufficient_fuel_before_gmat --")
+    request = GmatFiniteBurnRequest(fuel_mass_kg=0.0, thrust_n=10.0, isp_s=300.0, duration_s=1.0)
+    try:
+        plan_finite_burn(request)
+    except GMATManeuverError as exc:
+        check("insufficient fuel" in str(exc), "insufficient fuel is rejected before GMAT propagation")
+    else:
+        raise AssertionError("insufficient fuel should fail")
+
+
+def test_plan_finite_burn_rejects_degenerate_vnb_axes() -> None:
+    print("\n-- test_plan_finite_burn_rejects_degenerate_vnb_axes --")
+    request = GmatFiniteBurnRequest(vx_km_s=0.0, vy_km_s=0.0, vz_km_s=0.0, fuel_mass_kg=10.0)
+    try:
+        plan_finite_burn(request)
+    except GMATManeuverError as exc:
+        check("axes require a non-zero" in str(exc), "degenerate VNB axes are rejected before GMAT initialization")
+    else:
+        raise AssertionError("degenerate VNB axes should fail")
+
+
+def test_finite_burn_required_fuel() -> None:
+    print("\n-- test_finite_burn_required_fuel --")
+    request = GmatFiniteBurnRequest(thrust_n=10.0, isp_s=300.0, duration_s=1.0)
+    check(abs(finite_burn_required_fuel_kg(request) - 0.0033978933) < 1.0e-9, "required fuel uses thrust over Isp*g0")
+
+
 def main() -> None:
     print("=" * 60)
     print("GMAT maneuver tests")
     print("=" * 60)
     test_plan_finite_burn_changes_state_and_mass()
     test_plan_finite_burn_rejects_zero_direction()
+    test_plan_finite_burn_rejects_insufficient_fuel_before_gmat()
+    test_plan_finite_burn_rejects_degenerate_vnb_axes()
+    test_finite_burn_required_fuel()
     print("\nAll GMAT maneuver tests passed.")
 
 

@@ -7,7 +7,12 @@ units: km, km/s, kg, N, seconds.
 
 from __future__ import annotations
 
+import argparse
+import json
 import math
+import subprocess
+import sys
+import tempfile
 import threading
 from dataclasses import dataclass
 from pathlib import Path
@@ -23,6 +28,8 @@ from gmat_future import (
 
 
 _GMAT_MANEUVER_LOCK = threading.Lock()
+STANDARD_GRAVITY_M_S2 = 9.81
+ALLOWED_THRUSTER_AXES = {"VNB", "LVLH", "MJ2000Eq", "SpacecraftBody"}
 
 
 class GMATManeuverError(RuntimeError):
@@ -100,6 +107,205 @@ def plan_finite_burn(
             raise
         except Exception as exc:
             raise GMATManeuverError(str(exc)) from exc
+
+
+def plan_finite_burn_subprocess(
+    request: GmatFiniteBurnRequest,
+    *,
+    gmat_dir: str | Path = DEFAULT_GMAT_DIR,
+    timeout: float = 180.0,
+) -> GmatFiniteBurnResult:
+    """Run GMAT in a child process so native API faults cannot kill the caller."""
+
+    _validate_request(request)
+    output_path = ""
+    try:
+        with tempfile.NamedTemporaryFile(prefix="cde2_gmat_burn_", suffix=".json", delete=False) as output:
+            output_path = output.name
+        payload = {
+            "gmat_dir": str(gmat_dir),
+            "request": finite_burn_request_to_dict(request),
+        }
+        completed = subprocess.run(
+            [sys.executable, str(Path(__file__).resolve()), "finite-burn-json", "--output", output_path],
+            input=json.dumps(payload, separators=(",", ":")),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            timeout=max(1.0, float(timeout or 180.0)),
+            check=False,
+        )
+        data = _read_subprocess_response(output_path, completed.stdout)
+        if completed.returncode != 0:
+            error = _subprocess_error_message(completed.returncode, data, completed.stderr, completed.stdout)
+            raise GMATManeuverError(error)
+        if not data.get("ok"):
+            raise GMATManeuverError(str(data.get("error") or "GMAT finite burn subprocess failed"))
+        result_data = data.get("result")
+        if not isinstance(result_data, dict):
+            raise GMATManeuverError("GMAT finite burn subprocess returned no result")
+        return finite_burn_result_from_dict(result_data)
+    except subprocess.TimeoutExpired as exc:
+        raise GMATManeuverError(f"GMAT finite burn subprocess timed out after {timeout:g}s") from exc
+    finally:
+        if output_path:
+            try:
+                Path(output_path).unlink()
+            except OSError:
+                pass
+
+
+def finite_burn_request_to_dict(request: GmatFiniteBurnRequest) -> dict[str, object]:
+    return {
+        "body_id": request.body_id,
+        "x_km": request.x_km,
+        "y_km": request.y_km,
+        "z_km": request.z_km,
+        "vx_km_s": request.vx_km_s,
+        "vy_km_s": request.vy_km_s,
+        "vz_km_s": request.vz_km_s,
+        "dry_mass_kg": request.dry_mass_kg,
+        "fuel_mass_kg": request.fuel_mass_kg,
+        "thrust_n": request.thrust_n,
+        "isp_s": request.isp_s,
+        "duration_s": request.duration_s,
+        "direction": list(request.direction),
+        "axes": request.axes,
+        "central_body": request.central_body,
+        "coordinate_system": request.coordinate_system,
+        "epoch": request.epoch,
+        "samples": request.samples,
+        "initial_step_s": request.initial_step_s,
+        "accuracy": request.accuracy,
+        "decrement_mass": request.decrement_mass,
+    }
+
+
+def finite_burn_request_from_dict(data: dict[str, object]) -> GmatFiniteBurnRequest:
+    direction = data.get("direction", (1.0, 0.0, 0.0))
+    if not isinstance(direction, (list, tuple)) or len(direction) != 3:
+        raise GMATManeuverError("direction must contain three values")
+    return GmatFiniteBurnRequest(
+        body_id=str(data.get("body_id", "CDE2BurnSat")),
+        x_km=float(data.get("x_km", 7000.0)),
+        y_km=float(data.get("y_km", 0.0)),
+        z_km=float(data.get("z_km", 0.0)),
+        vx_km_s=float(data.get("vx_km_s", 0.0)),
+        vy_km_s=float(data.get("vy_km_s", 7.5)),
+        vz_km_s=float(data.get("vz_km_s", 0.0)),
+        dry_mass_kg=float(data.get("dry_mass_kg", 850.0)),
+        fuel_mass_kg=float(data.get("fuel_mass_kg", 100.0)),
+        thrust_n=float(data.get("thrust_n", 1000.0)),
+        isp_s=float(data.get("isp_s", 300.0)),
+        duration_s=float(data.get("duration_s", 60.0)),
+        direction=(float(direction[0]), float(direction[1]), float(direction[2])),
+        axes=str(data.get("axes", "VNB")),
+        central_body=str(data.get("central_body", "Earth")),
+        coordinate_system=str(data.get("coordinate_system", "")),
+        epoch=str(data.get("epoch", "01 Jan 2026 00:00:00.000")),
+        samples=int(float(data.get("samples", 2))),
+        initial_step_s=float(data.get("initial_step_s", 10.0)),
+        accuracy=float(data.get("accuracy", 1.0e-10)),
+        decrement_mass=bool(data.get("decrement_mass", True)),
+    )
+
+
+def finite_burn_result_to_dict(result: GmatFiniteBurnResult) -> dict[str, object]:
+    return {
+        "body_id": result.body_id,
+        "central_body": result.central_body,
+        "coordinate_system": result.coordinate_system,
+        "axes": result.axes,
+        "duration_s": result.duration_s,
+        "thrust_n": result.thrust_n,
+        "isp_s": result.isp_s,
+        "fuel_used_kg": result.fuel_used_kg,
+        "samples": [
+            {
+                "t_s": sample.t_s,
+                "x_km": sample.x_km,
+                "y_km": sample.y_km,
+                "z_km": sample.z_km,
+                "vx_km_s": sample.vx_km_s,
+                "vy_km_s": sample.vy_km_s,
+                "vz_km_s": sample.vz_km_s,
+                "mass_kg": sample.mass_kg,
+            }
+            for sample in result.samples
+        ],
+    }
+
+
+def finite_burn_result_from_dict(data: dict[str, object]) -> GmatFiniteBurnResult:
+    raw_samples = data.get("samples")
+    if not isinstance(raw_samples, list) or not raw_samples:
+        raise GMATManeuverError("GMAT finite burn result has no samples")
+    samples: list[GmatFiniteBurnSample] = []
+    for raw_sample in raw_samples:
+        if not isinstance(raw_sample, dict):
+            raise GMATManeuverError("GMAT finite burn sample must be an object")
+        samples.append(
+            GmatFiniteBurnSample(
+                t_s=float(raw_sample.get("t_s", 0.0)),
+                x_km=float(raw_sample.get("x_km", 0.0)),
+                y_km=float(raw_sample.get("y_km", 0.0)),
+                z_km=float(raw_sample.get("z_km", 0.0)),
+                vx_km_s=float(raw_sample.get("vx_km_s", 0.0)),
+                vy_km_s=float(raw_sample.get("vy_km_s", 0.0)),
+                vz_km_s=float(raw_sample.get("vz_km_s", 0.0)),
+                mass_kg=float(raw_sample.get("mass_kg", 0.0)),
+            )
+        )
+    return GmatFiniteBurnResult(
+        body_id=str(data.get("body_id", "CDE2BurnSat")),
+        central_body=str(data.get("central_body", "Earth")),
+        coordinate_system=str(data.get("coordinate_system", "")),
+        axes=str(data.get("axes", "VNB")),
+        duration_s=float(data.get("duration_s", samples[-1].t_s)),
+        thrust_n=float(data.get("thrust_n", 0.0)),
+        isp_s=float(data.get("isp_s", 0.0)),
+        fuel_used_kg=float(data.get("fuel_used_kg", 0.0)),
+        samples=samples,
+    )
+
+
+def _read_subprocess_response(output_path: str, stdout_text: str) -> dict[str, object]:
+    text = ""
+    try:
+        text = Path(output_path).read_text(encoding="utf-8").strip()
+    except OSError:
+        pass
+    if not text:
+        text = stdout_text.strip()
+    if not text:
+        return {}
+    try:
+        return json.loads(text)
+    except json.JSONDecodeError:
+        for line in reversed(text.splitlines()):
+            line = line.strip()
+            if line.startswith("{") and line.endswith("}"):
+                try:
+                    return json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+    return {}
+
+
+def _subprocess_error_message(
+    returncode: int,
+    data: dict[str, object],
+    stderr_text: str,
+    stdout_text: str,
+) -> str:
+    if data.get("error"):
+        detail = str(data["error"])
+    else:
+        detail = (stderr_text or stdout_text or "").strip()
+    if detail:
+        detail = detail[-2000:]
+        return f"GMAT finite burn subprocess failed with exit code {returncode}: {detail}"
+    return f"GMAT finite burn subprocess failed with exit code {returncode}"
 
 
 def _plan_finite_burn_with_loaded_gmat(gmat, request: GmatFiniteBurnRequest) -> GmatFiniteBurnResult:
@@ -230,6 +436,36 @@ def _validate_request(request: GmatFiniteBurnRequest) -> None:
         raise GMATManeuverError("duration_s must be positive")
     if int(request.samples) < 2:
         raise GMATManeuverError("samples must be at least 2")
+    if request.axes not in ALLOWED_THRUSTER_AXES:
+        allowed = ", ".join(sorted(ALLOWED_THRUSTER_AXES))
+        raise GMATManeuverError(f"axes must be one of: {allowed}")
+    _validate_local_axes_geometry(request)
+    required_fuel = finite_burn_required_fuel_kg(request)
+    if request.fuel_mass_kg + 1.0e-9 < required_fuel:
+        raise GMATManeuverError(
+            "insufficient fuel for finite burn: "
+            f"need {required_fuel:.9g} kg, available {request.fuel_mass_kg:.9g} kg"
+        )
+
+
+def finite_burn_required_fuel_kg(request: GmatFiniteBurnRequest) -> float:
+    return float(request.thrust_n) * float(request.duration_s) / (float(request.isp_s) * STANDARD_GRAVITY_M_S2)
+
+
+def _validate_local_axes_geometry(request: GmatFiniteBurnRequest) -> None:
+    if request.axes not in {"VNB", "LVLH"}:
+        return
+    r = (float(request.x_km), float(request.y_km), float(request.z_km))
+    v = (float(request.vx_km_s), float(request.vy_km_s), float(request.vz_km_s))
+    r_norm = _vector_norm(r)
+    v_norm = _vector_norm(v)
+    h_norm = _vector_norm(_cross(r, v))
+    if r_norm <= 1.0e-9:
+        raise GMATManeuverError(f"{request.axes} axes require a non-zero central-body-relative position")
+    if v_norm <= 1.0e-12:
+        raise GMATManeuverError(f"{request.axes} axes require a non-zero central-body-relative velocity")
+    if h_norm <= max(1.0e-12, r_norm * v_norm * 1.0e-12):
+        raise GMATManeuverError(f"{request.axes} axes are undefined when position and velocity are parallel")
 
 
 def _unit_vector(values: tuple[float, float, float]) -> tuple[float, float, float]:
@@ -238,6 +474,18 @@ def _unit_vector(values: tuple[float, float, float]) -> tuple[float, float, floa
     if not math.isfinite(mag) or mag <= 0.0:
         raise GMATManeuverError("direction must be non-zero")
     return x / mag, y / mag, z / mag
+
+
+def _vector_norm(values: tuple[float, float, float]) -> float:
+    return math.sqrt(sum(value * value for value in values))
+
+
+def _cross(a: tuple[float, float, float], b: tuple[float, float, float]) -> tuple[float, float, float]:
+    return (
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    )
 
 
 def _sample_from_state(t_s: float, state, fallback_mass_kg: float) -> GmatFiniteBurnSample:
@@ -260,3 +508,43 @@ def _total_mass(sat, request: GmatFiniteBurnRequest) -> float:
         return float(sat.GetField("TotalMass"))
     except Exception:
         return request.dry_mass_kg + request.fuel_mass_kg
+
+
+def _write_cli_response(response: dict[str, object], output_path: str) -> None:
+    text = json.dumps(response, separators=(",", ":"))
+    if output_path:
+        Path(output_path).write_text(text, encoding="utf-8")
+    else:
+        sys.stdout.write(text)
+
+
+def _run_finite_burn_json_cli(args: argparse.Namespace) -> int:
+    try:
+        payload = json.loads(sys.stdin.read() or "{}")
+        request_data = payload.get("request", payload)
+        if not isinstance(request_data, dict):
+            raise GMATManeuverError("request must be an object")
+        request = finite_burn_request_from_dict(request_data)
+        gmat_dir = payload.get("gmat_dir", DEFAULT_GMAT_DIR)
+        result = plan_finite_burn(request, gmat_dir=gmat_dir)
+        _write_cli_response({"ok": True, "result": finite_burn_result_to_dict(result)}, args.output)
+        return 0
+    except Exception as exc:
+        _write_cli_response({"ok": False, "error": str(exc)}, args.output)
+        return 1
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="GMAT finite-burn helper utilities.")
+    subparsers = parser.add_subparsers(dest="command")
+    burn_parser = subparsers.add_parser("finite-burn-json", help="Run one finite burn from stdin JSON.")
+    burn_parser.add_argument("--output", default="", help="Optional JSON output path.")
+    args = parser.parse_args(argv)
+    if args.command == "finite-burn-json":
+        return _run_finite_burn_json_cli(args)
+    parser.print_help()
+    return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
