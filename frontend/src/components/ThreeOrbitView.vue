@@ -48,6 +48,7 @@ let cameraEmitTimer = null;
 const bodyMeshes = new Map();
 const historyLines = new Map();
 const futureLines = new Map();
+const maneuverLines = new Map();
 const materialCache = new Map();
 const geometryCache = new Map();
 const GRID_REDRAW_INTERVAL_MS = 90;
@@ -73,7 +74,8 @@ function materialKey(kind, group, opacity) {
 function getMaterial(kind, group, opacity = 1) {
   const key = materialKey(kind, group, opacity);
   if (materialCache.has(key)) return materialCache.get(key);
-  const params = { color: new THREE.Color(colorForGroup(group)), transparent: opacity < 1, opacity };
+  const color = kind === "maneuver" ? "#ffd166" : colorForGroup(group);
+  const params = { color: new THREE.Color(color), transparent: opacity < 1, opacity };
   const material = kind === "mesh" ? new THREE.MeshBasicMaterial(params) : new THREE.LineBasicMaterial(params);
   materialCache.set(key, material);
   return material;
@@ -225,12 +227,13 @@ function updateBodyMeshes(frame) {
   removeMissing(bodyMeshes, live, false);
 }
 
-function updateLineMap(map, segments, opacity) {
+function updateLineMap(map, segments, opacity, materialKind = "line") {
   const live = new Set();
   for (const segment of segments || []) {
     const key = String(segment.idx);
     live.add(key);
-    const line = ensureLine(map, key, segment.group, opacity);
+    const line = ensureLine(map, key, materialKind === "maneuver" ? "maneuver" : segment.group, opacity);
+    if (materialKind === "maneuver") line.material = getMaterial("maneuver", "maneuver", opacity);
     updateLine(line, segment.points);
     line.visible = segment.points.length >= 6;
   }
@@ -369,6 +372,7 @@ function applyFrame(frame) {
   updateBodyMeshes(frame);
   updateLineMap(historyLines, frame.historySegments, 0.46);
   updateLineMap(futureLines, frame.futureSegments, 0.78);
+  updateLineMap(maneuverLines, frame.maneuverSegments, 0.95, "maneuver");
   drawGrid();
   updateHud();
 }
@@ -466,10 +470,11 @@ onBeforeUnmount(() => {
   controls?.dispose();
   disposeGroupChildren(gridGroup);
   for (const object of [...bodyMeshes.values()]) contentGroup?.remove(object);
-  for (const object of [...historyLines.values(), ...futureLines.values()]) object.geometry?.dispose();
+  for (const object of [...historyLines.values(), ...futureLines.values(), ...maneuverLines.values()]) object.geometry?.dispose();
   bodyMeshes.clear();
   historyLines.clear();
   futureLines.clear();
+  maneuverLines.clear();
   for (const material of materialCache.values()) material.dispose();
   materialCache.clear();
   for (const geometry of geometryCache.values()) geometry.dispose();

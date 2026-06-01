@@ -216,7 +216,43 @@
         </section>
       </div>
 
-      <div class="grid-stack-item" gs-id="events" gs-x="7" gs-y="10" gs-w="5" gs-h="3" gs-min-w="3" gs-min-h="2">
+      <div class="grid-stack-item" gs-id="maneuver" gs-x="7" gs-y="10" gs-w="5" gs-h="4" gs-min-w="4" gs-min-h="3">
+        <section class="grid-stack-item-content panel maneuver-panel">
+        <div class="chart-header"><span>Maneuver</span></div>
+        <div class="maneuver-grid">
+          <label><span>Target</span><select v-model.number="maneuver.targetIdx"><option :value="null">dynamic body</option><option v-for="body in maneuverTargets" :key="body.idx" :value="body.idx">{{ body.id }}</option></select></label>
+          <label><span>Central</span><select v-model="maneuver.centralBody"><option v-for="body in gmatCentralBodies" :key="body" :value="body">{{ body }}</option></select></label>
+          <label><span>Axes</span><select v-model="maneuver.axes"><option value="VNB">VNB</option><option value="LVLH">LVLH</option><option value="MJ2000Eq">MJ2000Eq</option></select></label>
+          <label><span>Duration {{ timeUnit }}</span><input v-model.number="maneuver.duration" type="number" min="0" step="any"></label>
+          <label><span>Thrust N</span><input v-model.number="maneuver.thrust" type="number" min="0" step="any"></label>
+          <label><span>Isp s</span><input v-model.number="maneuver.isp" type="number" min="0" step="any"></label>
+          <label><span>Dry kg</span><input v-model.number="maneuver.dryMass" type="number" min="0" step="any"></label>
+          <label><span>Fuel kg</span><input v-model.number="maneuver.fuelMass" type="number" min="0" step="any"></label>
+          <label><span>Dir X</span><input v-model.number="maneuver.direction.x" type="number" step="any"></label>
+          <label><span>Dir Y</span><input v-model.number="maneuver.direction.y" type="number" step="any"></label>
+          <label><span>Dir Z</span><input v-model.number="maneuver.direction.z" type="number" step="any"></label>
+          <label><span>Samples</span><input v-model.number="maneuver.samples" type="number" min="2" max="4096" step="1"></label>
+        </div>
+        <div class="maneuver-actions">
+          <button class="tool-button" type="button" @click="useFocusForManeuver">Use Focus</button>
+          <button class="tool-button" type="button" :disabled="!canSendManeuver" @click="sendManeuverPreview">Preview</button>
+          <button class="tool-button primary" type="button" :disabled="!canCommitManeuver" @click="sendManeuverCommit">Commit</button>
+        </div>
+        <div class="maneuver-status" :data-state="maneuver.status">
+          <span>{{ maneuverStatusText }}</span>
+          <span v-if="maneuver.lastResult?.burn_id">burn {{ maneuver.lastResult.burn_id }}</span>
+        </div>
+        <div v-if="maneuver.lastResult?.ok" class="maneuver-result">
+          <span>fuel {{ fmt(maneuver.lastResult.fuel_used_kg, 4) }} kg</span>
+          <span>mass {{ fmt(maneuver.lastResult.final_state?.mass_kg, 4) }} kg</span>
+          <span>end {{ fmtTime(maneuver.lastResult.end_time ?? (maneuver.lastResult.time + maneuver.lastResult.duration_s), 4) }} {{ timeUnit }}</span>
+          <span>v {{ fmtVelocity(maneuverFinalSpeed, 4) }} {{ distanceUnit }}/{{ timeUnit }}</span>
+        </div>
+        <div v-if="maneuver.error" class="maneuver-error">{{ maneuver.error }}</div>
+        </section>
+      </div>
+
+      <div class="grid-stack-item" gs-id="events" gs-x="7" gs-y="14" gs-w="5" gs-h="3" gs-min-w="3" gs-min-h="2">
         <section class="grid-stack-item-content panel event-panel">
         <div class="chart-header"><span>Events</span></div>
         <div ref="eventLog" class="event-log">
@@ -327,6 +363,8 @@ const VISUAL_DIMENSION_FIELDS = {
   disk: ["radius", "thickness"],
 };
 const GROUP_ORDER = ["star", "planet", "dwarf_planet", "moon", "asteroid", "kbo", "ship", "probe", "debris", "unknown"];
+const MANEUVER_GROUPS = new Set(["ship", "probe", "debris"]);
+const GMAT_CENTRAL_BODIES = ["Earth", "Luna", "Mars", "Sun", "Jupiter", "Saturn"];
 const GROUP_LABELS = {
   star: "恒星 Star",
   planet: "行星 Planet",
@@ -359,7 +397,8 @@ const DEFAULT_PANEL_LAYOUT = [
   { id: "orbit", x: 7, y: 0, w: 5, h: 5 },
   { id: "spawn", x: 7, y: 5, w: 5, h: 5 },
   { id: "energy", x: 0, y: 10, w: 7, h: 3 },
-  { id: "events", x: 7, y: 10, w: 5, h: 3 },
+  { id: "maneuver", x: 7, y: 10, w: 5, h: 4 },
+  { id: "events", x: 7, y: 14, w: 5, h: 3 },
 ];
 
 function clamp(v, min, max) {
@@ -509,6 +548,22 @@ export default {
           },
         },
       },
+      maneuver: {
+        targetIdx: null,
+        centralBody: "Earth",
+        axes: "VNB",
+        duration: 60,
+        thrust: 1000,
+        isp: 300,
+        dryMass: 850,
+        fuelMass: 100,
+        direction: { x: 1, y: 0, z: 0 },
+        samples: 64,
+        status: "idle",
+        error: "",
+        lastResult: null,
+        pendingCommand: "",
+      },
       columns: [
         { key: "m", label: "Mass", group: "基础", fmt: (v) => this.fmt(v, 3) },
         { key: "r", label: "Radius", group: "基础", unit: "distance", fmt: (v) => this.fmtDistance(v, 4) },
@@ -543,6 +598,7 @@ export default {
     groupColors() { return GROUP_COLORS; },
     distanceUnits() { return Object.keys(DISTANCE_UNIT_KM); },
     timeUnits() { return Object.keys(TIME_UNIT_SECONDS); },
+    gmatCentralBodies() { return GMAT_CENTRAL_BODIES; },
     visualGeometries() { return VISUAL_GEOMETRIES; },
     visualOrientationModes() { return VISUAL_ORIENTATION_MODES; },
     visualForwardAxes() { return VISUAL_FORWARD_AXES; },
@@ -591,6 +647,37 @@ export default {
     },
     recentEvents() {
       return this.state.events.slice(-50);
+    },
+    maneuverTargets() {
+      return this.state.bodies.filter((body) => {
+        const group = this.bodyGroup(body);
+        const tags = body.tags && typeof body.tags === "object" ? body.tags : {};
+        return MANEUVER_GROUPS.has(group) && tags.dynamic === true && tags.rail_overlay === true;
+      });
+    },
+    selectedManeuverTarget() {
+      return this.maneuverTargets.find((body) => this.sameBodyIndex(body.idx, this.maneuver.targetIdx)) || null;
+    },
+    canSendManeuver() {
+      return Boolean(this.selectedManeuverTarget && this.state.ws && this.state.ws.readyState === WebSocket.OPEN && this.maneuver.status !== "pending");
+    },
+    canCommitManeuver() {
+      return this.canSendManeuver && this.maneuver.lastResult?.ok && this.maneuver.lastResult?.command === "plan_finite_burn";
+    },
+    maneuverStatusText() {
+      if (this.maneuver.status === "pending") return `pending ${this.maneuver.pendingCommand || "maneuver"}`;
+      if (this.maneuver.status === "active") return "burn active";
+      if (this.maneuver.status === "complete") return "burn complete";
+      if (this.maneuver.status === "error") return "maneuver failed";
+      if (this.maneuver.lastResult?.ok) return `${this.maneuver.lastResult.command === "commit_finite_burn" ? "committed" : "preview ready"}`;
+      return this.selectedManeuverTarget ? "ready" : "select dynamic body";
+    },
+    maneuverFinalSpeed() {
+      const final = this.maneuver.lastResult?.final_state || {};
+      const vx = Number(final.vx) || 0;
+      const vy = Number(final.vy) || 0;
+      const vz = Number(final.vz) || 0;
+      return Math.sqrt(vx * vx + vy * vy + vz * vz);
     },
     displayFutureMax() { return this.unitInputText(this.rawTimeToDisplay(FUTURE_HORIZON_MAX)); },
     displayMinuteStep() { return this.unitInputText(Math.max(this.rawTimeToDisplay(60), 1.0e-9)); },
@@ -1190,8 +1277,10 @@ export default {
         }
         if (!this.state.bodies.some((body) => this.sameBodyIndex(body.idx, previousFocus))) this.state.focusBodyIdx = null;
         if (!this.state.bodies.some((body) => this.sameBodyIndex(body.idx, previousReference))) this.state.referenceBodyIdx = null;
+        this.ensureManeuverTarget();
       } else if (msg.type === "event") {
         this.state.events.push(msg.event);
+        this.handleManeuverEvent(msg.event);
         this.$nextTick(() => {
           if (this.$refs.eventLog) this.$refs.eventLog.scrollTop = this.$refs.eventLog.scrollHeight;
         });
@@ -1495,6 +1584,106 @@ export default {
     },
     bodyState(idx) { return this.state.bodyState[idx] || {}; },
     point3D(body) { return { x: body?.x || 0, y: body?.y || 0, z: body?.z || 0 }; },
+    isManeuverTarget(meta) {
+      if (!meta) return false;
+      const tags = meta.tags && typeof meta.tags === "object" ? meta.tags : {};
+      return MANEUVER_GROUPS.has(this.bodyGroup(meta)) && tags.dynamic === true && tags.rail_overlay === true;
+    },
+    ensureManeuverTarget() {
+      if (this.selectedManeuverTarget) return;
+      const focused = this.maneuverTargets.find((body) => this.sameBodyIndex(body.idx, this.state.focusBodyIdx));
+      const fallback = focused || this.maneuverTargets[0] || null;
+      this.maneuver.targetIdx = fallback ? fallback.idx : null;
+    },
+    useFocusForManeuver() {
+      const focused = this.maneuverTargets.find((body) => this.sameBodyIndex(body.idx, this.state.focusBodyIdx));
+      if (focused) {
+        this.maneuver.targetIdx = focused.idx;
+        this.maneuver.error = "";
+      } else {
+        this.maneuver.error = "focused body is not a dynamic overlay";
+      }
+    },
+    maneuverCommandPayload(command) {
+      const target = this.selectedManeuverTarget;
+      if (!target) throw new Error("select a dynamic overlay target first");
+      const duration = this.displayTimeToRaw(this.maneuver.duration);
+      const direction = [Number(this.maneuver.direction.x), Number(this.maneuver.direction.y), Number(this.maneuver.direction.z)];
+      const mag = Math.sqrt(direction.reduce((sum, value) => sum + value * value, 0));
+      if (!Number.isFinite(duration) || duration <= 0) throw new Error("duration must be positive");
+      if (!Number.isFinite(Number(this.maneuver.thrust)) || Number(this.maneuver.thrust) <= 0) throw new Error("thrust must be positive");
+      if (!Number.isFinite(Number(this.maneuver.isp)) || Number(this.maneuver.isp) <= 0) throw new Error("Isp must be positive");
+      if (!Number.isFinite(Number(this.maneuver.dryMass)) || Number(this.maneuver.dryMass) <= 0) throw new Error("dry mass must be positive");
+      if (!Number.isFinite(Number(this.maneuver.fuelMass)) || Number(this.maneuver.fuelMass) < 0) throw new Error("fuel mass must be non-negative");
+      if (!Number.isFinite(mag) || mag <= 0) throw new Error("direction must be non-zero");
+      return {
+        type: "command",
+        target: "streamer",
+        command,
+        idx: target.idx,
+        source_index: target.idx,
+        body_id: target.id,
+        duration_s: duration,
+        thrust_n: Number(this.maneuver.thrust),
+        isp_s: Number(this.maneuver.isp),
+        dry_mass_kg: Number(this.maneuver.dryMass),
+        fuel_mass_kg: Number(this.maneuver.fuelMass),
+        direction,
+        axes: this.maneuver.axes || "VNB",
+        central_body: this.maneuver.centralBody || "Earth",
+        samples: clamp(Math.round(Number(this.maneuver.samples) || 64), 2, 4096),
+      };
+    },
+    sendManeuverCommand(command) {
+      if (!this.state.ws || this.state.ws.readyState !== WebSocket.OPEN) {
+        this.maneuver.status = "error";
+        this.maneuver.error = "websocket is not connected";
+        return;
+      }
+      let payload;
+      try {
+        payload = this.maneuverCommandPayload(command);
+      } catch (err) {
+        this.maneuver.status = "error";
+        this.maneuver.error = err.message || String(err);
+        return;
+      }
+      this.maneuver.status = "pending";
+      this.maneuver.pendingCommand = command;
+      this.maneuver.error = "";
+      this.state.ws.send(JSON.stringify(payload));
+    },
+    sendManeuverPreview() {
+      this.sendManeuverCommand("plan_finite_burn");
+    },
+    sendManeuverCommit() {
+      this.sendManeuverCommand("commit_finite_burn");
+    },
+    handleManeuverEvent(event) {
+      if (!event) return;
+      if (event.type === "command_ack" && this.maneuver.status === "pending" && event.command === this.maneuver.pendingCommand && event.ok === false) {
+        this.maneuver.pendingCommand = "";
+        this.maneuver.status = "error";
+        this.maneuver.error = event.error || "command was not accepted";
+        return;
+      }
+      if (!["maneuver_plan", "maneuver_commit", "maneuver_complete"].includes(event.type)) return;
+      this.maneuver.lastResult = event;
+      this.maneuver.pendingCommand = "";
+      if (event.ok === false) {
+        this.maneuver.status = "error";
+        this.maneuver.error = event.error || "maneuver failed";
+      } else if (event.type === "maneuver_commit") {
+        this.maneuver.status = "active";
+        this.maneuver.error = "";
+      } else if (event.type === "maneuver_complete") {
+        this.maneuver.status = "complete";
+        this.maneuver.error = "";
+      } else {
+        this.maneuver.status = "ready";
+        this.maneuver.error = "";
+      }
+    },
     visualDimensionFields(geometry) {
       return VISUAL_DIMENSION_FIELDS[geometry] || VISUAL_DIMENSION_FIELDS.sphere;
     },
@@ -2153,11 +2342,17 @@ export default {
     },
     eventLabel(event) {
       if (event.type === "command_ack") return "cmd";
+      if (event.type === "maneuver_plan") return "plan";
+      if (event.type === "maneuver_commit") return "burn";
+      if (event.type === "maneuver_complete") return "done";
       return `t=${this.fmt(event.t, 3)}`;
     },
     eventDetail(event) {
       if (event.type === "command_ack") {
         return `${event.ok ? "ok" : "failed"}: ${event.command || "command"}${event.error ? ` | ${event.error}` : ""}`;
+      }
+      if (["maneuver_plan", "maneuver_commit", "maneuver_complete"].includes(event.type)) {
+        return `${event.ok === false ? "failed" : "ok"}: ${event.command || event.type} ${event.body_id || ""}${event.error ? ` | ${event.error}` : ""}`;
       }
       return `collision: body ${event.p1} -> body ${event.p2}`;
     },

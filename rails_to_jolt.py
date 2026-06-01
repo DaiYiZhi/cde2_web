@@ -36,6 +36,13 @@ G_BY_DISTANCE_UNIT = {
     "km": 6.67430e-20,
 }
 rebound = None
+_BURN_COUNTER = 0
+
+
+def next_burn_id() -> str:
+    global _BURN_COUNTER
+    _BURN_COUNTER += 1
+    return f"burn_{int(time.time() * 1000):x}_{_BURN_COUNTER}"
 
 
 class ReboundUnavailableError(RuntimeError):
@@ -310,7 +317,61 @@ def _unique_dynamic_body_id(table: RailTable, dynamic_bodies: list[dict[str, Any
     return candidate
 
 
+def _sample_time(sample: dict[str, Any]) -> float:
+    return float(sample.get("t_s", sample.get("t", 0.0)) or 0.0)
+
+
+def _sample_state(sample: dict[str, Any]) -> tuple[float, float, float, float, float, float]:
+    return (
+        float(sample.get("x", 0.0) or 0.0),
+        float(sample.get("y", 0.0) or 0.0),
+        float(sample.get("z", 0.0) or 0.0),
+        float(sample.get("vx", 0.0) or 0.0),
+        float(sample.get("vy", 0.0) or 0.0),
+        float(sample.get("vz", 0.0) or 0.0),
+    )
+
+
+def interpolate_burn_samples(samples: list[dict[str, Any]], elapsed: float) -> tuple[float, float, float, float, float, float]:
+    if not samples:
+        raise ValueError("active burn has no samples")
+    if len(samples) == 1 or elapsed <= _sample_time(samples[0]):
+        return _sample_state(samples[0])
+    for index in range(1, len(samples)):
+        left = samples[index - 1]
+        right = samples[index]
+        left_t = _sample_time(left)
+        right_t = _sample_time(right)
+        if elapsed <= right_t or index == len(samples) - 1:
+            if right_t <= left_t:
+                return _sample_state(right)
+            alpha = max(0.0, min(1.0, (elapsed - left_t) / (right_t - left_t)))
+            left_state = _sample_state(left)
+            right_state = _sample_state(right)
+            return tuple(
+                left_value + (right_value - left_value) * alpha
+                for left_value, right_value in zip(left_state, right_state)
+            )  # type: ignore[return-value]
+    return _sample_state(samples[-1])
+
+
+def burn_state_at(active_burn: dict[str, Any], t: float) -> tuple[float, float, float, float, float, float] | None:
+    samples = active_burn.get("samples")
+    if not isinstance(samples, list) or not samples:
+        return None
+    start_t = float(active_burn.get("start_t", 0.0) or 0.0)
+    elapsed = float(t) - start_t
+    if elapsed < -1.0e-9:
+        return None
+    return interpolate_burn_samples(samples, elapsed)
+
+
 def dynamic_state_at(body: dict[str, Any], t: float) -> tuple[float, float, float, float, float, float]:
+    active_burn = body.get("active_burn")
+    if isinstance(active_burn, dict):
+        burn_state = burn_state_at(active_burn, t)
+        if burn_state is not None:
+            return burn_state
     x, y, z, vx, vy, vz = body["state"]
     dt = float(t) - float(body.get("t0", 0.0))
     return (x + vx * dt, y + vy * dt, z + vz * dt, vx, vy, vz)
@@ -556,6 +617,29 @@ def advance_dynamic_bodies(
 ) -> RailDrivenReboundRuntime | None:
     if not dynamic_bodies:
         return runtime
+    active: list[dict[str, Any]] = []
+    inactive: list[dict[str, Any]] = []
+    for body in dynamic_bodies:
+        if isinstance(body.get("active_burn"), dict):
+            active.append(body)
+        else:
+            inactive.append(body)
+    if active:
+        for body in active:
+            body["state"] = dynamic_state_at(body, t1)
+            body["t0"] = float(t1)
+        runtime = None
+    if inactive and len(inactive) != len(dynamic_bodies):
+        backend = dynamic_backend(args)
+        if backend == "constant":
+            advance_dynamic_bodies_constant(inactive, t1)
+        elif backend == "rk4":
+            advance_dynamic_bodies_rk4(table, args, inactive, t0, t1)
+        else:
+            temp_runtime = RailDrivenReboundRuntime(table, args, inactive, t0)
+            temp_runtime.advance(inactive, t1)
+        return None
+
     backend = dynamic_backend(args)
     if backend == "constant":
         advance_dynamic_bodies_constant(dynamic_bodies, t1)
@@ -1125,6 +1209,52 @@ def _frame_state(
     return None
 
 
+def active_burn_packets(dynamic_bodies: list[dict[str, Any]], t: float) -> list[dict[str, Any]]:
+    packets: list[dict[str, Any]] = []
+    for body in dynamic_bodies:
+        active_burn = body.get("active_burn")
+        if not isinstance(active_burn, dict):
+            continue
+        end_t = float(active_burn.get("end_t", 0.0) or 0.0)
+        if float(t) + 1.0e-9 < end_t:
+            continue
+        final_state = burn_state_at(active_burn, end_t)
+        if final_state is not None:
+            body["state"] = final_state
+            body["t0"] = end_t
+        burn_id = str(active_burn.get("burn_id") or "")
+        tags = body.get("tags")
+        if isinstance(tags, dict):
+            tags.pop("active_burn_id", None)
+            tags.pop("maneuver_active", None)
+            if active_burn.get("final_mass_kg") is not None:
+                tags["maneuver_last_mass_kg"] = active_burn.get("final_mass_kg")
+        body.pop("active_burn", None)
+        packets.append(
+            {
+                "type": "maneuver_complete",
+                "schema": "cde2.maneuver_complete.v1",
+                "ok": True,
+                "command": "commit_finite_burn",
+                "burn_id": burn_id,
+                "body_id": body.get("body_id", ""),
+                "source_index": int(body.get("source_index", -1)),
+                "time": end_t,
+                "final_state": {
+                    "x": body["state"][0],
+                    "y": body["state"][1],
+                    "z": body["state"][2],
+                    "vx": body["state"][3],
+                    "vy": body["state"][4],
+                    "vz": body["state"][5],
+                    "mass_kg": active_burn.get("final_mass_kg"),
+                },
+                "fuel_used_kg": active_burn.get("fuel_used_kg"),
+            }
+        )
+    return packets
+
+
 def apply_add_body_command(
     table: RailTable,
     args: argparse.Namespace,
@@ -1234,16 +1364,17 @@ def maneuver_plan_packet(
     dynamic_bodies: list[dict[str, Any]],
     t: float,
 ) -> dict[str, Any] | None:
-    if command.get("type") != "command" or command.get("command") != "plan_finite_burn":
+    if command.get("type") != "command" or command.get("command") not in {"plan_finite_burn", "commit_finite_burn"}:
         return None
+    command_name = str(command.get("command") or "plan_finite_burn")
     idx = resolve_command_body_idx(table, dynamic_bodies, command)
     body = next((item for item in dynamic_bodies if int(item.get("source_index", -1)) == idx), None)
     if body is None:
         return {
-            "type": "maneuver_plan",
-            "schema": "cde2.maneuver_plan.v1",
+            "type": "maneuver_plan" if command_name == "plan_finite_burn" else "maneuver_commit",
+            "schema": "cde2.maneuver_plan.v1" if command_name == "plan_finite_burn" else "cde2.maneuver_commit.v1",
             "ok": False,
-            "command": "plan_finite_burn",
+            "command": command_name,
             "body_id": command.get("body_id"),
             "source_index": idx,
             "time": t,
@@ -1277,26 +1408,41 @@ def maneuver_plan_packet(
         result = plan_finite_burn(request)
     except (GMATManeuverError, RuntimeError) as exc:
         return {
-            "type": "maneuver_plan",
-            "schema": "cde2.maneuver_plan.v1",
+            "type": "maneuver_plan" if command_name == "plan_finite_burn" else "maneuver_commit",
+            "schema": "cde2.maneuver_plan.v1" if command_name == "plan_finite_burn" else "cde2.maneuver_commit.v1",
             "ok": False,
-            "command": "plan_finite_burn",
+            "command": command_name,
             "body_id": request.body_id,
             "source_index": idx,
             "time": t,
             "error": str(exc),
         }
 
-    points = [[sample.x_km * 100000.0 / position_scale, sample.y_km * 100000.0 / position_scale, sample.z_km * 100000.0 / position_scale] for sample in result.samples]
+    raw_samples = [
+        {
+            "t_s": sample.t_s,
+            "x": sample.x_km * 100000.0 / position_scale,
+            "y": sample.y_km * 100000.0 / position_scale,
+            "z": sample.z_km * 100000.0 / position_scale,
+            "vx": sample.vx_km_s * 100000.0 / position_scale,
+            "vy": sample.vy_km_s * 100000.0 / position_scale,
+            "vz": sample.vz_km_s * 100000.0 / position_scale,
+            "mass_kg": sample.mass_kg,
+        }
+        for sample in result.samples
+    ]
+    points = [[sample["x"], sample["y"], sample["z"]] for sample in raw_samples]
     final = result.final
-    return {
+    packet = {
         "type": "maneuver_plan",
         "schema": "cde2.maneuver_plan.v1",
         "ok": True,
-        "command": "plan_finite_burn",
+        "command": command_name,
         "body_id": result.body_id,
         "source_index": idx,
         "time": t,
+        "start_time": t,
+        "end_time": t + result.duration_s,
         "central_body": result.central_body,
         "coordinate_system": result.coordinate_system,
         "axes": result.axes,
@@ -1319,6 +1465,37 @@ def maneuver_plan_packet(
             "dt": result.duration_s / max(1, len(result.samples) - 1),
         },
     }
+    if command_name == "plan_finite_burn":
+        return packet
+
+    burn_id = str(command.get("burn_id") or next_burn_id())
+    body["active_burn"] = {
+        "burn_id": burn_id,
+        "start_t": float(t),
+        "end_t": float(t) + result.duration_s,
+        "samples": raw_samples,
+        "fuel_used_kg": result.fuel_used_kg,
+        "final_mass_kg": final.mass_kg,
+    }
+    body["state"] = dynamic_state_at(body, t)
+    body["t0"] = float(t)
+    tags = body.get("tags")
+    if isinstance(tags, dict):
+        tags["active_burn_id"] = burn_id
+        tags["maneuver_active"] = True
+    packet.update(
+        {
+            "type": "maneuver_commit",
+            "schema": "cde2.maneuver_commit.v1",
+            "burn_id": burn_id,
+            "trail": {
+                "kind": "finite_burn_committed",
+                "points": points,
+                "dt": result.duration_s / max(1, len(result.samples) - 1),
+            },
+        }
+    )
+    return packet
 
 
 def apply_future_settings(args: argparse.Namespace, command: dict[str, Any]) -> bool:
@@ -1404,10 +1581,24 @@ def run(args: argparse.Namespace) -> None:
                         t,
                         dynamic_runtime,
                     )
+                    completed_maneuvers = active_burn_packets(dynamic_bodies, t)
+                    if completed_maneuvers:
+                        dynamic_runtime = None
+                        for packet in completed_maneuvers:
+                            end_time = float(packet.get("time", t) or t)
+                            if float(t) <= end_time + 1.0e-9:
+                                continue
+                            idx = int(packet.get("source_index", -1))
+                            completed_body = next((body for body in dynamic_bodies if int(body.get("source_index", -1)) == idx), None)
+                            if completed_body is not None:
+                                advance_dynamic_bodies(table, args, [completed_body], end_time, t, None)
                     sink.write(snapshot_packet(table, states, t, args, dynamic_bodies))
+                    for packet in completed_maneuvers:
+                        sink.write(packet)
                     settings_changed = False
                     topology_changed = False
                     visual_changed = False
+                    maneuver_changed = bool(completed_maneuvers)
                     for command in sink.pop_commands():
                         if apply_future_settings(args, command):
                             settings_changed = True
@@ -1419,6 +1610,8 @@ def run(args: argparse.Namespace) -> None:
                             plan_packet = maneuver_plan_packet(table, args, command, dynamic_bodies, t)
                             if plan_packet is not None:
                                 sink.write(plan_packet)
+                                if plan_packet.get("ok") and plan_packet.get("type") == "maneuver_commit":
+                                    maneuver_changed = True
                     if topology_changed:
                         dynamic_runtime = None
                         dynamic_runtime = advance_dynamic_bodies(table, args, dynamic_bodies, t, t, dynamic_runtime)
@@ -1439,7 +1632,12 @@ def run(args: argparse.Namespace) -> None:
                                 next_future_t = t + effective_future_every(args, dt_out)
                         else:
                             next_future_t = float("inf")
-                    if visual_changed and not topology_changed:
+                    if maneuver_changed and not topology_changed:
+                        dynamic_runtime = None
+                        sink.write(snapshot_packet(table, states, t, args, dynamic_bodies))
+                        if future_worker is not None and future_worker.request(t, args, dynamic_bodies):
+                            next_future_t = t + effective_future_every(args, dt_out)
+                    elif visual_changed and not topology_changed:
                         sink.write(snapshot_packet(table, states, t, args, dynamic_bodies))
                     if future_worker is not None:
                         packet = future_worker.pop_ready()

@@ -117,7 +117,9 @@ main { height: calc(100vh - 45px); overflow: hidden; }
 .trajectory-grid input[type="range"] { width: 100%; accent-color: var(--accent); }
 .trajectory-grid input[type="number"],
 .spawn-grid input,
-.spawn-grid select {
+.spawn-grid select,
+.maneuver-grid input,
+.maneuver-grid select {
   width: 100%;
   min-width: 0;
   padding: 3px 5px;
@@ -179,6 +181,51 @@ main { height: calc(100vh - 45px); overflow: hidden; }
 .spawn-visual {
   border-top: 1px solid var(--border);
   padding-top: 5px;
+}
+
+.maneuver-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  min-height: 0;
+  overflow: auto;
+}
+.maneuver-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 6px;
+  align-items: end;
+}
+.maneuver-grid label {
+  display: grid;
+  gap: 3px;
+  min-width: 0;
+  color: var(--text-dim);
+  font: 11px var(--font-mono);
+}
+.maneuver-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  justify-content: flex-end;
+}
+.maneuver-status,
+.maneuver-result {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  color: var(--text-dim);
+  font: 11px var(--font-mono);
+}
+.maneuver-status[data-state="active"] { color: #ffd166; }
+.maneuver-status[data-state="complete"] { color: #7ee787; }
+.maneuver-status[data-state="error"],
+.maneuver-error { color: #ff7b72; }
+.maneuver-result span {
+  color: var(--text);
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  padding: 2px 5px;
 }
 
 .modal-backdrop {
@@ -334,6 +381,7 @@ html.viewer-mode header,
 html.viewer-mode .grid-stack-item:not([gs-id="orbit"]),
 html.viewer-mode .energy-panel,
 html.viewer-mode .spawn-panel,
+html.viewer-mode .maneuver-panel,
 html.viewer-mode .event-panel {
   display: none;
 }
@@ -360,5 +408,6 @@ html.viewer-mode .orbit-panel { height: 100%; }
   .trajectory-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .wide-control { grid-column: 1 / -1; grid-template-columns: auto minmax(72px, 1fr) 70px; }
   .spawn-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .maneuver-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .spawn-grid button { grid-column: 1 / -1; }
 }

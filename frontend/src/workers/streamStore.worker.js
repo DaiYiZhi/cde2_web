@@ -7,6 +7,7 @@ const state = {
   bodyOrbit: new Map(),
   trails: new Map(),
   futureTrails: new Map(),
+  maneuverTrails: new Map(),
   simTime: 0,
   G: 1.0,
   streamInfo: {},
@@ -299,6 +300,18 @@ function futureTrailForBody(idx) {
   return direct || null;
 }
 
+function maneuverTrailForBody(idx) {
+  const direct = state.maneuverTrails.get(String(idx));
+  const meta = bodyMetaByIdx(idx);
+  if (futureTrailLength(direct) > 0 && (!meta || !direct.id || normalizeBodyId(direct.id) === normalizeBodyId(meta.id))) return direct;
+  if (!meta) return direct || null;
+  const targetId = normalizeBodyId(meta.id);
+  for (const trail of state.maneuverTrails.values()) {
+    if (futureTrailLength(trail) > 0 && normalizeBodyId(trail.id) === targetId) return trail;
+  }
+  return direct || null;
+}
+
 function sameFutureTime(a, b) {
   if (a == null || b == null) return false;
   const scale = Math.max(1, Math.abs(a), Math.abs(b));
@@ -395,6 +408,18 @@ function visibleFuturePoints(idx) {
   return [{ t: currentTime, x: current.x, y: current.y, z: current.z }].concat(
     windowPoints.filter((point) => point.t == null || point.t > currentTime + tolerance),
   );
+}
+
+function visibleManeuverPoints(idx) {
+  const trail = maneuverTrailForBody(idx);
+  const length = futureTrailLength(trail);
+  if (length <= 0) return [];
+  const out = [];
+  for (let i = 0; i < length; i += 1) {
+    const point = futurePointAt(trail, i);
+    if (point) out.push(point);
+  }
+  return out;
 }
 
 function normalizeFuturePoint(point) {
@@ -692,6 +717,39 @@ function applyFutureTrails(packet) {
   applyFutureMetadata(packet);
 }
 
+function applyManeuverPacket(packet) {
+  const idx = Number(packet.source_index != null ? packet.source_index : packet.idx);
+  const id = packet.body_id || packet.bodyId;
+  if (!Number.isFinite(idx) && !id) {
+    self.postMessage({ type: "event", event: packet });
+    return;
+  }
+  let targetIdx = idx;
+  if (!Number.isFinite(targetIdx) && id) {
+    const matched = state.bodies.find((body) => normalizeBodyId(body.id) === normalizeBodyId(id));
+    if (matched) targetIdx = matched.idx;
+  }
+  if (Number.isFinite(targetIdx) && packet.ok !== false && packet.trail && Array.isArray(packet.trail.points)) {
+    const startTime = num(packet.start_time != null ? packet.start_time : packet.time, state.simTime);
+    const dt = num(packet.trail.dt);
+    const points = packet.trail.points.map((point, index) => {
+      const normalized = normalizeFuturePoint(point);
+      if (!normalized) return null;
+      if (normalized.t == null && Number.isFinite(dt)) normalized.t = startTime + dt * index;
+      return normalized;
+    }).filter(Boolean);
+    state.maneuverTrails.set(String(targetIdx), {
+      id: id || bodyName(targetIdx),
+      kind: packet.trail.kind || packet.type || "finite_burn_preview",
+      burnId: packet.burn_id || null,
+      points,
+    });
+    state.version += 1;
+    scheduleViewer(true);
+  }
+  self.postMessage({ type: "event", event: packet });
+}
+
 function handleBinaryPacket(buffer) {
   if (!applyFutureTrailsBinary(buffer)) {
     self.postMessage({ type: "parse_error", error: "Unsupported binary stream packet" });
@@ -703,6 +761,7 @@ function handlePacket(packet) {
   if (packet.type === "init") applyInit(packet);
   else if (packet.type === "state") applyState(packet);
   else if (packet.type === "future_trails") applyFutureTrails(packet);
+  else if (packet.type === "maneuver_plan" || packet.type === "maneuver_commit" || packet.type === "maneuver_complete") applyManeuverPacket(packet);
   else if (packet.type === "collision" || packet.type === "command_ack") self.postMessage({ type: "event", event: packet });
   else if (packet.type === "end") {
     state.simTime = num(packet.t, state.simTime);
@@ -761,6 +820,7 @@ function buildViewerFrame() {
   const bodyVisuals = new Array(count);
   const historySegments = [];
   const futureSegments = [];
+  const maneuverSegments = [];
   const transfers = [bodyPositions.buffer, bodyRadii.buffer, bodyVelocities.buffer, bodyRelativePositions.buffer];
 
   for (let i = 0; i < count; i += 1) {
@@ -797,6 +857,14 @@ function buildViewerFrame() {
       transfers.push(points.buffer);
       futureSegments.push({ idx: meta.idx, group, points });
     }
+
+    const maneuverPoints = visibleManeuverPoints(meta.idx);
+    if (maneuverPoints.length >= 2) {
+      const points = buildLineArray(maneuverPoints, (maneuverPoint) => toFutureViewPoint(maneuverPoint), scale);
+      transfers.push(points.buffer);
+      const maneuverTrail = maneuverTrailForBody(meta.idx);
+      maneuverSegments.push({ idx: meta.idx, group, kind: maneuverTrail?.kind || "finite_burn_preview", points });
+    }
   }
 
   const frame = {
@@ -817,6 +885,7 @@ function buildViewerFrame() {
     bodyRelativePositions,
     historySegments,
     futureSegments,
+    maneuverSegments,
     totalHistoryPoints: state.totalHistoryPoints,
     futureAvailableHorizon: state.futureAvailableHorizon || 0,
     futureDt: state.futureDt || 0,
@@ -859,6 +928,25 @@ function exportFutureTrailMap() {
   return out;
 }
 
+function exportManeuverTrailMap() {
+  const out = {};
+  for (const [key, trail] of state.maneuverTrails.entries()) {
+    const points = [];
+    const length = futureTrailLength(trail);
+    for (let i = 0; i < length; i += 1) {
+      const point = futurePointAt(trail, i);
+      if (point) points.push(point);
+    }
+    out[key] = {
+      id: trail?.id || bodyName(key),
+      kind: trail?.kind || "finite_burn_preview",
+      burnId: trail?.burnId || null,
+      points,
+    };
+  }
+  return out;
+}
+
 function exportState(requestId = null) {
   self.postMessage({
     type: "export_state",
@@ -870,6 +958,7 @@ function exportState(requestId = null) {
       bodyOrbit: plainObjectFromMap(state.bodyOrbit),
       trails: exportTrailMap(),
       futureTrails: exportFutureTrailMap(),
+      maneuverTrails: exportManeuverTrailMap(),
       simTime: state.simTime,
       G: state.G,
       streamInfo: state.streamInfo,
@@ -918,6 +1007,19 @@ function importFutureTrails(source) {
   }
 }
 
+function importManeuverTrails(source) {
+  state.maneuverTrails.clear();
+  if (!source || typeof source !== "object") return;
+  for (const [key, trail] of Object.entries(source)) {
+    state.maneuverTrails.set(String(key), {
+      id: trail?.id || bodyName(key),
+      kind: trail?.kind || "finite_burn_preview",
+      burnId: trail?.burnId || null,
+      points: Array.isArray(trail?.points) ? trail.points.map((point) => ({ ...point })) : [],
+    });
+  }
+}
+
 function importState(snapshot) {
   if (!snapshot || typeof snapshot !== "object") return;
   state.bodies = Array.isArray(snapshot.bodies) ? snapshot.bodies.map((body) => ({ ...body })) : [];
@@ -929,6 +1031,7 @@ function importState(snapshot) {
   importPlainMap(state.bodyOrbit, snapshot.bodyOrbit);
   importTrails(snapshot.trails);
   importFutureTrails(snapshot.futureTrails);
+  importManeuverTrails(snapshot.maneuverTrails);
   state.simTime = num(snapshot.simTime, state.simTime);
   state.G = num(snapshot.G, state.G);
   state.streamInfo = snapshot.streamInfo && typeof snapshot.streamInfo === "object" ? { ...snapshot.streamInfo } : {};
