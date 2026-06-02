@@ -45,8 +45,6 @@ let lastTablePostAt = 0;
 const FUTURE_MAGIC = "CDE2FT1\u0000";
 const FUTURE_PREFIX_BYTES = 16;
 const decoder = new TextDecoder();
-const FUTURE_SMOOTH_MULTIPLIER = 2;
-const FUTURE_SMOOTH_MAX_POINTS = 8192;
 
 function sanitizeTrajectorySettings(settings, fallback = config.defaultTrajectory) {
   const source = settings || {};
@@ -408,54 +406,9 @@ function sampleWindow(source, first, last, maxPoints) {
   return out;
 }
 
-function catmullRom(a, b, c, d, t) {
-  const t2 = t * t;
-  const t3 = t2 * t;
-  return 0.5 * ((2 * b) + (-a + c) * t + (2 * a - 5 * b + 4 * c - d) * t2 + (-a + 3 * b - 3 * c + d) * t3);
-}
-
-function finitePoint(point) {
-  return point && Number.isFinite(point.x) && Number.isFinite(point.y) && Number.isFinite(point.z);
-}
-
-function interpolateTime(left, right, alpha) {
-  const lt = Number(left?.t);
-  const rt = Number(right?.t);
-  if (Number.isFinite(lt) && Number.isFinite(rt)) return lt + (rt - lt) * alpha;
-  if (Number.isFinite(lt)) return lt;
-  if (Number.isFinite(rt)) return rt;
-  return null;
-}
-
-function smoothPointPath(points, maxPoints) {
-  const count = Array.isArray(points) ? points.length : 0;
-  const limit = Math.max(count, Math.floor(num(maxPoints, count)));
-  if (count < 4 || limit <= count || points.some((point) => !finitePoint(point))) return points;
-  const out = [];
-  const segmentCount = count - 1;
-  for (let i = 0; i < limit; i += 1) {
-    const u = (i / Math.max(1, limit - 1)) * segmentCount;
-    const index = Math.min(segmentCount - 1, Math.floor(u));
-    const alpha = u - index;
-    const p0 = points[Math.max(0, index - 1)];
-    const p1 = points[index];
-    const p2 = points[Math.min(count - 1, index + 1)];
-    const p3 = points[Math.min(count - 1, index + 2)];
-    out.push({
-      t: interpolateTime(p1, p2, alpha),
-      x: catmullRom(p0.x, p1.x, p2.x, p3.x, alpha),
-      y: catmullRom(p0.y, p1.y, p2.y, p3.y, alpha),
-      z: catmullRom(p0.z, p1.z, p2.z, p3.z, alpha),
-    });
-  }
-  return out;
-}
-
 function maybeSmoothFuturePoints(points, settings) {
-  if (!settings.futureSmooth || !Array.isArray(points) || points.length < 4) return points;
-  const requested = Math.max(points.length, Math.floor(num(settings.futureSamples, points.length)));
-  const target = Math.min(FUTURE_SMOOTH_MAX_POINTS, Math.max(points.length, requested * FUTURE_SMOOTH_MULTIPLIER));
-  return smoothPointPath(points, target);
+  // Sparse orbital samples must be fixed at the streamer; curve-fitting here can distort trajectories.
+  return points;
 }
 
 function visibleFuturePoints(idx) {

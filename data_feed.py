@@ -40,6 +40,8 @@ class StreamCommandChannel:
             "future_samples",
             "future_every",
             "future_max_points",
+            "future_priority_indices",
+            "future_priority_body_ids",
             "body_id",
             "idx",
             "source_index",

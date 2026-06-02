@@ -799,6 +799,31 @@ def capped_future_samples(requested: int, body_count: int, max_points: int) -> i
     return samples
 
 
+def _int_set_setting(value: Any) -> set[int]:
+    if value is None:
+        return set()
+    if isinstance(value, str):
+        items = [item.strip() for item in value.split(",")]
+    elif isinstance(value, (list, tuple, set)):
+        items = list(value)
+    else:
+        items = [value]
+    out: set[int] = set()
+    for item in items:
+        if item in (None, ""):
+            continue
+        try:
+            out.add(int(float(item)))
+        except (TypeError, ValueError):
+            continue
+    return out
+
+
+def priority_rail_indices(args: argparse.Namespace, table: RailTable) -> set[int]:
+    wanted = _int_set_setting(getattr(args, "future_priority_indices", None))
+    return {idx for idx in wanted if 0 <= idx < table.body_count}
+
+
 def future_sample_counts(
     requested: int,
     rail_count: int,
@@ -1071,6 +1096,7 @@ def future_trails_packet(
         return None
 
     protected_indices = dynamic_reference_rail_indices(table, dynamic_prediction) if dynamic_prediction else set()
+    protected_indices.update(priority_rail_indices(args, table))
     rail_samples, dynamic_samples = future_sample_counts(
         args.future_samples,
         table.body_count,
@@ -1123,6 +1149,7 @@ def future_trails_binary_packet(
         return None
 
     protected_indices = dynamic_reference_rail_indices(table, dynamic_prediction) if dynamic_prediction else set()
+    protected_indices.update(priority_rail_indices(args, table))
     rail_samples, dynamic_samples = future_sample_counts(
         args.future_samples,
         table.body_count,
@@ -1736,6 +1763,11 @@ def apply_future_settings(args: argparse.Namespace, command: dict[str, Any]) -> 
         if value != args.future_max_points:
             args.future_max_points = value
             changed = True
+    if "future_priority_indices" in command:
+        value = sorted(_int_set_setting(command.get("future_priority_indices")))
+        if value != list(getattr(args, "future_priority_indices", [])):
+            args.future_priority_indices = value
+            changed = True
 
     if changed:
         print(
@@ -1895,6 +1927,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--future-samples", type=int, default=128, help="Samples per future trail packet.")
     parser.add_argument("--future-every", type=float, default=3600.0, help="Future trail recompute interval in rail seconds.")
     parser.add_argument("--future-max-points", type=int, default=6000, help="Maximum total points per future trail packet; 0 disables capping.")
+    parser.add_argument("--future-priority-indices", default="", help="Comma-separated source indices that should keep requested future sample density before background rail bodies.")
     parser.add_argument("--future-workers", type=int, default=1, help="Maximum worker threads for dynamic future trajectory prediction.")
     parser.add_argument("--future-wire-format", choices=("auto", "json", "binary"), default="json", help="Wire format for future_trails on TCP.")
     parser.add_argument("--dynamic-backend", choices=("rebound", "rk4", "constant"), default="rebound", help="Backend for web-created dynamic bodies in rail mode.")

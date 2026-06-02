@@ -507,21 +507,94 @@ def capped_future_samples(requested: int, body_count: int, max_points: int) -> i
     return samples
 
 
+def _int_set_setting(value: Any) -> set[int]:
+    if value is None:
+        return set()
+    if isinstance(value, str):
+        items = [item.strip() for item in value.split(",")]
+    elif isinstance(value, (list, tuple, set)):
+        items = list(value)
+    else:
+        items = [value]
+    out: set[int] = set()
+    for item in items:
+        if item in (None, ""):
+            continue
+        try:
+            out.add(int(float(item)))
+        except (TypeError, ValueError):
+            continue
+    return out
+
+
+def priority_future_indices(args: argparse.Namespace, included_indices: list[int]) -> set[int]:
+    wanted = _int_set_setting(getattr(args, "future_priority_indices", None))
+    if not wanted:
+        return set()
+    valid = set(included_indices)
+    return {idx for idx in wanted if idx in valid}
+
+
+def prioritized_future_sample_counts(requested: int, total_count: int, priority_count: int, max_points: int) -> tuple[int, int]:
+    requested_samples = max(2, int(requested or 2))
+    priority_count = max(0, min(total_count, priority_count))
+    if max_points <= 0 or priority_count <= 0:
+        samples = capped_future_samples(requested_samples, total_count, max_points)
+        return samples, samples
+    priority_samples = min(requested_samples, max(2, max_points // priority_count))
+    background_count = max(0, total_count - priority_count)
+    remaining = max_points - priority_samples * priority_count
+    if background_count <= 0 or remaining < background_count * 2:
+        background_samples = 0
+    else:
+        background_samples = min(requested_samples, max(2, remaining // background_count))
+    return background_samples, priority_samples
+
+
+def future_sample_steps(samples: int, max_samples: int) -> set[int]:
+    if samples < 2 or max_samples < 2:
+        return set()
+    if samples >= max_samples:
+        return set(range(max_samples))
+    return {round(i * (max_samples - 1) / (samples - 1)) for i in range(samples)}
+
+
 def native_future_trails_packet(sim: Any, args: argparse.Namespace, copy_sim: bool = True) -> dict[str, Any] | None:
     horizon = max(0.0, float(args.future_horizon or 0.0))
     if horizon <= 0.0:
         return None
 
     t0 = float(sim.t)
-    body_count = len(sim.particles) - (0 if args.include_static_source else 1)
-    samples = capped_future_samples(args.future_samples, body_count, getattr(args, "future_max_points", 6000))
-    dt = horizon / (samples - 1)
+    included_indices = [
+        i for i, _p in enumerate(sim.particles)
+        if args.include_static_source or i != 0
+    ]
+    priority_indices = priority_future_indices(args, included_indices)
+    background_samples, priority_samples = prioritized_future_sample_counts(
+        args.future_samples,
+        len(included_indices),
+        len(priority_indices),
+        getattr(args, "future_max_points", 6000),
+    )
+    samples_by_index = {
+        i: priority_samples if i in priority_indices else background_samples
+        for i in included_indices
+    }
+    max_samples = max((samples for samples in samples_by_index.values() if samples >= 2), default=0)
+    if max_samples < 2:
+        return None
+    dt = horizon / (max_samples - 1)
     scale = args.position_scale
     future_sim = sim.copy() if copy_sim else sim
     trails = []
     trail_by_index: dict[int, dict[str, Any]] = {}
+    sample_steps_by_index = {
+        i: future_sample_steps(samples, max_samples)
+        for i, samples in samples_by_index.items()
+        if samples >= 2
+    }
     for i, p in enumerate(future_sim.particles):
-        if not args.include_static_source and i == 0:
+        if i not in sample_steps_by_index:
             continue
         trail = {
             "body_id": particle_name(i, p, args),
@@ -533,13 +606,13 @@ def native_future_trails_packet(sim: Any, args: argparse.Namespace, copy_sim: bo
         trails.append(trail)
         trail_by_index[i] = trail
 
-    for step in range(samples):
+    for step in range(max_samples):
         target_t = t0 + step * dt
         if step > 0:
             future_sim.integrate(target_t)
         for i, p in enumerate(future_sim.particles):
             trail = trail_by_index.get(i)
-            if trail is None:
+            if trail is None or step not in sample_steps_by_index.get(i, set()):
                 continue
             trail["points"].append([target_t, float(p.x) * scale, float(p.y) * scale, float(p.z) * scale])
 
@@ -551,6 +624,10 @@ def native_future_trails_packet(sim: Any, args: argparse.Namespace, copy_sim: bo
         "t0": t0,
         "horizon": horizon,
         "dt": dt,
+        "samples": max_samples,
+        "priority_samples": priority_samples if priority_indices else 0,
+        "background_samples": background_samples if priority_indices else max_samples,
+        "priority_indices": sorted(priority_indices),
         "trails": trails,
     }
 
@@ -561,27 +638,48 @@ def native_future_trails_binary_packet(sim: Any, args: argparse.Namespace, copy_
         return None
 
     t0 = float(sim.t)
-    body_count = len(sim.particles) - (0 if args.include_static_source else 1)
-    samples = capped_future_samples(args.future_samples, body_count, getattr(args, "future_max_points", 6000))
-    dt = horizon / (samples - 1)
+    included_indices = [
+        i for i, _p in enumerate(sim.particles)
+        if args.include_static_source or i != 0
+    ]
+    priority_indices = priority_future_indices(args, included_indices)
+    background_samples, priority_samples = prioritized_future_sample_counts(
+        args.future_samples,
+        len(included_indices),
+        len(priority_indices),
+        getattr(args, "future_max_points", 6000),
+    )
+    samples_by_index = {
+        i: priority_samples if i in priority_indices else background_samples
+        for i in included_indices
+    }
+    max_samples = max((samples for samples in samples_by_index.values() if samples >= 2), default=0)
+    if max_samples < 2:
+        return None
+    dt = horizon / (max_samples - 1)
     scale = args.position_scale
     future_sim = sim.copy() if copy_sim else sim
     trails = []
     values_by_index: dict[int, array] = {}
+    sample_steps_by_index = {
+        i: future_sample_steps(samples, max_samples)
+        for i, samples in samples_by_index.items()
+        if samples >= 2
+    }
     for i, p in enumerate(future_sim.particles):
-        if not args.include_static_source and i == 0:
+        if i not in sample_steps_by_index:
             continue
         values = array("d")
         values_by_index[i] = values
         trails.append({"idx": i, "id": particle_name(i, p, args), "kind": "rebound", "values": values})
 
-    for step in range(samples):
+    for step in range(max_samples):
         target_t = t0 + step * dt
         if step > 0:
             future_sim.integrate(target_t)
         for i, p in enumerate(future_sim.particles):
             values = values_by_index.get(i)
-            if values is None:
+            if values is None or step not in sample_steps_by_index.get(i, set()):
                 continue
             values.extend((target_t, float(p.x) * scale, float(p.y) * scale, float(p.z) * scale))
 
@@ -859,6 +957,11 @@ def apply_future_settings(args: argparse.Namespace, command: dict[str, Any]) -> 
         value = max(0, min(500000, _int_setting(command.get("future_max_points"), args.future_max_points)))
         if value != args.future_max_points:
             args.future_max_points = value
+            changed = True
+    if "future_priority_indices" in command:
+        value = sorted(_int_set_setting(command.get("future_priority_indices")))
+        if value != list(getattr(args, "future_priority_indices", [])):
+            args.future_priority_indices = value
             changed = True
 
     if changed:
@@ -1188,6 +1291,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--future-samples", type=int, default=128, help="Samples per future trail packet.")
     parser.add_argument("--future-every", type=float, default=60.0, help="Future trail recompute interval in simulation seconds.")
     parser.add_argument("--future-max-points", type=int, default=6000, help="Maximum total points per future trail packet; 0 disables capping.")
+    parser.add_argument("--future-priority-indices", default="", help="Comma-separated source indices that should keep requested future sample density before background bodies.")
     parser.add_argument("--future-workers", type=int, default=1, help="Accepted for launcher parity; native REBOUND future prediction uses one simulation copy.")
     parser.add_argument("--future-wire-format", choices=("auto", "json", "binary"), default="json", help="Wire format for future_trails on TCP.")
     parser.add_argument("--future-backend", choices=("native", "gmat", "auto"), default="native", help="Future trail backend for REBOUND streams.")

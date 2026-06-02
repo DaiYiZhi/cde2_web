@@ -413,6 +413,7 @@ const FUTURE_REFRESH_MIN = 60;
 const FUTURE_SAMPLES_MAX = 8192;
 const FUTURE_MAX_POINTS_DEFAULT = 24000;
 const FUTURE_MAX_POINTS_COMMAND_MAX = 500000;
+const FUTURE_AUTO_POINTS_PER_CYCLE = 96;
 const VIEWER_UPDATE_INTERVAL_MS = 50;
 const TABLE_REFRESH_HZ_DEFAULT = 4;
 const SYNC_CHANNEL_NAME = "cde2.dashboard.sync.v1";
@@ -2272,8 +2273,15 @@ export default {
       const request = this.effectiveFutureRequest();
       const samples = clamp(Math.round(request.samples), 2, FUTURE_SAMPLES_MAX);
       const bodyCount = Math.max(1, this.state.bodies.length || 1);
+      const priorityIndices = this.futurePriorityIndices();
+      const priorityCount = priorityIndices.length;
       const refresh = request.horizon > 0 ? Math.max(FUTURE_REFRESH_MIN, Number(this.state.futureRefresh) || FUTURE_REFRESH_DEFAULT) : 0;
-      const maxPoints = Math.min(FUTURE_MAX_POINTS_COMMAND_MAX, Math.max(FUTURE_MAX_POINTS_DEFAULT, samples * bodyCount));
+      const maxPoints = priorityCount > 0
+        ? Math.min(
+          FUTURE_MAX_POINTS_COMMAND_MAX,
+          Math.max(FUTURE_MAX_POINTS_DEFAULT, samples * priorityCount + Math.max(0, bodyCount - priorityCount) * 2),
+        )
+        : Math.min(FUTURE_MAX_POINTS_COMMAND_MAX, Math.max(FUTURE_MAX_POINTS_DEFAULT, samples * bodyCount));
       this.state.ws.send(JSON.stringify({
         type: "command",
         target: "streamer",
@@ -2282,6 +2290,7 @@ export default {
         future_samples: samples,
         future_every: refresh,
         future_max_points: maxPoints,
+        future_priority_indices: priorityIndices,
       }));
     },
     sendSetVisualCommand(idx, bodyId, visual) {
@@ -2312,6 +2321,18 @@ export default {
           samples: Number(settings.futureSamples) || 2,
         });
       }
+      for (const idx of this.futurePriorityIndices()) {
+        const period = this.orbitPeriodSeconds(idx);
+        if (!(period > 0)) continue;
+        const settings = this.state.trajectoryOverrides[idx] || this.state.trajectoryOverrides[String(idx)] || this.globalTrajectorySettings();
+        const bodyHorizon = Number(settings.futureHorizon) || 0;
+        if (bodyHorizon <= 0) continue;
+        const periodSamples = Math.ceil((bodyHorizon / period) * FUTURE_AUTO_POINTS_PER_CYCLE + 1);
+        requests.push({
+          horizon: bodyHorizon,
+          samples: Math.max(Number(settings.futureSamples) || 2, periodSamples),
+        });
+      }
       const horizon = requests.reduce((max, request) => Math.max(max, request.horizon), 0);
       let samples = 2;
       for (const request of requests) {
@@ -2324,6 +2345,21 @@ export default {
         }
       }
       return { horizon, samples };
+    },
+    futurePriorityIndices() {
+      const indices = new Set();
+      const add = (value) => {
+        const idx = Number(value);
+        if (Number.isFinite(idx)) indices.add(idx);
+      };
+      for (const idx of Object.keys(this.state.trajectoryOverrides || {})) add(idx);
+      for (const [idx, selected] of Object.entries(this.state.trajectorySelection || {})) {
+        if (selected) add(idx);
+      }
+      add(this.state.focusBodyIdx);
+      add(this.state.referenceBodyIdx);
+      const live = new Set(this.state.bodies.map((body) => String(Number(body.idx))));
+      return Array.from(indices).filter((idx) => live.has(String(idx)));
     },
     primaryBodyIdx() {
       if (!this.state.bodies.length) return -1;
