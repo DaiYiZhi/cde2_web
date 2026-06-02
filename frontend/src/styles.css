@@ -116,6 +116,7 @@ main { height: calc(100vh - 45px); overflow: hidden; }
 }
 .trajectory-grid input[type="range"] { width: 100%; accent-color: var(--accent); }
 .trajectory-grid input[type="number"],
+.trajectory-grid select,
 .spawn-grid input,
 .spawn-grid select,
 .maneuver-grid input,
@@ -128,6 +129,13 @@ main { height: calc(100vh - 45px); overflow: hidden; }
   background: var(--bg);
   color: var(--text);
   font: 11px var(--font-mono);
+}
+.period-preview {
+  min-width: 0;
+  color: var(--text-dim);
+  font: 11px var(--font-mono);
+  white-space: nowrap;
+  align-self: center;
 }
 .inline-toggle {
   display: inline-flex !important;

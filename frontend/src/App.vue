@@ -47,6 +47,22 @@
             <input v-model.number="trajectoryDraft.futureSamples" type="range" min="16" max="2048" step="1">
             <input v-model.number="trajectoryDraft.futureSamples" type="number" min="16" max="8192" step="1">
           </label>
+          <label>
+            <span>Future mode</span>
+            <select v-model="trajectoryDraft.futureSamplingMode" :disabled="!trajectoryPeriodControlsEnabled">
+              <option value="manual">Manual</option>
+              <option value="period">Period</option>
+            </select>
+          </label>
+          <label v-if="trajectoryDraft.futureSamplingMode === 'period'">
+            <span>Cycles</span>
+            <input v-model.number="trajectoryDraft.futurePeriodCycles" type="number" min="0.01" step="0.25" :disabled="!trajectoryPeriodControlsEnabled">
+          </label>
+          <label v-if="trajectoryDraft.futureSamplingMode === 'period'">
+            <span>Pts/cycle</span>
+            <input v-model.number="trajectoryDraft.futurePeriodPoints" type="number" min="1" max="8192" step="1" :disabled="!trajectoryPeriodControlsEnabled">
+          </label>
+          <div v-if="trajectoryDraft.futureSamplingMode === 'period'" class="period-preview">{{ futurePeriodPreview }}</div>
           <label class="wide-control">
             <span>Refresh</span>
             <input v-model.number="trajectoryDraft.futureRefresh" type="range" :min="displayRefreshMin" :max="displayFutureMax" :step="displayRefreshMin">
@@ -68,6 +84,18 @@
             <input v-model.number="trajectoryDraft.trailSampleInterval" type="range" min="0" :max="displayFutureMax" :step="displaySecondStep">
             <input v-model.number="trajectoryDraft.trailSampleInterval" type="number" min="0" :max="displayFutureMax" :step="displaySecondStep">
           </label>
+          <label>
+            <span>History mode</span>
+            <select v-model="trajectoryDraft.historySamplingMode" :disabled="!trajectoryPeriodControlsEnabled">
+              <option value="manual">Manual</option>
+              <option value="period">Period</option>
+            </select>
+          </label>
+          <label v-if="trajectoryDraft.historySamplingMode === 'period'">
+            <span>Pts/cycle</span>
+            <input v-model.number="trajectoryDraft.historyPeriodPoints" type="number" min="1" max="20000" step="1" :disabled="!trajectoryPeriodControlsEnabled">
+          </label>
+          <div v-if="trajectoryDraft.historySamplingMode === 'period'" class="period-preview">{{ historyPeriodPreview }}</div>
           <label><span>Near</span><input v-model.number="trajectoryDraft.historyNearAge" type="number" min="0" step="any"></label>
           <label><span>Mid</span><input v-model.number="trajectoryDraft.historyMidAge" type="number" min="0" step="any"></label>
           <label><span>Mid dt</span><input v-model.number="trajectoryDraft.historyMidInterval" type="number" min="0" step="any"></label>
@@ -384,6 +412,7 @@ const FUTURE_REFRESH_DEFAULT = 3600;
 const FUTURE_REFRESH_MIN = 60;
 const FUTURE_SAMPLES_MAX = 8192;
 const FUTURE_MAX_POINTS_DEFAULT = 24000;
+const FUTURE_MAX_POINTS_COMMAND_MAX = 500000;
 const VIEWER_UPDATE_INTERVAL_MS = 50;
 const TABLE_REFRESH_HZ_DEFAULT = 4;
 const SYNC_CHANNEL_NAME = "cde2.dashboard.sync.v1";
@@ -455,10 +484,15 @@ export default {
       trajectoryDraft: {
         futureHorizon: 0,
         futureSamples: 720,
+        futureSamplingMode: "manual",
+        futurePeriodCycles: 1,
+        futurePeriodPoints: 500,
         futureRefresh: 0,
         futureSmooth: true,
         maxTrail: 300,
         trailSampleInterval: 1,
+        historySamplingMode: "manual",
+        historyPeriodPoints: 500,
         historyNearAge: 0,
         historyMidAge: 0,
         historyMidInterval: 0,
@@ -644,6 +678,32 @@ export default {
     },
     trajectorySelectedCount() {
       return Object.values(this.state.trajectorySelection).filter(Boolean).length;
+    },
+    trajectoryPeriodControlsEnabled() {
+      return this.trajectorySelectedCount > 0;
+    },
+    selectedTrajectoryPeriods() {
+      return this.trajectorySelectedIndexes()
+        .map((idx) => this.orbitPeriodSeconds(idx))
+        .filter((period) => Number.isFinite(period) && period > 0);
+    },
+    futurePeriodPreview() {
+      if (!this.trajectoryPeriodControlsEnabled) return "select bodies";
+      const periods = this.selectedTrajectoryPeriods;
+      if (!periods.length) return "no valid period";
+      const cycles = this.normalizedFuturePeriodCycles();
+      const points = this.normalizedFuturePeriodPoints();
+      const samples = this.futureSamplesFromPeriod(cycles, points);
+      const horizons = periods.map((period) => this.futureHorizonFromPeriod(period, cycles));
+      return `horizon ${this.formatDisplayTimeRange(horizons)} | samples ${samples}`;
+    },
+    historyPeriodPreview() {
+      if (!this.trajectoryPeriodControlsEnabled) return "select bodies";
+      const periods = this.selectedTrajectoryPeriods;
+      if (!periods.length) return "no valid period";
+      const points = this.normalizedHistoryPeriodPoints();
+      const intervals = periods.map((period) => this.trailIntervalFromPeriod(period, points));
+      return `Trail dt ${this.formatDisplayTimeRange(intervals)}`;
     },
     recentEvents() {
       return this.state.events.slice(-50);
@@ -1094,10 +1154,15 @@ export default {
       return {
         futureHorizon: Number(this.unitInputText(this.rawTimeToDisplay(raw.futureHorizon))),
         futureSamples: Number(raw.futureSamples) || 720,
+        futureSamplingMode: "manual",
+        futurePeriodCycles: 1,
+        futurePeriodPoints: 500,
         futureRefresh: Number(this.unitInputText(this.rawTimeToDisplay(this.state.futureRefresh))),
         futureSmooth: raw.futureSmooth !== false,
         maxTrail: Number(raw.maxTrail) || 300,
         trailSampleInterval: Number(this.unitInputText(this.rawTimeToDisplay(raw.trailSampleInterval))),
+        historySamplingMode: "manual",
+        historyPeriodPoints: 500,
         historyNearAge: Number(this.unitInputText(this.rawTimeToDisplay(raw.historyNearAge))),
         historyMidAge: Number(this.unitInputText(this.rawTimeToDisplay(raw.historyMidAge))),
         historyMidInterval: Number(this.unitInputText(this.rawTimeToDisplay(raw.historyMidInterval))),
@@ -1119,6 +1184,56 @@ export default {
         historyMidInterval: Math.max(0, Number(this.displayTimeToRaw(this.trajectoryDraft.historyMidInterval)) || 0),
         historyFarInterval: Math.max(0, Number(this.displayTimeToRaw(this.trajectoryDraft.historyFarInterval)) || 0),
       };
+    },
+    orbitPeriodSeconds(idx) {
+      const orbit = this.state.bodyOrbit[idx] || this.state.bodyOrbit[String(idx)] || {};
+      const period = Number(orbit.P);
+      return Number.isFinite(period) && period > 0 ? period : 0;
+    },
+    normalizedFuturePeriodCycles() {
+      return Math.max(0.01, Number(this.trajectoryDraft.futurePeriodCycles) || 1);
+    },
+    normalizedFuturePeriodPoints() {
+      return clamp(Math.round(Number(this.trajectoryDraft.futurePeriodPoints) || 500), 1, FUTURE_SAMPLES_MAX);
+    },
+    normalizedHistoryPeriodPoints() {
+      return clamp(Math.round(Number(this.trajectoryDraft.historyPeriodPoints) || 500), 1, 20000);
+    },
+    futureHorizonFromPeriod(period, cycles = this.normalizedFuturePeriodCycles()) {
+      return clamp(Math.round(Number(period) * cycles || 0), 0, FUTURE_HORIZON_MAX);
+    },
+    futureSamplesFromPeriod(cycles = this.normalizedFuturePeriodCycles(), points = this.normalizedFuturePeriodPoints()) {
+      return clamp(Math.round(cycles * points + 1), 16, FUTURE_SAMPLES_MAX);
+    },
+    trailIntervalFromPeriod(period, points = this.normalizedHistoryPeriodPoints()) {
+      return clamp(Number(period) / Math.max(1, points) || 0, 0, FUTURE_HORIZON_MAX);
+    },
+    formatDisplayTimeRange(values) {
+      const finite = values.filter((value) => Number.isFinite(Number(value)));
+      if (!finite.length) return "--";
+      const minValue = Math.min(...finite);
+      const maxValue = Math.max(...finite);
+      const format = (value) => `${this.unitInputText(this.rawTimeToDisplay(value))}${this.timeUnit}`;
+      if (Math.abs(maxValue - minValue) <= Math.max(1, Math.abs(maxValue)) * 1.0e-9) return format(minValue);
+      return `${format(minValue)}-${format(maxValue)}`;
+    },
+    trajectorySettingsForSelectedBody(idx, draftSettings) {
+      const settings = { ...draftSettings };
+      const current = this.state.trajectoryOverrides[idx] || this.state.trajectoryOverrides[String(idx)] || this.globalTrajectorySettings();
+      const period = this.orbitPeriodSeconds(idx);
+      if (period > 0 && this.trajectoryDraft.futureSamplingMode === "period") {
+        settings.futureHorizon = this.futureHorizonFromPeriod(period);
+        settings.futureSamples = this.futureSamplesFromPeriod();
+      } else if (this.trajectoryDraft.futureSamplingMode === "period") {
+        settings.futureHorizon = current.futureHorizon;
+        settings.futureSamples = current.futureSamples;
+      }
+      if (period > 0 && this.trajectoryDraft.historySamplingMode === "period") {
+        settings.trailSampleInterval = this.trailIntervalFromPeriod(period);
+      } else if (this.trajectoryDraft.historySamplingMode === "period") {
+        settings.trailSampleInterval = current.trailSampleInterval;
+      }
+      return settings;
     },
     loadTrajectoryDraftFromGlobal() {
       this.trajectoryDraft = this.displayTrajectorySettings(this.globalTrajectorySettings());
@@ -1144,6 +1259,7 @@ export default {
     toggleTrajectorySelection(idx, selected) {
       if (selected) this.state.trajectorySelection[idx] = true;
       else delete this.state.trajectorySelection[idx];
+      if (!this.trajectorySelectedCount) this.resetTrajectoryPeriodModes();
     },
     selectAllTrajectoryBodies() {
       const next = {};
@@ -1152,6 +1268,11 @@ export default {
     },
     clearTrajectorySelection() {
       this.state.trajectorySelection = {};
+      this.resetTrajectoryPeriodModes();
+    },
+    resetTrajectoryPeriodModes() {
+      this.trajectoryDraft.futureSamplingMode = "manual";
+      this.trajectoryDraft.historySamplingMode = "manual";
     },
     resetSelectedTrajectoryOverrides() {
       const selected = this.trajectorySelectedIndexes();
@@ -1177,7 +1298,7 @@ export default {
 
       if (selected.length > 0) {
         const overrides = { ...this.state.trajectoryOverrides };
-        for (const idx of selected) overrides[idx] = { ...settings };
+        for (const idx of selected) overrides[idx] = this.trajectorySettingsForSelectedBody(idx, settings);
         this.state.trajectoryOverrides = overrides;
       } else {
         this.state.futureHorizon = settings.futureHorizon;
@@ -2152,7 +2273,7 @@ export default {
       const samples = clamp(Math.round(request.samples), 2, FUTURE_SAMPLES_MAX);
       const bodyCount = Math.max(1, this.state.bodies.length || 1);
       const refresh = request.horizon > 0 ? Math.max(FUTURE_REFRESH_MIN, Number(this.state.futureRefresh) || FUTURE_REFRESH_DEFAULT) : 0;
-      const maxPoints = Math.min(FUTURE_MAX_POINTS_DEFAULT, samples * bodyCount);
+      const maxPoints = Math.min(FUTURE_MAX_POINTS_COMMAND_MAX, Math.max(FUTURE_MAX_POINTS_DEFAULT, samples * bodyCount));
       this.state.ws.send(JSON.stringify({
         type: "command",
         target: "streamer",
@@ -2179,11 +2300,28 @@ export default {
       }));
     },
     effectiveFutureRequest() {
-      let horizon = Number(this.state.futureHorizon) || 0;
-      let samples = Number(this.state.futureSamples) || 2;
+      const requests = [
+        {
+          horizon: Number(this.state.futureHorizon) || 0,
+          samples: Number(this.state.futureSamples) || 2,
+        },
+      ];
       for (const settings of Object.values(this.state.trajectoryOverrides)) {
-        horizon = Math.max(horizon, Number(settings.futureHorizon) || 0);
-        samples = Math.max(samples, Number(settings.futureSamples) || 2);
+        requests.push({
+          horizon: Number(settings.futureHorizon) || 0,
+          samples: Number(settings.futureSamples) || 2,
+        });
+      }
+      const horizon = requests.reduce((max, request) => Math.max(max, request.horizon), 0);
+      let samples = 2;
+      for (const request of requests) {
+        const requestedSamples = Math.max(2, Number(request.samples) || 2);
+        if (horizon > 0 && request.horizon > 0) {
+          const intervals = Math.max(1, requestedSamples - 1);
+          samples = Math.max(samples, Math.ceil(intervals * (horizon / request.horizon) + 1));
+        } else {
+          samples = Math.max(samples, requestedSamples);
+        }
       }
       return { horizon, samples };
     },
