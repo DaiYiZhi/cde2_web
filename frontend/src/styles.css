@@ -361,6 +361,23 @@ main { height: calc(100vh - 45px); overflow: hidden; }
   cursor: pointer;
 }
 .body-context-menu button:hover { background: rgba(88,166,255,.14); color: #fff; }
+.body-context-select {
+  display: grid;
+  gap: 4px;
+  padding: 7px 9px;
+  color: var(--text-dim);
+  font: 11px var(--font-mono);
+}
+.body-context-select select {
+  width: 100%;
+  min-width: 0;
+  padding: 4px 6px;
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  background: var(--bg);
+  color: var(--text);
+  font: 11px var(--font-mono);
+}
 
 .three-viewer {
   position: relative;

@@ -1,4 +1,51 @@
 const GROUP_ORDER = ["star", "planet", "dwarf_planet", "moon", "asteroid", "kbo", "ship", "probe", "debris", "unknown"];
+const ORBIT_KEYS = ["a", "e", "inc", "Omega", "omega", "f", "P", "n", "h", "d", "v", "rhill", "r_peri", "r_apo"];
+const DISPLAY_PARENT_IDS = {
+  mercury: ["sun"],
+  venus: ["sun"],
+  earth: ["sun"],
+  moon: ["earth"],
+  mars: ["sun"],
+  mars_barycenter: ["sun"],
+  phobos: ["mars", "mars_barycenter"],
+  deimos: ["mars", "mars_barycenter"],
+  jupiter: ["sun"],
+  jupiter_barycenter: ["sun"],
+  io: ["jupiter", "jupiter_barycenter"],
+  europa: ["jupiter", "jupiter_barycenter"],
+  ganymede: ["jupiter", "jupiter_barycenter"],
+  callisto: ["jupiter", "jupiter_barycenter"],
+  saturn: ["sun"],
+  saturn_barycenter: ["sun"],
+  mimas: ["saturn", "saturn_barycenter"],
+  enceladus: ["saturn", "saturn_barycenter"],
+  tethys: ["saturn", "saturn_barycenter"],
+  dione: ["saturn", "saturn_barycenter"],
+  rhea: ["saturn", "saturn_barycenter"],
+  titan: ["saturn", "saturn_barycenter"],
+  iapetus: ["saturn", "saturn_barycenter"],
+  uranus: ["sun"],
+  uranus_barycenter: ["sun"],
+  neptune: ["sun"],
+  neptune_barycenter: ["sun"],
+  pluto: ["sun"],
+  pluto_barycenter: ["sun"],
+  charon: ["pluto", "pluto_barycenter"],
+  nix: ["pluto", "pluto_barycenter"],
+  hydra: ["pluto", "pluto_barycenter"],
+  ceres: ["sun"],
+  pallas: ["sun"],
+  juno: ["sun"],
+  vesta: ["sun"],
+  hygiea: ["sun"],
+  psyche: ["sun"],
+  eris: ["sun"],
+  haumea: ["sun"],
+  makemake: ["sun"],
+  quaoar: ["sun"],
+  gonggong: ["sun"],
+  sedna: ["sun"],
+};
 
 const state = {
   bodies: [],
@@ -33,6 +80,7 @@ const config = {
   bodyTrajectory: {},
   focusBodyIdx: null,
   referenceBodyIdx: null,
+  displayFrameOverrides: {},
   viewExtentOverride: null,
   tableIntervalMs: 250,
   viewerIntervalMs: 50,
@@ -82,12 +130,76 @@ function normalizeBodyId(value) {
   return String(value || "").toLowerCase().replace(/\s+/g, "_");
 }
 
+function sanitizeDisplayFrameOverride(value) {
+  if (value == null) return null;
+  if (typeof value === "string") {
+    const mode = value.toLowerCase();
+    if (mode === "auto" || mode === "inertial") return { mode };
+    const numeric = Number(value);
+    if (Number.isFinite(numeric)) return { mode: "body", refIdx: numeric };
+    return null;
+  }
+  if (typeof value !== "object") return null;
+  const mode = String(value.mode || value.type || "").toLowerCase();
+  if (mode === "auto" || mode === "inertial") return { mode };
+  const refIdx = Number(value.refIdx ?? value.referenceBodyIdx ?? value.idx);
+  if (Number.isFinite(refIdx)) return { mode: "body", refIdx };
+  return null;
+}
+
+function sanitizeDisplayFrameOverrides(source) {
+  const out = {};
+  if (!source || typeof source !== "object") return out;
+  for (const [key, value] of Object.entries(source)) {
+    const idx = Number(key);
+    const clean = sanitizeDisplayFrameOverride(value);
+    if (Number.isFinite(idx) && clean) out[String(idx)] = clean;
+  }
+  return out;
+}
+
 function bodyMetaByIdx(idx) {
   return state.bodyMeta.get(String(idx)) || null;
 }
 
 function bodyName(idx) {
   return bodyMetaByIdx(idx)?.id || `body ${idx}`;
+}
+
+function bodyStateByIdx(idx) {
+  return state.bodyState.get(String(idx)) || null;
+}
+
+function bodyIdCandidates(meta) {
+  const current = bodyStateByIdx(meta?.idx);
+  const tags = meta?.tags && typeof meta.tags === "object" ? meta.tags : {};
+  return [
+    meta?.bodyId,
+    meta?.body_id,
+    meta?.id,
+    meta?.display_name,
+    current?.body_id,
+    current?.bodyId,
+    current?.id,
+    current?.display_name,
+    tags.body_id,
+    tags.display_name,
+  ].map(normalizeBodyId).filter(Boolean);
+}
+
+function bodyIdxById(value) {
+  const wanted = normalizeBodyId(value);
+  if (!wanted) return null;
+  for (const meta of state.bodies) {
+    if (bodyIdCandidates(meta).includes(wanted)) return Number(meta.idx);
+  }
+  return null;
+}
+
+function bodyMass(meta) {
+  const current = bodyStateByIdx(meta?.idx) || {};
+  const mass = current.m != null ? num(current.m) : num(meta?.m);
+  return Number.isFinite(mass) ? mass : 0;
 }
 
 function futureTrailLength(trail) {
@@ -170,6 +282,129 @@ function subtractPoint(a, b) {
   };
 }
 
+function nullOrbit() {
+  const out = {};
+  for (const key of ORBIT_KEYS) out[key] = null;
+  return out;
+}
+
+function vecFromKeys(item, x, y, z) {
+  return [num(item?.[x]), num(item?.[y]), num(item?.[z])];
+}
+
+function dot3(a, b) {
+  return a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+}
+
+function cross3(a, b) {
+  return [
+    a[1] * b[2] - a[2] * b[1],
+    a[2] * b[0] - a[0] * b[2],
+    a[0] * b[1] - a[1] * b[0],
+  ];
+}
+
+function norm3(a) {
+  return Math.sqrt(dot3(a, a));
+}
+
+function scale3(a, scale) {
+  return [a[0] * scale, a[1] * scale, a[2] * scale];
+}
+
+function sub3(a, b) {
+  return [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
+}
+
+function safeAcos(value) {
+  return Math.acos(Math.max(-1, Math.min(1, value)));
+}
+
+function normalizeAngle(value) {
+  const twoPi = Math.PI * 2;
+  return ((value % twoPi) + twoPi) % twoPi;
+}
+
+function computeDisplayOrbit(body, primary) {
+  if (!body || !primary) return nullOrbit();
+  try {
+    const r = sub3(vecFromKeys(body, "x", "y", "z"), vecFromKeys(primary, "x", "y", "z"));
+    const v = sub3(vecFromKeys(body, "vx", "vy", "vz"), vecFromKeys(primary, "vx", "vy", "vz"));
+    const rmag = norm3(r);
+    const vmag = norm3(v);
+    const primaryMass = Math.max(0, num(primary.m));
+    const bodyMassValue = Math.max(0, num(body.m));
+    const mu = num(state.G) * (primaryMass + bodyMassValue);
+    if (rmag <= 0 || mu <= 0) return nullOrbit();
+
+    const hvec = cross3(r, v);
+    const hmag = norm3(hvec);
+    if (hmag <= 0) return nullOrbit();
+
+    const nvec = [-hvec[1], hvec[0], 0];
+    const nmag = norm3(nvec);
+    const evec = sub3(scale3(cross3(v, hvec), 1 / mu), scale3(r, 1 / rmag));
+    const ecc = norm3(evec);
+    const energy = 0.5 * vmag * vmag - mu / rmag;
+    const semiMajor = Math.abs(energy) > 1.0e-30 ? -mu / (2 * energy) : Infinity;
+
+    const inc = safeAcos(hvec[2] / hmag);
+    const Omega = nmag > 0 ? normalizeAngle(Math.atan2(nvec[1], nvec[0])) : 0;
+
+    let omega = 0;
+    if (nmag > 0 && ecc > 1.0e-15) {
+      omega = safeAcos(dot3(nvec, evec) / (nmag * ecc));
+      if (evec[2] < 0) omega = Math.PI * 2 - omega;
+    }
+
+    let trueAnomaly = 0;
+    if (ecc > 1.0e-15) {
+      trueAnomaly = safeAcos(dot3(evec, r) / (ecc * rmag));
+      if (dot3(r, v) < 0) trueAnomaly = Math.PI * 2 - trueAnomaly;
+    } else if (nmag > 0) {
+      trueAnomaly = safeAcos(dot3(nvec, r) / (nmag * rmag));
+      if (r[2] < 0) trueAnomaly = Math.PI * 2 - trueAnomaly;
+    } else {
+      trueAnomaly = normalizeAngle(Math.atan2(r[1], r[0]));
+    }
+
+    let meanMotion = 0;
+    let period = null;
+    let rPeri = 0;
+    let rApo = 0;
+    if (Number.isFinite(semiMajor) && semiMajor > 0) {
+      meanMotion = Math.sqrt(mu / (semiMajor * semiMajor * semiMajor));
+      period = meanMotion > 0 ? Math.PI * 2 / meanMotion : null;
+      rPeri = semiMajor * (1 - ecc);
+      rApo = ecc < 1 ? semiMajor * (1 + ecc) : 0;
+    }
+
+    let rhill = 0;
+    if (Number.isFinite(semiMajor) && semiMajor > 0 && primaryMass > 0 && bodyMassValue > 0) {
+      rhill = semiMajor * Math.pow(bodyMassValue / (3 * primaryMass), 1 / 3);
+    }
+
+    return {
+      a: semiMajor,
+      e: ecc,
+      inc,
+      Omega,
+      omega,
+      f: trueAnomaly,
+      P: period,
+      n: meanMotion,
+      h: hmag,
+      d: rmag,
+      v: vmag,
+      rhill,
+      r_peri: rPeri,
+      r_apo: rApo,
+    };
+  } catch {
+    return nullOrbit();
+  }
+}
+
 function currentBodyPoint(idx) {
   const body = state.bodyState.get(String(idx));
   return body ? point3D(body) : null;
@@ -196,6 +431,161 @@ function relativeVelocityForBody(body) {
 
 function vectorLengthSq(vec) {
   return num(vec?.x) * num(vec?.x) + num(vec?.y) * num(vec?.y) + num(vec?.z) * num(vec?.z);
+}
+
+function validDisplayReferenceIdx(targetIdx, refIdx) {
+  if (refIdx == null) return false;
+  if (sameBodyIndex(targetIdx, refIdx)) return false;
+  return state.bodies.some((body) => sameBodyIndex(body.idx, refIdx));
+}
+
+function finiteBodyIndex(value) {
+  if (value == null || value === "") return null;
+  const parsed = Number(value);
+  return Number.isFinite(parsed) ? parsed : null;
+}
+
+function displayFrameInertial(source = "inertial") {
+  return { mode: "inertial", refIdx: null, refName: "inertial", source };
+}
+
+function displayFrameForRef(targetIdx, refIdx, mode, source) {
+  const numericRef = finiteBodyIndex(refIdx);
+  if (!validDisplayReferenceIdx(targetIdx, numericRef)) return null;
+  return { mode, refIdx: numericRef, refName: bodyName(numericRef), source };
+}
+
+function referenceFromIds(targetIdx, ids, mode, source) {
+  for (const id of ids || []) {
+    const refIdx = bodyIdxById(id);
+    const frame = displayFrameForRef(targetIdx, refIdx, mode, source);
+    if (frame) return frame;
+  }
+  return null;
+}
+
+function referenceFromMetadata(meta) {
+  const targetIdx = Number(meta.idx);
+  const tags = meta.tags && typeof meta.tags === "object" ? meta.tags : {};
+  const current = bodyStateByIdx(targetIdx) || {};
+  const numericKeys = ["frame_idx"];
+  const idKeys = ["frame_body_id"];
+  const parentKeys = ["parent_body_id", "central_body", "display_frame_body_id"];
+
+  for (const key of numericKeys) {
+    const frame = displayFrameForRef(targetIdx, tags[key], "auto", "metadata");
+    if (frame) return frame;
+  }
+  for (const key of idKeys) {
+    const frame = referenceFromIds(targetIdx, [tags[key]], "auto", "metadata");
+    if (frame) return frame;
+  }
+  for (const key of parentKeys) {
+    const frame = referenceFromIds(targetIdx, [tags[key]], "auto", "metadata");
+    if (frame) return frame;
+  }
+  for (const key of parentKeys) {
+    const frame = referenceFromIds(targetIdx, [meta[key], current[key]], "auto", "metadata");
+    if (frame) return frame;
+  }
+  return null;
+}
+
+function referenceFromParentMap(meta) {
+  const targetIdx = Number(meta.idx);
+  for (const id of bodyIdCandidates(meta)) {
+    const frame = referenceFromIds(targetIdx, DISPLAY_PARENT_IDS[id], "auto", "parent_map");
+    if (frame) return frame;
+  }
+  return null;
+}
+
+function nearestMassiveReference(meta) {
+  const targetIdx = Number(meta.idx);
+  const targetPoint = currentBodyPoint(targetIdx);
+  if (!targetPoint) return null;
+  const targetMass = bodyMass(meta);
+  let best = null;
+  for (const candidate of state.bodies) {
+    if (sameBodyIndex(candidate.idx, targetIdx)) continue;
+    const mass = bodyMass(candidate);
+    if (mass <= 0) continue;
+    if (targetMass > 0 && mass <= targetMass) continue;
+    const candidatePoint = currentBodyPoint(candidate.idx);
+    if (!candidatePoint) continue;
+    const distanceSq = vectorLengthSq(subtractPoint(targetPoint, candidatePoint));
+    if (!Number.isFinite(distanceSq) || distanceSq <= 0) continue;
+    if (!best || distanceSq < best.distanceSq) best = { idx: candidate.idx, distanceSq };
+  }
+  return best ? displayFrameForRef(targetIdx, best.idx, "auto", "nearest_massive") : null;
+}
+
+function primaryReference(meta) {
+  if (!state.bodies.length) return null;
+  return displayFrameForRef(Number(meta.idx), state.bodies[0].idx, "auto", "primary");
+}
+
+function autoDisplayFrame(meta) {
+  return referenceFromMetadata(meta)
+    || referenceFromParentMap(meta)
+    || nearestMassiveReference(meta)
+    || primaryReference(meta)
+    || displayFrameInertial("primary");
+}
+
+function resolveDisplayFrame(meta) {
+  const targetIdx = Number(meta.idx);
+  const override = config.displayFrameOverrides[String(targetIdx)];
+  if (override?.mode === "inertial") return displayFrameInertial("manual");
+  if (override?.mode === "body") {
+    const frame = displayFrameForRef(targetIdx, override.refIdx, "body", "manual");
+    if (frame) return frame;
+  }
+  return autoDisplayFrame(meta);
+}
+
+function tableBaseState(raw, meta) {
+  return {
+    idx: meta.idx,
+    id: raw?.id ?? meta.bodyId ?? meta.id,
+    display_name: raw?.display_name ?? meta.id,
+    m: raw?.m ?? meta.m ?? 0,
+    r: raw?.r ?? meta.r ?? 0,
+    tags: raw?.tags ?? meta.tags ?? {},
+    group: raw?.group ?? bodyGroup(meta),
+    visual: raw?.visual ?? meta.visual,
+    ...(raw || {}),
+  };
+}
+
+function relativeComponent(body, reference, key) {
+  if (!reference) return body[key];
+  return num(body[key]) - num(reference[key]);
+}
+
+function displayStateForBody(raw, meta, frame) {
+  const body = tableBaseState(raw, meta);
+  const reference = frame.refIdx == null ? null : bodyStateByIdx(frame.refIdx);
+  for (const key of ["x", "y", "z", "vx", "vy", "vz", "ax", "ay", "az", "gax", "gay", "gaz", "ngax", "ngay", "ngaz"]) {
+    body[key] = relativeComponent(body, reference, key);
+  }
+  return body;
+}
+
+function buildDisplayTableMaps() {
+  const displayBodyState = {};
+  const displayBodyOrbit = {};
+  const displayFrames = {};
+  for (const meta of state.bodies) {
+    const key = String(meta.idx);
+    const raw = bodyStateByIdx(meta.idx);
+    const frame = resolveDisplayFrame(meta);
+    const reference = frame.refIdx == null ? null : bodyStateByIdx(frame.refIdx);
+    displayBodyState[key] = displayStateForBody(raw, meta, frame);
+    displayBodyOrbit[key] = reference ? computeDisplayOrbit(tableBaseState(raw, meta), reference) : nullOrbit();
+    displayFrames[key] = frame;
+  }
+  return { displayBodyState, displayBodyOrbit, displayFrames };
 }
 
 function sameTime(a, b) {
@@ -656,6 +1046,7 @@ function upsertBodyMeta(raw) {
   const previous = bodyMetaByIdx(idx);
   const meta = {
     id: raw.display_name || raw.id || previous?.id || `body ${idx}`,
+    bodyId: raw.body_id || raw.bodyId || raw.id || previous?.bodyId || "",
     idx,
     m: raw.m != null ? raw.m : (previous?.m || 0),
     r: raw.r != null ? raw.r : (previous?.r || 0),
@@ -689,6 +1080,7 @@ function applyInit(packet) {
   const liveKeys = new Set(state.bodies.map((body) => String(body.idx)));
   for (const key of Array.from(state.bodyState.keys())) if (!liveKeys.has(key)) state.bodyState.delete(key);
   for (const key of Array.from(state.bodyOrbit.keys())) if (!liveKeys.has(key)) state.bodyOrbit.delete(key);
+  for (const key of Object.keys(config.displayFrameOverrides)) if (!liveKeys.has(key)) delete config.displayFrameOverrides[key];
   for (const [key, trail] of Array.from(state.trails.entries())) {
     if (liveKeys.has(key)) continue;
     state.totalHistoryPoints -= trail.length;
@@ -1097,11 +1489,15 @@ function postTable(force = false) {
     return;
   }
   lastTablePostAt = now;
+  const displayMaps = buildDisplayTableMaps();
   self.postMessage({
     type: "table_frame",
     bodies: state.bodies,
     bodyState: plainObjectFromMap(state.bodyState),
     bodyOrbit: plainObjectFromMap(state.bodyOrbit),
+    displayBodyState: displayMaps.displayBodyState,
+    displayBodyOrbit: displayMaps.displayBodyOrbit,
+    displayFrames: displayMaps.displayFrames,
     simTime: state.simTime,
     G: state.G,
     streamInfo: state.streamInfo,
@@ -1152,6 +1548,7 @@ function configure(next) {
   }
   if ("focusBodyIdx" in (next || {})) config.focusBodyIdx = next.focusBodyIdx;
   if ("referenceBodyIdx" in (next || {})) config.referenceBodyIdx = next.referenceBodyIdx;
+  if ("displayFrameOverrides" in (next || {})) config.displayFrameOverrides = sanitizeDisplayFrameOverrides(next.displayFrameOverrides);
   if ("viewExtentOverride" in (next || {})) config.viewExtentOverride = next.viewExtentOverride;
   if ("tableIntervalMs" in (next || {})) config.tableIntervalMs = next.tableIntervalMs;
   if ("viewerIntervalMs" in (next || {})) config.viewerIntervalMs = next.viewerIntervalMs;

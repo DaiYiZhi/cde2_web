@@ -703,6 +703,7 @@ def create_packet(table: RailTable, args: argparse.Namespace, dynamic_bodies: li
                     "source": "rail",
                     "barycenter": bool(body.get("barycenter", False)),
                     "requires_kernel": body.get("requires_kernel"),
+                    "parent_body_id": body.get("parent_body_id"),
                 },
                 "user_data": i,
             }
@@ -753,6 +754,7 @@ def snapshot_packet(
             "source": "rail",
             "barycenter": bool(meta.get("barycenter", False)),
             "requires_kernel": meta.get("requires_kernel"),
+            "parent_body_id": meta.get("parent_body_id"),
         }
         bodies.append(
             {

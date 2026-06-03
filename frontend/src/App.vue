@@ -152,11 +152,12 @@
                       <span>{{ meta.id }}</span>
                       <span v-if="hasTrajectoryOverride(meta.idx)" class="row-badge">TRJ</span>
                       <span class="row-badge">{{ visualLabel(meta) }}</span>
+                      <span v-if="displayFrameBadge(meta.idx)" class="row-badge" :title="displayFrameTitle(meta.idx)">{{ displayFrameBadge(meta.idx) }}</span>
                       <span v-if="sameBodyIndex(meta.idx, state.referenceBodyIdx)" class="row-badge">REF</span><span v-if="sameBodyIndex(meta.idx, state.focusBodyIdx)" class="row-badge">FOCUS</span>
                     </div>
                     <div class="accel-lines">
-                      <div>a xyz {{ unitSuffix('acceleration') }}: {{ fmtAcceleration(bodyState(meta.idx).ax, 3) }} / {{ fmtAcceleration(bodyState(meta.idx).ay, 3) }} / {{ fmtAcceleration(bodyState(meta.idx).az, 3) }}</div>
-                      <div>nonG xyz {{ unitSuffix('acceleration') }}: {{ fmtAcceleration(bodyState(meta.idx).ngax, 3) }} / {{ fmtAcceleration(bodyState(meta.idx).ngay, 3) }} / {{ fmtAcceleration(bodyState(meta.idx).ngaz, 3) }}</div>
+                      <div>a xyz {{ unitSuffix('acceleration') }}: {{ fmtAcceleration(tableBodyState(meta.idx).ax, 3) }} / {{ fmtAcceleration(tableBodyState(meta.idx).ay, 3) }} / {{ fmtAcceleration(tableBodyState(meta.idx).az, 3) }}</div>
+                      <div>nonG xyz {{ unitSuffix('acceleration') }}: {{ fmtAcceleration(tableBodyState(meta.idx).ngax, 3) }} / {{ fmtAcceleration(tableBodyState(meta.idx).ngay, 3) }} / {{ fmtAcceleration(tableBodyState(meta.idx).ngaz, 3) }}</div>
                     </div>
                   </td>
                   <td v-for="col in dataColumns" :key="col.key">{{ formatColumn(col, meta) }}</td>
@@ -298,6 +299,14 @@
     <button type="button" @click="focusMenuBody">聚焦视角</button>
     <button type="button" @click="referenceMenuBody">设置为参考系</button>
     <button type="button" @click="openVisualEditorFromMenu">Edit Visual</button>
+    <label class="body-context-select" @mousedown.stop @click.stop>
+      <span>Display frame</span>
+      <select :value="bodyMenuDisplayFrameValue" @change="setBodyMenuDisplayFrame($event.target.value)">
+        <option value="auto">Auto</option>
+        <option value="inertial">Inertial</option>
+        <option v-for="body in bodyMenuReferenceOptions" :key="body.idx" :value="`body:${body.idx}`">{{ body.id }}</option>
+      </select>
+    </label>
   </div>
 
   <div v-if="visualEditor.open" class="modal-backdrop" @click.self="closeVisualEditor">
@@ -512,6 +521,10 @@ export default {
         bodies: [],
         bodyState: {},
         bodyOrbit: {},
+        displayBodyState: {},
+        displayBodyOrbit: {},
+        displayFrames: {},
+        displayFrameOverrides: {},
         simTime: 0,
         G: 1.0,
         projection: "xy",
@@ -642,6 +655,17 @@ export default {
     visualEditorNeedsEuler() { return this.visualEditor.draft?.orientation?.mode === "euler"; },
     spawnVisualNeedsEuler() { return this.spawn.visual?.orientation?.mode === "euler"; },
     dataColumns() { return this.columns; },
+    bodyMenuDisplayFrameValue() {
+      if (this.bodyMenu.idx == null) return "auto";
+      const override = this.state.displayFrameOverrides[String(this.bodyMenu.idx)];
+      if (!override || override.mode === "auto") return "auto";
+      if (override.mode === "inertial") return "inertial";
+      if (override.mode === "body" && override.refIdx != null) return `body:${override.refIdx}`;
+      return "auto";
+    },
+    bodyMenuReferenceOptions() {
+      return this.state.bodies.filter((body) => !this.sameBodyIndex(body.idx, this.bodyMenu.idx));
+    },
     headerGroups() {
       const out = [];
       for (const col of this.columns) {
@@ -1110,12 +1134,20 @@ export default {
       }
       return out;
     },
+    plainDisplayFrameOverrides() {
+      const out = {};
+      for (const [idx, settings] of Object.entries(this.state.displayFrameOverrides || {})) {
+        out[idx] = { ...settings };
+      }
+      return out;
+    },
     workerConfig() {
       return {
         defaultTrajectory: { ...this.globalTrajectorySettings() },
         bodyTrajectory: this.plainTrajectoryOverrides(),
         focusBodyIdx: this.state.focusBodyIdx,
         referenceBodyIdx: this.state.referenceBodyIdx,
+        displayFrameOverrides: this.plainDisplayFrameOverrides(),
         viewExtentOverride: this.state.viewExtentOverride,
         tableIntervalMs: 1000 / Math.max(0.2, Number(this.state.tableRefreshHz) || TABLE_REFRESH_HZ_DEFAULT),
         viewerIntervalMs: VIEWER_UPDATE_INTERVAL_MS,
@@ -1383,6 +1415,9 @@ export default {
         this.state.bodies = msg.bodies || [];
         this.state.bodyState = msg.bodyState || {};
         this.state.bodyOrbit = msg.bodyOrbit || {};
+        this.state.displayBodyState = msg.displayBodyState || this.state.bodyState;
+        this.state.displayBodyOrbit = msg.displayBodyOrbit || this.state.bodyOrbit;
+        this.state.displayFrames = msg.displayFrames || {};
         this.state.simTime = msg.simTime;
         this.state.G = msg.G || this.state.G;
         this.state.totalHistoryPoints = msg.totalHistoryPoints || 0;
@@ -1392,6 +1427,7 @@ export default {
         const live = new Set(this.state.bodies.map((body) => String(body.idx)));
         for (const key of Object.keys(this.state.trajectorySelection)) if (!live.has(String(key))) delete this.state.trajectorySelection[key];
         for (const key of Object.keys(this.state.trajectoryOverrides)) if (!live.has(String(key))) delete this.state.trajectoryOverrides[key];
+        for (const key of Object.keys(this.state.displayFrameOverrides)) if (!live.has(String(key))) delete this.state.displayFrameOverrides[key];
         if (Array.isArray(msg.energyHistory) && msg.energyHistory.length !== this.lastEnergyCount) {
           this.state.energyHistory = msg.energyHistory;
           this.lastEnergyCount = msg.energyHistory.length;
@@ -1469,6 +1505,9 @@ export default {
         this.state.trails = nextTrails;
         this.state.bodyState = nextBodyState;
         this.state.bodyOrbit = nextBodyOrbit;
+        this.state.displayBodyState = nextBodyState;
+        this.state.displayBodyOrbit = nextBodyOrbit;
+        this.state.displayFrames = {};
         this.state.nextHistoryCompactT = 0;
         this.scheduleFutureSettingsCommand();
         this.bumpScene();
@@ -1477,7 +1516,9 @@ export default {
         for (const body of msg.bodies || []) {
           this.ensureBodyMetadataFromState(body);
           this.state.bodyState[body.idx] = body;
+          this.state.displayBodyState[body.idx] = body;
           if (body.orbit) this.state.bodyOrbit[body.idx] = body.orbit;
+          if (body.orbit) this.state.displayBodyOrbit[body.idx] = body.orbit;
           if (!this.state.trails[body.idx]) this.state.trails[body.idx] = [];
           const trailPoint = this.point3D(body);
           trailPoint.t = msg.t;
@@ -1694,8 +1735,8 @@ export default {
       return col.unit ? `${col.label} ${this.unitSuffix(col.unit)}` : col.label;
     },
     formatColumn(col, meta) {
-      const stateBody = this.bodyState(meta.idx);
-      const orbit = this.state.bodyOrbit[meta.idx] || {};
+      const stateBody = this.tableBodyState(meta.idx);
+      const orbit = this.tableBodyOrbit(meta.idx);
       let value;
       if (col.key === "h_orb") value = orbit.h;
       else if (col.key === "r_peri") value = orbit.r_peri;
@@ -1705,6 +1746,8 @@ export default {
       return col.fmt(value, meta);
     },
     bodyState(idx) { return this.state.bodyState[idx] || {}; },
+    tableBodyState(idx) { return this.state.displayBodyState[idx] || this.state.displayBodyState[String(idx)] || this.bodyState(idx); },
+    tableBodyOrbit(idx) { return this.state.displayBodyOrbit[idx] || this.state.displayBodyOrbit[String(idx)] || this.state.bodyOrbit[idx] || this.state.bodyOrbit[String(idx)] || {}; },
     point3D(body) { return { x: body?.x || 0, y: body?.y || 0, z: body?.z || 0 }; },
     isManeuverTarget(meta) {
       if (!meta) return false;
@@ -1904,6 +1947,22 @@ export default {
       const found = this.bodyMetaByIdx(idx);
       return found ? found.id : `body ${idx}`;
     },
+    displayFrame(idx) {
+      return this.state.displayFrames[idx] || this.state.displayFrames[String(idx)] || null;
+    },
+    displayFrameBadge(idx) {
+      const frame = this.displayFrame(idx);
+      if (!frame) return "";
+      if (frame.mode === "inertial" || frame.refIdx == null) return "INERTIAL";
+      const name = frame.refName || this.bodyName(frame.refIdx);
+      return frame.mode === "auto" ? `AUTO ${name}` : `FRAME ${name}`;
+    },
+    displayFrameTitle(idx) {
+      const frame = this.displayFrame(idx);
+      if (!frame) return "";
+      if (frame.mode === "inertial" || frame.refIdx == null) return "display frame: inertial";
+      return `display frame: ${frame.refName || this.bodyName(frame.refIdx)} (${frame.source || frame.mode})`;
+    },
     classifyBody(mass, tags) {
       if (tags?.group) return tags.group;
       if (mass <= 0) return "probe";
@@ -1930,8 +1989,8 @@ export default {
     },
     sortValue(meta, key) {
       if (key === "name") return meta.id || "";
-      const stateBody = this.bodyState(meta.idx);
-      const orbit = this.state.bodyOrbit[meta.idx] || {};
+      const stateBody = this.tableBodyState(meta.idx);
+      const orbit = this.tableBodyOrbit(meta.idx);
       if (key === "h_orb") return Number(orbit.h) || 0;
       if (key === "r_peri") return Number(orbit.r_peri) || 0;
       if (key === "r_apo") return Number(orbit.r_apo) || 0;
@@ -1947,8 +2006,8 @@ export default {
     },
     toggleGroup(group) { this.state.groupCollapsed[group] = !this.state.groupCollapsed[group]; },
     showBodyMenu(event, idx) {
-      const width = 170;
-      const height = 120;
+      const width = 190;
+      const height = 190;
       this.bodyMenu = {
         open: true,
         idx,
@@ -1957,6 +2016,24 @@ export default {
       };
     },
     hideBodyMenu() { this.bodyMenu.open = false; this.bodyMenu.idx = null; },
+    setDisplayFrameOverride(idx, value) {
+      const key = String(idx);
+      if (value === "auto") {
+        delete this.state.displayFrameOverrides[key];
+      } else if (value === "inertial") {
+        this.state.displayFrameOverrides[key] = { mode: "inertial" };
+      } else if (String(value).startsWith("body:")) {
+        const refIdx = Number(String(value).slice(5));
+        if (Number.isFinite(refIdx) && !this.sameBodyIndex(refIdx, idx)) {
+          this.state.displayFrameOverrides[key] = { mode: "body", refIdx };
+        }
+      }
+      this.syncWorkerSettings(true);
+    },
+    setBodyMenuDisplayFrame(value) {
+      if (this.bodyMenu.idx == null) return;
+      this.setDisplayFrameOverride(this.bodyMenu.idx, value);
+    },
     openVisualEditorFromMenu() {
       const idx = this.bodyMenu.idx;
       this.hideBodyMenu();

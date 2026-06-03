@@ -102,6 +102,7 @@ def convert_create_bodies(packet: dict) -> dict:
     for b in packet.get("bodies", []):
         body = {
             "id": b.get("display_name") or b.get("body_id", ""),
+            "body_id": b.get("body_id", ""),
             "idx": b.get("source_index", 0),
             "m": b.get("mass", 0.0),
             "r": b.get("shape", {}).get("radius", 0.0),
@@ -135,6 +136,7 @@ def convert_snapshot(packet: dict) -> dict:
         body = {
             "idx": b.get("source_index", 0),
             "id": b.get("body_id", ""),
+            "body_id": b.get("body_id", ""),
             "x": pos[0],
             "y": pos[1],
             "z": pos[2],

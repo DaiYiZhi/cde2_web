@@ -241,6 +241,8 @@ def to_snapshot_body(state: BodyState) -> dict[str, Any]:
     }
     if body.raw.get("requires_kernel"):
         tags["requires_kernel"] = body.raw["requires_kernel"]
+    if body.raw.get("parent_body_id"):
+        tags["parent_body_id"] = body.raw["parent_body_id"]
     return {
         "body_id": body.body_id,
         "display_name": body.display_name,
@@ -343,6 +345,8 @@ def write_rails(path: Path, args: argparse.Namespace, spice: Any, bodies: list[B
         }
         if body.raw.get("requires_kernel"):
             rail_body["requires_kernel"] = body.raw["requires_kernel"]
+        if body.raw.get("parent_body_id"):
+            rail_body["parent_body_id"] = body.raw["parent_body_id"]
         rail_bodies.append(rail_body)
     header = {
         "schema": RAILS_SCHEMA,
