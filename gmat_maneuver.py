@@ -30,6 +30,8 @@ from gmat_future import (
 _GMAT_MANEUVER_LOCK = threading.Lock()
 STANDARD_GRAVITY_M_S2 = 9.81
 ALLOWED_THRUSTER_AXES = {"VNB", "LVLH", "MJ2000Eq", "SpacecraftBody"}
+GMAT_THRUSTER_Y_SINGULAR_TOL = 1.0e-4
+GMAT_THRUSTER_Y_SURROGATE_EPS = 1.0e-3
 
 
 class GMATManeuverError(RuntimeError):
@@ -88,6 +90,14 @@ class GmatFiniteBurnResult:
     @property
     def final(self) -> GmatFiniteBurnSample:
         return self.samples[-1]
+
+
+@dataclass(frozen=True)
+class _GmatThrusterSpec:
+    name: str
+    direction: tuple[float, float, float]
+    thrust_n: float
+    isp_s: float
 
 
 def plan_finite_burn(
@@ -333,32 +343,40 @@ def _plan_finite_burn_with_loaded_gmat(gmat, request: GmatFiniteBurnRequest) -> 
     sat.SetField("DragArea", 1.0)
     sat.SetField("SRPArea", 1.0)
 
-    tank = gmat.Construct("ChemicalTank", "CDE2Fuel")
+    tank_name = "CDE2Fuel"
+    thruster_name = "CDE2Thruster"
+    burn_name = "CDE2FiniteBurn"
+
+    tank = gmat.Construct("ChemicalTank", tank_name)
     tank.SetField("FuelMass", request.fuel_mass_kg)
 
-    thruster = gmat.Construct("ChemicalThruster", "CDE2Thruster")
-    thruster.SetField("CoordinateSystem", "Local")
-    thruster.SetField("Origin", central_body)
-    thruster.SetField("Axes", request.axes)
-    thruster.SetField("ThrustDirection1", direction[0])
-    thruster.SetField("ThrustDirection2", direction[1])
-    thruster.SetField("ThrustDirection3", direction[2])
-    thruster.SetField("DutyCycle", 1.0)
-    thruster.SetField("ThrustScaleFactor", 1.0)
-    thruster.SetField("DecrementMass", bool(request.decrement_mass))
-    thruster.SetField("Tank", "CDE2Fuel")
-    thruster.SetField("GravitationalAccel", 9.81)
-    for index in range(1, 17):
-        thruster.SetField(f"C{index}", request.thrust_n if index == 1 else 0.0)
-        thruster.SetField(f"K{index}", request.isp_s if index == 1 else 0.0)
+    thruster_specs = _gmat_thruster_specs(thruster_name, direction, request.thrust_n, request.isp_s)
+    thruster_list = "{" + ", ".join(spec.name for spec in thruster_specs) + "}"
+    for spec in thruster_specs:
+        thruster = gmat.Construct("ChemicalThruster", spec.name)
+        thruster.SetField("CoordinateSystem", "Local")
+        thruster.SetField("Origin", central_body)
+        thruster.SetField("Axes", request.axes)
+        thruster.SetField("ThrustDirection1", spec.direction[0])
+        thruster.SetField("ThrustDirection2", spec.direction[1])
+        thruster.SetField("ThrustDirection3", spec.direction[2])
+        thruster.SetField("DutyCycle", 1.0)
+        thruster.SetField("ThrustScaleFactor", 1.0)
+        thruster.SetField("DecrementMass", bool(request.decrement_mass))
+        thruster.SetField("Tank", f"{{{tank_name}}}")
+        thruster.SetField("GravitationalAccel", 9.81)
+        for index in range(1, 17):
+            thruster.SetField(f"C{index}", spec.thrust_n if index == 1 else 0.0)
+            thruster.SetField(f"K{index}", spec.isp_s if index == 1 else 0.0)
 
-    sat.SetField("Tanks", "CDE2Fuel")
-    sat.SetField("Thrusters", "CDE2Thruster")
+    sat.SetField("Tanks", f"{{{tank_name}}}")
+    sat.SetField("Thrusters", thruster_list)
 
     gmat.Initialize()
 
-    burn = gmat.Construct("FiniteBurn", "CDE2FiniteBurn")
-    burn.SetField("Thrusters", "CDE2Thruster")
+    burn = gmat.Construct("FiniteBurn", burn_name)
+    burn.SetField("Thrusters", thruster_list)
+    burn.SetField("ThrottleLogicAlgorithm", "MaxNumberOfThrusters")
     burn.SetSolarSystem(gmat.GetSolarSystem())
     burn.SetSpacecraftToManeuver(sat)
 
@@ -384,10 +402,11 @@ def _plan_finite_burn_with_loaded_gmat(gmat, request: GmatFiniteBurnRequest) -> 
     gmat.Initialize()
     propagator.AddPropObject(sat)
     propagator.PrepareInternals()
-    thruster_ref = sat.GetRefObject(gmat.THRUSTER, "CDE2Thruster")
     initial_mass = _total_mass(sat, request)
 
-    thruster_ref.SetField("IsFiring", True)
+    for spec in thruster_specs:
+        thruster_ref = sat.GetRefObject(gmat.THRUSTER, spec.name)
+        thruster_ref.SetField("IsFiring", True)
     sat.IsManeuvering(True)
     burn.SetSpacecraftToManeuver(sat)
     propagator.AddForce(burn_force)
@@ -474,6 +493,56 @@ def _unit_vector(values: tuple[float, float, float]) -> tuple[float, float, floa
     if not math.isfinite(mag) or mag <= 0.0:
         raise GMATManeuverError("direction must be non-zero")
     return x / mag, y / mag, z / mag
+
+
+def _gmat_thruster_specs(
+    base_name: str,
+    direction: tuple[float, float, float],
+    thrust_n: float,
+    isp_s: float,
+) -> list[_GmatThrusterSpec]:
+    lateral = math.hypot(direction[0], direction[2])
+    if abs(direction[1]) < 1.0e-12 or lateral >= GMAT_THRUSTER_Y_SINGULAR_TOL:
+        return [_GmatThrusterSpec(base_name, direction, float(thrust_n), float(isp_s))]
+
+    offset = _perpendicular_unit(direction)
+    eps = GMAT_THRUSTER_Y_SURROGATE_EPS
+    scale = math.sqrt(1.0 + eps * eps)
+    # GMAT R2026a fails ChemicalThruster initialization for local +/-Y
+    # directions. These paired thrusters cancel their offset components.
+    return [
+        _GmatThrusterSpec(
+            f"{base_name}A",
+            (
+                direction[0] + eps * offset[0],
+                direction[1] + eps * offset[1],
+                direction[2] + eps * offset[2],
+            ),
+            float(thrust_n) * scale * 0.5,
+            float(isp_s) * scale,
+        ),
+        _GmatThrusterSpec(
+            f"{base_name}B",
+            (
+                direction[0] - eps * offset[0],
+                direction[1] - eps * offset[1],
+                direction[2] - eps * offset[2],
+            ),
+            float(thrust_n) * scale * 0.5,
+            float(isp_s) * scale,
+        ),
+    ]
+
+
+def _perpendicular_unit(direction: tuple[float, float, float]) -> tuple[float, float, float]:
+    offset = _cross(direction, (1.0, 0.0, 0.0))
+    norm = _vector_norm(offset)
+    if norm <= 1.0e-12:
+        offset = _cross(direction, (0.0, 0.0, 1.0))
+        norm = _vector_norm(offset)
+    if norm <= 1.0e-12:
+        raise GMATManeuverError("direction surrogate could not be constructed")
+    return offset[0] / norm, offset[1] / norm, offset[2] / norm
 
 
 def _vector_norm(values: tuple[float, float, float]) -> float:

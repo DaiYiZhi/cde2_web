@@ -10,6 +10,7 @@ from gmat_maneuver import (
     GmatFiniteBurnRequest,
     finite_burn_required_fuel_kg,
     plan_finite_burn,
+    plan_finite_burn_subprocess,
 )
 
 
@@ -62,6 +63,25 @@ def test_plan_finite_burn_rejects_zero_direction() -> None:
         raise AssertionError("zero direction should fail")
 
 
+def test_plan_finite_burn_subprocess_handles_probe_y_direction() -> None:
+    print("\n-- test_plan_finite_burn_subprocess_handles_probe_y_direction --")
+    request = GmatFiniteBurnRequest(
+        body_id="probe_1",
+        dry_mass_kg=850.0,
+        fuel_mass_kg=10.0,
+        thrust_n=70.0,
+        isp_s=1500.0,
+        duration_s=10.0,
+        direction=(0.0, 1.0, 0.0),
+        samples=3,
+    )
+    result = plan_finite_burn_subprocess(request, timeout=120.0)
+
+    check(result.body_id == "probe_1", "subprocess result preserves probe body id")
+    check(len(result.samples) == 3, "subprocess returns requested samples")
+    check(result.fuel_used_kg > 0.0, "subprocess finite burn consumes fuel")
+
+
 def test_plan_finite_burn_rejects_insufficient_fuel_before_gmat() -> None:
     print("\n-- test_plan_finite_burn_rejects_insufficient_fuel_before_gmat --")
     request = GmatFiniteBurnRequest(fuel_mass_kg=0.0, thrust_n=10.0, isp_s=300.0, duration_s=1.0)
@@ -96,6 +116,7 @@ def main() -> None:
     print("=" * 60)
     test_plan_finite_burn_changes_state_and_mass()
     test_plan_finite_burn_rejects_zero_direction()
+    test_plan_finite_burn_subprocess_handles_probe_y_direction()
     test_plan_finite_burn_rejects_insufficient_fuel_before_gmat()
     test_plan_finite_burn_rejects_degenerate_vnb_axes()
     test_finite_burn_required_fuel()
