@@ -36,6 +36,7 @@ using socklen_t = int;
 #endif
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cctype>
 #include <cmath>
@@ -174,6 +175,7 @@ static bool AssertFailedImpl(const char *inExpr, const char *inMsg, const char *
 struct Options
 {
     uint16_t port = 7777;
+    uint16_t control_port = 0;
     string rails_path;
     double physics_dt = 1.0 / 60.0;
     double time_scale = 1.0;
@@ -258,6 +260,186 @@ static double JsonNumber(const string &json, const string &key, double fallback 
     char *end = nullptr;
     double value = strtod(json.c_str() + pos, &end);
     return end == json.c_str() + pos ? fallback : value;
+}
+
+static bool JsonHasKey(const string &json, const string &key)
+{
+    return FindValueStart(json, key) != string::npos;
+}
+
+static bool JsonBool(const string &json, const string &key, bool fallback = false)
+{
+    size_t pos = FindValueStart(json, key);
+    if (pos == string::npos)
+        return fallback;
+    string lower;
+    while (pos < json.size() && isalpha((unsigned char)json[pos]))
+        lower.push_back((char)tolower((unsigned char)json[pos++]));
+    if (lower == "true")
+        return true;
+    if (lower == "false")
+        return false;
+    return JsonNumber(json, key, fallback ? 1.0 : 0.0) != 0.0;
+}
+
+struct RuntimeTiming
+{
+    explicit RuntimeTiming(double initial_scale, double physics_dt)
+        : time_scale(initial_scale), output_fps(physics_dt > 0.0 ? 1.0 / physics_dt : 60.0), paused(false), version(0)
+    {
+    }
+
+    atomic<double> time_scale;
+    double output_fps;
+    atomic<bool> paused;
+    atomic<uint64_t> version;
+};
+
+static string RuntimeTimingPacket(const RuntimeTiming &timing, bool ok = true, const string &error = "")
+{
+    double scale = timing.time_scale.load();
+    double fps = timing.output_fps;
+    double dt_out = fps > 0.0 ? scale / fps : 0.0;
+    string packet = string("{\"type\":\"runtime_timing\",\"ok\":") + (ok ? "true" : "false") +
+                    ",\"time_scale\":" + to_string(scale) +
+                    ",\"output_fps\":" + to_string(fps) +
+                    ",\"dt_out\":" + to_string(dt_out) +
+                    ",\"paused\":" + (timing.paused.load() ? "true" : "false");
+    if (!error.empty())
+        packet += ",\"error\":\"" + error + "\"";
+    packet += "}\n";
+    return packet;
+}
+
+static bool ReadLine(SOCKET sock, string &line)
+{
+    line.clear();
+    char ch = 0;
+    while (true)
+    {
+        int r = recv(sock, &ch, 1, 0);
+        if (r <= 0)
+            return !line.empty();
+        if (ch == '\n')
+            return true;
+        if (ch != '\r')
+            line.push_back(ch);
+    }
+}
+
+static void SendString(SOCKET sock, const string &value)
+{
+    const char *data = value.c_str();
+    size_t remaining = value.size();
+    while (remaining > 0)
+    {
+        int sent = send(sock, data, (int)remaining, 0);
+        if (sent <= 0)
+            return;
+        data += sent;
+        remaining -= (size_t)sent;
+    }
+}
+
+static void ApplyRuntimeTimingCommand(RuntimeTiming &timing, const string &json, SOCKET client)
+{
+    if (JsonString(json, "command") != "runtime_timing")
+    {
+        SendString(client, RuntimeTimingPacket(timing, false, "not a runtime_timing command"));
+        return;
+    }
+
+    bool changed = false;
+    bool next_paused = timing.paused.load();
+    bool pause_set = JsonHasKey(json, "paused");
+    if (JsonHasKey(json, "time_scale"))
+    {
+        double requested = JsonNumber(json, "time_scale", timing.time_scale.load());
+        if (!isfinite(requested))
+        {
+            SendString(client, RuntimeTimingPacket(timing, false, "time_scale must be finite"));
+            return;
+        }
+        if (requested <= 0.0)
+        {
+            next_paused = true;
+        }
+        else
+        {
+            timing.time_scale.store(requested);
+            changed = true;
+            if (!pause_set)
+                next_paused = false;
+        }
+    }
+    if (pause_set)
+        next_paused = JsonBool(json, "paused", next_paused);
+    if (next_paused != timing.paused.load())
+    {
+        timing.paused.store(next_paused);
+        changed = true;
+    }
+    if (changed)
+        timing.version.fetch_add(1);
+    SendString(client, RuntimeTimingPacket(timing, true));
+}
+
+static SOCKET OpenControlServer(uint16_t port)
+{
+#ifdef _WIN32
+    WSADATA wsa;
+    WSAStartup(MAKEWORD(2, 2), &wsa);
+#endif
+    SOCKET server_sock = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    if (server_sock == INVALID_SOCKET)
+        throw runtime_error("Failed to create control socket");
+    int opt = 1;
+    setsockopt(server_sock, SOL_SOCKET, SO_REUSEADDR, (const char *)&opt, sizeof(opt));
+    sockaddr_in addr = {};
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    addr.sin_port = htons(port);
+    if (::bind(server_sock, (sockaddr *)&addr, sizeof(addr)) == SOCKET_ERROR)
+    {
+        closesocket(server_sock);
+        throw runtime_error("Control bind failed");
+    }
+    if (listen(server_sock, 4) == SOCKET_ERROR)
+    {
+        closesocket(server_sock);
+        throw runtime_error("Control listen failed");
+    }
+    return server_sock;
+}
+
+static void StartControlThread(uint16_t port, RuntimeTiming &timing)
+{
+    if (port == 0)
+        return;
+    thread([port, &timing]() {
+        try
+        {
+            SOCKET server_sock = OpenControlServer(port);
+            cout << "[JoltConsumer] runtime control listening on 127.0.0.1:" << port << endl;
+            while (true)
+            {
+                sockaddr_in client_addr = {};
+                socklen_t client_len = sizeof(client_addr);
+                SOCKET client = accept(server_sock, (sockaddr *)&client_addr, &client_len);
+                if (client == INVALID_SOCKET)
+                    break;
+                string line;
+                while (ReadLine(client, line))
+                    ApplyRuntimeTimingCommand(timing, line, client);
+                closesocket(client);
+            }
+            closesocket(server_sock);
+        }
+        catch (const exception &exc)
+        {
+            cerr << "[JoltConsumer] control server error: " << exc.what() << endl;
+        }
+    }).detach();
 }
 
 static vector<string> JsonBodyObjects(const string &json)
@@ -528,12 +710,32 @@ static int RunRailMode(const Options &options)
          << endl;
 
     BodyInterface &body_interface = runtime.physics.GetBodyInterface();
+    RuntimeTiming timing(options.time_scale, options.physics_dt);
+    StartControlThread(options.control_port, timing);
     auto wall_start = chrono::steady_clock::now();
     double sim_time = 0.0;
     uint64_t step_count = 0;
+    uint64_t pacing_step_count = 0;
+    uint64_t seen_timing_version = timing.version.load();
 
     while (sim_time <= duration)
     {
+        if (timing.paused.load())
+        {
+            seen_timing_version = timing.version.load();
+            wall_start = chrono::steady_clock::now();
+            pacing_step_count = 0;
+            this_thread::sleep_for(chrono::milliseconds(50));
+            continue;
+        }
+        uint64_t timing_version = timing.version.load();
+        if (timing_version != seen_timing_version)
+        {
+            seen_timing_version = timing_version;
+            wall_start = chrono::steady_clock::now();
+            pacing_step_count = 0;
+        }
+        double scale = timing.time_scale.load();
         vector<RailState> states = rails.Sample(sim_time);
         const RailState *origin = origin_index >= 0 ? &states[(size_t)origin_index] : nullptr;
         for (size_t i = 0; i < states.size() && i < ids.size(); ++i)
@@ -547,10 +749,11 @@ static int RunRailMode(const Options &options)
         if (step_count % 600 == 0)
             cout << "[JoltConsumer] sim_time=" << sim_time << " steps=" << step_count << endl;
 
-        sim_time += options.physics_dt * options.time_scale;
+        sim_time += options.physics_dt * scale;
         if (options.realtime)
         {
-            auto desired = chrono::duration<double>(step_count * options.physics_dt);
+            ++pacing_step_count;
+            auto desired = chrono::duration<double>(pacing_step_count * options.physics_dt);
             auto elapsed = chrono::duration<double>(chrono::steady_clock::now() - wall_start);
             if (elapsed < desired)
                 this_thread::sleep_for(desired - elapsed);
@@ -617,6 +820,8 @@ static int RunStreamMode(const Options &options)
     bool first_snapshot = true;
     uint32_t snapshot_count = 0;
     bool running = true;
+    RuntimeTiming timing(options.time_scale, options.physics_dt);
+    StartControlThread(options.control_port, timing);
 
     while (running)
     {
@@ -678,7 +883,10 @@ static int RunStreamMode(const Options &options)
                 break;
             }
 
-            double dt = first_snapshot ? options.physics_dt : max(options.physics_dt, (snap_time - prev_time) * options.time_scale);
+            while (timing.paused.load())
+                this_thread::sleep_for(chrono::milliseconds(50));
+            double bridge_scale = timing.time_scale.load();
+            double dt = first_snapshot ? options.physics_dt : max(options.physics_dt, (snap_time - prev_time) * bridge_scale);
             prev_time = snap_time;
             first_snapshot = false;
 
@@ -735,6 +943,7 @@ static void PrintUsage()
          << "\nOptions:\n"
          << "  --rails <path>          Run fixed-step rail mode from CDE2TRK1 cache.\n"
          << "  --port <port>           Stream mode TCP port.\n"
+         << "  --control-port <port>   Optional localhost runtime timing control port.\n"
          << "  --physics-dt <seconds>  Fixed Jolt timestep for rail mode.\n"
          << "  --time-scale <scale>    Rail seconds per wall/physics second.\n"
          << "  --duration <seconds>    Rail mode duration; default uses cache duration.\n"
@@ -767,6 +976,8 @@ static Options ParseArgs(int argc, char **argv)
             options.rails_path = need_value("--rails");
         else if (arg == "--port")
             options.port = (uint16_t)atoi(need_value("--port"));
+        else if (arg == "--control-port")
+            options.control_port = (uint16_t)atoi(need_value("--control-port"));
         else if (arg == "--physics-dt")
             options.physics_dt = atof(need_value("--physics-dt"));
         else if (arg == "--time-scale")

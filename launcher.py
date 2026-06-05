@@ -16,6 +16,8 @@ from tkinter import filedialog, messagebox
 import tkinter as tk
 from tkinter import ttk
 
+from runtime_timing import send_control_command
+
 
 ROOT = Path(__file__).resolve().parent
 PYTHON = Path(sys.executable).resolve()
@@ -39,6 +41,8 @@ DEFAULT_GMAT_BATCH_OUTPUT = ROOT / "temp" / "gmat-batch"
 DEFAULT_GMAT_BATCH_WORKERS = max(1, min(4, (os.cpu_count() or 2) - 1))
 DEFAULT_FUTURE_WORKERS = max(1, min(4, os.cpu_count() or 2))
 DEFAULT_DASH_WEB_PORT = 8788
+DEFAULT_STREAM_CONTROL_PORT = 7778
+DEFAULT_JOLT_CONTROL_PORT = 7779
 POWERSHELL = "powershell.exe" if os.name == "nt" else "pwsh"
 LAUNCHER_MIN_CONTENT_WIDTH = 1080
 KERNEL_BSP_FILES = {
@@ -173,6 +177,7 @@ class Launcher(tk.Tk):
         self.ephemeris = ManagedProcess("ephemeris", self.log_queue)
         self.gmat = ManagedProcess("gmat", self.log_queue)
         self._syncing_timing = False
+        self._last_positive_time_scale = 1.0
         self.log_visible = tk.BooleanVar(value=False)
 
         self.vars: dict[str, tk.Variable] = {}
@@ -187,9 +192,13 @@ class Launcher(tk.Tk):
         runtime_time_scale = tk.StringVar(value="1.0")
         self.vars = {
             "runtime_time_scale": runtime_time_scale,
+            "runtime_paused": tk.BooleanVar(value=False),
             "dash_source": tk.StringVar(value="listen"),
             "dash_listen_host": tk.StringVar(value="127.0.0.1"),
             "dash_listen_port": tk.StringVar(value="7777"),
+            "dash_control_targets": tk.StringVar(
+                value=f"127.0.0.1:{DEFAULT_STREAM_CONTROL_PORT};127.0.0.1:{DEFAULT_JOLT_CONTROL_PORT}"
+            ),
             "dash_connect": tk.StringVar(value="127.0.0.1:7777"),
             "dash_replay": tk.StringVar(value=str(ROOT / "test_data.jsonl")),
             "dash_web_port": tk.StringVar(value=str(DEFAULT_DASH_WEB_PORT)),
@@ -226,6 +235,8 @@ class Launcher(tk.Tk):
             "stream_output": tk.StringVar(value=str(DEFAULT_STREAM_OUTPUT)),
             "stream_host": tk.StringVar(value="127.0.0.1"),
             "stream_port": tk.StringVar(value="7777"),
+            "stream_control_host": tk.StringVar(value="127.0.0.1"),
+            "stream_control_port": tk.StringVar(value=str(DEFAULT_STREAM_CONTROL_PORT)),
             "rail_preview_fps": tk.StringVar(value="30"),
             "jolt_exe": tk.StringVar(value=str(DEFAULT_JOLT_EXE)),
             "jolt_build_config": tk.StringVar(value="Release"),
@@ -233,6 +244,7 @@ class Launcher(tk.Tk):
             "jolt_rails_input": tk.StringVar(value=str(DEFAULT_EPHEMERIS_RAILS)),
             "jolt_stream_port": tk.StringVar(value="7777"),
             "jolt_stream_time_scale": tk.StringVar(value="1.0"),
+            "jolt_control_port": tk.StringVar(value=str(DEFAULT_JOLT_CONTROL_PORT)),
             "jolt_duration": tk.StringVar(value="3600"),
             "jolt_physics_dt": tk.StringVar(value="0.0166667"),
             "jolt_time_scale": runtime_time_scale,
@@ -314,7 +326,9 @@ class Launcher(tk.Tk):
         timing.columnconfigure(6, weight=1)
         labeled_entry(timing, 0, 0, "Runtime time-scale", self.vars["runtime_time_scale"], width=12)
         labeled_entry(timing, 0, 2, "Output FPS", self.vars["rail_preview_fps"], width=8)
-        ttk.Label(timing, text="sim seconds per wall-clock second").grid(row=0, column=4, sticky="w", padx=(0, 14))
+        ttk.Checkbutton(timing, text="Paused", variable=self.vars["runtime_paused"]).grid(row=0, column=4, sticky="w", padx=(0, 8))
+        ttk.Button(timing, text="Apply Runtime", command=self.apply_runtime_timing).grid(row=0, column=5, sticky="w", padx=(0, 12))
+        ttk.Label(timing, text="sim seconds per wall-clock second").grid(row=0, column=6, sticky="w", padx=(0, 14))
 
         config_frame = ttk.Frame(self.content)
         config_frame.grid(row=2, column=0, sticky="nsew", padx=10, pady=(0, 10))
@@ -451,6 +465,7 @@ class Launcher(tk.Tk):
         labeled_entry(options, 0, 0, "Web port", self.vars["dash_web_port"], width=12)
         labeled_entry(options, 0, 2, "Replay speed", self.vars["dash_speed"], width=12)
         labeled_entry(options, 0, 4, "Gravity G", self.vars["dash_g"], width=12)
+        labeled_entry(options, 1, 0, "Control targets", self.vars["dash_control_targets"], width=48)
 
         preview = ttk.LabelFrame(tab, text="命令预览", padding=10)
         preview.grid(row=2, column=0, columnspan=3, sticky="nsew", pady=(10, 0))
@@ -514,6 +529,9 @@ class Launcher(tk.Tk):
         preview = ttk.LabelFrame(tab, text="命令预览", padding=10)
         preview.grid(row=3, column=0, columnspan=6, sticky="nsew")
         preview.columnconfigure(0, weight=1)
+        labeled_entry(output_box, 2, 0, "Control host", self.vars["stream_control_host"], width=18)
+        labeled_entry(output_box, 2, 2, "Control port", self.vars["stream_control_port"], width=10)
+
         self.streamer_cmd = tk.Text(preview, height=5, wrap="word", font=("Cascadia Code", 9))
         self.streamer_cmd.grid(row=0, column=0, sticky="ew")
         ttk.Button(preview, text="刷新预览", command=self.refresh_command_preview).grid(row=0, column=1, padx=(8, 0), sticky="n")
@@ -544,6 +562,7 @@ class Launcher(tk.Tk):
         rail_box.grid(row=2, column=0, columnspan=6, sticky="ew", pady=(0, 10))
         labeled_entry(rail_box, 0, 0, "Duration", self.vars["jolt_duration"], width=12)
         labeled_entry(rail_box, 0, 2, "Origin body", self.vars["jolt_origin_body"], width=14)
+        labeled_entry(rail_box, 0, 4, "Control port", self.vars["jolt_control_port"], width=10)
         labeled_entry(rail_box, 1, 0, "Position scale", self.vars["jolt_position_scale"], width=12)
         labeled_entry(rail_box, 1, 2, "Radius scale", self.vars["jolt_radius_scale"], width=12)
         ttk.Checkbutton(rail_box, text="realtime", variable=self.vars["jolt_realtime"]).grid(row=1, column=4, columnspan=2, sticky="w", padx=8)
@@ -681,6 +700,8 @@ class Launcher(tk.Tk):
         command += ["--port", self.get("dash_web_port")]
         if self.get("dash_g"):
             command += ["--gravity-constant", self.get("dash_g")]
+        for target in split_path_list(self.get("dash_control_targets")):
+            command += ["--control-target", target]
         return command
 
     def _append_stream_future_args(self, command: list[str], include_backend: bool = False) -> None:
@@ -728,6 +749,8 @@ class Launcher(tk.Tk):
                 "--object-layer", self.get("stream_object_layer"),
                 "--dynamic-backend", self.get("stream_dynamic_backend") or "rebound",
                 "--time-scale", self.get("stream_time_scale"),
+                "--control-host", self.get("stream_control_host"),
+                "--control-port", self.get("stream_control_port"),
                 "--mode", self.get("stream_mode"),
             ]
             self._append_stream_future_args(command)
@@ -758,6 +781,8 @@ class Launcher(tk.Tk):
             "--default-radius", self.get("stream_default_radius"),
             "--object-layer", self.get("stream_object_layer"),
             "--time-scale", self.get("stream_time_scale"),
+            "--control-host", self.get("stream_control_host"),
+            "--control-port", self.get("stream_control_port"),
             "--mode", self.get("stream_mode"),
         ]
         self._append_stream_future_args(command, include_backend=True)
@@ -789,6 +814,8 @@ class Launcher(tk.Tk):
                 command += ["--radius-scale", self.get("jolt_radius_scale")]
             if self.get("jolt_origin_body"):
                 command += ["--origin-body", self.get("jolt_origin_body")]
+            if self.get("jolt_control_port"):
+                command += ["--control-port", self.get("jolt_control_port")]
             if not bool(self.vars["jolt_realtime"].get()):
                 command.append("--no-realtime")
         else:
@@ -900,6 +927,9 @@ class Launcher(tk.Tk):
         self.vars["stream_mode"].set("tcp")
         self.vars["stream_host"].set(self.get("dash_listen_host"))
         self.vars["stream_port"].set(self.get("dash_listen_port"))
+        self.vars["dash_control_targets"].set(
+            f"{self.get('stream_control_host')}:{self.get('stream_control_port')};127.0.0.1:{self.get('jolt_control_port')}"
+        )
         self.vars["stream_realtime"].set(True)
         self.refresh_command_preview()
         self.start_dashboard()
@@ -1134,6 +1164,67 @@ class Launcher(tk.Tk):
             return float(self.get(var_name))
         except ValueError:
             return fallback
+
+    def runtime_timing_packet(self) -> dict[str, object]:
+        requested_scale = self._float_var("runtime_time_scale", self._last_positive_time_scale)
+        paused = bool(self.vars["runtime_paused"].get()) or requested_scale <= 0.0
+        if requested_scale > 0.0:
+            self._last_positive_time_scale = requested_scale
+            scale = requested_scale
+        else:
+            scale = self._last_positive_time_scale
+        fps = max(0.001, self._float_var("rail_preview_fps", 30.0))
+        return {
+            "type": "command",
+            "target": "runtime",
+            "command": "runtime_timing",
+            "time_scale": scale,
+            "output_fps": fps,
+            "paused": paused,
+        }
+
+    def runtime_control_targets(self) -> list[tuple[str, int]]:
+        targets: list[tuple[str, int]] = []
+        try:
+            stream_port = int(float(self.get("stream_control_port")))
+            if 0 < stream_port < 65536:
+                targets.append((self.get("stream_control_host") or "127.0.0.1", stream_port))
+        except ValueError:
+            pass
+        if self.get("jolt_mode") == "rails":
+            try:
+                jolt_port = int(float(self.get("jolt_control_port")))
+                if 0 < jolt_port < 65536:
+                    targets.append(("127.0.0.1", jolt_port))
+            except ValueError:
+                pass
+        return targets
+
+    def apply_runtime_timing(self) -> None:
+        packet = self.runtime_timing_packet()
+        targets = self.runtime_control_targets()
+        if not targets:
+            messagebox.showwarning("Runtime timing", "No valid runtime control targets are configured.")
+            return
+        threading.Thread(target=self._send_runtime_timing, args=(packet, targets), daemon=True).start()
+
+    def _send_runtime_timing(self, packet: dict[str, object], targets: list[tuple[str, int]]) -> None:
+        for host, port in targets:
+            try:
+                response = send_control_command(host, port, packet, timeout=1.0)
+            except Exception as exc:
+                self.log_queue.put(f"[launcher] runtime timing {host}:{port} failed: {exc}")
+                continue
+            status = "ok" if response.get("ok") else "failed"
+            detail = (
+                f"scale={response.get('time_scale')} "
+                f"fps={response.get('output_fps')} "
+                f"dt={response.get('dt_out')} "
+                f"paused={response.get('paused')}"
+            )
+            if response.get("error"):
+                detail += f" error={response.get('error')}"
+            self.log_queue.put(f"[launcher] runtime timing {host}:{port} {status}: {detail}")
 
     def stop_all(self) -> None:
         self.stop_gmat()

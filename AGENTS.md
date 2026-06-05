@@ -15,6 +15,7 @@ Unreal-specific code is intentionally out of scope here. Keep UE plugins, Unreal
 | `grouping.py` | Body display classification |
 | `gmat_future.py` | GMAT-backed dynamic-object future trajectory prediction |
 | `time_basis.py` | GMAT UTCGregorian stream epoch parsing/formatting helpers |
+| `runtime_timing.py` | Runtime time-scale, output FPS, pause, and control-port helpers |
 | `frontend/` | Vue 3 dashboard source, Web Worker stream store, and Three.js viewer; build with Vite |
 | `static/` | Built frontend assets served by `server.py` |
 | `rebound_to_jolt.py` | JSONL REBOUND trajectory streamer used by the current dashboard path |
@@ -186,10 +187,11 @@ Use the local `.conda` interpreter by default:
 
 ```powershell
 npm run build
-.\.conda\python.exe -m py_compile dashboard.py data_feed.py orbital.py gmat_future.py gmat_maneuver.py rebound_to_jolt.py rails_to_jolt.py rebound_binary_stream.py launcher.py future_wire.py time_basis.py scripts\download_gmat.py scripts\run_gmat_batch.py scripts\create_solar_system_from_spice.py
+.\.conda\python.exe -m py_compile dashboard.py data_feed.py orbital.py gmat_future.py gmat_maneuver.py rebound_to_jolt.py rails_to_jolt.py rebound_binary_stream.py launcher.py future_wire.py runtime_timing.py time_basis.py scripts\download_gmat.py scripts\run_gmat_batch.py scripts\create_solar_system_from_spice.py
 .\.conda\python.exe scripts\download_gmat.py --check
 .\.conda\python.exe test_time_basis.py
 .\.conda\python.exe test_binary_protocol.py
+.\.conda\python.exe test_runtime_timing.py
 .\.conda\python.exe test_collision.py --scenario two_groups --n 10 --t-end 1 --dt-out 0.2
 ```
 

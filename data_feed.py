@@ -29,7 +29,7 @@ class StreamCommandChannel:
                 self._sock = None
 
     def send(self, command: dict[str, Any]) -> bool:
-        if command.get("target") not in (None, "streamer"):
+        if command.get("target") not in (None, "streamer", "runtime"):
             return False
         name = command.get("command")
         if not name:
@@ -69,6 +69,9 @@ class StreamCommandChannel:
             "coordinate_system",
             "samples",
             "burn_id",
+            "time_scale",
+            "output_fps",
+            "paused",
         )
         for key in allowed_fields:
             if key in command:
@@ -211,6 +214,8 @@ def dispatch_packet(packet: dict, broadcast: Callable[[dict], None]) -> bool:
     elif ptype == "future_trails":
         broadcast(convert_future_trails(packet))
     elif ptype in {"maneuver_plan", "maneuver_commit", "maneuver_complete"}:
+        broadcast(packet)
+    elif ptype == "runtime_timing":
         broadcast(packet)
     elif ptype == "end":
         broadcast({"type": "end", "t": packet.get("time", 0.0)})

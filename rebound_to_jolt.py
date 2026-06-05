@@ -22,6 +22,12 @@ from pathlib import Path
 from typing import Any, Iterable
 
 from future_wire import binary_envelope, encode_future_trails_arrays, maybe_encode_future_packet, should_write_binary_future
+from runtime_timing import (
+    RealtimePacer,
+    RuntimeControlServer,
+    RuntimeTimingState,
+    apply_runtime_timing_command,
+)
 from time_basis import time_basis_from_metadata, utcgregorian_at
 
 # ---------------- 路径与全局变量 ----------------
@@ -1206,7 +1212,47 @@ def run(args: argparse.Namespace) -> None:
     if args.dt is not None:
         sim.dt = args.dt
 
+    timing = RuntimeTimingState(time_scale=args.time_scale, dt_out=args.dt_out)
+    timing_snapshot = timing.snapshot()
+    args.time_scale = timing_snapshot.time_scale
+    args.dt_out = timing_snapshot.dt_out
+    control_server = RuntimeControlServer(args.control_host, args.control_port, timing, name="rebound_to_jolt")
+    control_server.start()
+    pacer = RealtimePacer()
+    pacer.reset(float(sim.t), timing_snapshot)
+
     with make_sink(args) as sink:
+        def apply_timing_status(packet: dict[str, Any]) -> bool:
+            sink.write(packet)
+            if not packet.get("ok"):
+                return False
+            args.time_scale = float(packet.get("time_scale", args.time_scale))
+            args.dt_out = float(packet.get("dt_out", args.dt_out))
+            return True
+
+        def drain_control_statuses() -> bool:
+            changed = False
+            for packet in control_server.pop_statuses():
+                changed = apply_timing_status(packet) or changed
+            return changed
+
+        def process_commands() -> tuple[bool, bool, bool, bool]:
+            settings_changed = False
+            topology_changed = False
+            visual_changed = False
+            timing_changed = False
+            for command in sink.pop_commands():
+                timing_packet = apply_runtime_timing_command(timing, command)
+                if timing_packet is not None:
+                    timing_changed = apply_timing_status(timing_packet) or timing_changed
+                elif apply_future_settings(args, command):
+                    settings_changed = True
+                elif apply_add_body_command(sim, args, command):
+                    topology_changed = True
+                elif apply_set_visual_command(sim, args, command):
+                    visual_changed = True
+            return settings_changed, topology_changed, visual_changed, timing_changed
+
         # 初始握手：先声明刚体属性，再发送初始状态
         sink.write(create_packet(sim, args))
         sink.write(snapshot_packet(sim, args))
@@ -1224,19 +1270,42 @@ def run(args: argparse.Namespace) -> None:
 
         try:
             # 以固定 cadence 推进仿真
-            for target_t in stream_times(float(sim.t), args.t_end, args.dt_out):
+            while float(sim.t) + 1.0e-12 < args.t_end:
+                timing_changed = drain_control_statuses()
+                settings_changed, topology_changed, visual_changed, command_timing_changed = process_commands()
+                timing_changed = timing_changed or command_timing_changed
+                if timing_changed:
+                    future_every = effective_future_every(args, args.dt_out)
+                    next_future_t = min(next_future_t, float(sim.t) + future_every)
+                if settings_changed or topology_changed:
+                    if future_worker is not None:
+                        future_worker.close()
+                    future_worker = FutureTrailWorker() if args.future_horizon > 0.0 else None
+                    future_every = effective_future_every(args, args.dt_out)
+                    next_future_t = float(sim.t)
+                    if topology_changed:
+                        sink.write(create_packet(sim, args))
+                        sink.write(snapshot_packet(sim, args))
+                    if future_worker is not None and future_worker.request(sim, args):
+                        next_future_t = float(sim.t) + future_every
+                if visual_changed and not topology_changed:
+                    sink.write(snapshot_packet(sim, args))
+
+                timing_snapshot = timing.snapshot()
+                if timing_snapshot.paused:
+                    pacer.reset(float(sim.t), timing_snapshot)
+                    time.sleep(0.05)
+                    continue
+
+                target_t = min(float(sim.t) + timing_snapshot.dt_out, args.t_end)
                 sim.integrate(target_t)                   # REBOUND 积分到目标时间
                 sink.write(snapshot_packet(sim, args))    # 输出该时间步状态
-                settings_changed = False
-                topology_changed = False
-                visual_changed = False
-                for command in sink.pop_commands():
-                    if apply_future_settings(args, command):
-                        settings_changed = True
-                    elif apply_add_body_command(sim, args, command):
-                        topology_changed = True
-                    elif apply_set_visual_command(sim, args, command):
-                        visual_changed = True
+                timing_changed = drain_control_statuses()
+                settings_changed, topology_changed, visual_changed, command_timing_changed = process_commands()
+                timing_changed = timing_changed or command_timing_changed
+                if timing_changed:
+                    future_every = effective_future_every(args, args.dt_out)
+                    next_future_t = min(next_future_t, float(sim.t) + future_every)
                 if settings_changed or topology_changed:
                     if future_worker is not None:
                         future_worker.close()
@@ -1260,23 +1329,22 @@ def run(args: argparse.Namespace) -> None:
 
                 # 实时模式：根据 time_scale 计算应消耗的墙钟时间，必要时 sleep
                 if args.realtime:
-                    desired = (float(sim.t) - sim_start) / args.time_scale
-                    delay = desired - (time.perf_counter() - wall_start)
-                    if delay > 0.0:
-                        time.sleep(delay)
-                    elif lag_warning_count < 5 and -delay > 1.0:
+                    lag = pacer.wait(float(sim.t), timing)
+                    if lag_warning_count < 5 and lag > 1.0:
                         print(
-                            f"[rebound_to_jolt] realtime lag {-delay:.2f}s; "
+                            f"[rebound_to_jolt] realtime lag {lag:.2f}s; "
                             "integration/output is slower than requested time-scale",
                             file=sys.stderr,
                         )
                         lag_warning_count += 1
         finally:
+            drain_control_statuses()
             if future_worker is not None:
                 packet = future_worker.pop_ready(wait=True)
                 if packet is not None:
                     sink.write_future(packet, args)
                 future_worker.close()
+            control_server.close()
 
         # 仿真结束标记
         sink.write({"type": "end", "schema": SCHEMA, "time": float(sim.t)})
@@ -1306,6 +1374,8 @@ def parse_args() -> argparse.Namespace:
     # --- 实时模式 ---
     parser.add_argument("--realtime", action="store_true", help="开启实时模式，通过 sleep 同步墙钟时间。")
     parser.add_argument("--time-scale", type=float, default=1.0, help="实时模式下，每秒墙钟时间对应的仿真时间。")
+    parser.add_argument("--control-host", default="127.0.0.1", help="Runtime control listen host.")
+    parser.add_argument("--control-port", type=int, default=0, help="Runtime control TCP port; 0 disables.")
     parser.add_argument("--epoch-utcgregorian", default="", help="Optional stream epoch override in GMAT UTCGregorian or UTC text.")
     parser.add_argument("--future-horizon", type=float, default=0.0, help="Future trail horizon in simulation seconds; 0 disables.")
     parser.add_argument("--future-samples", type=int, default=128, help="Samples per future trail packet.")

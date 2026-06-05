@@ -173,9 +173,10 @@ For TCP validation, start `JoltConsumer.exe` first, then run:
 Quick protocol and script checks:
 
 ```powershell
-.\.conda\python.exe -m py_compile dashboard.py data_feed.py orbital.py gmat_future.py gmat_maneuver.py rebound_to_jolt.py rails_to_jolt.py rebound_binary_stream.py launcher.py future_wire.py time_basis.py scripts\create_solar_system_from_spice.py
+.\.conda\python.exe -m py_compile dashboard.py data_feed.py orbital.py gmat_future.py gmat_maneuver.py rebound_to_jolt.py rails_to_jolt.py rebound_binary_stream.py launcher.py future_wire.py runtime_timing.py time_basis.py scripts\create_solar_system_from_spice.py
 .\.conda\python.exe test_time_basis.py
 .\.conda\python.exe test_binary_protocol.py
+.\.conda\python.exe test_runtime_timing.py
 .\.conda\python.exe test_collision.py --scenario two_groups --n 10 --t-end 1 --dt-out 0.2
 ```
 

@@ -58,6 +58,7 @@ const state = {
   simTime: 0,
   G: 1.0,
   streamInfo: {},
+  runtimeTiming: { time_scale: 1, output_fps: 30, dt_out: 1 / 30, paused: false },
   energyHistory: [],
   totalHistoryPoints: 0,
   version: 0,
@@ -1175,12 +1176,27 @@ function handleBinaryPacket(buffer) {
   }
 }
 
+function applyRuntimeTiming(packet) {
+  const scale = num(packet.time_scale, state.runtimeTiming.time_scale);
+  const fps = num(packet.output_fps, state.runtimeTiming.output_fps);
+  const dt = num(packet.dt_out, state.runtimeTiming.dt_out);
+  state.runtimeTiming = {
+    time_scale: scale > 0 ? scale : state.runtimeTiming.time_scale,
+    output_fps: fps > 0 ? fps : state.runtimeTiming.output_fps,
+    dt_out: dt > 0 ? dt : state.runtimeTiming.dt_out,
+    paused: Boolean(packet.paused),
+  };
+  self.postMessage({ type: "event", event: packet });
+  scheduleTable(true);
+}
+
 function handlePacket(packet) {
   if (!packet || typeof packet !== "object") return;
   if (packet.type === "init") applyInit(packet);
   else if (packet.type === "state") applyState(packet);
   else if (packet.type === "future_trails") applyFutureTrails(packet);
   else if (packet.type === "maneuver_plan" || packet.type === "maneuver_commit" || packet.type === "maneuver_complete") applyManeuverPacket(packet);
+  else if (packet.type === "runtime_timing") applyRuntimeTiming(packet);
   else if (packet.type === "collision" || packet.type === "command_ack") self.postMessage({ type: "event", event: packet });
   else if (packet.type === "end") {
     state.simTime = num(packet.t, state.simTime);
@@ -1381,6 +1397,7 @@ function exportState(requestId = null) {
       simTime: state.simTime,
       G: state.G,
       streamInfo: state.streamInfo,
+      runtimeTiming: state.runtimeTiming,
       energyHistory: state.energyHistory.map((entry) => ({ ...entry })),
       futureAvailableHorizon: state.futureAvailableHorizon || 0,
       futureDt: state.futureDt || 0,
@@ -1454,6 +1471,7 @@ function importState(snapshot) {
   state.simTime = num(snapshot.simTime, state.simTime);
   state.G = num(snapshot.G, state.G);
   state.streamInfo = snapshot.streamInfo && typeof snapshot.streamInfo === "object" ? { ...snapshot.streamInfo } : {};
+  if (snapshot.runtimeTiming && typeof snapshot.runtimeTiming === "object") state.runtimeTiming = { ...state.runtimeTiming, ...snapshot.runtimeTiming };
   state.energyHistory = Array.isArray(snapshot.energyHistory) ? snapshot.energyHistory.map((entry) => ({ ...entry })) : [];
   state.futureAvailableHorizon = num(snapshot.futureAvailableHorizon);
   state.futureDt = num(snapshot.futureDt);
@@ -1502,6 +1520,7 @@ function postTable(force = false) {
     simTime: state.simTime,
     G: state.G,
     streamInfo: state.streamInfo,
+    runtimeTiming: state.runtimeTiming,
     totalHistoryPoints: state.totalHistoryPoints,
     futureAvailableHorizon: state.futureAvailableHorizon || 0,
     futureDt: state.futureDt || 0,

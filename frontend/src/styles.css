@@ -37,6 +37,36 @@ header h1 { font-size: 16px; font-weight: 600; white-space: nowrap; }
   color: var(--text);
   font: 11px var(--font-mono);
 }
+.runtime-control input {
+  width: 72px;
+  min-width: 0;
+  padding: 2px 4px;
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  background: var(--bg);
+  color: var(--text);
+  font: 11px var(--font-mono);
+}
+.runtime-action {
+  padding: 2px 7px;
+  border: 1px solid var(--border);
+  border-radius: 3px;
+  background: var(--bg);
+  color: var(--text-dim);
+  font: 11px var(--font-mono);
+  cursor: pointer;
+  white-space: nowrap;
+}
+.runtime-action.active,
+.runtime-action:hover {
+  border-color: var(--accent);
+  color: #fff;
+  background: var(--accent);
+}
+.runtime-status {
+  color: var(--text-dim);
+  white-space: nowrap;
+}
 #search { margin-left: auto; background: var(--bg); border: 1px solid var(--border); color: var(--text); padding: 4px 8px; border-radius: 4px; font-size: 13px; width: 180px; }
 
 main { height: calc(100vh - 45px); overflow: hidden; }

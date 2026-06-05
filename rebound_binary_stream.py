@@ -28,6 +28,8 @@ from contextlib import AbstractContextManager
 from pathlib import Path
 from typing import Any, Iterable
 
+from runtime_timing import RealtimePacer, RuntimeControlServer, RuntimeTimingState
+
 ROOT = Path(__file__).resolve().parent
 LOCAL_REBOUND = ROOT / "rebound-main"
 DEFAULT_OUTPUT = ROOT / "temp" / "streams" / "trajectory.bin"
@@ -235,30 +237,48 @@ def run(args: argparse.Namespace) -> None:
     if args.dt is not None:
         sim.dt = args.dt
 
+    timing = RuntimeTimingState(time_scale=args.time_scale, dt_out=args.dt_out)
+    timing_snapshot = timing.snapshot()
+    args.time_scale = timing_snapshot.time_scale
+    args.dt_out = timing_snapshot.dt_out
+    control_server = RuntimeControlServer(args.control_host, args.control_port, timing, name="rebound_binary_stream")
+    control_server.start()
+    pacer = RealtimePacer()
+    pacer.reset(float(sim.t), timing_snapshot)
+
     with make_binary_sink(args) as sink:
         sink.write_bytes(build_create_frame(sim, args))
         sink.write_bytes(build_snapshot_frame(sim, args))
 
-        wall_start = time.perf_counter()
-        sim_start = float(sim.t)
         lag_warning_count = 0
 
-        for target_t in stream_times(float(sim.t), args.t_end, args.dt_out):
-            sim.integrate(target_t)
-            sink.write_bytes(build_snapshot_frame(sim, args))
+        try:
+            while float(sim.t) + 1.0e-12 < args.t_end:
+                for packet in control_server.pop_statuses():
+                    if packet.get("ok"):
+                        args.time_scale = float(packet.get("time_scale", args.time_scale))
+                        args.dt_out = float(packet.get("dt_out", args.dt_out))
+                timing_snapshot = timing.snapshot()
+                if timing_snapshot.paused:
+                    pacer.reset(float(sim.t), timing_snapshot)
+                    time.sleep(0.05)
+                    continue
 
-            if args.realtime:
-                desired = (float(sim.t) - sim_start) / args.time_scale
-                delay = desired - (time.perf_counter() - wall_start)
-                if delay > 0.0:
-                    time.sleep(delay)
-                elif lag_warning_count < 5 and -delay > 1.0:
-                    print(
-                        f"[rebound_binary_stream] realtime lag {-delay:.2f}s; "
-                        "integration/output is slower than requested time-scale",
-                        file=sys.stderr,
-                    )
-                    lag_warning_count += 1
+                target_t = min(float(sim.t) + timing_snapshot.dt_out, args.t_end)
+                sim.integrate(target_t)
+                sink.write_bytes(build_snapshot_frame(sim, args))
+
+                if args.realtime:
+                    lag = pacer.wait(float(sim.t), timing)
+                    if lag_warning_count < 5 and lag > 1.0:
+                        print(
+                            f"[rebound_binary_stream] realtime lag {lag:.2f}s; "
+                            "integration/output is slower than requested time-scale",
+                            file=sys.stderr,
+                        )
+                        lag_warning_count += 1
+        finally:
+            control_server.close()
 
         sink.write_bytes(build_end_frame(sim))
 
@@ -284,6 +304,8 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--output", default=str(DEFAULT_OUTPUT), help="file 模式输出路径。")
     p.add_argument("--host", default="127.0.0.1", help="tcp 模式目标主机。")
     p.add_argument("--port", type=int, default=7777, help="tcp 模式目标端口。")
+    p.add_argument("--control-host", default="127.0.0.1", help="Runtime control listen host.")
+    p.add_argument("--control-port", type=int, default=0, help="Runtime control TCP port; 0 disables.")
     return p.parse_args()
 
 

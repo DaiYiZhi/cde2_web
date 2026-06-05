@@ -24,6 +24,12 @@ from gmat_maneuver import (
     finite_burn_required_fuel_kg,
     plan_finite_burn_subprocess,
 )
+from runtime_timing import (
+    RealtimePacer,
+    RuntimeControlServer,
+    RuntimeTimingState,
+    apply_runtime_timing_command,
+)
 from time_basis import time_basis_from_metadata, utcgregorian_at
 
 
@@ -1835,20 +1841,69 @@ def run(args: argparse.Namespace) -> None:
                 raise SystemExit(str(exc))
         t_end = args.t_end if args.t_end is not None else float(table.header["duration_seconds"])
         dt_out = args.dt_out if args.dt_out is not None else table.sample_dt
+        timing = RuntimeTimingState(time_scale=args.time_scale, dt_out=dt_out)
+        timing_snapshot = timing.snapshot()
+        args.time_scale = timing_snapshot.time_scale
+        args.dt_out = timing_snapshot.dt_out
+        dt_out = args.dt_out
+        control_server = RuntimeControlServer(args.control_host, args.control_port, timing, name="rails_to_jolt")
+        control_server.start()
+        pacer = RealtimePacer()
+        pacer.reset(0.0, timing_snapshot)
         dynamic_bodies: list[dict[str, Any]] = []
         dynamic_runtime: RailDrivenReboundRuntime | None = None
         with make_sink(args) as sink:
+            def apply_timing_status(packet: dict[str, Any]) -> bool:
+                nonlocal dt_out
+                sink.write(packet)
+                if not packet.get("ok"):
+                    return False
+                args.time_scale = float(packet.get("time_scale", args.time_scale))
+                args.dt_out = float(packet.get("dt_out", dt_out))
+                dt_out = args.dt_out
+                return True
+
+            def drain_control_statuses() -> bool:
+                changed = False
+                for packet in control_server.pop_statuses():
+                    changed = apply_timing_status(packet) or changed
+                return changed
+
+            def process_commands(t: float, states: list[tuple[float, float, float, float, float, float]]) -> tuple[bool, bool, bool, bool, bool]:
+                settings_changed = False
+                topology_changed = False
+                visual_changed = False
+                maneuver_changed = False
+                timing_changed = False
+                for command in sink.pop_commands():
+                    timing_packet = apply_runtime_timing_command(timing, command)
+                    if timing_packet is not None:
+                        timing_changed = apply_timing_status(timing_packet) or timing_changed
+                    elif apply_future_settings(args, command):
+                        settings_changed = True
+                    elif apply_add_body_command(table, args, command, t, states, dynamic_bodies):
+                        topology_changed = True
+                    elif apply_set_visual_command(table, args, command, dynamic_bodies):
+                        visual_changed = True
+                    else:
+                        plan_packet = maneuver_plan_packet(table, args, command, dynamic_bodies, t)
+                        if plan_packet is not None:
+                            sink.write(plan_packet)
+                            if plan_packet.get("ok") and plan_packet.get("type") == "maneuver_commit":
+                                maneuver_changed = True
+                return settings_changed, topology_changed, visual_changed, maneuver_changed, timing_changed
+
             sink.write(create_packet(table, args, dynamic_bodies))
             future_worker = FutureTrailWorker(args.input) if args.future_horizon > 0.0 else None
             next_future_t = 0.0
             last_dynamic_t = 0.0
-            wall_start = time.perf_counter()
             lag_warning_count = 0
             if future_worker is not None:
                 request_future_if_idle(future_worker, 0.0, args, dynamic_bodies)
                 next_future_t = effective_future_every(args, dt_out)
             try:
-                for t in iter_times(t_end, dt_out):
+                t = 0.0
+                while t <= t_end + 1.0e-12:
                     states = table.sample(t)
                     dynamic_runtime = advance_dynamic_bodies(
                         table,
@@ -1872,23 +1927,13 @@ def run(args: argparse.Namespace) -> None:
                     sink.write(snapshot_packet(table, states, t, args, dynamic_bodies))
                     for packet in completed_maneuvers:
                         sink.write(packet)
-                    settings_changed = False
-                    topology_changed = False
-                    visual_changed = False
                     maneuver_changed = bool(completed_maneuvers)
-                    for command in sink.pop_commands():
-                        if apply_future_settings(args, command):
-                            settings_changed = True
-                        elif apply_add_body_command(table, args, command, t, states, dynamic_bodies):
-                            topology_changed = True
-                        elif apply_set_visual_command(table, args, command, dynamic_bodies):
-                            visual_changed = True
-                        else:
-                            plan_packet = maneuver_plan_packet(table, args, command, dynamic_bodies, t)
-                            if plan_packet is not None:
-                                sink.write(plan_packet)
-                                if plan_packet.get("ok") and plan_packet.get("type") == "maneuver_commit":
-                                    maneuver_changed = True
+                    timing_changed = drain_control_statuses()
+                    settings_changed, topology_changed, visual_changed, command_maneuver_changed, command_timing_changed = process_commands(t, states)
+                    maneuver_changed = maneuver_changed or command_maneuver_changed
+                    timing_changed = timing_changed or command_timing_changed
+                    if timing_changed:
+                        next_future_t = min(next_future_t, t + effective_future_every(args, dt_out))
                     if topology_changed:
                         dynamic_runtime = None
                         dynamic_runtime = advance_dynamic_bodies(table, args, dynamic_bodies, t, t, dynamic_runtime)
@@ -1926,20 +1971,47 @@ def run(args: argparse.Namespace) -> None:
                                 future_every = effective_future_every(args, dt_out)
                                 next_future_t = t + future_every
                     if args.realtime:
-                        desired = t / args.time_scale
-                        delay = desired - (time.perf_counter() - wall_start)
-                        if delay > 0:
-                            time.sleep(delay)
-                        elif lag_warning_count < 5 and -delay > 1:
-                            print(f"[rails_to_jolt] realtime lag {-delay:.2f}s", file=sys.stderr)
+                        lag = pacer.wait(t, timing)
+                        if lag_warning_count < 5 and lag > 1:
+                            print(f"[rails_to_jolt] realtime lag {lag:.2f}s", file=sys.stderr)
                             lag_warning_count += 1
                     last_dynamic_t = t
+                    if t >= t_end:
+                        break
+                    while True:
+                        timing_changed = drain_control_statuses()
+                        settings_changed, topology_changed, visual_changed, command_maneuver_changed, command_timing_changed = process_commands(t, states)
+                        if timing_changed or command_timing_changed:
+                            next_future_t = min(next_future_t, t + effective_future_every(args, dt_out))
+                        if settings_changed:
+                            if future_worker is not None:
+                                future_worker.close()
+                            future_worker = FutureTrailWorker(args.input) if args.future_horizon > 0.0 else None
+                            if future_worker is not None:
+                                if request_future_if_idle(future_worker, t, args, dynamic_bodies):
+                                    next_future_t = t + effective_future_every(args, dt_out)
+                            else:
+                                next_future_t = float("inf")
+                        if topology_changed or command_maneuver_changed:
+                            dynamic_runtime = None
+                            sink.write(create_packet(table, args, dynamic_bodies))
+                            sink.write(snapshot_packet(table, states, t, args, dynamic_bodies))
+                        elif visual_changed:
+                            sink.write(snapshot_packet(table, states, t, args, dynamic_bodies))
+                        timing_snapshot = timing.snapshot()
+                        if not timing_snapshot.paused:
+                            break
+                        pacer.reset(t, timing_snapshot)
+                        time.sleep(0.05)
+                    t = min(t + timing.snapshot().dt_out, t_end)
             finally:
+                drain_control_statuses()
                 if future_worker is not None:
                     packet = future_worker.pop_ready(wait=True)
                     if packet is not None:
                         sink.write_future(packet, args)
                     future_worker.close(wait=True)
+                control_server.close()
             sink.write({"type": "end", "schema": SCHEMA, "time": t_end})
     finally:
         table.close()
@@ -1956,6 +2028,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--object-layer", default="MOVING", help="Jolt object layer.")
     parser.add_argument("--realtime", action="store_true", help="Pace output by wall clock.")
     parser.add_argument("--time-scale", type=float, default=1.0, help="Rail seconds per wall-clock second.")
+    parser.add_argument("--control-host", default="127.0.0.1", help="Runtime control listen host.")
+    parser.add_argument("--control-port", type=int, default=0, help="Runtime control TCP port; 0 disables.")
     parser.add_argument("--epoch-utcgregorian", default="", help="Optional rail stream epoch override in GMAT UTCGregorian or UTC text.")
     parser.add_argument("--future-horizon", type=float, default=0.0, help="Future trail horizon in rail seconds; 0 disables.")
     parser.add_argument("--future-samples", type=int, default=128, help="Samples per future trail packet.")

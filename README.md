@@ -453,9 +453,16 @@ Runtime dashboard commands sent back to streamers include:
 
 | Command | Purpose |
 |---|---|
+| `runtime_timing` | Change runtime time-scale, output FPS, or paused state without changing stream timestamp semantics |
 | `future_settings` | Change future horizon, samples, refresh cadence, and max total future points |
 | `add_body` | Create a dynamic overlay body from the browser |
 | `set_visual` | Update session-local viewer appearance metadata without changing collision shape |
+
+`runtime_timing` uses positive `time_scale` values for running speed. A `0x`
+request is represented as `paused: true` while retaining the last positive
+speed for resume. Snapshot `time` / dashboard `t` values remain relative
+seconds; `time_basis.epoch_utcgregorian` remains the canonical absolute epoch
+metadata when available.
 
 `visual.orientation.forward_axis` controls which local geometry axis is treated
 as the mesh front. It is a viewer/debug field, not a physics attitude model.
@@ -502,10 +509,11 @@ Use the local `.conda` interpreter:
 
 ```powershell
 npm run build
-.\.conda\python.exe -m py_compile dashboard.py data_feed.py orbital.py gmat_future.py gmat_maneuver.py rebound_to_jolt.py rails_to_jolt.py rebound_binary_stream.py launcher.py future_wire.py time_basis.py scripts\download_gmat.py scripts\run_gmat_batch.py scripts\create_solar_system_from_spice.py
+.\.conda\python.exe -m py_compile dashboard.py data_feed.py orbital.py gmat_future.py gmat_maneuver.py rebound_to_jolt.py rails_to_jolt.py rebound_binary_stream.py launcher.py future_wire.py runtime_timing.py time_basis.py scripts\download_gmat.py scripts\run_gmat_batch.py scripts\create_solar_system_from_spice.py
 .\.conda\python.exe scripts\download_gmat.py --check
 .\.conda\python.exe test_time_basis.py
 .\.conda\python.exe test_binary_protocol.py
+.\.conda\python.exe test_runtime_timing.py
 .\.conda\python.exe test_collision.py --scenario two_groups --n 10 --t-end 1 --dt-out 0.2
 ```
 

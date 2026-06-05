@@ -23,6 +23,17 @@
           <option v-for="unit in distanceUnits" :key="unit" :value="unit">{{ unit }}</option>
         </select>
       </label>
+      <label class="unit-control runtime-control">
+        <span>Speed</span>
+        <input v-model.number="runtimeTimingDraft.timeScale" type="number" min="0" step="any" @keydown.enter="sendRuntimeTimingCommand">
+      </label>
+      <label class="unit-control runtime-control">
+        <span>FPS</span>
+        <input v-model.number="runtimeTimingDraft.outputFps" type="number" min="0.001" step="any" @keydown.enter="sendRuntimeTimingCommand">
+      </label>
+      <button class="runtime-action" type="button" :class="{ active: runtimePaused }" @click="toggleRuntimePaused">{{ runtimePaused ? "Resume" : "Pause" }}</button>
+      <button class="runtime-action" type="button" @click="sendRuntimeTimingCommand">Apply</button>
+      <span class="runtime-status">{{ runtimeTimingLabel }}</span>
       <input id="search" v-model.trim="filterText" type="text" placeholder="Filter bodies...">
     </div>
   </header>
@@ -499,6 +510,9 @@ export default {
       distanceUnit: "km",
       timeUnit: "s",
       sceneDistanceUnit: "km",
+      runtimeTimingDraft: { timeScale: 1, outputFps: 30 },
+      runtimePaused: false,
+      runtimeLastPositiveScale: 1,
       filterText: "",
       sceneVersion: 0,
       sceneUpdateTimer: null,
@@ -564,6 +578,7 @@ export default {
         displayFrames: {},
         displayFrameOverrides: {},
         streamInfo: {},
+        runtimeTiming: { time_scale: 1, output_fps: 30, dt_out: 1 / 30, paused: false },
         simTime: 0,
         G: 1.0,
         projection: "xy",
@@ -719,6 +734,15 @@ export default {
       const relative = `t = ${this.fmt(this.rawTimeToDisplay(this.state.simTime), 4)} ${this.timeUnit}`;
       const absolute = this.utcGregorianAt(this.state.simTime);
       return absolute ? `${absolute} UTCG | ${relative}` : relative;
+    },
+    runtimeTimingLabel() {
+      const timing = this.state.runtimeTiming || {};
+      const scale = Number(timing.time_scale);
+      const fps = Number(timing.output_fps);
+      const paused = Boolean(timing.paused);
+      const scaleText = Number.isFinite(scale) ? `${this.fmt(scale, 4)}x` : "--";
+      const fpsText = Number.isFinite(fps) ? `${this.fmt(fps, 3)} fps` : "--";
+      return `${paused ? "paused" : "run"} ${scaleText} @ ${fpsText}`;
     },
     bodyInfoLabel() {
       return `${this.state.bodies.length} bodies | G=${this.state.G} | ${this.distanceUnit}/${this.timeUnit}`;
@@ -1455,6 +1479,7 @@ export default {
         const previousReference = this.state.referenceBodyIdx;
         this.state.streamInfo = msg.streamInfo && typeof msg.streamInfo === "object" ? msg.streamInfo : {};
         this.applySceneUnitFromStream(this.state.streamInfo || msg);
+        if (msg.runtimeTiming && typeof msg.runtimeTiming === "object") this.applyRuntimeTimingStatus(msg.runtimeTiming);
         this.state.bodies = msg.bodies || [];
         this.state.bodyState = msg.bodyState || {};
         this.state.bodyOrbit = msg.bodyOrbit || {};
@@ -1480,6 +1505,7 @@ export default {
         if (!this.state.bodies.some((body) => this.sameBodyIndex(body.idx, previousReference))) this.state.referenceBodyIdx = null;
         this.ensureManeuverTarget();
       } else if (msg.type === "event") {
+        if (msg.event?.type === "runtime_timing") this.applyRuntimeTimingStatus(msg.event);
         this.state.events.push(msg.event);
         this.handleManeuverEvent(msg.event);
         this.$nextTick(() => {
@@ -1588,6 +1614,9 @@ export default {
         this.$nextTick(() => {
           if (this.$refs.eventLog) this.$refs.eventLog.scrollTop = this.$refs.eventLog.scrollHeight;
         });
+      } else if (msg.type === "runtime_timing") {
+        this.applyRuntimeTimingStatus(msg);
+        this.state.events.push(msg);
       } else if (msg.type === "end") {
         this.state.simTime = msg.t;
       }
@@ -2428,6 +2457,58 @@ export default {
         future_priority_indices: priorityIndices,
       }));
     },
+    applyRuntimeTimingStatus(packet) {
+      if (!packet || typeof packet !== "object") return;
+      const scale = Number(packet.time_scale);
+      const fps = Number(packet.output_fps);
+      const dt = Number(packet.dt_out);
+      const paused = Boolean(packet.paused);
+      this.state.runtimeTiming = {
+        time_scale: Number.isFinite(scale) && scale > 0 ? scale : this.state.runtimeTiming.time_scale,
+        output_fps: Number.isFinite(fps) && fps > 0 ? fps : this.state.runtimeTiming.output_fps,
+        dt_out: Number.isFinite(dt) && dt > 0 ? dt : this.state.runtimeTiming.dt_out,
+        paused,
+      };
+      if (Number.isFinite(scale) && scale > 0) {
+        this.runtimeLastPositiveScale = scale;
+        if (!paused || Number(this.runtimeTimingDraft.timeScale) > 0) this.runtimeTimingDraft.timeScale = Number(this.unitInputText(scale));
+      }
+      if (Number.isFinite(fps) && fps > 0) this.runtimeTimingDraft.outputFps = Number(this.unitInputText(fps));
+      this.runtimePaused = paused;
+    },
+    runtimeTimingPayload() {
+      const requestedScale = Number(this.runtimeTimingDraft.timeScale);
+      const paused = this.runtimePaused || requestedScale <= 0;
+      let scale = requestedScale;
+      if (Number.isFinite(scale) && scale > 0) {
+        this.runtimeLastPositiveScale = scale;
+      } else {
+        scale = this.runtimeLastPositiveScale || Number(this.state.runtimeTiming.time_scale) || 1;
+      }
+      const fps = Math.max(0.001, Number(this.runtimeTimingDraft.outputFps) || Number(this.state.runtimeTiming.output_fps) || 30);
+      return {
+        type: "command",
+        target: "runtime",
+        command: "runtime_timing",
+        time_scale: scale,
+        output_fps: fps,
+        paused,
+      };
+    },
+    sendRuntimeTimingCommand() {
+      if (!this.state.ws || this.state.ws.readyState !== WebSocket.OPEN) {
+        this.pushCommandEvent(false, "runtime_timing", "websocket is not connected");
+        return;
+      }
+      this.state.ws.send(JSON.stringify(this.runtimeTimingPayload()));
+    },
+    toggleRuntimePaused() {
+      this.runtimePaused = !this.runtimePaused;
+      if (!this.runtimePaused && !(Number(this.runtimeTimingDraft.timeScale) > 0)) {
+        this.runtimeTimingDraft.timeScale = Number(this.unitInputText(this.runtimeLastPositiveScale || this.state.runtimeTiming.time_scale || 1));
+      }
+      this.sendRuntimeTimingCommand();
+    },
     sendSetVisualCommand(idx, bodyId, visual) {
       if (!this.state.ws || this.state.ws.readyState !== WebSocket.OPEN) {
         this.pushCommandEvent(false, "set_visual", "websocket is not connected");
@@ -2664,11 +2745,15 @@ export default {
       if (event.type === "maneuver_plan") return "plan";
       if (event.type === "maneuver_commit") return "burn";
       if (event.type === "maneuver_complete") return "done";
+      if (event.type === "runtime_timing") return "time";
       return `t=${this.fmt(event.t, 3)}`;
     },
     eventDetail(event) {
       if (event.type === "command_ack") {
         return `${event.ok ? "ok" : "failed"}: ${event.command || "command"}${event.error ? ` | ${event.error}` : ""}`;
+      }
+      if (event.type === "runtime_timing") {
+        return `${event.ok ? "ok" : "failed"}: ${event.paused ? "paused" : "run"} ${this.fmt(event.time_scale, 4)}x @ ${this.fmt(event.output_fps, 3)} fps${event.error ? ` | ${event.error}` : ""}`;
       }
       if (["maneuver_plan", "maneuver_commit", "maneuver_complete"].includes(event.type)) {
         return `${event.ok === false ? "failed" : "ok"}: ${event.command || event.type} ${event.body_id || ""}${event.error ? ` | ${event.error}` : ""}`;

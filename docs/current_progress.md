@@ -25,6 +25,10 @@ browser-driven maneuver controls.
 - Both `rebound_to_jolt.py` and `rails_to_jolt.py` accept runtime
   `future_settings` commands: horizon, samples, refresh cadence, and
   `future_max_points`.
+- Runtime timing can now be changed while processes are running through
+  `runtime_timing` control commands. JSONL streamers, the binary streamer, and
+  JoltConsumer rail mode support positive time-scale changes and pause/resume
+  without changing relative `time` / `t` stream semantics.
 - TCP receive paths use `bytearray` buffering to avoid quadratic large-message
   copies.
 - Optional binary future payload support exists through `future_wire.py`,
@@ -88,9 +92,10 @@ browser-driven maneuver controls.
 
 ```powershell
 npm run build
-.\.conda\python.exe -m py_compile dashboard.py data_feed.py orbital.py gmat_future.py gmat_maneuver.py rebound_to_jolt.py rails_to_jolt.py rebound_binary_stream.py launcher.py future_wire.py time_basis.py scripts\create_solar_system_from_spice.py
+.\.conda\python.exe -m py_compile dashboard.py data_feed.py orbital.py gmat_future.py gmat_maneuver.py rebound_to_jolt.py rails_to_jolt.py rebound_binary_stream.py launcher.py future_wire.py runtime_timing.py time_basis.py scripts\create_solar_system_from_spice.py
 .\.conda\python.exe scripts\download_gmat.py --check
 .\.conda\python.exe test_time_basis.py
 .\.conda\python.exe test_binary_protocol.py
+.\.conda\python.exe test_runtime_timing.py
 .\.conda\python.exe test_collision.py --scenario two_groups --n 10 --t-end 1 --dt-out 0.2
 ```

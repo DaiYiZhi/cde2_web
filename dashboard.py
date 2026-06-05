@@ -27,6 +27,7 @@ import time
 from server import DashboardServer
 from data_feed import StreamCommandChannel, replay_jsonl, tcp_client, tcp_server
 from grouping import classify_body
+from runtime_timing import parse_control_targets, send_control_command
 
 
 def _as_float(value, default: float = 0.0) -> float:
@@ -191,6 +192,12 @@ def main():
     parser.add_argument("--port", type=int, default=8765, help="Dashboard web server port (default: 8765)")
     parser.add_argument("--speed", type=float, default=1.0, help="Replay speed multiplier (default: 1.0)")
     parser.add_argument(
+        "--control-target",
+        action="append",
+        default=[],
+        help="Runtime control target host:port. May be repeated.",
+    )
+    parser.add_argument(
         "--gravity-constant",
         type=float,
         default=1.0,
@@ -200,7 +207,30 @@ def main():
     args = parser.parse_args()
 
     command_channel = StreamCommandChannel()
-    server = DashboardServer(port=args.port, command_handler=command_channel.send)
+    control_targets = parse_control_targets(args.control_target)
+    server = DashboardServer(port=args.port)
+
+    def handle_command(packet: dict) -> bool:
+        if packet.get("command") == "runtime_timing" and control_targets:
+            accepted = False
+            last_error = None
+            for host, port in control_targets:
+                try:
+                    response = send_control_command(host, port, packet)
+                except Exception as exc:
+                    last_error = str(exc)
+                    continue
+                server.broadcast(response)
+                accepted = bool(response.get("ok")) or accepted
+                if response.get("ok"):
+                    last_error = None
+            if accepted:
+                return True
+            if last_error:
+                print(f"[dashboard] runtime_timing control target failed: {last_error}")
+        return command_channel.send(packet)
+
+    server.set_command_handler(handle_command)
     server.start()
     broadcast = _broadcast_with_grouping(server, args.gravity_constant)
 
