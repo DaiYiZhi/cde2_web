@@ -15,6 +15,7 @@ from typing import Any
 MIN_DT_OUT = 1.0e-6
 MIN_OUTPUT_FPS = 0.001
 DEFAULT_OUTPUT_FPS = 30.0
+SEEK_EPSILON = 1.0e-9
 
 
 def _finite_float(value: Any, name: str) -> float:
@@ -53,6 +54,34 @@ class TimingSnapshot:
         if error:
             packet["error"] = error
         return packet
+
+
+@dataclass(frozen=True)
+class RuntimeSeek:
+    previous_time: float
+    target_time: float
+    delta_seconds: float
+    pause_after: bool
+
+
+class RuntimeCommandRequest:
+    """Runtime command received on the control port and applied by the stream loop."""
+
+    def __init__(self, command: dict[str, Any]) -> None:
+        self.command = command
+        self._response: queue.Queue[dict[str, Any]] = queue.Queue(maxsize=1)
+
+    def wait(self, timeout: float) -> dict[str, Any] | None:
+        try:
+            return self._response.get(timeout=timeout)
+        except queue.Empty:
+            return None
+
+    def respond(self, packet: dict[str, Any]) -> None:
+        try:
+            self._response.put_nowait(packet)
+        except queue.Full:
+            pass
 
 
 class RuntimeTimingState:
@@ -140,6 +169,19 @@ class RuntimeTimingState:
                 self._version += 1
             return self._snapshot_locked().packet(ok=True)
 
+    def set_paused(self, paused: bool) -> TimingSnapshot:
+        with self._lock:
+            next_paused = bool(paused)
+            if next_paused != self._paused:
+                self._paused = next_paused
+                self._version += 1
+            return self._snapshot_locked()
+
+    def touch(self) -> TimingSnapshot:
+        with self._lock:
+            self._version += 1
+            return self._snapshot_locked()
+
 
 class RealtimePacer:
     """Wall-clock pacer that re-anchors on timing changes."""
@@ -182,7 +224,7 @@ class RealtimePacer:
 
 
 class RuntimeControlServer:
-    """Small localhost JSONL control server for runtime_timing commands."""
+    """Small localhost JSONL control server for runtime commands."""
 
     def __init__(
         self,
@@ -198,6 +240,7 @@ class RuntimeControlServer:
         self.name = name
         self._closed = threading.Event()
         self._statuses: queue.Queue[dict[str, Any]] = queue.Queue()
+        self._commands: queue.Queue[RuntimeCommandRequest] = queue.Queue()
         self._thread: threading.Thread | None = None
         self._sock: socket.socket | None = None
 
@@ -212,6 +255,14 @@ class RuntimeControlServer:
         while True:
             try:
                 out.append(self._statuses.get_nowait())
+            except queue.Empty:
+                return out
+
+    def pop_commands(self) -> list[RuntimeCommandRequest]:
+        out: list[RuntimeCommandRequest] = []
+        while True:
+            try:
+                out.append(self._commands.get_nowait())
             except queue.Empty:
                 return out
 
@@ -248,14 +299,28 @@ class RuntimeControlServer:
         with client:
             file = client.makefile("rwb")
             for raw in file:
+                packet: dict[str, Any] = {}
                 try:
-                    packet = json.loads(raw.decode("utf-8", errors="replace"))
-                    if not isinstance(packet, dict):
+                    decoded = json.loads(raw.decode("utf-8", errors="replace"))
+                    if not isinstance(decoded, dict):
                         raise ValueError("command must be a JSON object")
-                    response = self.timing.apply_command(packet)
-                    self._statuses.put(response)
+                    packet = decoded
+                    command_name = str(packet.get("command") or "")
+                    if command_name == "runtime_timing":
+                        response = self.timing.apply_command(packet)
+                        self._statuses.put(response)
+                    elif command_name == "runtime_seek":
+                        request = RuntimeCommandRequest(packet)
+                        self._commands.put(request)
+                        self.timing.touch()
+                        response = request.wait(0.75)
+                        if response is None:
+                            response = {"type": "runtime_seek", "ok": True, "queued": True}
+                    else:
+                        raise ValueError(f"unsupported runtime command: {command_name or '<missing>'}")
                 except Exception as exc:
-                    response = self.timing.snapshot().packet(ok=False, error=str(exc))
+                    response_type = "runtime_seek" if packet.get("command") == "runtime_seek" else "runtime_timing"
+                    response = {"type": response_type, "ok": False, "error": str(exc)}
                 file.write((json.dumps(response, separators=(",", ":")) + "\n").encode("utf-8"))
                 file.flush()
 
@@ -304,3 +369,59 @@ def apply_runtime_timing_command(
         return timing.apply_command(command)
     except Exception as exc:
         return timing.snapshot().packet(ok=False, error=str(exc))
+
+
+def resolve_runtime_seek_command(
+    command: dict[str, Any],
+    *,
+    current_time: float,
+    t_end: float | None = None,
+) -> RuntimeSeek | None:
+    if command.get("type") != "command" or command.get("command") != "runtime_seek":
+        return None
+    previous = _finite_float(current_time, "current_time")
+    if "target_time" in command:
+        target = _finite_float(command.get("target_time"), "target_time")
+    elif "delta_seconds" in command:
+        delta = _finite_float(command.get("delta_seconds"), "delta_seconds")
+        target = previous + delta
+    else:
+        raise ValueError("runtime_seek requires target_time or delta_seconds")
+
+    if target < previous - SEEK_EPSILON:
+        raise ValueError("runtime_seek cannot move backward")
+    if t_end is not None and math.isfinite(float(t_end)):
+        limit = float(t_end)
+        if target > limit + SEEK_EPSILON:
+            raise ValueError("runtime_seek target exceeds t_end")
+        target = min(target, limit)
+    target = max(target, previous)
+    return RuntimeSeek(
+        previous_time=previous,
+        target_time=target,
+        delta_seconds=target - previous,
+        pause_after=_bool_value(command.get("pause_after", True)),
+    )
+
+
+def runtime_seek_packet(
+    *,
+    ok: bool,
+    previous_time: float | None = None,
+    target_time: float | None = None,
+    delta_seconds: float | None = None,
+    paused: bool | None = None,
+    error: str | None = None,
+) -> dict[str, Any]:
+    packet: dict[str, Any] = {"type": "runtime_seek", "ok": ok}
+    if previous_time is not None:
+        packet["previous_time"] = previous_time
+    if target_time is not None:
+        packet["target_time"] = target_time
+    if delta_seconds is not None:
+        packet["delta_seconds"] = delta_seconds
+    if paused is not None:
+        packet["paused"] = paused
+    if error:
+        packet["error"] = error
+    return packet

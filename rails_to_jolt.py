@@ -26,9 +26,12 @@ from gmat_maneuver import (
 )
 from runtime_timing import (
     RealtimePacer,
+    RuntimeCommandRequest,
     RuntimeControlServer,
     RuntimeTimingState,
     apply_runtime_timing_command,
+    resolve_runtime_seek_command,
+    runtime_seek_packet,
 )
 from time_basis import time_basis_from_metadata, utcgregorian_at
 
@@ -1869,29 +1872,85 @@ def run(args: argparse.Namespace) -> None:
                     changed = apply_timing_status(packet) or changed
                 return changed
 
-            def process_commands(t: float, states: list[tuple[float, float, float, float, float, float]]) -> tuple[bool, bool, bool, bool, bool]:
+            def apply_seek_command(command: dict[str, Any], t: float) -> tuple[dict[str, Any] | None, float | None]:
+                nonlocal dynamic_runtime, last_dynamic_t
+                try:
+                    seek = resolve_runtime_seek_command(command, current_time=t, t_end=t_end)
+                except Exception as exc:
+                    packet = runtime_seek_packet(
+                        ok=False,
+                        previous_time=t,
+                        paused=timing.snapshot().paused,
+                        error=str(exc),
+                    )
+                    sink.write(packet)
+                    return packet, None
+                if seek is None:
+                    return None, None
+                target_states = table.sample(seek.target_time)
+                dynamic_runtime = advance_dynamic_bodies(
+                    table,
+                    args,
+                    dynamic_bodies,
+                    last_dynamic_t,
+                    seek.target_time,
+                    dynamic_runtime,
+                )
+                last_dynamic_t = seek.target_time
+                timing_snapshot = timing.set_paused(True) if seek.pause_after else timing.snapshot()
+                packet = runtime_seek_packet(
+                    ok=True,
+                    previous_time=seek.previous_time,
+                    target_time=seek.target_time,
+                    delta_seconds=seek.delta_seconds,
+                    paused=timing_snapshot.paused,
+                )
+                sink.write(snapshot_packet(table, target_states, seek.target_time, args, dynamic_bodies))
+                sink.write(packet)
+                pacer.reset(seek.target_time, timing_snapshot)
+                return packet, seek.target_time
+
+            def process_commands(t: float, states: list[tuple[float, float, float, float, float, float]]) -> tuple[bool, bool, bool, bool, bool, float | None]:
                 settings_changed = False
                 topology_changed = False
                 visual_changed = False
                 maneuver_changed = False
                 timing_changed = False
-                for command in sink.pop_commands():
+                seek_target: float | None = None
+                pending: list[tuple[dict[str, Any], RuntimeCommandRequest | None]] = [
+                    (command, None) for command in sink.pop_commands()
+                ]
+                pending.extend((request.command, request) for request in control_server.pop_commands())
+                for command, responder in pending:
+                    response: dict[str, Any] | None = None
                     timing_packet = apply_runtime_timing_command(timing, command)
                     if timing_packet is not None:
                         timing_changed = apply_timing_status(timing_packet) or timing_changed
-                    elif apply_future_settings(args, command):
-                        settings_changed = True
-                    elif apply_add_body_command(table, args, command, t, states, dynamic_bodies):
-                        topology_changed = True
-                    elif apply_set_visual_command(table, args, command, dynamic_bodies):
-                        visual_changed = True
+                        response = timing_packet
                     else:
-                        plan_packet = maneuver_plan_packet(table, args, command, dynamic_bodies, t)
-                        if plan_packet is not None:
-                            sink.write(plan_packet)
-                            if plan_packet.get("ok") and plan_packet.get("type") == "maneuver_commit":
-                                maneuver_changed = True
-                return settings_changed, topology_changed, visual_changed, maneuver_changed, timing_changed
+                        seek_packet, command_seek_target = apply_seek_command(command, t)
+                        if seek_packet is not None:
+                            response = seek_packet
+                            if command_seek_target is not None:
+                                seek_target = command_seek_target
+                        elif apply_future_settings(args, command):
+                            settings_changed = True
+                        elif apply_add_body_command(table, args, command, t, states, dynamic_bodies):
+                            topology_changed = True
+                        elif apply_set_visual_command(table, args, command, dynamic_bodies):
+                            visual_changed = True
+                        else:
+                            plan_packet = maneuver_plan_packet(table, args, command, dynamic_bodies, t)
+                            if plan_packet is not None:
+                                sink.write(plan_packet)
+                                response = plan_packet
+                                if plan_packet.get("ok") and plan_packet.get("type") == "maneuver_commit":
+                                    maneuver_changed = True
+                    if responder is not None:
+                        if response is None:
+                            response = runtime_seek_packet(ok=False, error="unsupported runtime command")
+                        responder.respond(response)
+                return settings_changed, topology_changed, visual_changed, maneuver_changed, timing_changed, seek_target
 
             apply_timing_status(timing_snapshot.packet(ok=True))
             sink.write(create_packet(table, args, dynamic_bodies))
@@ -1902,6 +1961,18 @@ def run(args: argparse.Namespace) -> None:
             if future_worker is not None:
                 request_future_if_idle(future_worker, 0.0, args, dynamic_bodies)
                 next_future_t = effective_future_every(args, dt_out)
+
+            def refresh_future_after_seek(t: float) -> None:
+                nonlocal future_worker, next_future_t
+                if future_worker is not None:
+                    future_worker.close()
+                future_worker = FutureTrailWorker(args.input) if args.future_horizon > 0.0 else None
+                if future_worker is not None:
+                    if request_future_if_idle(future_worker, t, args, dynamic_bodies):
+                        next_future_t = t + effective_future_every(args, dt_out)
+                else:
+                    next_future_t = float("inf")
+
             try:
                 t = 0.0
                 while t <= t_end + 1.0e-12:
@@ -1930,11 +2001,15 @@ def run(args: argparse.Namespace) -> None:
                         sink.write(packet)
                     maneuver_changed = bool(completed_maneuvers)
                     timing_changed = drain_control_statuses()
-                    settings_changed, topology_changed, visual_changed, command_maneuver_changed, command_timing_changed = process_commands(t, states)
+                    settings_changed, topology_changed, visual_changed, command_maneuver_changed, command_timing_changed, seek_target = process_commands(t, states)
                     maneuver_changed = maneuver_changed or command_maneuver_changed
                     timing_changed = timing_changed or command_timing_changed
                     if timing_changed:
                         next_future_t = min(next_future_t, t + effective_future_every(args, dt_out))
+                    if seek_target is not None:
+                        t = seek_target
+                        refresh_future_after_seek(t)
+                        continue
                     if topology_changed:
                         dynamic_runtime = None
                         dynamic_runtime = advance_dynamic_bodies(table, args, dynamic_bodies, t, t, dynamic_runtime)
@@ -1981,9 +2056,14 @@ def run(args: argparse.Namespace) -> None:
                         break
                     while True:
                         timing_changed = drain_control_statuses()
-                        settings_changed, topology_changed, visual_changed, command_maneuver_changed, command_timing_changed = process_commands(t, states)
+                        settings_changed, topology_changed, visual_changed, command_maneuver_changed, command_timing_changed, seek_target = process_commands(t, states)
                         if timing_changed or command_timing_changed:
                             next_future_t = min(next_future_t, t + effective_future_every(args, dt_out))
+                        if seek_target is not None:
+                            t = seek_target
+                            states = table.sample(t)
+                            refresh_future_after_seek(t)
+                            continue
                         if settings_changed:
                             if future_worker is not None:
                                 future_worker.close()

@@ -50,6 +50,22 @@
       <button class="runtime-action" type="button" :class="{ active: runtimePaused }" @click="toggleRuntimePaused">{{ runtimePaused ? "Resume" : "Pause" }}</button>
       <button class="runtime-action" type="button" @click="sendRuntimeTimingCommand">Apply</button>
       <span class="runtime-status">{{ runtimeTimingLabel }}</span>
+      <div class="runtime-step-group">
+        <button class="runtime-action" type="button" @click="sendRuntimeStep(1)">+1s</button>
+        <button class="runtime-action" type="button" @click="sendRuntimeStep(60)">+1m</button>
+        <button class="runtime-action" type="button" @click="sendRuntimeStep(3600)">+1h</button>
+        <button class="runtime-action" type="button" @click="sendRuntimeStep(86400)">+1d</button>
+      </div>
+      <label class="unit-control runtime-control runtime-jump">
+        <span>Jump</span>
+        <input
+          v-model.trim="runtimeSeekInput"
+          type="text"
+          placeholder="1h / t=3600 / UTCG"
+          @keydown.enter="sendRuntimeJump"
+        >
+      </label>
+      <button class="runtime-action" type="button" @click="sendRuntimeJump">Go</button>
       <input id="search" v-model.trim="filterText" type="text" placeholder="Filter bodies...">
     </div>
   </header>
@@ -518,6 +534,33 @@ function formatUtcGregorianMillis(value) {
   return `${String(dt.getUTCDate()).padStart(2, "0")} ${UTCG_MONTH_LABELS[dt.getUTCMonth()]} ${dt.getUTCFullYear()} ${String(dt.getUTCHours()).padStart(2, "0")}:${String(dt.getUTCMinutes()).padStart(2, "0")}:${String(dt.getUTCSeconds()).padStart(2, "0")}.${String(dt.getUTCMilliseconds()).padStart(3, "0")}`;
 }
 
+function parseAbsoluteMillis(value) {
+  const text = String(value || "").trim();
+  if (!text) return null;
+  const utcGregorian = parseUtcGregorianMillis(text.replace(/\s+UTC$/i, ""));
+  if (utcGregorian != null) return utcGregorian;
+  let raw = text;
+  if (/\s+UTC$/i.test(raw)) raw = raw.replace(/\s+UTC$/i, "");
+  if (/^\d{4}-\d{2}-\d{2}$/.test(raw)) raw = `${raw}T00:00:00Z`;
+  else {
+    if (!raw.includes("T") && raw.includes(" ")) raw = raw.replace(" ", "T");
+    if (!/(z|[+-]\d{2}:?\d{2})$/i.test(raw)) raw = `${raw}Z`;
+  }
+  const iso = Date.parse(raw);
+  return Number.isFinite(iso) ? iso : null;
+}
+
+function parseDurationSeconds(value) {
+  const text = String(value || "").trim().toLowerCase();
+  const match = text.match(/^\+?\s*(-?\d+(?:\.\d+)?)\s*(s|sec|secs|second|seconds|m|min|mins|minute|minutes|h|hr|hrs|hour|hours|d|day|days)?$/);
+  if (!match) return null;
+  const amount = Number(match[1]);
+  if (!Number.isFinite(amount)) return null;
+  const unit = match[2] || "s";
+  const factor = unit.startsWith("d") ? 86400 : unit.startsWith("h") ? 3600 : unit.startsWith("m") ? 60 : 1;
+  return amount * factor;
+}
+
 export default {
   components: { ThreeOrbitView },
   data() {
@@ -530,6 +573,7 @@ export default {
       runtimeTimingEditing: { timeScale: false, outputFps: false },
       runtimePaused: false,
       runtimeLastPositiveScale: 1,
+      runtimeSeekInput: "",
       filterText: "",
       sceneVersion: 0,
       sceneUpdateTimer: null,
@@ -1523,6 +1567,7 @@ export default {
         this.ensureManeuverTarget();
       } else if (msg.type === "event") {
         if (msg.event?.type === "runtime_timing") this.applyRuntimeTimingStatus(msg.event);
+        if (msg.event?.type === "runtime_seek") this.applyRuntimeSeekStatus(msg.event);
         this.state.events.push(msg.event);
         this.handleManeuverEvent(msg.event);
         this.$nextTick(() => {
@@ -1633,6 +1678,9 @@ export default {
         });
       } else if (msg.type === "runtime_timing") {
         this.applyRuntimeTimingStatus(msg);
+        this.state.events.push(msg);
+      } else if (msg.type === "runtime_seek") {
+        this.applyRuntimeSeekStatus(msg);
         this.state.events.push(msg);
       } else if (msg.type === "end") {
         this.state.simTime = msg.t;
@@ -2531,6 +2579,67 @@ export default {
       }
       this.sendRuntimeTimingCommand();
     },
+    parseRuntimeJumpInput(raw) {
+      const text = String(raw || "").trim();
+      if (!text) throw new Error("jump input is blank");
+      const targetMatch = text.match(/^t\s*=\s*(-?\d+(?:\.\d+)?)\s*$/i);
+      if (targetMatch) {
+        const target = Number(targetMatch[1]);
+        if (!Number.isFinite(target)) throw new Error("target time is invalid");
+        if (target < Number(this.state.simTime) - 1.0e-9) throw new Error("target time is before current time");
+        return { target_time: target };
+      }
+      const duration = parseDurationSeconds(text);
+      if (duration != null) {
+        if (duration < -1.0e-9) throw new Error("duration cannot move backward");
+        return { delta_seconds: Math.max(0, duration) };
+      }
+      const targetStamp = parseAbsoluteMillis(text);
+      if (targetStamp == null) throw new Error("use a duration, t=<seconds>, ISO date, or UTCGregorian date");
+      const basis = this.state.streamInfo?.time_basis;
+      const epochStamp = parseAbsoluteMillis(basis?.epoch_utcgregorian || "");
+      if (epochStamp == null) throw new Error("absolute date jump requires stream time_basis");
+      const target = (targetStamp - epochStamp) / 1000;
+      if (target < Number(this.state.simTime) - 1.0e-9) throw new Error("target date is before current time");
+      return { target_time: target };
+    },
+    runtimeSeekPayload(fields) {
+      return {
+        type: "command",
+        target: "runtime",
+        command: "runtime_seek",
+        pause_after: true,
+        ...fields,
+      };
+    },
+    sendRuntimeSeek(fields) {
+      if (!this.state.ws || this.state.ws.readyState !== WebSocket.OPEN) {
+        this.pushCommandEvent(false, "runtime_seek", "websocket is not connected");
+        return;
+      }
+      this.state.ws.send(JSON.stringify(this.runtimeSeekPayload(fields)));
+    },
+    sendRuntimeStep(deltaSeconds) {
+      this.sendRuntimeSeek({ delta_seconds: deltaSeconds });
+    },
+    sendRuntimeJump() {
+      try {
+        this.sendRuntimeSeek(this.parseRuntimeJumpInput(this.runtimeSeekInput));
+      } catch (error) {
+        this.pushCommandEvent(false, "runtime_seek", error?.message || String(error));
+      }
+    },
+    applyRuntimeSeekStatus(packet) {
+      if (!packet || typeof packet !== "object") return;
+      if (packet.ok === false) return;
+      const target = Number(packet.target_time);
+      if (Number.isFinite(target)) this.state.simTime = target;
+      if ("paused" in packet) {
+        const paused = Boolean(packet.paused);
+        this.runtimePaused = paused;
+        this.state.runtimeTiming = { ...this.state.runtimeTiming, paused };
+      }
+    },
     sendSetVisualCommand(idx, bodyId, visual) {
       if (!this.state.ws || this.state.ws.readyState !== WebSocket.OPEN) {
         this.pushCommandEvent(false, "set_visual", "websocket is not connected");
@@ -2768,6 +2877,7 @@ export default {
       if (event.type === "maneuver_commit") return "burn";
       if (event.type === "maneuver_complete") return "done";
       if (event.type === "runtime_timing") return "time";
+      if (event.type === "runtime_seek") return "seek";
       return `t=${this.fmt(event.t, 3)}`;
     },
     eventDetail(event) {
@@ -2776,6 +2886,11 @@ export default {
       }
       if (event.type === "runtime_timing") {
         return `${event.ok ? "ok" : "failed"}: ${event.paused ? "paused" : "run"} ${this.fmt(event.time_scale, 4)}x @ ${this.fmt(event.output_fps, 3)} fps${event.error ? ` | ${event.error}` : ""}`;
+      }
+      if (event.type === "runtime_seek") {
+        const target = Number.isFinite(Number(event.target_time)) ? `t=${this.fmt(event.target_time, 3)}` : "queued";
+        const delta = Number.isFinite(Number(event.delta_seconds)) ? ` +${this.fmt(event.delta_seconds, 3)}s` : "";
+        return `${event.ok ? "ok" : "failed"}: ${target}${delta}${event.paused ? " paused" : ""}${event.error ? ` | ${event.error}` : ""}`;
       }
       if (["maneuver_plan", "maneuver_commit", "maneuver_complete"].includes(event.type)) {
         return `${event.ok === false ? "failed" : "ok"}: ${event.command || event.type} ${event.body_id || ""}${event.error ? ` | ${event.error}` : ""}`;

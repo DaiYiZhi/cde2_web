@@ -47,6 +47,15 @@ header h1 { font-size: 16px; font-weight: 600; white-space: nowrap; }
   color: var(--text);
   font: 11px var(--font-mono);
 }
+.runtime-jump input {
+  width: 150px;
+}
+.runtime-step-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  white-space: nowrap;
+}
 .runtime-action {
   padding: 2px 7px;
   border: 1px solid var(--border);

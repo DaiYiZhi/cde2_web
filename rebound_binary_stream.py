@@ -28,7 +28,13 @@ from contextlib import AbstractContextManager
 from pathlib import Path
 from typing import Any, Iterable
 
-from runtime_timing import RealtimePacer, RuntimeControlServer, RuntimeTimingState
+from runtime_timing import (
+    RealtimePacer,
+    RuntimeControlServer,
+    RuntimeTimingState,
+    resolve_runtime_seek_command,
+    runtime_seek_packet,
+)
 
 ROOT = Path(__file__).resolve().parent
 LOCAL_REBOUND = ROOT / "rebound-main"
@@ -252,12 +258,45 @@ def run(args: argparse.Namespace) -> None:
 
         lag_warning_count = 0
 
+        def process_control_commands() -> None:
+            for request in control_server.pop_commands():
+                try:
+                    seek = resolve_runtime_seek_command(
+                        request.command,
+                        current_time=float(sim.t),
+                        t_end=args.t_end,
+                    )
+                    if seek is None:
+                        response = runtime_seek_packet(ok=False, error="unsupported runtime command")
+                    else:
+                        if seek.target_time > float(sim.t) + 1.0e-12:
+                            sim.integrate(seek.target_time)
+                        timing_snapshot = timing.set_paused(True) if seek.pause_after else timing.snapshot()
+                        sink.write_bytes(build_snapshot_frame(sim, args))
+                        pacer.reset(float(sim.t), timing_snapshot)
+                        response = runtime_seek_packet(
+                            ok=True,
+                            previous_time=seek.previous_time,
+                            target_time=float(sim.t),
+                            delta_seconds=float(sim.t) - seek.previous_time,
+                            paused=timing_snapshot.paused,
+                        )
+                except Exception as exc:
+                    response = runtime_seek_packet(
+                        ok=False,
+                        previous_time=float(sim.t),
+                        paused=timing.snapshot().paused,
+                        error=str(exc),
+                    )
+                request.respond(response)
+
         try:
             while float(sim.t) + 1.0e-12 < args.t_end:
                 for packet in control_server.pop_statuses():
                     if packet.get("ok"):
                         args.time_scale = float(packet.get("time_scale", args.time_scale))
                         args.dt_out = float(packet.get("dt_out", args.dt_out))
+                process_control_commands()
                 timing_snapshot = timing.snapshot()
                 if timing_snapshot.paused:
                     pacer.reset(float(sim.t), timing_snapshot)

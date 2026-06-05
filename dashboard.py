@@ -211,7 +211,8 @@ def main():
     server = DashboardServer(port=args.port)
 
     def handle_command(packet: dict) -> bool:
-        if packet.get("command") == "runtime_timing" and control_targets:
+        command_name = packet.get("command")
+        if command_name in {"runtime_timing", "runtime_seek"} and control_targets:
             accepted = False
             last_error = None
             for host, port in control_targets:
@@ -227,7 +228,7 @@ def main():
             if accepted:
                 return True
             if last_error:
-                print(f"[dashboard] runtime_timing control target failed: {last_error}")
+                print(f"[dashboard] {command_name} control target failed: {last_error}")
         return command_channel.send(packet)
 
     server.set_command_handler(handle_command)

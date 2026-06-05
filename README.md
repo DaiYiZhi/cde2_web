@@ -454,6 +454,7 @@ Runtime dashboard commands sent back to streamers include:
 | Command | Purpose |
 |---|---|
 | `runtime_timing` | Change runtime time-scale, output FPS, or paused state without changing stream timestamp semantics |
+| `runtime_seek` | Step or seek forward in relative stream seconds, then pause at the target time |
 | `future_settings` | Change future horizon, samples, refresh cadence, and max total future points |
 | `add_body` | Create a dynamic overlay body from the browser |
 | `set_visual` | Update session-local viewer appearance metadata without changing collision shape |
@@ -463,6 +464,11 @@ request is represented as `paused: true` while retaining the last positive
 speed for resume. Snapshot `time` / dashboard `t` values remain relative
 seconds; `time_basis.epoch_utcgregorian` remains the canonical absolute epoch
 metadata when available.
+
+`runtime_seek` accepts either `delta_seconds` for forward steps or `target_time`
+for an absolute relative-seconds target. Browser date input is converted through
+`time_basis.epoch_utcgregorian` before sending the command; high-rate packets
+still carry only relative `time` / `t` fields.
 
 `visual.orientation.forward_axis` controls which local geometry axis is treated
 as the mesh front. It is a viewer/debug field, not a physics attitude model.

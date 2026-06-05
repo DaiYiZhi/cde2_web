@@ -14,6 +14,8 @@ from runtime_timing import (
     RuntimeControlServer,
     RuntimeTimingState,
     apply_runtime_timing_command,
+    resolve_runtime_seek_command,
+    runtime_seek_packet,
     send_control_command,
 )
 
@@ -26,6 +28,10 @@ def check(condition: bool, message: str) -> None:
 
 def command(**fields):
     return {"type": "command", "command": "runtime_timing", **fields}
+
+
+def seek_command(**fields):
+    return {"type": "command", "target": "runtime", "command": "runtime_seek", **fields}
 
 
 def test_positive_scale_preserves_fps() -> None:
@@ -101,6 +107,28 @@ def test_control_server_round_trip() -> None:
         server.close()
 
 
+def test_runtime_seek_validation() -> None:
+    print("\n-- test_runtime_seek_validation --")
+    seek = resolve_runtime_seek_command(seek_command(delta_seconds=3600), current_time=120.0, t_end=4000.0)
+    check(seek is not None and seek.target_time == 3720.0, "delta seek moves forward from current time")
+    check(seek.pause_after is True, "seek pauses by default")
+    seek = resolve_runtime_seek_command(seek_command(target_time=3600, pause_after=False), current_time=120.0, t_end=4000.0)
+    check(seek is not None and seek.delta_seconds == 3480.0, "target seek computes delta")
+    check(seek.pause_after is False, "seek accepts explicit pause_after=false")
+    try:
+        resolve_runtime_seek_command(seek_command(target_time=60), current_time=120.0, t_end=4000.0)
+    except ValueError:
+        check(True, "backward seek is rejected")
+    else:
+        raise AssertionError("backward seek should fail")
+    try:
+        resolve_runtime_seek_command(seek_command(target_time=5000), current_time=120.0, t_end=4000.0)
+    except ValueError:
+        check(True, "seek past t_end is rejected")
+    else:
+        raise AssertionError("seek past t_end should fail")
+
+
 def test_stream_command_channel_accepts_runtime_target() -> None:
     print("\n-- test_stream_command_channel_accepts_runtime_target --")
     left, right = socket.socketpair()
@@ -114,6 +142,24 @@ def test_stream_command_channel_accepts_runtime_target() -> None:
         check(packet["command"] == "runtime_timing", "runtime_timing command is forwarded")
         check(packet["time_scale"] == 8.0 and packet["output_fps"] == 16.0, "timing fields are preserved")
         check(packet["paused"] is False, "paused field is preserved")
+    finally:
+        left.close()
+        right.close()
+
+
+def test_stream_command_channel_accepts_runtime_seek() -> None:
+    print("\n-- test_stream_command_channel_accepts_runtime_seek --")
+    left, right = socket.socketpair()
+    try:
+        channel = StreamCommandChannel()
+        channel.attach(left)
+        ok = channel.send(seek_command(delta_seconds=60.0, pause_after=True))
+        check(ok is True, "stream command channel accepts runtime_seek")
+        payload = right.recv(4096).decode("utf-8")
+        packet = json.loads(payload)
+        check(packet["command"] == "runtime_seek", "runtime_seek command is forwarded")
+        check(packet["delta_seconds"] == 60.0, "seek delta is preserved")
+        check(packet["pause_after"] is True, "seek pause flag is preserved")
     finally:
         left.close()
         right.close()
@@ -133,6 +179,21 @@ def test_dispatch_packet_broadcasts_runtime_timing() -> None:
     complete = dispatch_packet(packet, seen.append)
     check(complete is False, "runtime_timing status does not end the feed")
     check(seen == [packet], "runtime_timing status is broadcast unchanged")
+
+
+def test_dispatch_packet_broadcasts_runtime_seek() -> None:
+    print("\n-- test_dispatch_packet_broadcasts_runtime_seek --")
+    seen: list[dict] = []
+    packet = runtime_seek_packet(
+        ok=True,
+        previous_time=120.0,
+        target_time=180.0,
+        delta_seconds=60.0,
+        paused=True,
+    )
+    complete = dispatch_packet(packet, seen.append)
+    check(complete is False, "runtime_seek status does not end the feed")
+    check(seen == [packet], "runtime_seek status is broadcast unchanged")
 
 
 def test_dashboard_server_caches_runtime_timing() -> None:
@@ -160,8 +221,11 @@ def main() -> None:
     test_invalid_values_are_rejected()
     test_pacer_reanchors_on_timing_change()
     test_control_server_round_trip()
+    test_runtime_seek_validation()
     test_stream_command_channel_accepts_runtime_target()
+    test_stream_command_channel_accepts_runtime_seek()
     test_dispatch_packet_broadcasts_runtime_timing()
+    test_dispatch_packet_broadcasts_runtime_seek()
     test_dashboard_server_caches_runtime_timing()
     print("\nAll runtime timing tests passed.")
 

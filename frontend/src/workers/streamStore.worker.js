@@ -1190,6 +1190,16 @@ function applyRuntimeTiming(packet) {
   scheduleTable(true);
 }
 
+function applyRuntimeSeek(packet) {
+  const target = num(packet.target_time, NaN);
+  if (packet.ok !== false && Number.isFinite(target)) state.simTime = target;
+  if (packet.ok !== false && "paused" in packet) {
+    state.runtimeTiming = { ...state.runtimeTiming, paused: Boolean(packet.paused) };
+  }
+  self.postMessage({ type: "event", event: packet });
+  scheduleTable(true);
+}
+
 function handlePacket(packet) {
   if (!packet || typeof packet !== "object") return;
   if (packet.type === "init") applyInit(packet);
@@ -1197,6 +1207,7 @@ function handlePacket(packet) {
   else if (packet.type === "future_trails") applyFutureTrails(packet);
   else if (packet.type === "maneuver_plan" || packet.type === "maneuver_commit" || packet.type === "maneuver_complete") applyManeuverPacket(packet);
   else if (packet.type === "runtime_timing") applyRuntimeTiming(packet);
+  else if (packet.type === "runtime_seek") applyRuntimeSeek(packet);
   else if (packet.type === "collision" || packet.type === "command_ack") self.postMessage({ type: "event", event: packet });
   else if (packet.type === "end") {
     state.simTime = num(packet.t, state.simTime);

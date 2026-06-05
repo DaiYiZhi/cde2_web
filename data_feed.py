@@ -72,6 +72,9 @@ class StreamCommandChannel:
             "time_scale",
             "output_fps",
             "paused",
+            "delta_seconds",
+            "target_time",
+            "pause_after",
         )
         for key in allowed_fields:
             if key in command:
@@ -215,7 +218,7 @@ def dispatch_packet(packet: dict, broadcast: Callable[[dict], None]) -> bool:
         broadcast(convert_future_trails(packet))
     elif ptype in {"maneuver_plan", "maneuver_commit", "maneuver_complete"}:
         broadcast(packet)
-    elif ptype == "runtime_timing":
+    elif ptype in {"runtime_timing", "runtime_seek"}:
         broadcast(packet)
     elif ptype == "end":
         broadcast({"type": "end", "t": packet.get("time", 0.0)})

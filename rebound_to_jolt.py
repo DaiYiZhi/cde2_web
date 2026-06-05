@@ -24,9 +24,12 @@ from typing import Any, Iterable
 from future_wire import binary_envelope, encode_future_trails_arrays, maybe_encode_future_packet, should_write_binary_future
 from runtime_timing import (
     RealtimePacer,
+    RuntimeCommandRequest,
     RuntimeControlServer,
     RuntimeTimingState,
     apply_runtime_timing_command,
+    resolve_runtime_seek_command,
+    runtime_seek_packet,
 )
 from time_basis import time_basis_from_metadata, utcgregorian_at
 
@@ -1236,25 +1239,71 @@ def run(args: argparse.Namespace) -> None:
                 changed = apply_timing_status(packet) or changed
             return changed
 
-        def process_commands() -> tuple[bool, bool, bool, bool]:
+        def apply_seek_command(command: dict[str, Any]) -> tuple[dict[str, Any] | None, bool]:
+            try:
+                seek = resolve_runtime_seek_command(command, current_time=float(sim.t), t_end=args.t_end)
+            except Exception as exc:
+                packet = runtime_seek_packet(
+                    ok=False,
+                    previous_time=float(sim.t),
+                    paused=timing.snapshot().paused,
+                    error=str(exc),
+                )
+                sink.write(packet)
+                return packet, False
+            if seek is None:
+                return None, False
+            if seek.target_time > float(sim.t) + 1.0e-12:
+                sim.integrate(seek.target_time)
+            timing_snapshot = timing.set_paused(True) if seek.pause_after else timing.snapshot()
+            packet = runtime_seek_packet(
+                ok=True,
+                previous_time=seek.previous_time,
+                target_time=float(sim.t),
+                delta_seconds=float(sim.t) - seek.previous_time,
+                paused=timing_snapshot.paused,
+            )
+            sink.write(snapshot_packet(sim, args))
+            sink.write(packet)
+            pacer.reset(float(sim.t), timing_snapshot)
+            return packet, True
+
+        def process_commands() -> tuple[bool, bool, bool, bool, bool]:
             settings_changed = False
             topology_changed = False
             visual_changed = False
             timing_changed = False
-            for command in sink.pop_commands():
+            seek_changed = False
+            pending: list[tuple[dict[str, Any], RuntimeCommandRequest | None]] = [
+                (command, None) for command in sink.pop_commands()
+            ]
+            pending.extend((request.command, request) for request in control_server.pop_commands())
+            for command, responder in pending:
+                response: dict[str, Any] | None = None
                 timing_packet = apply_runtime_timing_command(timing, command)
                 if timing_packet is not None:
                     timing_changed = apply_timing_status(timing_packet) or timing_changed
-                elif apply_future_settings(args, command):
-                    settings_changed = True
-                elif apply_add_body_command(sim, args, command):
-                    topology_changed = True
-                elif apply_set_visual_command(sim, args, command):
-                    visual_changed = True
-            return settings_changed, topology_changed, visual_changed, timing_changed
+                    response = timing_packet
+                else:
+                    seek_packet, did_seek = apply_seek_command(command)
+                    if seek_packet is not None:
+                        seek_changed = did_seek or seek_changed
+                        response = seek_packet
+                    elif apply_future_settings(args, command):
+                        settings_changed = True
+                    elif apply_add_body_command(sim, args, command):
+                        topology_changed = True
+                    elif apply_set_visual_command(sim, args, command):
+                        visual_changed = True
+                if responder is not None:
+                    if response is None:
+                        response = runtime_seek_packet(ok=False, error="unsupported runtime command")
+                    responder.respond(response)
+            return settings_changed, topology_changed, visual_changed, timing_changed, seek_changed
 
         apply_timing_status(timing_snapshot.packet(ok=True))
         # 初始握手：先声明刚体属性，再发送初始状态
+        sink.write(create_packet(sim, args))
         sink.write(create_packet(sim, args))
         sink.write(snapshot_packet(sim, args))
         future_worker = FutureTrailWorker() if args.future_horizon > 0.0 else None
@@ -1269,15 +1318,27 @@ def run(args: argparse.Namespace) -> None:
             if packet is not None:
                 sink.write_future(packet, args)
 
+        def refresh_future_after_seek() -> None:
+            nonlocal future_worker, future_every, next_future_t
+            if future_worker is not None:
+                future_worker.close()
+            future_worker = FutureTrailWorker() if args.future_horizon > 0.0 else None
+            future_every = effective_future_every(args, args.dt_out)
+            next_future_t = float(sim.t)
+            if future_worker is not None and future_worker.request(sim, args):
+                next_future_t = float(sim.t) + future_every
+
         try:
             # 以固定 cadence 推进仿真
             while float(sim.t) + 1.0e-12 < args.t_end:
                 timing_changed = drain_control_statuses()
-                settings_changed, topology_changed, visual_changed, command_timing_changed = process_commands()
+                settings_changed, topology_changed, visual_changed, command_timing_changed, seek_changed = process_commands()
                 timing_changed = timing_changed or command_timing_changed
                 if timing_changed:
                     future_every = effective_future_every(args, args.dt_out)
                     next_future_t = min(next_future_t, float(sim.t) + future_every)
+                if seek_changed:
+                    refresh_future_after_seek()
                 if settings_changed or topology_changed:
                     if future_worker is not None:
                         future_worker.close()
@@ -1302,11 +1363,13 @@ def run(args: argparse.Namespace) -> None:
                 sim.integrate(target_t)                   # REBOUND 积分到目标时间
                 sink.write(snapshot_packet(sim, args))    # 输出该时间步状态
                 timing_changed = drain_control_statuses()
-                settings_changed, topology_changed, visual_changed, command_timing_changed = process_commands()
+                settings_changed, topology_changed, visual_changed, command_timing_changed, seek_changed = process_commands()
                 timing_changed = timing_changed or command_timing_changed
                 if timing_changed:
                     future_every = effective_future_every(args, args.dt_out)
                     next_future_t = min(next_future_t, float(sim.t) + future_every)
+                if seek_changed:
+                    refresh_future_after_seek()
                 if settings_changed or topology_changed:
                     if future_worker is not None:
                         future_worker.close()
