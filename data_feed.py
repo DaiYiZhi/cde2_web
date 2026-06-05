@@ -124,6 +124,8 @@ def convert_create_bodies(packet: dict) -> dict:
         init["position_scale"] = packet.get("position_scale")
     if packet.get("radius_scale") is not None:
         init["radius_scale"] = packet.get("radius_scale")
+    if isinstance(packet.get("time_basis"), dict):
+        init["time_basis"] = packet["time_basis"]
     return init
 
 

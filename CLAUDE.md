@@ -22,6 +22,13 @@ REBOUND input (.bin)
 
 GMAT should be used where its mature mission-analysis model replaces local custom code: maneuver design and validation, targeting, optimization, high-fidelity propagation, Monte Carlo, dispersion studies, and external mission script verification. NASA TechPort project 17827, "Parallel Enhancements of the General Mission Analysis Tool", is the project reference for GMAT parallelization. `scripts/run_gmat_batch.py` provides process-level parallelism over independent `GmatConsole.exe --run` jobs. `gmat_future.py` is the first runtime integration point: `rebound_to_jolt.py --future-backend gmat` uses GMAT for dynamic-object future trails while preserving the existing browser `future_trails` protocol.
 
+Absolute stream time is represented in repo-owned code by optional `time_basis`
+metadata whose canonical text field is GMAT `UTCGregorian`
+(`epoch_utcgregorian`). Keep high-rate `time` / `t` as relative seconds for
+REBOUND, Jolt, rails, interpolation, retained trails, and future-trail points.
+GMAT future and maneuver calls derive their script epoch from
+`epoch_utcgregorian + current relative t` when metadata is available.
+
 Current rail-mode dynamic overlay path:
 
 ```text
@@ -65,7 +72,7 @@ Syntax checks:
 
 ```powershell
 npm run build
-.\.conda\python.exe -m py_compile dashboard.py data_feed.py orbital.py gmat_future.py rebound_to_jolt.py rails_to_jolt.py rebound_binary_stream.py launcher.py future_wire.py scripts\download_gmat.py scripts\run_gmat_batch.py
+.\.conda\python.exe -m py_compile dashboard.py data_feed.py orbital.py gmat_future.py gmat_maneuver.py rebound_to_jolt.py rails_to_jolt.py rebound_binary_stream.py launcher.py future_wire.py time_basis.py scripts\download_gmat.py scripts\run_gmat_batch.py scripts\create_solar_system_from_spice.py
 ```
 
 Validate the required local GMAT runtime:
@@ -77,6 +84,7 @@ Validate the required local GMAT runtime:
 Project tests:
 
 ```powershell
+.\.conda\python.exe test_time_basis.py
 .\.conda\python.exe test_binary_protocol.py
 .\.conda\python.exe test_collision.py --scenario two_groups --n 10 --t-end 1 --dt-out 0.2
 ```
@@ -131,6 +139,7 @@ Use `*_jolt.jsonl` files for dashboard replay, not `*_rebound.jsonl`.
 | `orbital.py` | Classical orbital element calculation; intentionally has no REBOUND dependency |
 | `grouping.py` | Body classification by mass/name |
 | `gmat_future.py` | GMAT-backed dynamic-object future trajectory prediction |
+| `time_basis.py` | GMAT UTCGregorian parse/normalize/epoch-plus-relative-seconds helpers |
 | `rebound_to_jolt.py` | REBOUND to JSONL streamer |
 | `rails_to_jolt.py` | CDE2TRK1 rail-cache streamer; default REBOUND backend for web-created dynamic overlays |
 | `rebound_binary_stream.py` | Binary protocol streamer for the JoltConsumer runtime path |
@@ -156,6 +165,7 @@ Frontend state:
 - `state.bodyState[idx]`: current position/velocity/acceleration state
 - `state.bodyOrbit[idx]`: orbital elements
 - `state.trails[idx]`: recent 3D trail history
+- `state.streamInfo.time_basis`: optional GMAT UTCGregorian epoch metadata from init
 
 Current dashboard features to preserve:
 
@@ -169,6 +179,9 @@ Current dashboard features to preserve:
   (`+x/-x/+y/-y/+z/-z`) exists for online geometry-axis debugging.
 - Historical trails in the worker align reference-frame history by timestamp
   and interpolation; do not go back to length-based trail alignment.
+- Frontend absolute-time display should format UTCGregorian through explicit
+  month tables, not browser `Date.parse`. If `time_basis` is absent, display
+  relative `t`.
 
 Read `docs/current_progress.md` for the current handoff before starting
 browser-driven maneuver work.

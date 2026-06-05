@@ -38,6 +38,10 @@ shape is:
 - `rebound_to_jolt.py` can use GMAT as the backend for dynamic-object future
   trail prediction while keeping the browser `future_trails` packet shape
   unchanged.
+- Absolute stream time uses optional `time_basis` metadata with GMAT
+  `UTCGregorian` as the canonical text field (`epoch_utcgregorian`). High-rate
+  stream `time` / `t` values remain relative seconds for REBOUND, Jolt, rails,
+  interpolation, and future trails.
 - Large solar-system bodies are intended to run as pre-baked ephemeris rails:
   runtime samples positions and updates Jolt kinematic bodies or trigger
   volumes.
@@ -58,6 +62,7 @@ cde2_web/
   orbital.py                    Orbital element calculation for the table
   grouping.py                   Body grouping/classification helpers
   gmat_future.py                GMAT-backed dynamic-object future prediction
+  time_basis.py                 GMAT UTCGregorian stream time-basis helpers
   frontend/                     Vue 3 dashboard, stream Worker, and Three.js viewer source
   static/                       Built browser UI assets served by aiohttp
   rebound_to_jolt.py            JSONL REBOUND trajectory streamer
@@ -240,7 +245,11 @@ The launcher exposes the same controls in the streamer panel:
 `auto` units are read from the REBOUND input metadata JSON generated beside the
 `.bin` file. The first GMAT backend predicts selected dynamic bodies relative to
 one central body and then maps the result back into the streamed global frame;
-large SPICE/rail bodies remain kinematic ephemeris bodies.
+large SPICE/rail bodies remain kinematic ephemeris bodies. When a stream has
+`time_basis`, GMAT future requests derive the GMAT script epoch as
+`epoch_utcgregorian + current relative t`. The streamer and launcher also accept
+an optional `--epoch-utcgregorian` override for inputs that do not carry epoch
+metadata.
 
 ## Generate A New 100-Body Input
 
@@ -290,6 +299,11 @@ optional `CDE2TRK1` trajectory rail cache for future Jolt runtime sampling:
   --duration-days 365 `
   --sample-dt-hours 1
 ```
+
+The converter writes `time_basis.epoch_utcgregorian` into generated snapshot
+JSON, the REBOUND sidecar metadata JSON, and `CDE2TRK1` rail headers. Snapshot
+rows and rail samples still use relative `t` seconds; the UTCGregorian epoch is
+low-frequency metadata for display, GMAT calls, planning, and logs.
 
 Load multiple SPK files by repeating `--bsp`:
 
@@ -409,10 +423,31 @@ Frame types:
 
 | Type | Purpose |
 |---|---|
-| `create_bodies` | Initial body metadata: name, source index, mass, shape radius |
+| `create_bodies` | Initial body metadata: name, source index, mass, shape radius, optional stream `time_basis` |
 | `snapshot` | Per-frame position, velocity, mass, optional acceleration |
 | `future_trails` | Optional predicted trajectory polylines for visualization |
 | `end` | Stream end marker |
+
+`create_bodies` may include stream-level absolute-time metadata:
+
+```json
+{
+  "time_basis": {
+    "type": "seconds_since_epoch",
+    "unit": "s",
+    "epoch_utcgregorian": "21 May 2026 00:00:00.000",
+    "epoch_et_seconds_tdb": 832723269.183,
+    "source": "spice"
+  }
+}
+```
+
+`epoch_utcgregorian` is the canonical public absolute-time string. Do not make
+Unix timestamps or ISO 8601 strings the primary repo-owned interface. If the
+epoch is unknown, omit `time_basis`; the dashboard falls back to displaying the
+relative stream `t`. Snapshot interpolation, retained history, future trails,
+REBOUND integration, Jolt stepping, and binary stream frames continue to use
+relative seconds.
 
 Runtime dashboard commands sent back to streamers include:
 
@@ -467,8 +502,9 @@ Use the local `.conda` interpreter:
 
 ```powershell
 npm run build
-.\.conda\python.exe -m py_compile dashboard.py data_feed.py orbital.py gmat_future.py rebound_to_jolt.py rails_to_jolt.py rebound_binary_stream.py launcher.py future_wire.py scripts\download_gmat.py scripts\run_gmat_batch.py
+.\.conda\python.exe -m py_compile dashboard.py data_feed.py orbital.py gmat_future.py gmat_maneuver.py rebound_to_jolt.py rails_to_jolt.py rebound_binary_stream.py launcher.py future_wire.py time_basis.py scripts\download_gmat.py scripts\run_gmat_batch.py scripts\create_solar_system_from_spice.py
 .\.conda\python.exe scripts\download_gmat.py --check
+.\.conda\python.exe test_time_basis.py
 .\.conda\python.exe test_binary_protocol.py
 .\.conda\python.exe test_collision.py --scenario two_groups --n 10 --t-end 1 --dt-out 0.2
 ```

@@ -49,6 +49,7 @@ if ($consumer) {
     (Join-Path $WorkspaceRoot "rebound_ephemeris.py") `
     (Join-Path $WorkspaceRoot "rebound_to_jolt.py") `
     (Join-Path $WorkspaceRoot "server.py") `
+    (Join-Path $WorkspaceRoot "scripts\benchmark_runtime_bottlenecks.py") `
     (Join-Path $WorkspaceRoot "scripts\create_many_body_input.py") `
     (Join-Path $WorkspaceRoot "scripts\create_solar_system_from_spice.py") `
     (Join-Path $WorkspaceRoot "scripts\download_gmat.py") `

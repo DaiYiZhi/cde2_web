@@ -24,6 +24,7 @@ from gmat_maneuver import (
     finite_burn_required_fuel_kg,
     plan_finite_burn_subprocess,
 )
+from time_basis import time_basis_from_metadata, utcgregorian_at
 
 
 ROOT = Path(__file__).resolve().parent
@@ -136,6 +137,14 @@ class RailTable:
         for av, bv in zip(a, b):
             out.append(tuple(av[i] + (bv[i] - av[i]) * alpha for i in range(6)))
         return out
+
+
+def stream_time_basis(table: RailTable, args: argparse.Namespace) -> dict[str, Any] | None:
+    return time_basis_from_metadata(
+        table.header,
+        override_epoch=getattr(args, "epoch_utcgregorian", ""),
+        source="rail",
+    )
 
 
 class Sink(AbstractContextManager):
@@ -726,7 +735,7 @@ def create_packet(table: RailTable, args: argparse.Namespace, dynamic_bodies: li
                 "user_data": idx,
             }
         )
-    return {
+    packet = {
         "type": "create_bodies",
         "schema": SCHEMA,
         "G": scaled_gravity_constant(table, args),
@@ -735,6 +744,10 @@ def create_packet(table: RailTable, args: argparse.Namespace, dynamic_bodies: li
         "radius_scale": args.radius_scale,
         "bodies": bodies,
     }
+    time_basis = getattr(args, "_time_basis", None)
+    if isinstance(time_basis, dict):
+        packet["time_basis"] = time_basis
+    return packet
 
 
 def snapshot_packet(
@@ -1446,29 +1459,33 @@ def active_burn_packets(dynamic_bodies: list[dict[str, Any]], t: float) -> list[
             if active_burn.get("remaining_fuel_kg") is not None:
                 tags["maneuver_fuel_mass_kg"] = active_burn.get("remaining_fuel_kg")
         body.pop("active_burn", None)
-        packets.append(
-            {
-                "type": "maneuver_complete",
-                "schema": "cde2.maneuver_complete.v1",
-                "ok": True,
-                "command": "commit_finite_burn",
-                "burn_id": burn_id,
-                "body_id": body.get("body_id", ""),
-                "source_index": int(body.get("source_index", -1)),
-                "time": end_t,
-                "final_state": {
-                    "x": body["state"][0],
-                    "y": body["state"][1],
-                    "z": body["state"][2],
-                    "vx": body["state"][3],
-                    "vy": body["state"][4],
-                    "vz": body["state"][5],
-                    "mass_kg": active_burn.get("final_mass_kg"),
-                },
-                "fuel_used_kg": active_burn.get("fuel_used_kg"),
-                "remaining_fuel_kg": active_burn.get("remaining_fuel_kg"),
-            }
-        )
+        packet = {
+            "type": "maneuver_complete",
+            "schema": "cde2.maneuver_complete.v1",
+            "ok": True,
+            "command": "commit_finite_burn",
+            "burn_id": burn_id,
+            "body_id": body.get("body_id", ""),
+            "source_index": int(body.get("source_index", -1)),
+            "time": end_t,
+            "final_state": {
+                "x": body["state"][0],
+                "y": body["state"][1],
+                "z": body["state"][2],
+                "vx": body["state"][3],
+                "vy": body["state"][4],
+                "vz": body["state"][5],
+                "mass_kg": active_burn.get("final_mass_kg"),
+            },
+            "fuel_used_kg": active_burn.get("fuel_used_kg"),
+            "remaining_fuel_kg": active_burn.get("remaining_fuel_kg"),
+        }
+        if active_burn.get("end_utc"):
+            packet["time_utcgregorian"] = active_burn.get("end_utc")
+            packet["end_utcgregorian"] = active_burn.get("end_utc")
+        if active_burn.get("start_utc"):
+            packet["start_utcgregorian"] = active_burn.get("start_utc")
+        packets.append(packet)
     return packets
 
 
@@ -1617,6 +1634,8 @@ def maneuver_plan_packet(
     requested_fuel_mass = max(0.0, _command_float(command, "fuel_mass_kg", saved_fuel_mass if saved_fuel_mass is not None else 100.0))
     if saved_fuel_mass is not None:
         requested_fuel_mass = min(requested_fuel_mass, max(0.0, saved_fuel_mass))
+    duration_s = max(1.0e-9, _command_float(command, "duration_s", 60.0))
+    start_utc = utcgregorian_at(getattr(args, "_time_basis", None), t)
     request = GmatFiniteBurnRequest(
         body_id=str(body.get("body_id", f"dynamic_{idx}")),
         x_km=x * position_scale / 100000.0,
@@ -1629,11 +1648,12 @@ def maneuver_plan_packet(
         fuel_mass_kg=requested_fuel_mass,
         thrust_n=max(1.0e-12, _command_float(command, "thrust_n", 1000.0)),
         isp_s=max(1.0e-12, _command_float(command, "isp_s", 300.0)),
-        duration_s=max(1.0e-9, _command_float(command, "duration_s", 60.0)),
+        duration_s=duration_s,
         direction=_command_vector3(command, "direction", (1.0, 0.0, 0.0)),
         axes=str(command.get("axes") or "VNB").strip() or "VNB",
         central_body=central_body,
         coordinate_system=str(command.get("coordinate_system") or "").strip(),
+        epoch=start_utc or "01 Jan 2026 00:00:00.000",
         samples=max(2, min(4096, _command_int(command, "samples", 64))),
     )
     try:
@@ -1665,6 +1685,7 @@ def maneuver_plan_packet(
     ]
     points = [[sample["x"], sample["y"], sample["z"]] for sample in raw_samples]
     final = result.final
+    end_utc = utcgregorian_at(getattr(args, "_time_basis", None), t + result.duration_s)
     packet = {
         "type": "maneuver_plan",
         "schema": "cde2.maneuver_plan.v1",
@@ -1699,6 +1720,11 @@ def maneuver_plan_packet(
             "dt": result.duration_s / max(1, len(result.samples) - 1),
         },
     }
+    if start_utc:
+        packet["time_utcgregorian"] = start_utc
+        packet["start_utcgregorian"] = start_utc
+    if end_utc:
+        packet["end_utcgregorian"] = end_utc
     if command_name == "plan_finite_burn":
         return packet
 
@@ -1716,6 +1742,10 @@ def maneuver_plan_packet(
         "initial_fuel_kg": request.fuel_mass_kg,
         "remaining_fuel_kg": remaining_fuel_kg,
     }
+    if start_utc:
+        body["active_burn"]["start_utc"] = start_utc
+    if end_utc:
+        body["active_burn"]["end_utc"] = end_utc
     body["state"] = dynamic_state_at(body, t)
     body["t0"] = float(t)
     tags = body.get("tags")
@@ -1796,6 +1826,7 @@ def iter_times(t_end: float, dt_out: float):
 
 def run(args: argparse.Namespace) -> None:
     table = RailTable(Path(args.input))
+    args._time_basis = stream_time_basis(table, args)
     try:
         if dynamic_backend(args) == "rebound":
             try:
@@ -1925,6 +1956,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--object-layer", default="MOVING", help="Jolt object layer.")
     parser.add_argument("--realtime", action="store_true", help="Pace output by wall clock.")
     parser.add_argument("--time-scale", type=float, default=1.0, help="Rail seconds per wall-clock second.")
+    parser.add_argument("--epoch-utcgregorian", default="", help="Optional rail stream epoch override in GMAT UTCGregorian or UTC text.")
     parser.add_argument("--future-horizon", type=float, default=0.0, help="Future trail horizon in rail seconds; 0 disables.")
     parser.add_argument("--future-samples", type=int, default=128, help="Samples per future trail packet.")
     parser.add_argument("--future-every", type=float, default=3600.0, help="Future trail recompute interval in rail seconds.")

@@ -9,6 +9,7 @@ cde2_web is a git repository for:
 - Browser dashboard and WebSocket server
 - REBOUND realtime trajectory generation
 - JSONL and binary stream tools
+- GMAT UTCGregorian stream time-basis metadata for planning and GMAT calls
 - Vendored REBOUND/REBOUNDx/Jolt source trees
 - Reusable input fixtures under `temp/inputs/`
 
@@ -85,6 +86,8 @@ Validate that `rebound_to_jolt.py` can produce JSONL:
 ```
 
 Expected result: a JSONL file containing `create_bodies`, two `snapshot` frames, and `end`.
+If the input or CLI override provides an epoch, `create_bodies` may include
+`time_basis`; the following `snapshot` frames should still use relative seconds.
 
 Validate a rail-cache stream with the current dynamic overlay backend:
 
@@ -104,6 +107,11 @@ Validate a rail-cache stream with the current dynamic overlay backend:
 `--dynamic-backend rebound` applies only to web-created dynamic overlay bodies.
 Rail bodies remain kinematic samples from the `.trk` file. Use `rk4` or
 `constant` only for fallback/debug comparison.
+
+Absolute-time metadata is low-frequency stream metadata only. Generated SPICE
+snapshots, REBOUND sidecar metadata, and `CDE2TRK1` rail headers can carry
+`time_basis.epoch_utcgregorian`, but the JSONL snapshot cadence and binary
+protocol frame sizes should remain unchanged.
 
 ## 5. JoltConsumer Build
 
@@ -165,7 +173,8 @@ For TCP validation, start `JoltConsumer.exe` first, then run:
 Quick protocol and script checks:
 
 ```powershell
-.\.conda\python.exe -m py_compile dashboard.py data_feed.py orbital.py gmat_future.py rebound_to_jolt.py rails_to_jolt.py rebound_binary_stream.py launcher.py future_wire.py
+.\.conda\python.exe -m py_compile dashboard.py data_feed.py orbital.py gmat_future.py gmat_maneuver.py rebound_to_jolt.py rails_to_jolt.py rebound_binary_stream.py launcher.py future_wire.py time_basis.py scripts\create_solar_system_from_spice.py
+.\.conda\python.exe test_time_basis.py
 .\.conda\python.exe test_binary_protocol.py
 .\.conda\python.exe test_collision.py --scenario two_groups --n 10 --t-end 1 --dt-out 0.2
 ```

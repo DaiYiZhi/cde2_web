@@ -453,6 +453,44 @@ function isViewerMode() {
   return new URLSearchParams(window.location.search).get("viewer") === "1";
 }
 
+const UTCG_MONTH_LABELS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+const UTCG_MONTHS = Object.freeze(UTCG_MONTH_LABELS.reduce((out, label, index) => {
+  out[label.toLowerCase()] = index;
+  return out;
+}, {}));
+
+function parseUtcGregorianMillis(value) {
+  const match = String(value || "").trim().match(/^(\d{1,2})\s+([A-Za-z]{3,9})\s+(\d{4})\s+(\d{1,2}):(\d{2}):(\d{2})(?:\.(\d{1,6}))?$/);
+  if (!match) return null;
+  const month = UTCG_MONTHS[match[2].slice(0, 3).toLowerCase()];
+  if (month == null) return null;
+  const day = Number(match[1]);
+  const year = Number(match[3]);
+  const hour = Number(match[4]);
+  const minute = Number(match[5]);
+  const second = Number(match[6]);
+  const millis = Number(`${match[7] || ""}000`.slice(0, 3));
+  const stamp = Date.UTC(year, month, day, hour, minute, second, millis);
+  const dt = new Date(stamp);
+  if (
+    dt.getUTCFullYear() !== year ||
+    dt.getUTCMonth() !== month ||
+    dt.getUTCDate() !== day ||
+    dt.getUTCHours() !== hour ||
+    dt.getUTCMinutes() !== minute ||
+    dt.getUTCSeconds() !== second
+  ) {
+    return null;
+  }
+  return stamp;
+}
+
+function formatUtcGregorianMillis(value) {
+  const dt = new Date(value);
+  if (!Number.isFinite(dt.getTime())) return "";
+  return `${String(dt.getUTCDate()).padStart(2, "0")} ${UTCG_MONTH_LABELS[dt.getUTCMonth()]} ${dt.getUTCFullYear()} ${String(dt.getUTCHours()).padStart(2, "0")}:${String(dt.getUTCMinutes()).padStart(2, "0")}:${String(dt.getUTCSeconds()).padStart(2, "0")}.${String(dt.getUTCMilliseconds()).padStart(3, "0")}`;
+}
+
 export default {
   components: { ThreeOrbitView },
   data() {
@@ -525,6 +563,7 @@ export default {
         displayBodyOrbit: {},
         displayFrames: {},
         displayFrameOverrides: {},
+        streamInfo: {},
         simTime: 0,
         G: 1.0,
         projection: "xy",
@@ -676,7 +715,10 @@ export default {
       return out;
     },
     simTimeLabel() {
-      return Number.isFinite(this.state.simTime) ? `t = ${this.fmt(this.rawTimeToDisplay(this.state.simTime), 4)} ${this.timeUnit}` : "t = --";
+      if (!Number.isFinite(this.state.simTime)) return "t = --";
+      const relative = `t = ${this.fmt(this.rawTimeToDisplay(this.state.simTime), 4)} ${this.timeUnit}`;
+      const absolute = this.utcGregorianAt(this.state.simTime);
+      return absolute ? `${absolute} UTCG | ${relative}` : relative;
     },
     bodyInfoLabel() {
       return `${this.state.bodies.length} bodies | G=${this.state.G} | ${this.distanceUnit}/${this.timeUnit}`;
@@ -1411,7 +1453,8 @@ export default {
       } else if (msg.type === "table_frame") {
         const previousFocus = this.state.focusBodyIdx;
         const previousReference = this.state.referenceBodyIdx;
-        this.applySceneUnitFromStream(msg.streamInfo || msg);
+        this.state.streamInfo = msg.streamInfo && typeof msg.streamInfo === "object" ? msg.streamInfo : {};
+        this.applySceneUnitFromStream(this.state.streamInfo || msg);
         this.state.bodies = msg.bodies || [];
         this.state.bodyState = msg.bodyState || {};
         this.state.bodyOrbit = msg.bodyOrbit || {};
@@ -1465,6 +1508,13 @@ export default {
     handleMessage(msg) {
       if (msg.type === "init") {
         this.applySceneUnitFromStream(msg);
+        this.state.streamInfo = {
+          units: msg.units,
+          G: msg.G,
+          position_scale: msg.position_scale,
+          radius_scale: msg.radius_scale,
+          time_basis: msg.time_basis && typeof msg.time_basis === "object" ? { ...msg.time_basis } : undefined,
+        };
         const hadBodies = this.state.bodies.length > 0;
         const previousFocus = this.state.focusBodyIdx;
         const previousReference = this.state.referenceBodyIdx;
@@ -1651,6 +1701,14 @@ export default {
     rawAccelerationToDisplay(value) { return this.rawDistanceToDisplay(value) * this.selectedTimeSeconds() * this.selectedTimeSeconds(); },
     rawTimeToDisplay(value) { return Number(value) / this.selectedTimeSeconds(); },
     displayTimeToRaw(value) { return Number(value) * this.selectedTimeSeconds(); },
+    utcGregorianAt(rawSeconds) {
+      const basis = this.state.streamInfo?.time_basis;
+      const epoch = basis && typeof basis === "object" ? basis.epoch_utcgregorian : "";
+      const stamp = parseUtcGregorianMillis(epoch);
+      const seconds = Number(rawSeconds);
+      if (stamp == null || !Number.isFinite(seconds)) return "";
+      return formatUtcGregorianMillis(stamp + seconds * 1000);
+    },
     rawAngularMomentumToDisplay(value) {
       const distanceScale = this.sceneKmPerRawUnit() / this.displayKmPerUnit();
       return Number(value) * distanceScale * distanceScale * this.selectedTimeSeconds();

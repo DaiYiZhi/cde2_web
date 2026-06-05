@@ -14,6 +14,7 @@ Unreal-specific code is intentionally out of scope here. Keep UE plugins, Unreal
 | `orbital.py` | Pure-Python orbital element calculation |
 | `grouping.py` | Body display classification |
 | `gmat_future.py` | GMAT-backed dynamic-object future trajectory prediction |
+| `time_basis.py` | GMAT UTCGregorian stream epoch parsing/formatting helpers |
 | `frontend/` | Vue 3 dashboard source, Web Worker stream store, and Three.js viewer; build with Vite |
 | `static/` | Built frontend assets served by `server.py` |
 | `rebound_to_jolt.py` | JSONL REBOUND trajectory streamer used by the current dashboard path |
@@ -70,6 +71,10 @@ The dashboard now supports both live simulation streams and baked ephemeris rail
 - Dynamic entities such as spacecraft, probes, debris, and player objects should remain runtime-driven by game logic, REBOUND, Jolt, or a dedicated flight-dynamics layer.
 - NASA GMAT is a required local third-party runtime for the maneuver-control and high-fidelity mission-analysis roadmap. Keep the default install under `third_party/gmat/R2026a`, and use `scripts/download_gmat.py --check` when validating a workspace.
 - NASA TechPort project 17827, "Parallel Enhancements of the General Mission Analysis Tool", is the reference for project-level GMAT parallelization. Use `scripts/run_gmat_batch.py` for multicore batches of independent GMAT scripts such as parametric studies, Monte Carlo, dispersion analysis, launch-window sweeps, and large targeting case sets.
+- Repo-owned absolute time metadata uses optional `time_basis` with GMAT
+  `UTCGregorian` in `epoch_utcgregorian`. Keep high-rate `time` / `t` as
+  relative seconds for REBOUND, Jolt, rails, interpolation, and future trails;
+  do not make Unix timestamps or ISO 8601 strings the primary public field.
 - `rebound_to_jolt.py` can use `gmat_future.py` for dynamic-body future prediction with `--future-backend gmat` while preserving the browser `future_trails` packet format. Keep large SPICE/rail bodies on ephemeris rails; use GMAT future prediction for eligible metadata groups such as `ship`, `probe`, and `debris`.
 - In rail mode, `rails_to_jolt.py --dynamic-backend rebound` is the default path for web-created dynamic overlay bodies. Rail bodies remain sampled kinematic ephemeris bodies; only dynamic overlays are propagated by REBOUND under rail-body external gravity. `rk4` and `constant` remain fallback/debug backends.
 - Future-trail settings are live commands. Keep `future_max_points` caps and asynchronous rail future workers in place; do not reintroduce synchronous long-horizon RK4 prediction on the main stream loop.
@@ -149,6 +154,24 @@ rebound_to_jolt.py -> TCP JSONL -> dashboard.py -> browser WebSocket
 
 Future trajectory visualization is carried by optional `future_trails` JSONL packets. The native predictor uses a copied REBOUND simulation; the GMAT predictor uses `gmat_future.py` and should be enabled through `--future-backend gmat` only for dynamic entities with known physical units and a clear central body.
 
+`create_bodies` / dashboard `init` packets may carry optional stream-level `time_basis` metadata:
+
+```json
+{
+  "time_basis": {
+    "type": "seconds_since_epoch",
+    "unit": "s",
+    "epoch_utcgregorian": "21 May 2026 00:00:00.000",
+    "epoch_et_seconds_tdb": 832723269.183,
+    "source": "spice"
+  }
+}
+```
+
+If `time_basis` is absent, the UI falls back to relative `t`. Snapshots,
+future-trail points, REBOUND/Jolt integration, and binary protocol frames remain
+relative-time data.
+
 The current dashboard/runtime handoff is summarized in `docs/current_progress.md`; read it before starting maneuver-control work.
 
 The required collision/event runtime path uses JoltConsumer:
@@ -163,8 +186,9 @@ Use the local `.conda` interpreter by default:
 
 ```powershell
 npm run build
-.\.conda\python.exe -m py_compile dashboard.py data_feed.py orbital.py gmat_future.py rebound_to_jolt.py rails_to_jolt.py rebound_binary_stream.py launcher.py future_wire.py scripts\download_gmat.py scripts\run_gmat_batch.py
+.\.conda\python.exe -m py_compile dashboard.py data_feed.py orbital.py gmat_future.py gmat_maneuver.py rebound_to_jolt.py rails_to_jolt.py rebound_binary_stream.py launcher.py future_wire.py time_basis.py scripts\download_gmat.py scripts\run_gmat_batch.py scripts\create_solar_system_from_spice.py
 .\.conda\python.exe scripts\download_gmat.py --check
+.\.conda\python.exe test_time_basis.py
 .\.conda\python.exe test_binary_protocol.py
 .\.conda\python.exe test_collision.py --scenario two_groups --n 10 --t-end 1 --dt-out 0.2
 ```

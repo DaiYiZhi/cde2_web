@@ -22,6 +22,7 @@ from pathlib import Path
 from typing import Any, Iterable
 
 from future_wire import binary_envelope, encode_future_trails_arrays, maybe_encode_future_packet, should_write_binary_future
+from time_basis import time_basis_from_metadata, utcgregorian_at
 
 # ---------------- 路径与全局变量 ----------------
 
@@ -248,6 +249,14 @@ def load_input_metadata(input_path: str | None) -> list[dict[str, Any]]:
     return bodies if isinstance(bodies, list) else []
 
 
+def stream_time_basis(args: argparse.Namespace) -> dict[str, Any] | None:
+    return time_basis_from_metadata(
+        getattr(args, "_input_metadata_packet", {}),
+        override_epoch=getattr(args, "epoch_utcgregorian", ""),
+        source="rebound",
+    )
+
+
 def body_metadata(args: argparse.Namespace | None, index: int) -> dict[str, Any]:
     metadata = getattr(args, "_body_metadata", []) if args is not None else []
     if 0 <= index < len(metadata) and isinstance(metadata[index], dict):
@@ -455,6 +464,9 @@ def create_packet(sim: Any, args: argparse.Namespace) -> dict[str, Any]:
     units = getattr(args, "_input_metadata_units", {})
     if isinstance(units, dict) and units:
         packet["units"] = units
+    time_basis = getattr(args, "_time_basis", None)
+    if isinstance(time_basis, dict):
+        packet["time_basis"] = time_basis
     return packet
 
 
@@ -809,6 +821,12 @@ def gmat_future_trails_packet(sim: Any, args: argparse.Namespace, copy_sim: bool
 
     from gmat_future import predict_point_mass_relative
 
+    gmat_epoch = utcgregorian_at(getattr(args, "_time_basis", None), t0) or getattr(
+        args,
+        "future_gmat_epoch",
+        "01 Jan 2026 00:00:00.000",
+    )
+
     relative_points = predict_point_mass_relative(
         initial_states,
         horizon,
@@ -816,7 +834,7 @@ def gmat_future_trails_packet(sim: Any, args: argparse.Namespace, copy_sim: bool
         gmat_dir=getattr(args, "future_gmat_dir", DEFAULT_GMAT_DIR),
         central_body=getattr(args, "future_gmat_central_body", "Earth"),
         coordinate_system=getattr(args, "future_gmat_coordinate_system", ""),
-        epoch=getattr(args, "future_gmat_epoch", "01 Jan 2026 00:00:00.000"),
+        epoch=gmat_epoch,
         initial_step=max(1.0e-6, min(abs(dt), 3600.0)),
         accuracy=getattr(args, "future_gmat_accuracy", 1.0e-10),
     )
@@ -1177,6 +1195,7 @@ def run(args: argparse.Namespace) -> None:
     args._input_metadata_units = args._input_metadata_packet.get("units", {})
     if not isinstance(args._input_metadata_units, dict):
         args._input_metadata_units = {}
+    args._time_basis = stream_time_basis(args)
     # 加载仿真：指定输入文件则从文件加载，否则构建默认场景
     if args.input:
         sim = load_simulation(Path(args.input), args.snapshot)
@@ -1287,6 +1306,7 @@ def parse_args() -> argparse.Namespace:
     # --- 实时模式 ---
     parser.add_argument("--realtime", action="store_true", help="开启实时模式，通过 sleep 同步墙钟时间。")
     parser.add_argument("--time-scale", type=float, default=1.0, help="实时模式下，每秒墙钟时间对应的仿真时间。")
+    parser.add_argument("--epoch-utcgregorian", default="", help="Optional stream epoch override in GMAT UTCGregorian or UTC text.")
     parser.add_argument("--future-horizon", type=float, default=0.0, help="Future trail horizon in simulation seconds; 0 disables.")
     parser.add_argument("--future-samples", type=int, default=128, help="Samples per future trail packet.")
     parser.add_argument("--future-every", type=float, default=60.0, help="Future trail recompute interval in simulation seconds.")

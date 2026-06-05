@@ -69,6 +69,14 @@ physical units and one selected central body. It does not replace SPICE rail
 sampling for large solar-system bodies, and it does not change Jolt's authority
 for contact/collision events.
 
+GMAT epochs should come from stream `time_basis` when available. Repo-owned
+absolute-time metadata uses GMAT `UTCGregorian` in `epoch_utcgregorian`, while
+the stream's high-rate `time` / `t` values stay relative seconds. Future-trail
+and maneuver calls should pass GMAT the derived epoch
+`epoch_utcgregorian + current relative t`; the launcher/streamers may provide an
+explicit `--epoch-utcgregorian` override when input or rail metadata has no
+epoch.
+
 ### Batch Script Parallelism
 
 `scripts/run_gmat_batch.py` provides process-level parallelism over

@@ -201,6 +201,7 @@ class Launcher(tk.Tk):
             "stream_snapshot": tk.StringVar(value="-1"),
             "stream_integrator": tk.StringVar(value=""),
             "stream_dt": tk.StringVar(value=""),
+            "stream_epoch_utcgregorian": tk.StringVar(value=""),
             "stream_t_end": tk.StringVar(value="3600"),
             "stream_dt_out": tk.StringVar(value="0.1"),
             "stream_future_horizon": tk.StringVar(value="3600"),
@@ -393,6 +394,7 @@ class Launcher(tk.Tk):
         self.vars["stream_future_gmat_units"].trace_add("write", lambda *_: self._safe_refresh_command_preview())
         self.vars["stream_future_gmat_groups"].trace_add("write", lambda *_: self._safe_refresh_command_preview())
         self.vars["stream_dynamic_backend"].trace_add("write", lambda *_: self._safe_refresh_command_preview())
+        self.vars["stream_epoch_utcgregorian"].trace_add("write", lambda *_: self._safe_refresh_command_preview())
 
     def _sync_dt_out_from_fps(self) -> None:
         if self._syncing_timing:
@@ -498,6 +500,7 @@ class Launcher(tk.Tk):
         labeled_entry(sim_box, 6, 0, "future-workers", self.vars["stream_future_workers"], width=12)
         ttk.Label(sim_box, text="dynamic-backend").grid(row=6, column=2, sticky="w", padx=(0, 6), pady=4)
         ttk.Combobox(sim_box, textvariable=self.vars["stream_dynamic_backend"], values=("rebound", "rk4", "constant"), width=10, state="readonly").grid(row=6, column=3, sticky="w", padx=(0, 12), pady=4)
+        labeled_entry(sim_box, 7, 0, "epoch UTCGregorian", self.vars["stream_epoch_utcgregorian"], width=24)
 
         output_box = ttk.LabelFrame(tab, text="输出", padding=10)
         output_box.grid(row=2, column=0, columnspan=6, sticky="ew", pady=(0, 10))
@@ -734,6 +737,8 @@ class Launcher(tk.Tk):
                 command += ["--output", self.get("stream_output")]
             if self.get("stream_mode") in ("tcp", "udp"):
                 command += ["--host", self.get("stream_host"), "--port", self.get("stream_port")]
+            if self.get("stream_epoch_utcgregorian"):
+                command += ["--epoch-utcgregorian", self.get("stream_epoch_utcgregorian")]
             return command
 
         command = [str(PYTHON), "rebound_to_jolt.py"]
@@ -764,6 +769,8 @@ class Launcher(tk.Tk):
             command += ["--output", self.get("stream_output")]
         if self.get("stream_mode") in ("tcp", "udp"):
             command += ["--host", self.get("stream_host"), "--port", self.get("stream_port")]
+        if self.get("stream_epoch_utcgregorian"):
+            command += ["--epoch-utcgregorian", self.get("stream_epoch_utcgregorian")]
         return command
 
     def build_jolt_command(self) -> list[str]:

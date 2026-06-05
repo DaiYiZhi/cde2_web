@@ -21,6 +21,11 @@ from typing import Any
 
 
 ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from time_basis import time_basis_from_epoch
+
 LOCAL_REBOUND = ROOT / "rebound-main"
 DEFAULT_BODY_CONFIG = ROOT / "data" / "ephemeris" / "body_constants.json"
 DEFAULT_BSP = ROOT / "data" / "ephemeris" / "de440.bsp"
@@ -130,6 +135,15 @@ def normalize_epoch(epoch: str) -> str:
     if not any(token in value.upper().split() for token in ("UTC", "TDB", "ET")):
         value += " UTC"
     return value
+
+
+def spice_time_basis(args: argparse.Namespace, et_start: float) -> dict[str, Any] | None:
+    return time_basis_from_epoch(
+        normalize_epoch(args.epoch),
+        source="spice",
+        et_seconds_tdb=et_start,
+        strict=False,
+    )
 
 
 def split_kernel_paths(values: list[str]) -> list[Path]:
@@ -268,12 +282,15 @@ def write_snapshot_json(path: Path, args: argparse.Namespace, et_start: float, s
         "units": {"position": "cm", "velocity": "cm/s", "mass": "kg", "radius": "cm"},
         "bodies": [to_snapshot_body(state) for state in states],
     }
+    time_basis = spice_time_basis(args, et_start)
+    if time_basis is not None:
+        packet["time_basis"] = time_basis
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(packet, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
     print(f"[spice-convert] wrote snapshot JSON: {path}")
 
 
-def write_rebound_input(path: Path, args: argparse.Namespace, states: list[BodyState]) -> None:
+def write_rebound_input(path: Path, args: argparse.Namespace, et_start: float, states: list[BodyState]) -> None:
     rb = load_rebound_module()
     sim = rb.Simulation()
     sim.G = G_CM3_KG_S2
@@ -314,6 +331,9 @@ def write_rebound_input(path: Path, args: argparse.Namespace, states: list[BodyS
         "move_to_com": bool(args.move_to_com),
         "bodies": [to_snapshot_body(state) for state in states],
     }
+    time_basis = spice_time_basis(args, et_start)
+    if time_basis is not None:
+        metadata["time_basis"] = time_basis
     metadata_path.write_text(json.dumps(metadata, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
     print(f"[spice-convert] wrote REBOUND input: {path}")
     print(f"[spice-convert] wrote REBOUND metadata: {metadata_path}")
@@ -371,6 +391,9 @@ def write_rails(path: Path, args: argparse.Namespace, spice: Any, bodies: list[B
         "interpolation": "linear_or_hermite_runtime",
         "bodies": rail_bodies,
     }
+    time_basis = spice_time_basis(args, et_start)
+    if time_basis is not None:
+        header["time_basis"] = time_basis
 
     header_bytes = json.dumps(header, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -461,7 +484,7 @@ def main() -> None:
         if args.snapshot_json:
             write_snapshot_json(Path(args.snapshot_json), args, et_start, states)
         if args.rebound_output:
-            write_rebound_input(Path(args.rebound_output), args, states)
+            write_rebound_input(Path(args.rebound_output), args, et_start, states)
         if args.rails_output:
             write_rails(Path(args.rails_output), args, spice, bodies, et_start)
     finally:

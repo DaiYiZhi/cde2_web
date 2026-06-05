@@ -15,6 +15,7 @@ from gmat_maneuver import (
     finite_burn_result_from_dict,
     finite_burn_result_to_dict,
 )
+from time_basis import time_basis_from_epoch
 
 
 def check(condition: bool, message: str) -> None:
@@ -92,9 +93,11 @@ def test_preview_and_commit_with_stubbed_gmat() -> None:
         "t0": 5.0,
         "tags": {"group": "probe", "dynamic": True, "rail_overlay": True},
     }
-    args = type("Args", (), {"position_scale": 1.0})()
+    args = type("Args", (), {"position_scale": 1.0, "_time_basis": time_basis_from_epoch("21 May 2026 00:00:00.000")})()
+    seen_epochs = []
 
     def fake_plan(request, **_kwargs):
+        seen_epochs.append(request.epoch)
         return GmatFiniteBurnResult(
             body_id=request.body_id,
             central_body=request.central_body,
@@ -143,6 +146,9 @@ def test_preview_and_commit_with_stubbed_gmat() -> None:
         check(len(body["active_burn"]["samples"]) == 2, "commit stores GMAT samples")
         check(commit["remaining_fuel_kg"] == 98.75, "commit returns remaining fuel")
         check(body["tags"]["maneuver_fuel_mass_kg"] == 98.75, "commit stores remaining fuel in tags")
+        check(seen_epochs == ["21 May 2026 00:00:05.000", "21 May 2026 00:00:05.000"], "GMAT requests use time_basis plus current t")
+        check(commit["start_utcgregorian"] == "21 May 2026 00:00:05.000", "commit reports absolute start UTCGregorian")
+        check(commit["end_utcgregorian"] == "21 May 2026 00:00:15.000", "commit reports absolute end UTCGregorian")
     finally:
         rails_to_jolt.plan_finite_burn_subprocess = previous
 

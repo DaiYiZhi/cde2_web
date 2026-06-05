@@ -1069,6 +1069,7 @@ function applyInit(packet) {
     G: packet.G,
     position_scale: packet.position_scale,
     radius_scale: packet.radius_scale,
+    time_basis: packet.time_basis && typeof packet.time_basis === "object" ? { ...packet.time_basis } : undefined,
   };
   state.G = num(packet.G, state.G);
   const previousFocus = config.focusBodyIdx;

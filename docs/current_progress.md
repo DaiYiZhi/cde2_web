@@ -1,6 +1,6 @@
 # Current CDE2 Web Progress
 
-Last updated: 2026-05-31.
+Last updated: 2026-06-05.
 
 This note summarizes the current dashboard/runtime state for the next work item:
 browser-driven maneuver controls.
@@ -30,6 +30,18 @@ browser-driven maneuver controls.
 - Optional binary future payload support exists through `future_wire.py`,
   `server.py`, `data_feed.py`, and the stream worker. The default wire format is
   still JSON unless explicitly changed with `--future-wire-format`.
+- Absolute stream time is now optional `time_basis` metadata carried on
+  `create_bodies` / dashboard `init`. The canonical public text field is GMAT
+  `UTCGregorian` in `epoch_utcgregorian`; high-rate `time` / `t` remains
+  relative seconds for snapshots, interpolation, rails, REBOUND, Jolt, and
+  future-trail points.
+- GMAT future and maneuver calls derive their script epoch as
+  `epoch_utcgregorian + current relative t` when `time_basis` is available.
+  The launcher and streamers also support an optional UTCGregorian epoch
+  override for inputs or rail caches without epoch metadata.
+- SPICE conversion writes `time_basis.epoch_utcgregorian` into generated
+  snapshot JSON, REBOUND metadata JSON, and `CDE2TRK1` rail headers. If an epoch
+  is unknown, streamers omit `time_basis` and the UI falls back to relative `t`.
 - The launcher default `future_max_points` is `24000` to cap payload size.
 - Rail mode now supports `--dynamic-backend rebound|rk4|constant`, defaulting to
   `rebound`. In rail mode, large SPICE bodies remain sampled from the `.trk`
@@ -76,8 +88,9 @@ browser-driven maneuver controls.
 
 ```powershell
 npm run build
-.\.conda\python.exe -m py_compile dashboard.py data_feed.py orbital.py gmat_future.py rebound_to_jolt.py rails_to_jolt.py rebound_binary_stream.py launcher.py future_wire.py
+.\.conda\python.exe -m py_compile dashboard.py data_feed.py orbital.py gmat_future.py gmat_maneuver.py rebound_to_jolt.py rails_to_jolt.py rebound_binary_stream.py launcher.py future_wire.py time_basis.py scripts\create_solar_system_from_spice.py
 .\.conda\python.exe scripts\download_gmat.py --check
+.\.conda\python.exe test_time_basis.py
 .\.conda\python.exe test_binary_protocol.py
 .\.conda\python.exe test_collision.py --scenario two_groups --n 10 --t-end 1 --dt-out 0.2
 ```
