@@ -1893,6 +1893,7 @@ def run(args: argparse.Namespace) -> None:
                                 maneuver_changed = True
                 return settings_changed, topology_changed, visual_changed, maneuver_changed, timing_changed
 
+            apply_timing_status(timing_snapshot.packet(ok=True))
             sink.write(create_packet(table, args, dynamic_bodies))
             future_worker = FutureTrailWorker(args.input) if args.future_horizon > 0.0 else None
             next_future_t = 0.0

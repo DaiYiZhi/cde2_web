@@ -1253,6 +1253,7 @@ def run(args: argparse.Namespace) -> None:
                     visual_changed = True
             return settings_changed, topology_changed, visual_changed, timing_changed
 
+        apply_timing_status(timing_snapshot.packet(ok=True))
         # 初始握手：先声明刚体属性，再发送初始状态
         sink.write(create_packet(sim, args))
         sink.write(snapshot_packet(sim, args))

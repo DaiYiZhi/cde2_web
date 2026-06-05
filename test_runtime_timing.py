@@ -8,6 +8,7 @@ import time
 import json
 
 from data_feed import StreamCommandChannel, dispatch_packet
+from server import DashboardServer
 from runtime_timing import (
     RealtimePacer,
     RuntimeControlServer,
@@ -134,6 +135,22 @@ def test_dispatch_packet_broadcasts_runtime_timing() -> None:
     check(seen == [packet], "runtime_timing status is broadcast unchanged")
 
 
+def test_dashboard_server_caches_runtime_timing() -> None:
+    print("\n-- test_dashboard_server_caches_runtime_timing --")
+    server = DashboardServer(port=0)
+    packet = {
+        "type": "runtime_timing",
+        "ok": True,
+        "time_scale": 3600.0,
+        "output_fps": 30.0,
+        "dt_out": 120.0,
+        "paused": False,
+    }
+    server.broadcast(packet)
+    check(server._last_runtime_timing is not None, "dashboard caches runtime_timing for later clients")
+    check('"time_scale": 3600.0' in server._last_runtime_timing, "cached runtime_timing keeps launcher scale")
+
+
 def main() -> None:
     print("=" * 60)
     print("Runtime timing tests")
@@ -145,6 +162,7 @@ def main() -> None:
     test_control_server_round_trip()
     test_stream_command_channel_accepts_runtime_target()
     test_dispatch_packet_broadcasts_runtime_timing()
+    test_dashboard_server_caches_runtime_timing()
     print("\nAll runtime timing tests passed.")
 
 

@@ -36,6 +36,7 @@ class DashboardServer:
         self._last_state: str | None = None
         self._last_future: str | None = None
         self._last_future_binary: bytes | None = None
+        self._last_runtime_timing: str | None = None
         self._app: web.Application | None = None
         self._runner: web.AppRunner | None = None
         self._loop: asyncio.AbstractEventLoop | None = None
@@ -63,6 +64,8 @@ class DashboardServer:
         elif data.get("type") == "future_trails":
             self._last_future = text
             self._last_future_binary = None
+        elif data.get("type") == "runtime_timing":
+            self._last_runtime_timing = text
         if self._loop is None:
             return
         if not self.clients:
@@ -103,6 +106,8 @@ class DashboardServer:
             await ws.send_str(self._last_init)
         if self._last_state:
             await ws.send_str(self._last_state)
+        if self._last_runtime_timing:
+            await ws.send_str(self._last_runtime_timing)
         if self._last_future_binary:
             await ws.send_bytes(self._last_future_binary)
         elif self._last_future:

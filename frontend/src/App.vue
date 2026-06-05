@@ -25,11 +25,27 @@
       </label>
       <label class="unit-control runtime-control">
         <span>Speed</span>
-        <input v-model.number="runtimeTimingDraft.timeScale" type="number" min="0" step="any" @keydown.enter="sendRuntimeTimingCommand">
+        <input
+          v-model.number="runtimeTimingDraft.timeScale"
+          type="number"
+          min="0"
+          step="any"
+          @focus="runtimeTimingEditing.timeScale = true"
+          @blur="runtimeTimingEditing.timeScale = false"
+          @keydown.enter="sendRuntimeTimingCommand"
+        >
       </label>
       <label class="unit-control runtime-control">
         <span>FPS</span>
-        <input v-model.number="runtimeTimingDraft.outputFps" type="number" min="0.001" step="any" @keydown.enter="sendRuntimeTimingCommand">
+        <input
+          v-model.number="runtimeTimingDraft.outputFps"
+          type="number"
+          min="0.001"
+          step="any"
+          @focus="runtimeTimingEditing.outputFps = true"
+          @blur="runtimeTimingEditing.outputFps = false"
+          @keydown.enter="sendRuntimeTimingCommand"
+        >
       </label>
       <button class="runtime-action" type="button" :class="{ active: runtimePaused }" @click="toggleRuntimePaused">{{ runtimePaused ? "Resume" : "Pause" }}</button>
       <button class="runtime-action" type="button" @click="sendRuntimeTimingCommand">Apply</button>
@@ -511,6 +527,7 @@ export default {
       timeUnit: "s",
       sceneDistanceUnit: "km",
       runtimeTimingDraft: { timeScale: 1, outputFps: 30 },
+      runtimeTimingEditing: { timeScale: false, outputFps: false },
       runtimePaused: false,
       runtimeLastPositiveScale: 1,
       filterText: "",
@@ -1479,7 +1496,7 @@ export default {
         const previousReference = this.state.referenceBodyIdx;
         this.state.streamInfo = msg.streamInfo && typeof msg.streamInfo === "object" ? msg.streamInfo : {};
         this.applySceneUnitFromStream(this.state.streamInfo || msg);
-        if (msg.runtimeTiming && typeof msg.runtimeTiming === "object") this.applyRuntimeTimingStatus(msg.runtimeTiming);
+        if (msg.runtimeTiming && typeof msg.runtimeTiming === "object") this.applyRuntimeTimingStatus(msg.runtimeTiming, { syncDraft: false });
         this.state.bodies = msg.bodies || [];
         this.state.bodyState = msg.bodyState || {};
         this.state.bodyOrbit = msg.bodyOrbit || {};
@@ -2457,8 +2474,9 @@ export default {
         future_priority_indices: priorityIndices,
       }));
     },
-    applyRuntimeTimingStatus(packet) {
+    applyRuntimeTimingStatus(packet, options = {}) {
       if (!packet || typeof packet !== "object") return;
+      const syncDraft = options.syncDraft !== false;
       const scale = Number(packet.time_scale);
       const fps = Number(packet.output_fps);
       const dt = Number(packet.dt_out);
@@ -2471,9 +2489,13 @@ export default {
       };
       if (Number.isFinite(scale) && scale > 0) {
         this.runtimeLastPositiveScale = scale;
-        if (!paused || Number(this.runtimeTimingDraft.timeScale) > 0) this.runtimeTimingDraft.timeScale = Number(this.unitInputText(scale));
+        if (syncDraft && !this.runtimeTimingEditing.timeScale && (!paused || Number(this.runtimeTimingDraft.timeScale) > 0)) {
+          this.runtimeTimingDraft.timeScale = Number(this.unitInputText(scale));
+        }
       }
-      if (Number.isFinite(fps) && fps > 0) this.runtimeTimingDraft.outputFps = Number(this.unitInputText(fps));
+      if (syncDraft && !this.runtimeTimingEditing.outputFps && Number.isFinite(fps) && fps > 0) {
+        this.runtimeTimingDraft.outputFps = Number(this.unitInputText(fps));
+      }
       this.runtimePaused = paused;
     },
     runtimeTimingPayload() {
