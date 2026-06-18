@@ -66,6 +66,7 @@
         >
       </label>
       <button class="runtime-action" type="button" @click="sendRuntimeJump">Go</button>
+      <span v-if="runtimeSeekPreviewLabel" class="runtime-status runtime-preview-status" :class="{ error: runtimeSeekPreview.error }">{{ runtimeSeekPreviewLabel }}</span>
       <input id="search" v-model.trim="filterText" type="text" placeholder="Filter bodies...">
     </div>
   </header>
@@ -574,6 +575,9 @@ export default {
       runtimePaused: false,
       runtimeLastPositiveScale: 1,
       runtimeSeekInput: "",
+      runtimeSeekPreview: { targetTime: null, count: null, error: "", pending: false },
+      runtimeSeekPreviewLastTarget: null,
+      runtimeSeekPreviewSuppressText: "",
       filterText: "",
       sceneVersion: 0,
       sceneUpdateTimer: null,
@@ -805,6 +809,16 @@ export default {
       const fpsText = Number.isFinite(fps) ? `${this.fmt(fps, 3)} fps` : "--";
       return `${paused ? "paused" : "run"} ${scaleText} @ ${fpsText}`;
     },
+    runtimeSeekPreviewLabel() {
+      const preview = this.runtimeSeekPreview || {};
+      if (preview.error) return `Preview: ${preview.error}`;
+      const target = Number(preview.targetTime);
+      if (!Number.isFinite(target)) return "";
+      const targetText = `${this.fmt(this.rawTimeToDisplay(target), 4)} ${this.timeUnit}`;
+      if (preview.pending || preview.count == null) return `Preview ${targetText}`;
+      if (Number(preview.count) > 0) return `Preview ${targetText} · ${preview.count} bodies`;
+      return `Preview unavailable at ${targetText}`;
+    },
     bodyInfoLabel() {
       return `${this.state.bodies.length} bodies | G=${this.state.G} | ${this.distanceUnit}/${this.timeUnit}`;
     },
@@ -903,6 +917,18 @@ export default {
     historyMidIntervalDisplay() { return this.unitInputText(this.rawTimeToDisplay(this.state.historyMidInterval)); },
     historyFarIntervalDisplay() { return this.unitInputText(this.rawTimeToDisplay(this.state.historyFarInterval)); },
   },
+  watch: {
+    runtimeSeekInput() {
+      this.runtimeSeekPreviewSuppressText = "";
+      this.refreshRuntimeSeekPreview();
+    },
+    "state.simTime"() {
+      this.refreshRuntimeSeekPreview();
+    },
+    "state.streamInfo"() {
+      this.refreshRuntimeSeekPreview();
+    },
+  },
   mounted() {
     this.restoreSettings();
     this.initStreamWorker();
@@ -957,6 +983,7 @@ export default {
       this.streamWorker = new StreamStoreWorker();
       this.streamWorker.onmessage = (event) => this.handleWorkerMessage(event.data);
       this.syncWorkerSettings(true);
+      this.refreshRuntimeSeekPreview();
     },
     initPanelLayout() {
       if (this.isViewerWindow || !this.$refs.layoutGrid) return;
@@ -1534,6 +1561,7 @@ export default {
       if (!msg || typeof msg !== "object") return;
       if (msg.type === "viewer_frame") {
         this.viewerFrame = msg.frame;
+        this.updateRuntimeSeekPreviewFromFrame(msg.frame);
         this.sceneVersion += 1;
       } else if (msg.type === "table_frame") {
         const previousFocus = this.state.focusBodyIdx;
@@ -2579,7 +2607,7 @@ export default {
       }
       this.sendRuntimeTimingCommand();
     },
-    parseRuntimeJumpInput(raw) {
+    resolveRuntimeJumpInput(raw) {
       const text = String(raw || "").trim();
       if (!text) throw new Error("jump input is blank");
       const targetMatch = text.match(/^t\s*=\s*(-?\d+(?:\.\d+)?)\s*$/i);
@@ -2587,12 +2615,13 @@ export default {
         const target = Number(targetMatch[1]);
         if (!Number.isFinite(target)) throw new Error("target time is invalid");
         if (target < Number(this.state.simTime) - 1.0e-9) throw new Error("target time is before current time");
-        return { target_time: target };
+        return { fields: { target_time: target }, targetTime: target, mode: "target" };
       }
       const duration = parseDurationSeconds(text);
       if (duration != null) {
         if (duration < -1.0e-9) throw new Error("duration cannot move backward");
-        return { delta_seconds: Math.max(0, duration) };
+        const delta = Math.max(0, duration);
+        return { fields: { delta_seconds: delta }, targetTime: Number(this.state.simTime) + delta, mode: "duration" };
       }
       const targetStamp = parseAbsoluteMillis(text);
       if (targetStamp == null) throw new Error("use a duration, t=<seconds>, ISO date, or UTCGregorian date");
@@ -2601,7 +2630,77 @@ export default {
       if (epochStamp == null) throw new Error("absolute date jump requires stream time_basis");
       const target = (targetStamp - epochStamp) / 1000;
       if (target < Number(this.state.simTime) - 1.0e-9) throw new Error("target date is before current time");
-      return { target_time: target };
+      return { fields: { target_time: target }, targetTime: target, mode: "date" };
+    },
+    parseRuntimeJumpInput(raw) {
+      return this.resolveRuntimeJumpInput(raw).fields;
+    },
+    samePreviewTarget(a, b) {
+      if (a == null || b == null) return a == null && b == null;
+      const aa = Number(a);
+      const bb = Number(b);
+      if (!Number.isFinite(aa) || !Number.isFinite(bb)) return false;
+      const scale = Math.max(1, Math.abs(aa), Math.abs(bb));
+      return Math.abs(aa - bb) <= scale * 1.0e-9;
+    },
+    postSeekPreviewTarget(targetTime) {
+      if (!this.streamWorker) return;
+      this.streamWorker.postMessage({ type: "set_seek_preview", targetTime });
+    },
+    setRuntimeSeekPreviewTarget(targetTime) {
+      const target = Number(targetTime);
+      if (!Number.isFinite(target)) {
+        this.clearRuntimeSeekPreview();
+        return;
+      }
+      const changed = !this.samePreviewTarget(this.runtimeSeekPreviewLastTarget, target);
+      this.runtimeSeekPreview = {
+        targetTime: target,
+        count: changed ? null : this.runtimeSeekPreview.count,
+        error: "",
+        pending: changed || this.runtimeSeekPreview.pending,
+      };
+      if (changed) {
+        this.runtimeSeekPreviewLastTarget = target;
+        this.postSeekPreviewTarget(target);
+      }
+    },
+    clearRuntimeSeekPreview(error = "") {
+      if (this.runtimeSeekPreviewLastTarget != null) {
+        this.postSeekPreviewTarget(null);
+        this.runtimeSeekPreviewLastTarget = null;
+      }
+      this.runtimeSeekPreview = { targetTime: null, count: null, error, pending: false };
+    },
+    refreshRuntimeSeekPreview() {
+      const text = String(this.runtimeSeekInput || "").trim();
+      if (!text) {
+        this.runtimeSeekPreviewSuppressText = "";
+        this.clearRuntimeSeekPreview();
+        return;
+      }
+      if (this.runtimeSeekPreviewSuppressText && text === this.runtimeSeekPreviewSuppressText) {
+        this.clearRuntimeSeekPreview();
+        return;
+      }
+      try {
+        const resolved = this.resolveRuntimeJumpInput(text);
+        this.setRuntimeSeekPreviewTarget(resolved.targetTime);
+      } catch (error) {
+        this.clearRuntimeSeekPreview(error?.message || String(error));
+      }
+    },
+    updateRuntimeSeekPreviewFromFrame(frame) {
+      if (!frame || !this.runtimeSeekPreview) return;
+      const target = Number(frame.previewTargetTime);
+      const current = Number(this.runtimeSeekPreview.targetTime);
+      if (!Number.isFinite(target) || !Number.isFinite(current) || !this.samePreviewTarget(target, current)) return;
+      this.runtimeSeekPreview = {
+        targetTime: current,
+        count: Math.max(0, Math.floor(Number(frame.previewBodyCount) || 0)),
+        error: "",
+        pending: false,
+      };
     },
     runtimeSeekPayload(fields) {
       return {
@@ -2624,7 +2723,8 @@ export default {
     },
     sendRuntimeJump() {
       try {
-        this.sendRuntimeSeek(this.parseRuntimeJumpInput(this.runtimeSeekInput));
+        const resolved = this.resolveRuntimeJumpInput(this.runtimeSeekInput);
+        this.sendRuntimeSeek(resolved.fields);
       } catch (error) {
         this.pushCommandEvent(false, "runtime_seek", error?.message || String(error));
       }
@@ -2634,6 +2734,8 @@ export default {
       if (packet.ok === false) return;
       const target = Number(packet.target_time);
       if (Number.isFinite(target)) this.state.simTime = target;
+      this.runtimeSeekPreviewSuppressText = String(this.runtimeSeekInput || "").trim();
+      this.clearRuntimeSeekPreview();
       if ("paused" in packet) {
         const paused = Boolean(packet.paused);
         this.runtimePaused = paused;

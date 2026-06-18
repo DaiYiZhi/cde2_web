@@ -46,6 +46,7 @@ let lastCameraEmitAt = 0;
 let cameraEmitTimer = null;
 
 const bodyMeshes = new Map();
+const previewMeshes = new Map();
 const historyLines = new Map();
 const futureLines = new Map();
 const maneuverLines = new Map();
@@ -76,7 +77,8 @@ function getMaterial(kind, group, opacity = 1) {
   if (materialCache.has(key)) return materialCache.get(key);
   const color = kind === "maneuver" ? "#ffd166" : colorForGroup(group);
   const params = { color: new THREE.Color(color), transparent: opacity < 1, opacity };
-  const material = kind === "mesh" ? new THREE.MeshBasicMaterial(params) : new THREE.LineBasicMaterial(params);
+  if (kind === "preview") params.depthWrite = false;
+  const material = kind === "mesh" || kind === "preview" ? new THREE.MeshBasicMaterial(params) : new THREE.LineBasicMaterial(params);
   materialCache.set(key, material);
   return material;
 }
@@ -123,6 +125,22 @@ function ensureBodyMesh(key, group, visual) {
   if (!mesh) {
     mesh = new THREE.Mesh(geometry, material);
     bodyMeshes.set(key, mesh);
+    contentGroup.add(mesh);
+  } else if (mesh.material !== material) {
+    mesh.material = material;
+  }
+  if (mesh.geometry !== geometry) mesh.geometry = geometry;
+  return mesh;
+}
+
+function ensurePreviewMesh(key, group, visual) {
+  let mesh = previewMeshes.get(key);
+  const material = getMaterial("preview", group, 0.36);
+  const geometry = getGeometry(visual);
+  if (!mesh) {
+    mesh = new THREE.Mesh(geometry, material);
+    mesh.renderOrder = 4;
+    previewMeshes.set(key, mesh);
     contentGroup.add(mesh);
   } else if (mesh.material !== material) {
     mesh.material = material;
@@ -225,6 +243,31 @@ function updateBodyMeshes(frame) {
     mesh.visible = mesh.scale.x > 0 && mesh.scale.y > 0 && mesh.scale.z > 0;
   }
   removeMissing(bodyMeshes, live, false);
+}
+
+function updatePreviewMeshes(frame) {
+  const live = new Set();
+  const idxs = frame.previewBodyIdx || [];
+  const positions = frame.previewBodyPositions;
+  const radii = frame.previewBodyRadii;
+  const velocities = frame.previewBodyVelocities;
+  const relativePositions = frame.previewBodyRelativePositions;
+  const visuals = frame.previewBodyVisuals || [];
+  const groups = frame.previewBodyGroups || [];
+  const frameScale = Math.max(0, Number(frame.scale) || 0);
+  for (let i = 0; i < idxs.length; i += 1) {
+    const key = String(idxs[i]);
+    live.add(key);
+    const visual = visuals[i] || null;
+    const mesh = ensurePreviewMesh(key, groups[i] || "unknown", visual);
+    mesh.position.set(positions[i * 3], positions[i * 3 + 1], positions[i * 3 + 2]);
+    const radius = Math.max(0, Number.isFinite(Number(radii[i])) ? Number(radii[i]) : 0);
+    const rawFallbackRadius = frameScale > 0 ? radius / frameScale : radius;
+    applyVisualScale(mesh, visual, frameScale || 1, rawFallbackRadius);
+    applyVisualOrientation(mesh, visual, vecFromArray(velocities, i * 3), vecFromArray(relativePositions, i * 3));
+    mesh.visible = mesh.scale.x > 0 && mesh.scale.y > 0 && mesh.scale.z > 0;
+  }
+  removeMissing(previewMeshes, live, false);
 }
 
 function updateLineMap(map, segments, opacity, materialKind = "line") {
@@ -370,6 +413,7 @@ function applyFrame(frame) {
   if (!frame || !contentGroup || !gridGroup) return;
   fitExtent = Math.max(1, Number(frame.fitExtent) || 1);
   updateBodyMeshes(frame);
+  updatePreviewMeshes(frame);
   updateLineMap(historyLines, frame.historySegments, 0.46);
   updateLineMap(futureLines, frame.futureSegments, 0.78);
   updateLineMap(maneuverLines, frame.maneuverSegments, 0.95, "maneuver");
@@ -469,9 +513,10 @@ onBeforeUnmount(() => {
   resizeObserver?.disconnect();
   controls?.dispose();
   disposeGroupChildren(gridGroup);
-  for (const object of [...bodyMeshes.values()]) contentGroup?.remove(object);
+  for (const object of [...bodyMeshes.values(), ...previewMeshes.values()]) contentGroup?.remove(object);
   for (const object of [...historyLines.values(), ...futureLines.values(), ...maneuverLines.values()]) object.geometry?.dispose();
   bodyMeshes.clear();
+  previewMeshes.clear();
   historyLines.clear();
   futureLines.clear();
   maneuverLines.clear();

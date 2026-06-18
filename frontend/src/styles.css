@@ -76,6 +76,12 @@ header h1 { font-size: 16px; font-weight: 600; white-space: nowrap; }
   color: var(--text-dim);
   white-space: nowrap;
 }
+.runtime-preview-status {
+  color: #ffd166;
+}
+.runtime-preview-status.error {
+  color: #ff7b72;
+}
 #search { margin-left: auto; background: var(--bg); border: 1px solid var(--border); color: var(--text); padding: 4px 8px; border-radius: 4px; font-size: 13px; width: 180px; }
 
 main { height: calc(100vh - 45px); overflow: hidden; }

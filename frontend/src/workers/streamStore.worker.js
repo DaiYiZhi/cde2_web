@@ -83,6 +83,7 @@ const config = {
   referenceBodyIdx: null,
   displayFrameOverrides: {},
   viewExtentOverride: null,
+  seekPreviewTargetTime: null,
   tableIntervalMs: 250,
   viewerIntervalMs: 50,
 };
@@ -753,8 +754,12 @@ function referencePointForFuture(point) {
   return futurePointForBodyAt(config.referenceBodyIdx, point.t) || currentReferencePoint();
 }
 
+function toFutureReferencePoint(point) {
+  return subtractPoint(point, referencePointForFuture(point));
+}
+
 function toFutureViewPoint(point) {
-  return subtractPoint(subtractPoint(point, referencePointForFuture(point)), focusCenterPoint());
+  return subtractPoint(toFutureReferencePoint(point), focusCenterPoint());
 }
 
 function futureLowerBound(trail, time) {
@@ -837,6 +842,51 @@ function visibleManeuverPoints(idx) {
     if (point) out.push(point);
   }
   return out;
+}
+
+function futureMotionVectorForBodyAt(idx, time) {
+  const trail = futureTrailForBody(idx);
+  const length = futureTrailLength(trail);
+  if (length < 2 || time == null) return null;
+  let lo = 0;
+  let hi = length - 1;
+  while (lo <= hi) {
+    const mid = (lo + hi) >> 1;
+    const mt = futurePointTime(trail, mid);
+    if (sameFutureTime(mt, time)) {
+      const left = futurePointAt(trail, Math.max(0, mid - 1));
+      const right = futurePointAt(trail, Math.min(length - 1, mid + 1));
+      if (left && right && left !== right) return subtractPoint(toFutureViewPoint(right), toFutureViewPoint(left));
+      return null;
+    }
+    if (mt < time) lo = mid + 1;
+    else hi = mid - 1;
+  }
+  const left = hi >= 0 ? futurePointAt(trail, hi) : null;
+  const right = lo < length ? futurePointAt(trail, lo) : null;
+  if (!left || !right || left === right) return null;
+  return subtractPoint(toFutureViewPoint(right), toFutureViewPoint(left));
+}
+
+function seekPreviewTargetTime() {
+  const target = Number(config.seekPreviewTargetTime);
+  return Number.isFinite(target) ? target : null;
+}
+
+function buildSeekPreviewEntries() {
+  const targetTime = seekPreviewTargetTime();
+  if (targetTime == null) return [];
+  const entries = [];
+  for (const meta of state.bodies) {
+    const point = futurePointForBodyAt(meta.idx, targetTime);
+    if (!point) continue;
+    entries.push({
+      meta,
+      point: { ...point, t: targetTime },
+      currentBody: state.bodyState.get(String(meta.idx)) || null,
+    });
+  }
+  return entries;
 }
 
 function normalizeFuturePoint(point) {
@@ -1237,6 +1287,9 @@ function computeFitExtent() {
     const current = currentBodyPoint(meta.idx);
     if (current) extent = extentOfPoint(extent, toViewPoint(current));
   }
+  for (const entry of buildSeekPreviewEntries()) {
+    extent = extentOfPoint(extent, toFutureViewPoint(entry.point));
+  }
   return extent;
 }
 
@@ -1267,6 +1320,16 @@ function buildViewerFrame() {
   const historySegments = [];
   const futureSegments = [];
   const maneuverSegments = [];
+  const previewEntries = buildSeekPreviewEntries();
+  const previewCount = previewEntries.length;
+  const previewBodyPositions = new Float32Array(previewCount * 3);
+  const previewBodyRadii = new Float32Array(previewCount);
+  const previewBodyVelocities = new Float32Array(previewCount * 3);
+  const previewBodyRelativePositions = new Float32Array(previewCount * 3);
+  const previewBodyIdx = new Array(previewCount);
+  const previewBodyIds = new Array(previewCount);
+  const previewBodyGroups = new Array(previewCount);
+  const previewBodyVisuals = new Array(previewCount);
   const transfers = [bodyPositions.buffer, bodyRadii.buffer, bodyVelocities.buffer, bodyRelativePositions.buffer];
 
   for (let i = 0; i < count; i += 1) {
@@ -1313,6 +1376,28 @@ function buildViewerFrame() {
     }
   }
 
+  for (let i = 0; i < previewCount; i += 1) {
+    const { meta, point, currentBody } = previewEntries[i];
+    const group = bodyGroup(meta);
+    previewBodyIdx[i] = meta.idx;
+    previewBodyIds[i] = meta.id;
+    previewBodyGroups[i] = group;
+    previewBodyVisuals[i] = bodyVisual(currentBody, meta);
+    previewBodyRadii[i] = currentRadius(currentBody, meta, scale);
+    writeVec(previewBodyPositions, i * 3, toFutureViewPoint(point), scale);
+    writeVec(previewBodyRelativePositions, i * 3, toFutureReferencePoint(point), scale);
+    const motion = futureMotionVectorForBodyAt(meta.idx, point.t) || relativeVelocityForBody(currentBody || {});
+    writeVec(previewBodyVelocities, i * 3, motion, scale);
+  }
+  if (previewCount > 0) {
+    transfers.push(
+      previewBodyPositions.buffer,
+      previewBodyRadii.buffer,
+      previewBodyVelocities.buffer,
+      previewBodyRelativePositions.buffer,
+    );
+  }
+
   const frame = {
     version: state.version,
     simTime: state.simTime,
@@ -1332,6 +1417,16 @@ function buildViewerFrame() {
     historySegments,
     futureSegments,
     maneuverSegments,
+    previewTargetTime: seekPreviewTargetTime(),
+    previewBodyCount: previewCount,
+    previewBodyIdx,
+    previewBodyIds,
+    previewBodyGroups,
+    previewBodyVisuals,
+    previewBodyPositions,
+    previewBodyRadii,
+    previewBodyVelocities,
+    previewBodyRelativePositions,
     totalHistoryPoints: state.totalHistoryPoints,
     futureAvailableHorizon: state.futureAvailableHorizon || 0,
     futureDt: state.futureDt || 0,
@@ -1581,6 +1676,10 @@ function configure(next) {
   if ("referenceBodyIdx" in (next || {})) config.referenceBodyIdx = next.referenceBodyIdx;
   if ("displayFrameOverrides" in (next || {})) config.displayFrameOverrides = sanitizeDisplayFrameOverrides(next.displayFrameOverrides);
   if ("viewExtentOverride" in (next || {})) config.viewExtentOverride = next.viewExtentOverride;
+  if ("seekPreviewTargetTime" in (next || {})) {
+    const target = Number(next.seekPreviewTargetTime);
+    config.seekPreviewTargetTime = Number.isFinite(target) ? target : null;
+  }
   if ("tableIntervalMs" in (next || {})) config.tableIntervalMs = next.tableIntervalMs;
   if ("viewerIntervalMs" in (next || {})) config.viewerIntervalMs = next.viewerIntervalMs;
   config.tableIntervalMs = Math.max(16, Math.floor(num(config.tableIntervalMs, 250)));
@@ -1602,6 +1701,11 @@ self.onmessage = (event) => {
   else if (message.type === "import_state") importState(message.snapshot);
   else if (message.type === "clear_history") clearHistory();
   else if (message.type === "compact_history") compactHistory(true);
+  else if (message.type === "set_seek_preview") {
+    const target = Number(message.targetTime);
+    config.seekPreviewTargetTime = Number.isFinite(target) ? target : null;
+    postViewer(true);
+  }
   else if (message.type === "request_table") postTable(true);
   else if (message.type === "request_viewer") postViewer(true);
 };
