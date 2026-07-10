@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import json
 import re
 from pathlib import Path
 
@@ -73,6 +74,25 @@ def test_jolt_wrapper_uses_cmake_discovery_and_stable_artifact() -> None:
         check(value in text, f"Jolt wrapper contains {value}")
 
 
+def test_frontend_build_paths_are_anchored_and_isolated() -> None:
+    vite = _read(ROOT / "vite.config.js")
+    for value in (
+        'from "node:url"',
+        'new URL("./frontend/", import.meta.url)',
+        'new URL("./static/", import.meta.url)',
+        'new URL("./temp/vite-cache/", import.meta.url)',
+        "cacheDir",
+        "emptyOutDir: true",
+    ):
+        check(value in vite, f"Vite config contains {value}")
+
+    package = json.loads(_read(ROOT / "package.json"))
+    check(
+        package["scripts"]["check"] == "vite build --outDir ../temp/test-output/frontend-build",
+        "npm check writes to temp/test-output/frontend-build",
+    )
+
+
 def test_deprecated_icx_entry_is_removed() -> None:
     check(not (ROOT / "build_with_icx.bat").exists(), "deprecated ICX entry is removed")
 
@@ -85,6 +105,7 @@ def main() -> None:
     test_build_all_references_existing_scripts()
     test_build_all_has_no_unreal_parameters()
     test_jolt_wrapper_uses_cmake_discovery_and_stable_artifact()
+    test_frontend_build_paths_are_anchored_and_isolated()
     test_deprecated_icx_entry_is_removed()
     print("\nAll build configuration tests passed.")
 
