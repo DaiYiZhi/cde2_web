@@ -142,6 +142,10 @@ def split_path_list(value: str) -> list[Path]:
     return [Path(part.strip()) for part in value.replace("\n", ";").split(";") if part.strip()]
 
 
+def resolve_output_dir(value: str | Path) -> Path:
+    return Path(value).expanduser().resolve()
+
+
 def safe_job_name(index: int, script: Path) -> str:
     stem = re.sub(r"[^A-Za-z0-9_.-]+", "_", script.stem).strip("._") or "script"
     digest = hashlib.sha1(str(script).encode("utf-8")).hexdigest()[:8]
@@ -211,7 +215,7 @@ def main() -> None:
 
     scripts = collect_scripts(args)
     jobs = max(1, min(args.jobs, len(scripts)))
-    output_dir = Path(args.output_dir)
+    output_dir = resolve_output_dir(args.output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
 
     dry_commands = [

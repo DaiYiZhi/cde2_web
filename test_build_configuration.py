@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 from pathlib import Path
 
@@ -93,6 +94,31 @@ def test_frontend_build_paths_are_anchored_and_isolated() -> None:
     )
 
 
+def test_gmat_maneuver_temp_is_repo_local() -> None:
+    from gmat_maneuver import GMAT_MANEUVER_TEMP_DIR
+
+    check(
+        GMAT_MANEUVER_TEMP_DIR.resolve() == (ROOT / "temp" / "gmat-maneuver").resolve(),
+        "GMAT maneuver responses use temp/gmat-maneuver",
+    )
+    check(
+        "dir=GMAT_MANEUVER_TEMP_DIR" in _read(ROOT / "gmat_maneuver.py"),
+        "NamedTemporaryFile receives the repository temp directory",
+    )
+
+
+def test_gmat_batch_output_is_resolved_before_child_cwd() -> None:
+    from scripts.run_gmat_batch import resolve_output_dir
+
+    original = Path.cwd()
+    try:
+        os.chdir(ROOT / "temp")
+        expected = (ROOT / "temp" / "relative-gmat-output").resolve()
+        check(resolve_output_dir("relative-gmat-output") == expected, "relative GMAT output resolves once")
+    finally:
+        os.chdir(original)
+
+
 def test_deprecated_icx_entry_is_removed() -> None:
     check(not (ROOT / "build_with_icx.bat").exists(), "deprecated ICX entry is removed")
 
@@ -106,6 +132,8 @@ def main() -> None:
     test_build_all_has_no_unreal_parameters()
     test_jolt_wrapper_uses_cmake_discovery_and_stable_artifact()
     test_frontend_build_paths_are_anchored_and_isolated()
+    test_gmat_maneuver_temp_is_repo_local()
+    test_gmat_batch_output_is_resolved_before_child_cwd()
     test_deprecated_icx_entry_is_removed()
     print("\nAll build configuration tests passed.")
 

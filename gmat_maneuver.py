@@ -27,6 +27,8 @@ from gmat_future import (
 )
 
 
+ROOT = Path(__file__).resolve().parent
+GMAT_MANEUVER_TEMP_DIR = ROOT / "temp" / "gmat-maneuver"
 _GMAT_MANEUVER_LOCK = threading.Lock()
 STANDARD_GRAVITY_M_S2 = 9.81
 ALLOWED_THRUSTER_AXES = {"VNB", "LVLH", "MJ2000Eq", "SpacecraftBody"}
@@ -130,7 +132,13 @@ def plan_finite_burn_subprocess(
     _validate_request(request)
     output_path = ""
     try:
-        with tempfile.NamedTemporaryFile(prefix="cde2_gmat_burn_", suffix=".json", delete=False) as output:
+        GMAT_MANEUVER_TEMP_DIR.mkdir(parents=True, exist_ok=True)
+        with tempfile.NamedTemporaryFile(
+            prefix="cde2_gmat_burn_",
+            suffix=".json",
+            dir=GMAT_MANEUVER_TEMP_DIR,
+            delete=False,
+        ) as output:
             output_path = output.name
         payload = {
             "gmat_dir": str(gmat_dir),
