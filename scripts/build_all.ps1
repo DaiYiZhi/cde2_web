@@ -53,6 +53,14 @@ try {
             -WithReboundX:$WithReboundX
     }
 
+    Invoke-Step "build frontend" {
+        $Npm = (Get-Command npm.cmd -ErrorAction Stop).Source
+        & $Npm --prefix $WorkspaceRoot run build
+        if ($LASTEXITCODE -ne 0) {
+            throw "npm run build failed with exit code $LASTEXITCODE"
+        }
+    }
+
     if (-not $SkipJoltConsumer) {
         Invoke-Step "build JoltConsumer" {
             & (Join-Path $WorkspaceRoot "scripts\build_jolt_consumer.ps1") -WorkspaceRoot $WorkspaceRoot -Config $Config

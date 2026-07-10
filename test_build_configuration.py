@@ -174,6 +174,15 @@ def test_runner_propagates_native_failure() -> None:
     check("[tests] Completed." not in completed.stdout, "run_tests does not print success after failure")
 
 
+def test_aggregate_build_and_package_layout() -> None:
+    aggregate = _read(ROOT / "scripts" / "build_all.ps1")
+    check('Invoke-Step "build frontend"' in aggregate, "aggregate build includes frontend production build")
+    check("npm.cmd" in aggregate and "run build" in aggregate, "aggregate build invokes npm build")
+    package = _read(ROOT / "scripts" / "package_source.ps1")
+    for value in ("node_modules", "third_party", '"temp"', '"dist"', '"out"', '"build"'):
+        check(value in package, f"source package excludes {value}")
+
+
 def test_deprecated_icx_entry_is_removed() -> None:
     check(not (ROOT / "build_with_icx.bat").exists(), "deprecated ICX entry is removed")
 
@@ -191,6 +200,7 @@ def main() -> None:
     test_gmat_batch_output_is_resolved_before_child_cwd()
     test_runner_discovers_sources_and_centralizes_outputs()
     test_runner_propagates_native_failure()
+    test_aggregate_build_and_package_layout()
     test_deprecated_icx_entry_is_removed()
     print("\nAll build configuration tests passed.")
 
