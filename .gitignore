@@ -4,6 +4,7 @@ node_modules/
 
 # Local agent/editor state.
 .claude/
+.worktrees/
 
 # Centralized local scratch space. Keep docs and reusable input fixtures tracked.
 temp/*
