@@ -48,6 +48,31 @@ def test_build_all_references_existing_scripts() -> None:
     check(not missing, "build_all references only existing scripts: " + ", ".join(missing))
 
 
+def test_build_all_has_no_unreal_parameters() -> None:
+    text = _read(ROOT / "scripts" / "build_all.ps1")
+    for value in ("WithUE", "UnrealRoot", "Build-JoltForUnreal"):
+        check(value not in text, f"build_all does not contain Unreal parameter {value}")
+
+
+def test_jolt_wrapper_uses_cmake_discovery_and_stable_artifact() -> None:
+    text = _read(ROOT / "scripts" / "build_jolt_consumer.ps1")
+    for value in (
+        "Visual Studio 18 2026",
+        "Visual Studio 17 2022",
+        "[string]$Generator",
+        "-G $Generator",
+        "-A x64",
+    ):
+        check(value not in text, f"Jolt wrapper does not hard-code {value}")
+    for value in (
+        "Get-Command cmake",
+        '"-DCMAKE_BUILD_TYPE=$Config"',
+        '"$Config\\JoltConsumer.exe"',
+        'Join-Path $BuildDir "JoltConsumer.exe"',
+    ):
+        check(value in text, f"Jolt wrapper contains {value}")
+
+
 def test_deprecated_icx_entry_is_removed() -> None:
     check(not (ROOT / "build_with_icx.bat").exists(), "deprecated ICX entry is removed")
 
@@ -58,6 +83,8 @@ def main() -> None:
     print("=" * 60)
     test_build_entries_have_no_machine_absolute_paths()
     test_build_all_references_existing_scripts()
+    test_build_all_has_no_unreal_parameters()
+    test_jolt_wrapper_uses_cmake_discovery_and_stable_artifact()
     test_deprecated_icx_entry_is_removed()
     print("\nAll build configuration tests passed.")
 
