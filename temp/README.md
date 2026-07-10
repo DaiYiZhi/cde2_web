@@ -10,8 +10,12 @@ Most files under `temp/` are generated outputs and are ignored by git. The excep
 temp/
   inputs/          tracked reusable input fixtures
   streams/         ignored JSONL/binary stream outputs
-  test-output/     ignored test outputs
+  test-output/     ignored tests and isolated frontend checks
   build/           ignored CMake/native build trees
+  vite-cache/      ignored Vite dependency cache
+  pycache/         ignored first-party Python bytecode
+  gmat-maneuver/   ignored short-lived GMAT responses
+  package-stage/   ignored source-package staging
   logs/            ignored runtime/build logs
 ```
 
@@ -36,5 +40,5 @@ Regenerate it from the repo root:
 To clean generated outputs while keeping docs and tracked inputs:
 
 ```powershell
-Remove-Item -LiteralPath temp\streams,temp\test-output,temp\build,temp\logs -Recurse -Force -ErrorAction SilentlyContinue
+Remove-Item -LiteralPath temp\streams,temp\test-output,temp\build,temp\vite-cache,temp\pycache,temp\gmat-maneuver,temp\package-stage,temp\logs -Recurse -Force -ErrorAction SilentlyContinue
 ```

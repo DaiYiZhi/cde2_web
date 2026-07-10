@@ -53,9 +53,11 @@ Install dependencies if needed:
 
 ```powershell
 npm ci
-npm run build
 .\.conda\python.exe -m pip install -r requirements.txt
 ```
+
+Use `npm run check` for isolated frontend validation. Use `npm run build` only
+when refreshing the tracked deployable assets under `static/`.
 
 Run:
 
@@ -125,22 +127,15 @@ Recommended script:
 .\scripts\build_jolt_consumer.ps1 -Config Debug
 ```
 
-Manual CMake example:
-
-```powershell
-cmake -S JoltPhysics-master\Build `
-  -B temp\build\jolt-consumer `
-  -G "Visual Studio 17 2022" `
-  -A x64
-
-cmake --build temp\build\jolt-consumer --target JoltConsumer --config Debug --parallel
-```
-
-Output location depends on the generator and config, typically:
+The wrapper lets CMake select the installed generator and normalizes both
+single-configuration and multi-configuration output to:
 
 ```text
-temp\build\jolt-consumer\Debug\JoltConsumer.exe
+temp\build\jolt-consumer\<Config>\JoltConsumer.exe
 ```
+
+Do not add compiler, SDK, Visual Studio installation, or checkout-specific
+absolute paths to the build scripts.
 
 ## 6. Binary Stream Validation
 
@@ -168,15 +163,25 @@ For TCP validation, start `JoltConsumer.exe` first, then run:
   --realtime
 ```
 
-## 7. Tests
+## 7. Development Verification
 
-Quick protocol and script checks:
+Use the canonical development checks:
 
 ```powershell
-.\.conda\python.exe -m py_compile dashboard.py data_feed.py orbital.py gmat_future.py gmat_maneuver.py rebound_to_jolt.py rails_to_jolt.py rebound_binary_stream.py launcher.py future_wire.py runtime_timing.py time_basis.py scripts\create_solar_system_from_spice.py
-.\.conda\python.exe test_time_basis.py
-.\.conda\python.exe test_binary_protocol.py
-.\.conda\python.exe test_runtime_timing.py
+npm run check
+.\scripts\run_tests.ps1 -Config Debug
+.\scripts\build_jolt_consumer.ps1 -Config Debug
+npm run build
+```
+
+npm run check writes only to temp/test-output/frontend-build/.
+npm run build refreshes the tracked deployable assets under static/.
+Python bytecode, native build trees, test outputs, caches, and logs remain
+under temp/.
+
+Optional collision fixture smoke test:
+
+```powershell
 .\.conda\python.exe test_collision.py --scenario two_groups --n 10 --t-end 1 --dt-out 0.2
 ```
 
@@ -193,9 +198,9 @@ REBOUND upstream tests:
 Ignored:
 
 - `.conda/`
-- `temp/streams/`
-- `temp/test-output/`
-- `build/`, `out/`, native binaries, Python caches
+- `third_party/gmat/`
+- generated scratch directories under `temp/`, except tracked `temp/inputs/`
+- `dist/`, `build/`, `out/`, and native binaries
 
 Tracked:
 

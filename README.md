@@ -335,7 +335,18 @@ Build and smoke-test the C++ rail consumer:
 
 ```powershell
 .\scripts\build_jolt_consumer.ps1 -Config Debug
+```
 
+The wrapper lets CMake select the installed generator and normalizes the
+executable to:
+
+```text
+temp\build\jolt-consumer\Debug\JoltConsumer.exe
+```
+
+Run the consumer against a rail cache:
+
+```powershell
 temp\build\jolt-consumer\Debug\JoltConsumer.exe `
   --rails temp\rails\solar_system_de440.trk `
   --duration 3600 `
@@ -514,14 +525,38 @@ REBOUND provides trajectories and orbital integration. The dashboard may display
 Use the local `.conda` interpreter:
 
 ```powershell
+npm run check
+.\scripts\run_tests.ps1 -Config Debug
+.\scripts\build_jolt_consumer.ps1 -Config Debug
 npm run build
-.\.conda\python.exe -m py_compile dashboard.py data_feed.py orbital.py gmat_future.py gmat_maneuver.py rebound_to_jolt.py rails_to_jolt.py rebound_binary_stream.py launcher.py future_wire.py runtime_timing.py time_basis.py scripts\download_gmat.py scripts\run_gmat_batch.py scripts\create_solar_system_from_spice.py
+```
+
+npm run check writes only to temp/test-output/frontend-build/.
+npm run build refreshes the tracked deployable assets under static/.
+Python bytecode, native build trees, test outputs, caches, and logs remain
+under temp/.
+
+Optional local GMAT runtime check:
+
+```powershell
 .\.conda\python.exe scripts\download_gmat.py --check
-.\.conda\python.exe test_time_basis.py
-.\.conda\python.exe test_binary_protocol.py
-.\.conda\python.exe test_runtime_timing.py
+```
+
+Optional collision fixture smoke test:
+
+```powershell
 .\.conda\python.exe test_collision.py --scenario two_groups --n 10 --t-end 1 --dt-out 0.2
 ```
+
+For the complete setup, deploy build, native build, test, and source-package
+workflow:
+
+```powershell
+.\scripts\build_all.ps1 -Config Release -Package
+```
+
+The build report is written to `temp/logs/source_build_report.json`; the source
+archive is written under `dist/`.
 
 For a compact handoff of the latest dashboard/runtime state, read
 `docs/current_progress.md`.
@@ -543,7 +578,13 @@ Ignored on purpose:
 - `third_party/gmat/` local NASA GMAT binary install
 - `temp/streams/`
 - `temp/test-output/`
-- build outputs, Python caches, native binaries, and transient logs
+- `temp/build/`
+- `temp/vite-cache/`
+- `temp/pycache/`
+- `temp/gmat-maneuver/`
+- `temp/package-stage/`
+- `temp/logs/`
+- `dist/` source-package archives
 
 ## Split Workspace Notes
 

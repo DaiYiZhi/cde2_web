@@ -295,7 +295,19 @@ Create Body and the body-row context menu `Edit Visual` support:
 The cone default forward axis is `-z`, so the tip points along velocity. Use the
 Axis dropdown to debug any geometry that appears rotated or reversed.
 
-## 9. Troubleshooting
+## 9. Development Build and Checks
+
+- npm run check validates the frontend without changing static/.
+- npm run build creates the deployable frontend and removes stale hashed assets.
+- .\scripts\run_tests.ps1 -Config Debug compiles all first-party Python files,
+  runs the isolated frontend check, and executes lightweight runtime tests.
+- .\scripts\build_jolt_consumer.ps1 -Config Debug writes native products under
+  temp/build/jolt-consumer/.
+
+Use npm --prefix <repo> or the PowerShell scripts' -WorkspaceRoot parameter
+from another working directory. Repository paths are anchored to the checkout.
+
+## 10. Troubleshooting
 
 ### Browser Shows `disconnected`
 

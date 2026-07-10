@@ -1,6 +1,6 @@
 # Current CDE2 Web Progress
 
-Last updated: 2026-06-05.
+Last updated: 2026-07-10.
 
 This note summarizes the current dashboard/runtime state for the next work item:
 browser-driven maneuver controls.
@@ -88,14 +88,38 @@ browser-driven maneuver controls.
   production contact outcomes must still originate from Jolt/JoltConsumer or a
   Jolt-derived consumer.
 
+## Build Hygiene
+
+- No supported ICX or Unreal build entry remains in `cde2_web`.
+- CMake chooses the installed generator instead of naming a machine-specific
+  compiler, SDK, or Visual Studio installation.
+- Repository scratch paths follow the ignored `temp/` layout documented in
+  `temp/README.md`; only `temp/inputs/` is tracked.
+- `scripts/run_tests.ps1` and `scripts/build_all.ps1` fail nonzero when native
+  commands fail.
+
 ## Useful Verification Commands
 
 ```powershell
+npm run check
+.\scripts\run_tests.ps1 -Config Debug
+.\scripts\build_jolt_consumer.ps1 -Config Debug
 npm run build
-.\.conda\python.exe -m py_compile dashboard.py data_feed.py orbital.py gmat_future.py gmat_maneuver.py rebound_to_jolt.py rails_to_jolt.py rebound_binary_stream.py launcher.py future_wire.py runtime_timing.py time_basis.py scripts\create_solar_system_from_spice.py
+```
+
+npm run check writes only to temp/test-output/frontend-build/.
+npm run build refreshes the tracked deployable assets under static/.
+Python bytecode, native build trees, test outputs, caches, and logs remain
+under temp/.
+
+Optional local GMAT runtime check:
+
+```powershell
 .\.conda\python.exe scripts\download_gmat.py --check
-.\.conda\python.exe test_time_basis.py
-.\.conda\python.exe test_binary_protocol.py
-.\.conda\python.exe test_runtime_timing.py
+```
+
+Optional collision fixture smoke test:
+
+```powershell
 .\.conda\python.exe test_collision.py --scenario two_groups --n 10 --t-end 1 --dt-out 0.2
 ```

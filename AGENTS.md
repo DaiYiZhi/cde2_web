@@ -79,7 +79,7 @@ The dashboard now supports both live simulation streams and baked ephemeris rail
 - `rebound_to_jolt.py` can use `gmat_future.py` for dynamic-body future prediction with `--future-backend gmat` while preserving the browser `future_trails` packet format. Keep large SPICE/rail bodies on ephemeris rails; use GMAT future prediction for eligible metadata groups such as `ship`, `probe`, and `debris`.
 - In rail mode, `rails_to_jolt.py --dynamic-backend rebound` is the default path for web-created dynamic overlay bodies. Rail bodies remain sampled kinematic ephemeris bodies; only dynamic overlays are propagated by REBOUND under rail-body external gravity. `rk4` and `constant` remain fallback/debug backends.
 - Future-trail settings are live commands. Keep `future_max_points` caps and asynchronous rail future workers in place; do not reintroduce synchronous long-horizon RK4 prediction on the main stream loop.
-- The browser dashboard is a Vue 3 app built with Vite. Incoming WebSocket packets are parsed and cached in `frontend/src/workers/streamStore.worker.js`; Orbit View consumes typed-array frames in `ThreeOrbitView.vue` while Vue table updates run at a manually adjustable refresh rate. Edit frontend source under `frontend/`, then run `npm run build` to refresh `static/`.
+- The browser dashboard is a Vue 3 app built with Vite. Incoming WebSocket packets are parsed and cached in `frontend/src/workers/streamStore.worker.js`; Orbit View consumes typed-array frames in `ThreeOrbitView.vue` while Vue table updates run at a manually adjustable refresh rate. Edit frontend source under `frontend/`; use `npm run check` for isolated validation and `npm run build` only when refreshing `static/`.
 - Dashboard panels use GridStack drag/resize layout. Popout viewer windows synchronize state through same-origin `BroadcastChannel` snapshots, including retained history, future trails, focus/reference body, units, projection, and camera state.
 - Body viewer appearance is stored in `visual` metadata and is decoupled from collision shape. Supported geometries are sphere, box, cone, cylinder, capsule, and disk. Orientation supports velocity, reverse velocity, orbit normal, reverse normal, Euler angles, and `forward_axis` (`+x/-x/+y/-y/+z/-z`) for online geometry-axis debugging.
 - `launcher.py` is the primary local operator UI for starting processes, importing ephemerides, selecting generated REBOUND or rail inputs, and managing the local GMAT runtime.
@@ -186,12 +186,26 @@ rebound_binary_stream.py -> JoltConsumer.exe
 Use the local `.conda` interpreter by default:
 
 ```powershell
+npm run check
+.\scripts\run_tests.ps1 -Config Debug
+.\scripts\build_jolt_consumer.ps1 -Config Debug
 npm run build
-.\.conda\python.exe -m py_compile dashboard.py data_feed.py orbital.py gmat_future.py gmat_maneuver.py rebound_to_jolt.py rails_to_jolt.py rebound_binary_stream.py launcher.py future_wire.py runtime_timing.py time_basis.py scripts\download_gmat.py scripts\run_gmat_batch.py scripts\create_solar_system_from_spice.py
+```
+
+npm run check writes only to temp/test-output/frontend-build/.
+npm run build refreshes the tracked deployable assets under static/.
+Python bytecode, native build trees, test outputs, caches, and logs remain
+under temp/.
+
+Optional local GMAT runtime check:
+
+```powershell
 .\.conda\python.exe scripts\download_gmat.py --check
-.\.conda\python.exe test_time_basis.py
-.\.conda\python.exe test_binary_protocol.py
-.\.conda\python.exe test_runtime_timing.py
+```
+
+Optional collision fixture smoke test:
+
+```powershell
 .\.conda\python.exe test_collision.py --scenario two_groups --n 10 --t-end 1 --dt-out 0.2
 ```
 
@@ -201,11 +215,10 @@ If REBOUND import fails:
 .\.conda\python.exe -m pip install -e rebound-main
 ```
 
-Required JoltConsumer build for collision/event work:
-
-```powershell
-.\scripts\build_jolt_consumer.ps1 -Config Debug
-```
+Build paths are checkout-relative. CMake selects the installed generator, all
+repository scratch data belongs under `temp/`, and `run_tests.ps1` plus
+`build_all.ps1` exit nonzero on native command failures. No supported ICX or
+Unreal build entry remains in this repository.
 
 ## Git Rules
 
@@ -223,9 +236,12 @@ Ignored:
 - `third_party/gmat/`
 - `temp/streams/`
 - `temp/test-output/`
-- build products
-- Python caches
-- native binary outputs
+- `temp/build/`
+- `temp/vite-cache/`
+- `temp/pycache/`
+- `temp/gmat-maneuver/`
+- `temp/package-stage/`
+- `temp/logs/`
 
 ## Do Not Add Here
 

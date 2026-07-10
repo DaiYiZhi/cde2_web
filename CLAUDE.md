@@ -68,24 +68,29 @@ Use the repo-local Python runtime on Windows:
 
 The REBOUNDx install is optional and requires REBOUND first.
 
-Syntax checks:
+Development verification:
 
 ```powershell
+npm run check
+.\scripts\run_tests.ps1 -Config Debug
+.\scripts\build_jolt_consumer.ps1 -Config Debug
 npm run build
-.\.conda\python.exe -m py_compile dashboard.py data_feed.py orbital.py gmat_future.py gmat_maneuver.py rebound_to_jolt.py rails_to_jolt.py rebound_binary_stream.py launcher.py future_wire.py time_basis.py scripts\download_gmat.py scripts\run_gmat_batch.py scripts\create_solar_system_from_spice.py
 ```
 
-Validate the required local GMAT runtime:
+npm run check writes only to temp/test-output/frontend-build/.
+npm run build refreshes the tracked deployable assets under static/.
+Python bytecode, native build trees, test outputs, caches, and logs remain
+under temp/.
+
+Optional local GMAT runtime check:
 
 ```powershell
 .\.conda\python.exe scripts\download_gmat.py --check
 ```
 
-Project tests:
+Optional collision fixture smoke test:
 
 ```powershell
-.\.conda\python.exe test_time_basis.py
-.\.conda\python.exe test_binary_protocol.py
 .\.conda\python.exe test_collision.py --scenario two_groups --n 10 --t-end 1 --dt-out 0.2
 ```
 
@@ -149,7 +154,12 @@ Use `*_jolt.jsonl` files for dashboard replay, not `*_rebound.jsonl`.
 
 ### Frontend
 
-The dashboard frontend is a Vue 3 app built with Vite. Edit source under `frontend/`, run `npm run build`, and commit the refreshed static output under `static/`. High-rate stream parsing and trail caching live in a Web Worker so Vue only receives throttled table snapshots and Three receives typed-array render frames.
+The dashboard frontend is a Vue 3 app built with Vite. Edit source under
+`frontend/`; use `npm run check` for isolated validation without changing
+`static/`, and run `npm run build` only to refresh the tracked deployable assets
+under `static/`. High-rate stream parsing and trail caching live in a Web Worker
+so Vue only receives throttled table snapshots and Three receives typed-array
+render frames.
 
 | File | Role |
 |---|---|
@@ -199,6 +209,10 @@ browser-driven maneuver work.
 - `.conda/` is ignored by git and should not be committed.
 - `third_party/gmat/` is ignored by git; use `scripts/download_gmat.py` to recreate it.
 - `temp/inputs/` contains tracked reusable fixtures.
-- `temp/streams/` and `temp/test-output/` are generated and ignored.
+- Generated streams, tests, native builds, caches, GMAT responses, package
+  staging, and logs belong under the ignored `temp/` layout in `temp/README.md`.
+- CMake selects the installed generator. `run_tests.ps1` and `build_all.ps1`
+  exit nonzero on native errors.
+- No supported ICX or Unreal build entry remains in `cde2_web`.
 - This repo is part of a split workspace: `cde2_web` for web/runtime, `cde2_unreal` for Unreal work, and `CDE2_SourceBuild` for source-build staging.
 - Do not add Unreal-specific files here.
