@@ -6,6 +6,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import subprocess
 from pathlib import Path
 
 
@@ -119,6 +120,60 @@ def test_gmat_batch_output_is_resolved_before_child_cwd() -> None:
         os.chdir(original)
 
 
+def test_runner_discovers_sources_and_centralizes_outputs() -> None:
+    runner = _read(ROOT / "scripts" / "run_tests.ps1")
+    setup = _read(ROOT / "scripts" / "setup_python_env.ps1")
+    for value in (
+        'Join-Path $WorkspaceRoot "temp\\pycache"',
+        'Get-ChildItem -LiteralPath $WorkspaceRoot -Filter "*.py" -File',
+        'Get-ChildItem -LiteralPath (Join-Path $WorkspaceRoot "scripts") -Filter "*.py" -File',
+        "npm.cmd",
+        "run check",
+        '"temp\\build\\jolt-consumer\\$Config\\JoltConsumer.exe"',
+        "test_maneuver_protocol.py",
+        "test_maneuver_runtime.py",
+        "test_runtime_timing.py",
+        "test_time_basis.py",
+    ):
+        check(value in runner, f"test runner contains {value}")
+    check("out\\build" not in runner, "test runner has no legacy out/build fallback")
+    check(setup.count("Invoke-Checked") >= 6, "Python setup wraps native commands")
+
+
+def test_runner_propagates_native_failure() -> None:
+    scratch = ROOT / "temp" / "test-output" / "build-configuration"
+    scratch.mkdir(parents=True, exist_ok=True)
+    fail_python = scratch / "fail-python.cmd"
+    fail_python.write_text("@echo off\r\nexit /b 7\r\n", encoding="ascii")
+    powershell = Path(os.environ["SystemRoot"]) / "System32" / "WindowsPowerShell" / "v1.0" / "powershell.exe"
+    try:
+        completed = subprocess.run(
+            [
+                str(powershell),
+                "-NoProfile",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-File",
+                str(ROOT / "scripts" / "run_tests.ps1"),
+                "-Python",
+                str(fail_python),
+                "-Config",
+                "Debug",
+            ],
+            cwd=ROOT,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=30,
+        )
+    finally:
+        fail_python.unlink(missing_ok=True)
+    check(completed.returncode != 0, "run_tests exits nonzero for a failed Python command")
+    check("[tests] Completed." not in completed.stdout, "run_tests does not print success after failure")
+
+
 def test_deprecated_icx_entry_is_removed() -> None:
     check(not (ROOT / "build_with_icx.bat").exists(), "deprecated ICX entry is removed")
 
@@ -134,6 +189,8 @@ def main() -> None:
     test_frontend_build_paths_are_anchored_and_isolated()
     test_gmat_maneuver_temp_is_repo_local()
     test_gmat_batch_output_is_resolved_before_child_cwd()
+    test_runner_discovers_sources_and_centralizes_outputs()
+    test_runner_propagates_native_failure()
     test_deprecated_icx_entry_is_removed()
     print("\nAll build configuration tests passed.")
 

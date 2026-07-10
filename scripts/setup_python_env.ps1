@@ -7,6 +7,18 @@ param(
 $ErrorActionPreference = "Stop"
 
 $WorkspaceRoot = (Resolve-Path -LiteralPath $WorkspaceRoot).Path
+
+function Invoke-Checked {
+    param(
+        [string]$Name,
+        [scriptblock]$Command
+    )
+    & $Command
+    if ($LASTEXITCODE -ne 0) {
+        throw "$Name failed with exit code $LASTEXITCODE"
+    }
+}
+
 $VenvDir = Join-Path $WorkspaceRoot ".venv"
 $VenvPython = Join-Path $VenvDir "Scripts\python.exe"
 
@@ -17,7 +29,7 @@ if ([string]::IsNullOrWhiteSpace($Python)) {
 
 if (-not (Test-Path -LiteralPath $VenvPython)) {
     Write-Host "[setup-python] Creating virtual environment: $VenvDir"
-    & $Python -m venv $VenvDir
+    Invoke-Checked "create Python virtual environment" { & $Python -m venv $VenvDir }
 }
 
 if (-not (Test-Path -LiteralPath $VenvPython)) {
@@ -25,18 +37,18 @@ if (-not (Test-Path -LiteralPath $VenvPython)) {
 }
 
 Write-Host "[setup-python] Python: $VenvPython"
-& $VenvPython -m pip install --upgrade pip setuptools wheel
-& $VenvPython -m pip install pytest numpy
+Invoke-Checked "upgrade Python packaging tools" { & $VenvPython -m pip install --upgrade pip setuptools wheel }
+Invoke-Checked "install Python requirements" { & $VenvPython -m pip install -r (Join-Path $WorkspaceRoot "requirements.txt") }
 
 Write-Host "[setup-python] Installing REBOUND from source"
-& $VenvPython -m pip install -e (Join-Path $WorkspaceRoot "rebound-main")
+Invoke-Checked "install REBOUND" { & $VenvPython -m pip install -e (Join-Path $WorkspaceRoot "rebound-main") }
 
 if ($WithReboundX) {
     Write-Host "[setup-python] Installing REBOUNDx from source"
-    & $VenvPython -m pip install -e (Join-Path $WorkspaceRoot "reboundx-main")
+    Invoke-Checked "install REBOUNDx" { & $VenvPython -m pip install -e (Join-Path $WorkspaceRoot "reboundx-main") }
 }
 else {
     Write-Host "[setup-python] Skipping REBOUNDx; pass -WithReboundX to enable it."
 }
 
-& $VenvPython -c "import rebound; print('[setup-python] REBOUND', rebound.__version__, rebound.__file__)"
+Invoke-Checked "validate REBOUND import" { & $VenvPython -c "import rebound; print('[setup-python] REBOUND', rebound.__version__, rebound.__file__)" }
