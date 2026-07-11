@@ -1,13 +1,25 @@
+import { fileURLToPath } from "node:url";
 import { defineConfig } from "vite";
 import vue from "@vitejs/plugin-vue";
 
+const frontendDir = fileURLToPath(new URL("./frontend/", import.meta.url));
+const staticDir = fileURLToPath(new URL("./static/", import.meta.url));
+const cacheDir = fileURLToPath(new URL("./temp/vite-cache/", import.meta.url));
+
 export default defineConfig({
-  root: "frontend",
-  plugins: [vue()],
+  root: frontendDir,
+  cacheDir,
+  plugins: [
+    vue(),
+    {
+      name: "normalize-html-line-endings",
+      transformIndexHtml: (html) => html.replace(/\r\n?/g, "\n"),
+    },
+  ],
   base: "/static/",
   build: {
-    outDir: "../static",
-    emptyOutDir: false,
+    outDir: staticDir,
+    emptyOutDir: true,
     assetsDir: "assets",
   },
 });

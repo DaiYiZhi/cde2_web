@@ -20,12 +20,15 @@ For cde2_web, source build work means:
 
 - building/installing local REBOUND from `rebound-main/`
 - optionally building REBOUNDx from `reboundx-main/`
+- building the deployable frontend under `static/`
 - building JoltConsumer from `JoltPhysics-master/Build` for collision/event runtime work
 - validating the JSONL and binary stream protocols
 - running the web dashboard against live REBOUND output or `CDE2TRK1` rail
   streams
+- optionally packaging the portable source tree under `dist/`
 
-It does not mean building an Unreal host project.
+It does not mean building an Unreal host project. No supported ICX or Unreal
+build entry remains in this repository; CMake selects the installed generator.
 
 ## Minimal Local Build
 
@@ -35,19 +38,39 @@ cd path\to\cde2_web
 .\.conda\python.exe -m pip install -e rebound-main
 ```
 
-Validate:
+Validate with the canonical development commands:
 
 ```powershell
-.\.conda\python.exe -c "import rebound; print(rebound.__version__, rebound.__file__)"
-.\.conda\python.exe -m py_compile dashboard.py data_feed.py orbital.py rebound_to_jolt.py
+npm run check
+.\scripts\run_tests.ps1 -Config Debug
+.\scripts\build_jolt_consumer.ps1 -Config Debug
+npm run build
 ```
 
-## JoltConsumer Build
+npm run check writes only to temp/test-output/frontend-build/.
+npm run build refreshes the tracked deployable assets under static/.
+Python bytecode, native build trees, test outputs, caches, and logs remain
+under temp/.
+
+For the complete setup, deploy build, native build, test, and package flow:
+
+```powershell
+.\scripts\build_all.ps1 -Config Release -Package
+```
+
+The build report is `temp/logs/source_build_report.json`. Packaging stages
+under `temp/package-stage/`, writes `dist/CDE2_SourceBuild-<Version>.zip`, and
+excludes local dependency trees, third-party runtimes, scratch data, and native
+products.
+
+## JoltConsumer Runtime
 
 JoltConsumer is required for the intended collision/event runtime. It receives REBOUND trajectories, drives Jolt bodies, and must be extended/validated to emit collision or proximity events for the dashboard and future encounter/docking scene.
 
-```powershell
-.\scripts\build_jolt_consumer.ps1 -Config Debug
+The canonical Debug executable produced above is:
+
+```text
+temp\build\jolt-consumer\Debug\JoltConsumer.exe
 ```
 
 Then run a binary stream:

@@ -23,11 +23,27 @@ if (Test-Path -LiteralPath $StageDir) {
 
 New-Item -ItemType Directory -Force -Path $StageDir | Out-Null
 
+$RootExcludeNames = @(
+    ".git", ".conda", ".venv", ".vs", ".vscode",
+    "node_modules", "third_party", "temp", "dist",
+    "out", "build", "bin", "obj", "cache", "log", "logs",
+    "CDE2_SourceBuild"
+)
+$ExcludeDirs = @($RootExcludeNames | ForEach-Object { Join-Path $WorkspaceRoot $_ })
+$ExcludeDirs += @(
+    "__pycache__", "*.egg-info", "Intermediate", "Binaries", "Saved",
+    "DerivedDataCache", "lib-debug", "lib-development", "lib-shipping", "lib-test"
+)
+$ExcludeFiles = @(
+    (Join-Path $WorkspaceRoot ".git"),
+    "*.pyc", "*.pyo", "*.pyd", "*.dll", "*.exe", "*.lib", "*.exp",
+    "*.obj", "*.ilk", "*.pdb", "*.idb", "*.tlog", "*.lastbuildstate",
+    "*.log", "*.tmp"
+)
+
 try {
-    & robocopy $WorkspaceRoot $StageDir /E `
-        /XD .git .conda .venv .vs .vscode __pycache__ temp dist CDE2_SourceBuild *.egg-info `
-            Intermediate Binaries Saved DerivedDataCache lib-debug lib-development lib-shipping lib-test `
-        /XF *.pyc *.pyo *.pyd *.dll *.exe *.lib *.exp *.obj *.ilk *.pdb *.idb *.tlog *.lastbuildstate *.log *.tmp | Out-Host
+    $RobocopyArgs = @($WorkspaceRoot, $StageDir, "/E", "/XD") + $ExcludeDirs + @("/XF") + $ExcludeFiles
+    & robocopy @RobocopyArgs | Out-Host
     if ($LASTEXITCODE -gt 7) {
         throw "robocopy failed while staging source package with exit code $LASTEXITCODE"
     }

@@ -7,8 +7,19 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
-
 $WorkspaceRoot = (Resolve-Path -LiteralPath $WorkspaceRoot).Path
+
+function Invoke-Checked {
+    param(
+        [string]$Name,
+        [scriptblock]$Command
+    )
+    & $Command
+    if ($LASTEXITCODE -ne 0) {
+        throw "$Name failed with exit code $LASTEXITCODE"
+    }
+}
+
 if ([string]::IsNullOrWhiteSpace($Python)) {
     $VenvPython = Join-Path $WorkspaceRoot ".venv\Scripts\python.exe"
     $CondaPython = Join-Path $WorkspaceRoot ".conda\python.exe"
@@ -23,53 +34,58 @@ if ([string]::IsNullOrWhiteSpace($Python)) {
     }
 }
 
-$consumerCandidates = @(
-    (Join-Path $WorkspaceRoot "temp\build\jolt-consumer\$Config\JoltConsumer.exe"),
-    (Join-Path $WorkspaceRoot "out\build\jolt-consumer\$Config\JoltConsumer.exe")
-)
-$consumer = $consumerCandidates | Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
-if ($consumer) {
-    $env:CDE2_JOLT_CONSUMER = $consumer
+$PycacheDir = Join-Path $WorkspaceRoot "temp\pycache"
+New-Item -ItemType Directory -Force -Path $PycacheDir | Out-Null
+$env:PYTHONPYCACHEPREFIX = $PycacheDir
+
+$Consumer = Join-Path $WorkspaceRoot "temp\build\jolt-consumer\$Config\JoltConsumer.exe"
+if (Test-Path -LiteralPath $Consumer) {
+    $env:CDE2_JOLT_CONSUMER = $Consumer
 }
+else {
+    Remove-Item Env:CDE2_JOLT_CONSUMER -ErrorAction SilentlyContinue
+    $Consumer = $null
+}
+
+$PythonSources = @(
+    Get-ChildItem -LiteralPath $WorkspaceRoot -Filter "*.py" -File
+    Get-ChildItem -LiteralPath (Join-Path $WorkspaceRoot "scripts") -Filter "*.py" -File
+) | Sort-Object FullName -Unique | ForEach-Object { $_.FullName }
 
 Write-Host "[tests] Python: $Python"
-if ($consumer) {
-    Write-Host "[tests] JoltConsumer: $consumer"
-}
-& $Python -m py_compile `
-    (Join-Path $WorkspaceRoot "dashboard.py") `
-    (Join-Path $WorkspaceRoot "data_feed.py") `
-    (Join-Path $WorkspaceRoot "future_wire.py") `
-    (Join-Path $WorkspaceRoot "gmat_future.py") `
-    (Join-Path $WorkspaceRoot "grouping.py") `
-    (Join-Path $WorkspaceRoot "launcher.py") `
-    (Join-Path $WorkspaceRoot "orbital.py") `
-    (Join-Path $WorkspaceRoot "rails_to_jolt.py") `
-    (Join-Path $WorkspaceRoot "rebound_binary_stream.py") `
-    (Join-Path $WorkspaceRoot "rebound_ephemeris.py") `
-    (Join-Path $WorkspaceRoot "rebound_to_jolt.py") `
-    (Join-Path $WorkspaceRoot "server.py") `
-    (Join-Path $WorkspaceRoot "scripts\benchmark_runtime_bottlenecks.py") `
-    (Join-Path $WorkspaceRoot "scripts\create_many_body_input.py") `
-    (Join-Path $WorkspaceRoot "scripts\create_solar_system_from_spice.py") `
-    (Join-Path $WorkspaceRoot "scripts\download_gmat.py") `
-    (Join-Path $WorkspaceRoot "scripts\download_spice_kernels.py") `
-    (Join-Path $WorkspaceRoot "scripts\run_gmat_batch.py") `
-    (Join-Path $WorkspaceRoot "test_binary_protocol.py") `
-    (Join-Path $WorkspaceRoot "test_collision.py") `
-    (Join-Path $WorkspaceRoot "test_rebound_ephemeris.py") `
-    (Join-Path $WorkspaceRoot "test_gravity_mixed.py") `
-    (Join-Path $WorkspaceRoot "test_rebound_threads.py")
+if ($Consumer) { Write-Host "[tests] JoltConsumer: $Consumer" }
+Invoke-Checked "compile first-party Python" { & $Python -m py_compile @PythonSources }
 
-& $Python (Join-Path $WorkspaceRoot "test_rebound_ephemeris.py")
+$Npm = (Get-Command npm.cmd -ErrorAction Stop).Source
+Invoke-Checked "frontend check" { & $Npm --prefix $WorkspaceRoot run check }
+
+$QuickTests = @(
+    "test_build_configuration.py",
+    "test_binary_protocol.py",
+    "test_time_basis.py",
+    "test_runtime_timing.py",
+    "test_maneuver_protocol.py",
+    "test_maneuver_runtime.py",
+    "test_rebound_ephemeris.py"
+)
+foreach ($TestFile in $QuickTests) {
+    Invoke-Checked $TestFile { & $Python (Join-Path $WorkspaceRoot $TestFile) }
+}
 
 if ($Full) {
-    & $Python (Join-Path $WorkspaceRoot "test_binary_protocol.py")
-    if ($consumer) {
-        & $Python (Join-Path $WorkspaceRoot "test_e2e_tcp.py")
+    & $Python (Join-Path $WorkspaceRoot "scripts\download_gmat.py") --check
+    if ($LASTEXITCODE -eq 0) {
+        Invoke-Checked "test_gmat_maneuver.py" { & $Python (Join-Path $WorkspaceRoot "test_gmat_maneuver.py") }
     }
     else {
-        Write-Warning "[tests] Skipping test_e2e_tcp.py because JoltConsumer.exe was not found in temp\build or out\build for $Config."
+        Write-Warning "[tests] Skipping test_gmat_maneuver.py because the local GMAT runtime is incomplete."
+    }
+
+    if ($Consumer) {
+        Invoke-Checked "test_e2e_tcp.py" { & $Python (Join-Path $WorkspaceRoot "test_e2e_tcp.py") }
+    }
+    else {
+        Write-Warning "[tests] Skipping test_e2e_tcp.py because JoltConsumer.exe was not found for $Config."
     }
 }
 
