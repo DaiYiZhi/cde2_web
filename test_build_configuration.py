@@ -85,6 +85,7 @@ def test_frontend_build_paths_are_anchored_and_isolated() -> None:
         'new URL("./temp/vite-cache/", import.meta.url)',
         "cacheDir",
         "emptyOutDir: true",
+        'order: "pre"',
     ):
         check(value in vite, f"Vite config contains {value}")
 

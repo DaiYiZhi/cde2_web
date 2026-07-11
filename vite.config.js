@@ -13,7 +13,10 @@ export default defineConfig({
     vue(),
     {
       name: "normalize-html-line-endings",
-      transformIndexHtml: (html) => html.replace(/\r\n?/g, "\n"),
+      transformIndexHtml: {
+        order: "pre",
+        handler: (html) => html.replace(/\r\n?/g, "\n"),
+      },
     },
   ],
   base: "/static/",
