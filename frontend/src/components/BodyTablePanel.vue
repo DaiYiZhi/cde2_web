@@ -1,0 +1,431 @@
+<template>
+  <section class="panel bodies-panel" :data-catalog-updates="stream.catalogUpdateCount">
+    <div class="panel-header">
+      <span>Bodies</span>
+      <span class="muted">{{ filteredBodyCount }}/{{ stream.catalog.length }} · right-click for actions</span>
+    </div>
+    <div class="body-table-scroll" data-testid="body-table-scroll" @scroll="closeContextMenu">
+      <table class="body-table" data-testid="body-table">
+        <colgroup>
+          <col class="name-column">
+          <col v-for="column in columns" :key="column.key" :class="column.width === 'wide' ? 'wide-column' : 'number-column'">
+        </colgroup>
+        <thead>
+          <tr>
+            <th class="name-column-header" rowspan="2" scope="col">Name</th>
+            <th v-for="header in headerGroups" :key="header.key" :colspan="header.count" class="column-group" scope="colgroup">{{ header.label }}</th>
+          </tr>
+          <tr>
+            <th v-for="column in columns" :key="column.key" scope="col" :aria-sort="ariaSort(column.key)" @click="setSort(column.key)">
+              {{ columnLabel(column) }}
+              <span v-if="workspace.sortColumn === column.key" aria-hidden="true">{{ workspace.sortAscending ? "▲" : "▼" }}</span>
+            </th>
+          </tr>
+        </thead>
+        <tbody v-for="group in visibleGroups" :key="group.key" :data-group="group.key">
+          <tr class="body-group-row">
+            <th class="body-group-label" scope="rowgroup">
+              <button type="button" class="group-toggle" :aria-expanded="!isCollapsed(group.key)" @click="toggleGroup(group.key)">
+                <span class="group-arrow" aria-hidden="true">{{ isCollapsed(group.key) ? "▶" : "▼" }}</span>
+                <span :style="{ color: group.color }">{{ group.label }}</span>
+                <span class="muted">({{ group.members.length }})</span>
+              </button>
+            </th>
+            <td class="body-group-filler" :colspan="columns.length" aria-hidden="true"></td>
+          </tr>
+          <tr
+            v-for="meta in isCollapsed(group.key) ? [] : group.members"
+            :key="meta.idx"
+            class="body-row"
+            :class="{ 'is-focused': sameBodyIndex(meta.idx, workspace.focusBodyIdx), 'is-reference': sameBodyIndex(meta.idx, workspace.referenceBodyIdx) }"
+            @contextmenu.prevent="openContextMenu($event, meta)"
+          >
+            <td class="body-name-cell" :title="meta.id">
+              <div class="body-name-line">
+                <input class="trajectory-check" type="checkbox" :checked="Boolean(workspace.trajectorySelection[String(meta.idx)])" :aria-label="`Select trajectory for ${meta.id}`" @click.stop @change="toggleTrajectory(meta.idx, $event)">
+                <span class="body-name" :style="{ color: group.color }">{{ meta.id }}</span>
+                <span v-if="workspace.trajectoryOverrides[String(meta.idx)]" class="row-badge">TRJ</span>
+                <span class="row-badge">{{ visualLabel(meta) }}</span>
+                <span v-if="displayFrameBadge(meta.idx)" class="row-badge" :title="displayFrameTitle(meta.idx)">{{ displayFrameBadge(meta.idx) }}</span>
+                <span v-if="sameBodyIndex(meta.idx, workspace.referenceBodyIdx)" class="row-badge">REF</span>
+                <span v-if="sameBodyIndex(meta.idx, workspace.focusBodyIdx)" class="row-badge">FOCUS</span>
+              </div>
+            </td>
+            <td v-for="column in columns" :key="column.key" :title="cellText(column, meta)">{{ cellText(column, meta) }}</td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+
+    <Teleport to="body">
+      <div v-if="contextMenu.open" class="body-context-menu" :style="{ left: `${contextMenu.x}px`, top: `${contextMenu.y}px` }" @click.stop>
+        <button type="button" @click="focusContextBody">聚焦视角</button>
+        <button type="button" @click="referenceContextBody">设为参考系</button>
+        <button type="button" @click="openVisualEditor">Edit Visual</button>
+        <label>
+          <span>Display frame</span>
+          <select :value="contextDisplayFrame" @change="setContextDisplayFrame">
+            <option value="auto">Auto</option>
+            <option value="inertial">Inertial</option>
+            <option v-for="body in contextReferenceOptions" :key="body.idx" :value="`body:${body.idx}`">{{ body.id }}</option>
+          </select>
+        </label>
+      </div>
+
+      <dialog ref="visualDialog" class="visual-dialog" @close="handleVisualDialogClose" @cancel="handleVisualDialogClose">
+        <form v-if="visualDraft && contextBody" method="dialog" class="dialog-card" @submit.prevent>
+          <div class="panel-header"><span>Visual · {{ contextBody.id }}</span><button type="button" @click="closeVisualEditor">Close</button></div>
+          <div class="compact-form visual-form">
+            <label class="field"><span>Geometry</span><select :value="visualDraft.geometry" @change="setVisualGeometry"><option v-for="item in VISUAL_GEOMETRIES" :key="item" :value="item">{{ item }}</option></select></label>
+            <label v-for="field in visualFields" :key="field" class="field"><span>{{ field }} {{ workspace.distanceUnit }}</span><input :value="visualDimensionDisplay(field)" type="number" min="0" step="any" @input="setVisualDimension(field, eventNumber($event))"></label>
+            <label class="field"><span>Orient</span><select :value="visualDraft.orientation?.mode || 'velocity'" @change="setOrientationField('mode', ($event.target as HTMLSelectElement).value)"><option v-for="item in VISUAL_ORIENTATION_MODES" :key="item" :value="item">{{ item }}</option></select></label>
+            <label class="field"><span>Axis</span><select :value="visualDraft.orientation?.forward_axis || defaultForwardAxis(String(visualDraft.geometry))" @change="setOrientationField('forward_axis', ($event.target as HTMLSelectElement).value)"><option v-for="item in VISUAL_FORWARD_AXES" :key="item" :value="item">{{ item }}</option></select></label>
+            <template v-if="visualDraft.orientation?.mode === 'euler'">
+              <label v-for="key in eulerKeys" :key="key" class="field"><span>{{ key }} deg</span><input :value="Number(visualDraft.orientation?.[key] || 0)" type="number" step="any" @input="setOrientationField(key, eventNumber($event))"></label>
+            </template>
+          </div>
+          <div class="panel-actions">
+            <button type="button" @click="resetVisualDraft">Sphere</button>
+            <button class="primary" type="button" @click="saveVisual">Save</button>
+          </div>
+        </form>
+      </dialog>
+    </Teleport>
+  </section>
+</template>
+
+<script setup lang="ts">
+import { computed, onBeforeUnmount, onMounted, reactive, ref } from "vue";
+import {
+  GROUP_COLORS,
+  GROUP_LABELS,
+  GROUP_ORDER,
+  VISUAL_DIMENSION_FIELDS,
+  VISUAL_FORWARD_AXES,
+  VISUAL_GEOMETRIES,
+  VISUAL_ORIENTATION_MODES,
+  cloneVisual,
+  defaultForwardAxis,
+  defaultVisual,
+  formatNumber,
+} from "../domain/dashboard";
+import { useRuntimeStore } from "../stores/runtime";
+import { useStreamStore } from "../stores/stream";
+import { useWorkspaceStore } from "../stores/workspace";
+import type { BodyIndex, BodyMetadata, BodyState, OrbitState, VisualMetadata, VisualOrientation } from "../types/dashboard";
+import { isRecord, sameBodyIndex } from "../types/dashboard";
+
+type UnitKind = "distance" | "velocity" | "acceleration" | "time" | "angle" | "angularMomentum";
+type EulerKey = "yaw" | "pitch" | "roll";
+interface ColumnDefinition { key: string; label: string; group: string; unit?: UnitKind; width: "standard" | "wide"; }
+interface BodyGroup { key: string; label: string; color: string; members: BodyMetadata[]; }
+
+const emit = defineEmits<{ (event: "overlay-change", active: boolean): void }>();
+const stream = useStreamStore();
+const workspace = useWorkspaceStore();
+const runtime = useRuntimeStore();
+const visualDialog = ref<HTMLDialogElement | null>(null);
+const visualDraft = ref<VisualMetadata | null>(null);
+const eulerKeys: EulerKey[] = ["yaw", "pitch", "roll"];
+const contextMenu = reactive({ open: false, x: 0, y: 0, idx: null as BodyIndex | null });
+
+const columns: ColumnDefinition[] = [
+  { key: "m", label: "Mass", group: "Base", width: "standard" },
+  { key: "r", label: "Radius", group: "Base", unit: "distance", width: "wide" },
+  { key: "x", label: "x", group: "Position", unit: "distance", width: "wide" },
+  { key: "y", label: "y", group: "Position", unit: "distance", width: "wide" },
+  { key: "z", label: "z", group: "Position", unit: "distance", width: "wide" },
+  { key: "vx", label: "vx", group: "Velocity", unit: "velocity", width: "wide" },
+  { key: "vy", label: "vy", group: "Velocity", unit: "velocity", width: "wide" },
+  { key: "vz", label: "vz", group: "Velocity", unit: "velocity", width: "wide" },
+  { key: "ax", label: "a.x", group: "Acceleration", unit: "acceleration", width: "wide" },
+  { key: "ay", label: "a.y", group: "Acceleration", unit: "acceleration", width: "wide" },
+  { key: "az", label: "a.z", group: "Acceleration", unit: "acceleration", width: "wide" },
+  { key: "ngax", label: "a.x", group: "Non-Gravity Acc", unit: "acceleration", width: "wide" },
+  { key: "ngay", label: "a.y", group: "Non-Gravity Acc", unit: "acceleration", width: "wide" },
+  { key: "ngaz", label: "a.z", group: "Non-Gravity Acc", unit: "acceleration", width: "wide" },
+  { key: "a", label: "a", group: "Orbit", unit: "distance", width: "wide" },
+  { key: "e", label: "e", group: "Orbit", width: "standard" },
+  { key: "inc", label: "i", group: "Orbit", unit: "angle", width: "wide" },
+  { key: "Omega", label: "RAAN", group: "Orbit", unit: "angle", width: "wide" },
+  { key: "omega", label: "argp", group: "Orbit", unit: "angle", width: "wide" },
+  { key: "f", label: "nu", group: "Orbit", unit: "angle", width: "wide" },
+  { key: "P", label: "Period", group: "Derived", unit: "time", width: "wide" },
+  { key: "h_orb", label: "h", group: "Derived", unit: "angularMomentum", width: "wide" },
+  { key: "d", label: "d", group: "Derived", unit: "distance", width: "wide" },
+  { key: "r_peri", label: "r peri", group: "Apsis", unit: "distance", width: "wide" },
+  { key: "r_apo", label: "r apo", group: "Apsis", unit: "distance", width: "wide" },
+  { key: "rhill", label: "r Hill", group: "Apsis", unit: "distance", width: "wide" },
+];
+
+const headerGroups = computed(() => {
+  const groups: Array<{ key: string; label: string; count: number }> = [];
+  for (const column of columns) {
+    const last = groups.at(-1);
+    if (last?.label === column.group) last.count += 1;
+    else groups.push({ key: `${column.group}-${groups.length}`, label: column.group, count: 1 });
+  }
+  return groups;
+});
+
+const visibleGroups = computed<BodyGroup[]>(() => {
+  const grouped = new Map<string, BodyMetadata[]>();
+  const filter = workspace.filterText.toLowerCase();
+  for (const meta of stream.catalog) {
+    if (filter && !meta.id.toLowerCase().includes(filter)) continue;
+    const group = bodyGroup(meta);
+    const members = grouped.get(group) || [];
+    members.push(meta);
+    grouped.set(group, members);
+  }
+  const known = new Set<string>(GROUP_ORDER);
+  const orderedKeys = [...GROUP_ORDER, ...[...grouped.keys()].filter((key) => !known.has(key)).sort()];
+  return orderedKeys.map((key) => ({
+    key,
+    label: GROUP_LABELS[key] || key,
+    color: GROUP_COLORS[key] || GROUP_COLORS.unknown,
+    members: sortMembers(grouped.get(key) || []),
+  })).filter((group) => group.members.length > 0);
+});
+const filteredBodyCount = computed(() => visibleGroups.value.reduce((sum, group) => sum + group.members.length, 0));
+const contextBody = computed(() => stream.catalog.find((body) => sameBodyIndex(body.idx, contextMenu.idx)) || null);
+const contextReferenceOptions = computed(() => stream.catalog.filter((body) => !sameBodyIndex(body.idx, contextMenu.idx)));
+const contextDisplayFrame = computed(() => {
+  if (contextMenu.idx == null) return "auto";
+  const override = workspace.displayFrameOverrides[String(contextMenu.idx)];
+  if (!override || override.mode === "auto") return "auto";
+  if (override.mode === "inertial") return "inertial";
+  return override.mode === "body" && override.refIdx != null ? `body:${override.refIdx}` : "auto";
+});
+const visualFields = computed(() => VISUAL_DIMENSION_FIELDS[String(visualDraft.value?.geometry || "sphere")] || ["radius"]);
+
+function bodyGroup(meta: BodyMetadata): string {
+  const tags = isRecord(meta.tags) ? meta.tags : {};
+  return String(meta.group || tags.group || "unknown");
+}
+
+function displayState(idx: BodyIndex): BodyState {
+  return stream.tableFrame.displayBodyState[String(idx)] || stream.tableFrame.bodyState[String(idx)] || {};
+}
+
+function displayOrbit(idx: BodyIndex): OrbitState {
+  return stream.tableFrame.displayBodyOrbit[String(idx)] || stream.tableFrame.bodyOrbit[String(idx)] || {};
+}
+
+function rawCellValue(column: ColumnDefinition, meta: BodyMetadata): unknown {
+  const orbit = displayOrbit(meta.idx);
+  const state = displayState(meta.idx);
+  if (column.key === "h_orb") return orbit.h;
+  if (column.key in orbit) return orbit[column.key];
+  if (column.key in state) return state[column.key];
+  return meta[column.key];
+}
+
+function convertedValue(column: ColumnDefinition, raw: unknown): number {
+  if (column.unit === "distance") return workspace.rawDistanceToDisplay(raw);
+  if (column.unit === "velocity") return workspace.rawVelocityToDisplay(raw);
+  if (column.unit === "acceleration") return workspace.rawAccelerationToDisplay(raw);
+  if (column.unit === "time") return workspace.rawTimeToDisplay(raw);
+  if (column.unit === "angle") return Number(raw) * 180 / Math.PI;
+  if (column.unit === "angularMomentum") return workspace.rawAngularMomentumToDisplay(raw);
+  return Number(raw);
+}
+
+function cellText(column: ColumnDefinition, meta: BodyMetadata): string {
+  const raw = rawCellValue(column, meta);
+  if (raw == null) return "--";
+  return formatNumber(convertedValue(column, raw), column.key === "m" ? 3 : 4);
+}
+
+function unitSuffix(unit: UnitKind | undefined): string {
+  if (unit === "distance") return workspace.distanceUnit;
+  if (unit === "velocity") return `${workspace.distanceUnit}/${workspace.timeUnit}`;
+  if (unit === "acceleration") return `${workspace.distanceUnit}/${workspace.timeUnit}²`;
+  if (unit === "time") return workspace.timeUnit;
+  if (unit === "angle") return "deg";
+  if (unit === "angularMomentum") return `${workspace.distanceUnit}²/${workspace.timeUnit}`;
+  return "";
+}
+
+function columnLabel(column: ColumnDefinition): string {
+  const suffix = unitSuffix(column.unit);
+  return suffix ? `${column.label} ${suffix}` : column.label;
+}
+
+function sortMembers(members: BodyMetadata[]): BodyMetadata[] {
+  const key = workspace.sortColumn;
+  if (!key) return [...members].sort(compareIdx);
+  const column = columns.find((item) => item.key === key);
+  return [...members].sort((left, right) => {
+    const leftValue = column ? convertedValue(column, rawCellValue(column, left)) : left.id;
+    const rightValue = column ? convertedValue(column, rawCellValue(column, right)) : right.id;
+    let comparison: number;
+    if (typeof leftValue === "number" && typeof rightValue === "number") {
+      const normalizedLeft = Number.isFinite(leftValue) ? leftValue : Number.POSITIVE_INFINITY;
+      const normalizedRight = Number.isFinite(rightValue) ? rightValue : Number.POSITIVE_INFINITY;
+      comparison = normalizedLeft === normalizedRight ? 0 : (normalizedLeft < normalizedRight ? -1 : 1);
+    } else comparison = String(leftValue).localeCompare(String(rightValue));
+    if (comparison !== 0) return workspace.sortAscending ? comparison : -comparison;
+    return compareIdx(left, right);
+  });
+}
+
+function compareIdx(left: BodyMetadata, right: BodyMetadata): number {
+  const a = Number(left.idx);
+  const b = Number(right.idx);
+  return Number.isFinite(a) && Number.isFinite(b) ? a - b : String(left.idx).localeCompare(String(right.idx));
+}
+
+function setSort(key: string): void {
+  if (workspace.sortColumn === key) workspace.sortAscending = !workspace.sortAscending;
+  else {
+    workspace.sortColumn = key;
+    workspace.sortAscending = true;
+  }
+}
+
+function ariaSort(key: string): "ascending" | "descending" | "none" {
+  return workspace.sortColumn === key ? (workspace.sortAscending ? "ascending" : "descending") : "none";
+}
+
+function isCollapsed(group: string): boolean {
+  return Boolean(workspace.groupCollapsed[group]);
+}
+
+function toggleGroup(group: string): void {
+  workspace.groupCollapsed = { ...workspace.groupCollapsed, [group]: !workspace.groupCollapsed[group] };
+}
+
+function toggleTrajectory(idx: BodyIndex, event: Event): void {
+  workspace.toggleTrajectory(idx, (event.target as HTMLInputElement).checked);
+}
+
+function visualForMeta(meta: BodyMetadata): VisualMetadata {
+  const stateVisual = displayState(meta.idx).visual;
+  return cloneVisual(stateVisual || meta.visual, Number(meta.r) || 0.02);
+}
+
+function visualLabel(meta: BodyMetadata): string {
+  return String(visualForMeta(meta).geometry || "sphere").toUpperCase().slice(0, 4);
+}
+
+function displayFrameBadge(idx: BodyIndex): string {
+  const frame = workspace.displayFrameOverrides[String(idx)] || stream.tableFrame.displayFrames[String(idx)];
+  if (!frame || frame.mode === "auto") return "";
+  if (frame.mode === "inertial") return "I";
+  return frame.mode === "body" ? `R:${String(frame.refName || frame.refIdx || "?")}` : String(frame.mode || "").toUpperCase();
+}
+
+function displayFrameTitle(idx: BodyIndex): string {
+  const frame = workspace.displayFrameOverrides[String(idx)] || stream.tableFrame.displayFrames[String(idx)];
+  return frame ? `Display frame: ${String(frame.refName || frame.mode || "auto")}` : "";
+}
+
+function openContextMenu(event: MouseEvent, meta: BodyMetadata): void {
+  contextMenu.idx = meta.idx;
+  contextMenu.x = Math.min(event.clientX, window.innerWidth - 250);
+  contextMenu.y = Math.min(event.clientY, window.innerHeight - 250);
+  contextMenu.open = true;
+}
+
+function closeContextMenu(): void {
+  contextMenu.open = false;
+}
+
+function focusContextBody(): void {
+  workspace.setFocus(contextMenu.idx);
+  closeContextMenu();
+}
+
+function referenceContextBody(): void {
+  workspace.setReference(contextMenu.idx);
+  closeContextMenu();
+}
+
+function setContextDisplayFrame(event: Event): void {
+  if (contextMenu.idx == null) return;
+  const value = (event.target as HTMLSelectElement).value;
+  const next = { ...workspace.displayFrameOverrides };
+  if (value === "auto") delete next[String(contextMenu.idx)];
+  else if (value === "inertial") next[String(contextMenu.idx)] = { mode: "inertial" };
+  else if (value.startsWith("body:")) next[String(contextMenu.idx)] = { mode: "body", refIdx: value.slice(5) };
+  workspace.displayFrameOverrides = next;
+  workspace.broadcastSettings(true);
+}
+
+function openVisualEditor(): void {
+  if (!contextBody.value) return;
+  visualDraft.value = visualForMeta(contextBody.value);
+  closeContextMenu();
+  visualDialog.value?.showModal();
+  emit("overlay-change", true);
+}
+
+function closeVisualEditor(): void {
+  visualDialog.value?.close();
+}
+
+function handleVisualDialogClose(): void {
+  emit("overlay-change", false);
+  visualDraft.value = null;
+}
+
+function eventNumber(event: Event): number {
+  return Number((event.target as HTMLInputElement).value);
+}
+
+function ensureVisualDimensions(): Record<string, number> {
+  if (!visualDraft.value) return {};
+  if (!visualDraft.value.dimensions) visualDraft.value.dimensions = {};
+  return visualDraft.value.dimensions;
+}
+
+function ensureVisualOrientation(): VisualOrientation {
+  if (!visualDraft.value) return {};
+  if (!visualDraft.value.orientation) visualDraft.value.orientation = {};
+  return visualDraft.value.orientation;
+}
+
+function setVisualGeometry(event: Event): void {
+  if (!visualDraft.value) return;
+  const geometry = (event.target as HTMLSelectElement).value;
+  visualDraft.value.geometry = geometry;
+  ensureVisualOrientation().forward_axis = defaultForwardAxis(geometry);
+}
+
+function visualDimensionDisplay(field: string): number {
+  return workspace.rawDistanceToDisplay(ensureVisualDimensions()[field] || 0);
+}
+
+function setVisualDimension(field: string, value: number): void {
+  ensureVisualDimensions()[field] = Math.max(0, workspace.displayDistanceToRaw(value));
+}
+
+function setOrientationField(key: string, value: string | number): void {
+  ensureVisualOrientation()[key] = value;
+}
+
+function resetVisualDraft(): void {
+  const radius = contextBody.value ? Number(contextBody.value.r) || 0.02 : 0.02;
+  visualDraft.value = defaultVisual(radius);
+}
+
+function saveVisual(): void {
+  if (!contextBody.value || !visualDraft.value) return;
+  if (runtime.sendSetVisual(contextBody.value.idx, contextBody.value.id, visualDraft.value)) closeVisualEditor();
+}
+
+function handleEscape(event: KeyboardEvent): void {
+  if (event.key === "Escape") closeContextMenu();
+}
+
+onMounted(() => {
+  document.addEventListener("click", closeContextMenu);
+  document.addEventListener("keydown", handleEscape);
+});
+onBeforeUnmount(() => {
+  document.removeEventListener("click", closeContextMenu);
+  document.removeEventListener("keydown", handleEscape);
+  emit("overlay-change", false);
+});
+</script>

@@ -77,7 +77,7 @@ def test_jolt_wrapper_uses_cmake_discovery_and_stable_artifact() -> None:
 
 
 def test_frontend_build_paths_are_anchored_and_isolated() -> None:
-    vite = _read(ROOT / "vite.config.js")
+    vite = _read(ROOT / "vite.config.ts")
     for value in (
         'from "node:url"',
         'new URL("./frontend/", import.meta.url)',
@@ -91,9 +91,25 @@ def test_frontend_build_paths_are_anchored_and_isolated() -> None:
 
     package = json.loads(_read(ROOT / "package.json"))
     check(
-        package["scripts"]["check"] == "vite build --outDir ../temp/test-output/frontend-build",
-        "npm check writes to temp/test-output/frontend-build",
+        package["scripts"]["typecheck"] == "vue-tsc --noEmit",
+        "npm typecheck uses vue-tsc",
     )
+    check(
+        package["scripts"]["check"] == "npm run typecheck && vite build --outDir ../temp/test-output/frontend-build",
+        "npm check typechecks and writes to temp/test-output/frontend-build",
+    )
+    check(
+        package["scripts"]["test:frontend"] == "playwright test --config playwright.config.ts",
+        "npm frontend test uses the repository Playwright config",
+    )
+
+    playwright = _read(ROOT / "playwright.config.ts")
+    for value in (
+        'testDir: "./frontend/tests"',
+        'outputFolder: "temp/test-output/playwright-report"',
+        'outputDir: "temp/test-output/playwright-artifacts"',
+    ):
+        check(value in playwright, f"Playwright config contains {value}")
 
 
 def test_gmat_maneuver_temp_is_repo_local() -> None:

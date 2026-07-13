@@ -1,24 +1,50 @@
 # Current CDE2 Web Progress
 
-Last updated: 2026-07-10.
+Last updated: 2026-07-13.
 
-This note summarizes the current dashboard/runtime state for the next work item:
-browser-driven maneuver controls.
+This note summarizes the current dashboard/runtime state, including the
+TypeScript frontend architecture checkpoint, as a handoff for future work.
 
 ## Implemented Dashboard Runtime
 
 - `launcher.py` is the main local operator UI for dashboard, streamers,
   JoltConsumer, SPICE import, rail cache selection, GMAT tools, and command
   preview.
-- Dashboard layout uses draggable/resizable GridStack panels. The layout is
-  persisted in local storage and can be reset from Orbit View.
+- Desktop layout uses a 12-column draggable/resizable GridStack workspace. The
+  `cde2.panelLayout.v3` layout is persisted in local storage and can be reset
+  from Orbit View. Below 1024 px, Orbit View stays primary and the remaining
+  tools move into a grouped tablet drawer.
 - Orbit View can pop out into a same-origin viewer window. Main window and
   popout synchronize shared dashboard state through `BroadcastChannel`, including
   focus/reference body, projection, units, trajectory settings, retained history,
   future trails, and camera state.
-- WebSocket stream parsing and trajectory/history cache live in
-  `frontend/src/workers/streamStore.worker.js`; Three.js receives typed-array
-  viewer frames from the worker.
+- WebSocket stream parsing and trajectory/history cache live in the strict
+  TypeScript worker `frontend/src/workers/streamStore.worker.ts`; Three.js
+  receives typed-array viewer frames from the worker.
+- The checked toolchain pins TypeScript 6.0.3 with `vue-tsc` 3.3.7. TypeScript
+  7 currently fails inside that `vue-tsc` release because its internal `tsc`
+  package export is no longer available; upgrade the two together after
+  `vue-tsc` adds TypeScript 7 support.
+- The body table uses fixed-width, no-wrap cells inside its own scroll region.
+  Catalog metadata is emitted only when its version changes, so high-rate
+  numeric updates do not repeatedly reshape the table or the page.
+
+## Frontend Extension Boundaries
+
+- Shared protocol/UI contracts live in `frontend/src/types/dashboard.ts`;
+  constants, unit helpers, and the typed `PANEL_MANIFEST` live in
+  `frontend/src/domain/dashboard.ts`.
+- Pinia state is split by responsibility: `stream` owns the WebSocket, worker,
+  reconnect, snapshots, and outbound transport; `workspace` owns persisted UI,
+  layout, trajectory configuration, and popout synchronization; `runtime` owns
+  timing, seek, maneuver, and create-body actions; `events` owns the bounded
+  event feed.
+- Components do not send WebSocket payloads directly. Runtime/workspace actions
+  build typed commands and route them through `useStreamStore().sendCommand()`.
+- To add a panel, add its Vue component, extend the `PanelDefinition` id union,
+  add one `PANEL_MANIFEST` entry with desktop layout/minimum size and tablet
+  group, then register the component in `App.vue`'s `componentMap`. The same
+  manifest drives desktop GridStack and the tablet drawer.
 
 ## Trajectory And Future-Trail State
 
@@ -102,12 +128,16 @@ browser-driven maneuver controls.
 
 ```powershell
 npm run check
+npm run test:frontend
 .\scripts\run_tests.ps1 -Config Debug
 .\scripts\build_jolt_consumer.ps1 -Config Debug
 npm run build
 ```
 
-npm run check writes only to temp/test-output/frontend-build/.
+npm run check runs strict Vue/TypeScript checking and an isolated Vite build
+under temp/test-output/frontend-build/ without changing static/.
+npm run test:frontend runs the Playwright browser suite; reports, traces, and
+screenshots stay under temp/test-output/.
 npm run build refreshes the tracked deployable assets under static/.
 Python bytecode, native build trees, test outputs, caches, and logs remain
 under temp/.

@@ -72,12 +72,16 @@ Development verification:
 
 ```powershell
 npm run check
+npm run test:frontend
 .\scripts\run_tests.ps1 -Config Debug
 .\scripts\build_jolt_consumer.ps1 -Config Debug
 npm run build
 ```
 
-npm run check writes only to temp/test-output/frontend-build/.
+npm run check runs strict Vue/TypeScript checking and writes its isolated build
+only to temp/test-output/frontend-build/.
+npm run test:frontend keeps Playwright reports and artifacts under
+temp/test-output/.
 npm run build refreshes the tracked deployable assets under static/.
 Python bytecode, native build trees, test outputs, caches, and logs remain
 under temp/.
@@ -154,32 +158,40 @@ Use `*_jolt.jsonl` files for dashboard replay, not `*_rebound.jsonl`.
 
 ### Frontend
 
-The dashboard frontend is a Vue 3 app built with Vite. Edit source under
-`frontend/`; use `npm run check` for isolated validation without changing
-`static/`, and run `npm run build` only to refresh the tracked deployable assets
-under `static/`. High-rate stream parsing and trail caching live in a Web Worker
-so Vue only receives throttled table snapshots and Three receives typed-array
-render frames.
+The dashboard frontend is a strict TypeScript Vue 3 app built with Vite and
+Pinia. Edit source under `frontend/`; use `npm run check` for type checking plus
+an isolated build without changing `static/`, and run `npm run build` only to
+refresh tracked deployable assets. High-rate stream parsing and trail caching
+live in a typed Web Worker so Vue receives throttled table snapshots and Three
+receives typed-array render frames.
 
 | File | Role |
 |---|---|
-| `frontend/src/App.vue` | WebSocket bridge, body table, trajectory/create-body/event panels, Chart.js energy chart |
-| `frontend/src/workers/streamStore.worker.js` | JSON parse, body/trail/future cache, coordinate transforms, typed-array viewer frames |
+| `frontend/src/main.ts` | Vue and Pinia bootstrap |
+| `frontend/src/App.vue` | Responsive composition root, GridStack/tablet layout, store lifecycle, and panel registration |
+| `frontend/src/types/dashboard.ts` | Shared protocol, worker-frame, panel, visual, and store-facing contracts |
+| `frontend/src/domain/dashboard.ts` | Unit helpers, defaults, and typed `PANEL_MANIFEST` |
+| `frontend/src/stores/` | Pinia stream, workspace, runtime-command, and event-feed boundaries |
+| `frontend/src/workers/streamStore.worker.ts` | JSON/binary parse, body/trail/future cache, coordinate transforms, typed-array viewer frames |
 | `frontend/src/components/ThreeOrbitView.vue` | Persistent Three.js/WebGL Orbit View consuming typed-array frames |
 | `frontend/src/styles.css` | Dashboard styling |
 | `static/` | Built browser assets served by `server.py` |
 
-Frontend state:
+Frontend state boundaries:
 
-- `state.bodies`: metadata from init
-- `state.bodyState[idx]`: current position/velocity/acceleration state
-- `state.bodyOrbit[idx]`: orbital elements
-- `state.trails[idx]`: recent 3D trail history
-- `state.streamInfo.time_basis`: optional GMAT UTCGregorian epoch metadata from init
+- `useStreamStore`: WebSocket/worker lifecycle, reconnect, catalog/table/viewer
+  frames, snapshots, and the only outbound command transport.
+- `useWorkspaceStore`: persisted units, focus/reference, trajectory settings,
+  `cde2.panelLayout.v3`, worker configuration, and popout synchronization.
+- `useRuntimeStore`: runtime timing/seek, maneuver, create-body, and visual
+  command construction; commands are sent through the stream store.
+- `useEventsStore`: bounded UI event history.
 
 Current dashboard features to preserve:
 
-- GridStack panel drag/resize layout with local persistence.
+- Typed `PANEL_MANIFEST` drives the 12-column desktop GridStack layout and the
+  grouped tablet drawer below 1024 px. Adding a panel also requires extending
+  the `PanelDefinition` id union and registering the component in `App.vue`.
 - Popout viewer synchronization through same-origin `BroadcastChannel`
   snapshots, including focus/reference body, trajectory settings, retained
   history, future trails, units, projection, and camera state.

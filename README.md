@@ -15,9 +15,9 @@ shape is:
 - The dashboard can visualize live JSONL streams, REBOUND-generated streams,
   and baked SPICE rail streams. Orbit View supports body focus, reference-frame
   switching, adjustable trail length, adaptive grid/axis scaling, resizable
-  draggable panels, and a synchronized pop-out viewer window. High-rate stream
-  parsing and trail caching run in a Web Worker; the table refresh rate is
-  adjustable.
+  draggable desktop panels, a grouped tablet drawer, and a synchronized pop-out
+  viewer window. The Vue application, Pinia stores, and stream Worker are strict
+  TypeScript; high-rate parsing and trail caching stay off the main thread.
 - Pop-out viewers hydrate through same-origin `BroadcastChannel` snapshots and
   stay synchronized with focus/reference body, trajectory settings, history,
   future trails, units, projection, and camera state.
@@ -63,7 +63,7 @@ cde2_web/
   grouping.py                   Body grouping/classification helpers
   gmat_future.py                GMAT-backed dynamic-object future prediction
   time_basis.py                 GMAT UTCGregorian stream time-basis helpers
-  frontend/                     Vue 3 dashboard, stream Worker, and Three.js viewer source
+  frontend/                     TypeScript Vue 3/Pinia dashboard, stream Worker, and Three.js viewer source
   static/                       Built browser UI assets served by aiohttp
   rebound_to_jolt.py            JSONL REBOUND trajectory streamer
   rails_to_jolt.py              JSONL streamer for baked CDE2TRK1 rail caches
@@ -150,6 +150,8 @@ Orbit View notes:
   are visual metadata only and do not change collision shapes.
 - Use the Trail slider/number input to control retained trajectory length.
 - Drag and resize dashboard panels to adjust the workspace.
+- Below 1024 px, use the tablet tool buttons to open grouped data, trajectory,
+  control, and event panels without covering Orbit View permanently.
 - Use `Popout` to open a dedicated viewer window at `/?viewer=1`; the popout
   receives a retained-history/future snapshot and continues following live
   updates.
@@ -526,15 +528,25 @@ Use the local `.conda` interpreter:
 
 ```powershell
 npm run check
+npm run test:frontend
 .\scripts\run_tests.ps1 -Config Debug
 .\scripts\build_jolt_consumer.ps1 -Config Debug
 npm run build
 ```
 
-npm run check writes only to temp/test-output/frontend-build/.
+npm run check runs strict Vue/TypeScript checking and writes its isolated build
+only to temp/test-output/frontend-build/.
+npm run test:frontend runs Playwright browser tests and keeps artifacts under
+temp/test-output/.
 npm run build refreshes the tracked deployable assets under static/.
 Python bytecode, native build trees, test outputs, caches, and logs remain
 under temp/.
+
+Frontend panels are declared in the typed `PANEL_MANIFEST` in
+`frontend/src/domain/dashboard.ts` and registered in `App.vue`'s component map;
+that single manifest supplies desktop GridStack layout and tablet grouping.
+Components call Pinia actions, while all outbound WebSocket commands pass
+through `useStreamStore().sendCommand()`.
 
 Optional local GMAT runtime check:
 

@@ -277,6 +277,10 @@ Popout windows use same-origin `BroadcastChannel` snapshots. They inherit the
 current focus/reference body, camera, units, trajectory settings, retained
 history, and future predictions, then keep their own live WebSocket connection.
 
+Desktop widths use the persisted 12-column `cde2.panelLayout.v3` GridStack
+layout. Below 1024 px, Orbit View remains visible and the other panels are
+grouped into Data, Trajectory, Control, and Events tabs in a tablet drawer.
+
 ## 8. Visual Appearance Controls
 
 Viewer visual metadata is separate from collision shape. Changing visual
@@ -297,7 +301,10 @@ Axis dropdown to debug any geometry that appears rotated or reversed.
 
 ## 9. Development Build and Checks
 
-- npm run check validates the frontend without changing static/.
+- npm run check runs strict Vue/TypeScript checking and an isolated Vite build
+  without changing static/.
+- npm run test:frontend runs Playwright browser tests; reports and artifacts stay
+  under temp/test-output/.
 - npm run build creates the deployable frontend and removes stale hashed assets.
 - .\scripts\run_tests.ps1 -Config Debug compiles all first-party Python files,
   runs the isolated frontend check, and executes lightweight runtime tests.
@@ -306,6 +313,13 @@ Axis dropdown to debug any geometry that appears rotated or reversed.
 
 Use npm --prefix <repo> or the PowerShell scripts' -WorkspaceRoot parameter
 from another working directory. Repository paths are anchored to the checkout.
+
+Frontend extension points are typed. Add a new panel component, extend the
+`PanelDefinition` id union in `frontend/src/types/dashboard.ts`, add one entry
+to `PANEL_MANIFEST` in `frontend/src/domain/dashboard.ts`, and register the
+component in `App.vue`'s `componentMap`. The manifest's layout and group fields
+drive both GridStack and the tablet drawer. Components should call Pinia store
+actions; only the stream store owns WebSocket command transport.
 
 ## 10. Troubleshooting
 

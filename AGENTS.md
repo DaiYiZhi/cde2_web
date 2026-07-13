@@ -16,7 +16,7 @@ Unreal-specific code is intentionally out of scope here. Keep UE plugins, Unreal
 | `gmat_future.py` | GMAT-backed dynamic-object future trajectory prediction |
 | `time_basis.py` | GMAT UTCGregorian stream epoch parsing/formatting helpers |
 | `runtime_timing.py` | Runtime time-scale, output FPS, pause, and control-port helpers |
-| `frontend/` | Vue 3 dashboard source, Web Worker stream store, and Three.js viewer; build with Vite |
+| `frontend/` | Strict TypeScript Vue 3/Pinia dashboard, typed Web Worker stream store, and Three.js viewer; build with Vite |
 | `static/` | Built frontend assets served by `server.py` |
 | `rebound_to_jolt.py` | JSONL REBOUND trajectory streamer used by the current dashboard path |
 | `rails_to_jolt.py` | JSONL streamer for baked `CDE2TRK1` rail caches |
@@ -79,8 +79,10 @@ The dashboard now supports both live simulation streams and baked ephemeris rail
 - `rebound_to_jolt.py` can use `gmat_future.py` for dynamic-body future prediction with `--future-backend gmat` while preserving the browser `future_trails` packet format. Keep large SPICE/rail bodies on ephemeris rails; use GMAT future prediction for eligible metadata groups such as `ship`, `probe`, and `debris`.
 - In rail mode, `rails_to_jolt.py --dynamic-backend rebound` is the default path for web-created dynamic overlay bodies. Rail bodies remain sampled kinematic ephemeris bodies; only dynamic overlays are propagated by REBOUND under rail-body external gravity. `rk4` and `constant` remain fallback/debug backends.
 - Future-trail settings are live commands. Keep `future_max_points` caps and asynchronous rail future workers in place; do not reintroduce synchronous long-horizon RK4 prediction on the main stream loop.
-- The browser dashboard is a Vue 3 app built with Vite. Incoming WebSocket packets are parsed and cached in `frontend/src/workers/streamStore.worker.js`; Orbit View consumes typed-array frames in `ThreeOrbitView.vue` while Vue table updates run at a manually adjustable refresh rate. Edit frontend source under `frontend/`; use `npm run check` for isolated validation and `npm run build` only when refreshing `static/`.
-- Dashboard panels use GridStack drag/resize layout. Popout viewer windows synchronize state through same-origin `BroadcastChannel` snapshots, including retained history, future trails, focus/reference body, units, projection, and camera state.
+- The browser dashboard is a strict TypeScript Vue 3 app built with Vite and Pinia. Incoming WebSocket packets are parsed and cached in `frontend/src/workers/streamStore.worker.ts`; Orbit View consumes typed-array frames in `ThreeOrbitView.vue` while Vue table updates run at a manually adjustable refresh rate. Edit frontend source under `frontend/`; use `npm run check` for strict type checking plus an isolated build, and use `npm run build` only when refreshing `static/`.
+- Pinia boundaries are deliberate: `stream` owns WebSocket/worker/reconnect/snapshot transport, `workspace` owns persisted UI/layout/trajectory/popout state, `runtime` owns timing/seek/maneuver/create-body actions, and `events` owns the bounded event feed. Components must not send WebSocket payloads directly; typed commands route through `useStreamStore().sendCommand()`.
+- Dashboard panels use the typed `PANEL_MANIFEST`. Desktop uses the persisted 12-column GridStack layout key `cde2.panelLayout.v3`; below 1024 px, Orbit View remains primary and tool panels move into a grouped tablet drawer. To add a panel, extend the `PanelDefinition` id union, add one manifest entry, and register the component in `App.vue`'s `componentMap` rather than creating separate desktop/tablet layouts.
+- Popout viewer windows synchronize state through same-origin `BroadcastChannel` snapshots, including retained history, future trails, focus/reference body, units, projection, and camera state.
 - Body viewer appearance is stored in `visual` metadata and is decoupled from collision shape. Supported geometries are sphere, box, cone, cylinder, capsule, and disk. Orientation supports velocity, reverse velocity, orbit normal, reverse normal, Euler angles, and `forward_axis` (`+x/-x/+y/-y/+z/-z`) for online geometry-axis debugging.
 - `launcher.py` is the primary local operator UI for starting processes, importing ephemerides, selecting generated REBOUND or rail inputs, and managing the local GMAT runtime.
 
@@ -187,12 +189,16 @@ Use the local `.conda` interpreter by default:
 
 ```powershell
 npm run check
+npm run test:frontend
 .\scripts\run_tests.ps1 -Config Debug
 .\scripts\build_jolt_consumer.ps1 -Config Debug
 npm run build
 ```
 
-npm run check writes only to temp/test-output/frontend-build/.
+npm run check runs strict Vue/TypeScript checking and writes its isolated build
+only to temp/test-output/frontend-build/.
+npm run test:frontend keeps Playwright reports and artifacts under
+temp/test-output/.
 npm run build refreshes the tracked deployable assets under static/.
 Python bytecode, native build trees, test outputs, caches, and logs remain
 under temp/.

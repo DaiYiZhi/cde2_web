@@ -45,8 +45,9 @@ Optional REBOUNDx:
 The dashboard uses:
 
 - Python `aiohttp`
-- Vue 3 + Vite frontend source under `frontend/`
+- TypeScript Vue 3 + Pinia + Vite frontend source under `frontend/`
 - Three.js/WebGL for the 3D Orbit View
+- Playwright for browser-level frontend tests
 - built browser assets under `static/`
 
 Install dependencies if needed:
@@ -56,8 +57,11 @@ npm ci
 .\.conda\python.exe -m pip install -r requirements.txt
 ```
 
-Use `npm run check` for isolated frontend validation. Use `npm run build` only
-when refreshing the tracked deployable assets under `static/`.
+Use `npm run check` for strict Vue/TypeScript checking plus an isolated frontend
+build. Use `npm run test:frontend` for Playwright browser tests. Use
+`npm run build` only when refreshing tracked deployable assets under `static/`.
+If Playwright reports that Chromium is missing, install it once with
+`npx playwright install chromium`.
 
 Run:
 
@@ -169,12 +173,15 @@ Use the canonical development checks:
 
 ```powershell
 npm run check
+npm run test:frontend
 .\scripts\run_tests.ps1 -Config Debug
 .\scripts\build_jolt_consumer.ps1 -Config Debug
 npm run build
 ```
 
-npm run check writes only to temp/test-output/frontend-build/.
+npm run check writes its isolated build only to
+temp/test-output/frontend-build/.
+npm run test:frontend writes reports and artifacts under temp/test-output/.
 npm run build refreshes the tracked deployable assets under static/.
 Python bytecode, native build trees, test outputs, caches, and logs remain
 under temp/.

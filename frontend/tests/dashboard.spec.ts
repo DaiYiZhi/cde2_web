@@ -1,0 +1,497 @@
+import { expect, test, type Browser, type Page, type WebSocketRoute } from "@playwright/test";
+
+type JsonPacket = Record<string, unknown>;
+
+interface MockConnection {
+  commands: JsonPacket[];
+  send: (packet: JsonPacket) => void;
+}
+
+const SAMPLE_BODIES = [
+  {
+    idx: 0,
+    id: "Sun",
+    m: 1.989e30,
+    r: 696_340,
+    tags: { group: "star" },
+    visual: { geometry: "sphere", dimensions: { radius: 696_340 } },
+  },
+  {
+    idx: 1,
+    id: "Probe-Alpha-with-a-name-that-must-never-resize-the-table-column",
+    m: 950,
+    r: 0.02,
+    tags: { group: "probe", dynamic: true, rail_overlay: true },
+    visual: {
+      geometry: "capsule",
+      dimensions: { radius: 0.02, height: 0.08 },
+      orientation: { mode: "velocity", forward_axis: "+z" },
+    },
+  },
+] satisfies JsonPacket[];
+
+function initPacket(withAbsoluteTime = true): JsonPacket {
+  return {
+    type: "init",
+    units: { position: "km", velocity: "km/s" },
+    G: 1.0,
+    position_scale: 1,
+    radius_scale: 1,
+    ...(withAbsoluteTime ? {
+      time_basis: {
+        type: "seconds_since_epoch",
+        unit: "s",
+        epoch_utcgregorian: "21 May 2026 00:00:00.000",
+        source: "playwright",
+      },
+    } : {}),
+    bodies: SAMPLE_BODIES,
+  };
+}
+
+function statePacket(
+  t: number,
+  options: { x?: number; ax?: number | null; energy?: number } = {},
+): JsonPacket {
+  const probe: JsonPacket = {
+    idx: 1,
+    id: SAMPLE_BODIES[1].id,
+    m: 950,
+    r: 0.02,
+    x: options.x ?? 0.01001,
+    y: -1.23456789e8,
+    z: 4.2e-12,
+    vx: -7.654321e4,
+    vy: 0.00999,
+    vz: 1.2e9,
+    ay: -9.99e-12,
+    az: 0,
+    ngax: 0.01001,
+    ngay: -0.00999,
+    ngaz: 4.2e11,
+  };
+  if (options.ax !== null) probe.ax = options.ax ?? 0.01001;
+  return {
+    type: "state",
+    t,
+    energy: options.energy ?? -1.23456789e18,
+    bodies: [
+      {
+        idx: 0,
+        id: "Sun",
+        m: 1.989e30,
+        r: 696_340,
+        x: 0,
+        y: 0,
+        z: 0,
+        vx: 0,
+        vy: 0,
+        vz: 0,
+        ax: 0,
+        ay: 0,
+        az: 0,
+      },
+      probe,
+    ],
+  };
+}
+
+async function openMockDashboard(page: Page): Promise<MockConnection> {
+  const commands: JsonPacket[] = [];
+  let resolveSocket!: (socket: WebSocketRoute) => void;
+  const socketPromise = new Promise<WebSocketRoute>((resolve) => { resolveSocket = resolve; });
+  await page.routeWebSocket(/\/ws$/, (socket) => {
+    socket.onMessage((message) => {
+      const text = typeof message === "string" ? message : message.toString("utf8");
+      commands.push(JSON.parse(text) as JsonPacket);
+    });
+    resolveSocket(socket);
+  });
+  await page.goto("/static/");
+  const socket = await socketPromise;
+  await expect(page.getByTestId("dashboard-toolbar").locator(".status-pill")).toHaveText("connected");
+  return { commands, send: (packet) => socket.send(JSON.stringify(packet)) };
+}
+
+async function seedDashboard(page: Page, absoluteTime = true): Promise<MockConnection> {
+  const mock = await openMockDashboard(page);
+  mock.send(initPacket(absoluteTime));
+  mock.send(statePacket(12.5));
+  await expect(page.locator("tr.body-row")).toHaveCount(2);
+  await expect(page.getByTestId("three-viewer")).toHaveAttribute("data-frame-version", /\d+/);
+  return mock;
+}
+
+async function viewerApplyCount(page: Page): Promise<number> {
+  return Number(await page.getByTestId("three-viewer").getAttribute("data-apply-count"));
+}
+
+async function exportWorkerSnapshot(page: Page): Promise<JsonPacket> {
+  return page.evaluate(() => new Promise<Record<string, unknown>>((resolve, reject) => {
+    const channel = new BroadcastChannel("cde2.dashboard.sync.v1");
+    const requestId = `playwright-${Date.now()}`;
+    const timer = window.setTimeout(() => {
+      channel.close();
+      reject(new Error("snapshot timeout"));
+    }, 2_000);
+    channel.onmessage = (event) => {
+      const message = event.data as Record<string, unknown>;
+      if (message.kind !== "snapshot_response" || message.requestId !== requestId) return;
+      window.clearTimeout(timer);
+      channel.close();
+      resolve(message.workerSnapshot as Record<string, unknown>);
+    };
+    channel.postMessage({
+      kind: "snapshot_request",
+      requestId,
+      sourceWindowId: "playwright-snapshot-peer",
+      sourceIsViewer: true,
+      sentAt: Date.now(),
+    });
+  }));
+}
+
+async function workerProbeX(page: Page): Promise<number> {
+  const snapshot = await exportWorkerSnapshot(page);
+  const bodyState = snapshot.bodyState as Record<string, JsonPacket> | undefined;
+  return Number(bodyState?.["1"]?.x);
+}
+
+test("responsive viewport and DPR matrix keeps the shell bounded", async ({ browser }) => {
+  test.setTimeout(90_000);
+  const cases = [
+    { width: 1920, height: 1080, dpr: 1 },
+    { width: 1440, height: 900, dpr: 1 },
+    { width: 1024, height: 768, dpr: 1 },
+    { width: 1023, height: 768, dpr: 1 },
+    { width: 768, height: 1024, dpr: 1 },
+    { width: 1440, height: 900, dpr: 2 },
+    { width: 768, height: 1024, dpr: 2 },
+    { width: 342, height: 192, dpr: 4 },
+  ];
+
+  for (const item of cases) {
+    const context = await browser.newContext({
+      viewport: { width: item.width, height: item.height },
+      deviceScaleFactor: item.dpr,
+      reducedMotion: "reduce",
+    });
+    const page = await context.newPage();
+    await seedDashboard(page);
+    const metrics = await page.evaluate(() => {
+      const viewer = document.querySelector<HTMLElement>("[data-testid='three-viewer']");
+      const canvas = viewer?.querySelector<HTMLCanvasElement>("canvas");
+      const rect = canvas?.getBoundingClientRect();
+      const toolbar = document.querySelector<HTMLElement>("[data-testid='dashboard-toolbar']");
+      return {
+        dpr: window.devicePixelRatio,
+        documentWidth: document.documentElement.scrollWidth,
+        viewportWidth: document.documentElement.clientWidth,
+        canvasRatio: rect && canvas ? canvas.width / Math.max(1, rect.width) : 0,
+        desktopGrid: Boolean(document.querySelector(".grid-stack")),
+        tabletTools: Boolean(document.querySelector(".tablet-tools")),
+        viewerHeight: rect?.height || 0,
+        toolbarScrollable: Boolean(toolbar && toolbar.scrollHeight > toolbar.clientHeight),
+      };
+    });
+    expect(metrics.documentWidth).toBe(metrics.viewportWidth);
+    expect(metrics.dpr).toBe(item.dpr);
+    expect(metrics.canvasRatio).toBeCloseTo(Math.min(item.dpr, 2), 1);
+    expect(metrics.desktopGrid).toBe(item.width >= 1024);
+    expect(metrics.tabletTools).toBe(item.width < 1024);
+    expect(metrics.viewerHeight).toBeGreaterThan(24);
+    if (item.height <= 240) expect(metrics.toolbarScrollable).toBe(true);
+    await context.close();
+  }
+});
+
+test("toolbar and fixed body table do not reflow when telemetry formats change", async ({ page }, testInfo) => {
+  await page.setViewportSize({ width: 1440, height: 900 });
+  const mock = await openMockDashboard(page);
+  mock.send(initPacket(false));
+  mock.send(statePacket(1, { x: 0.01001, ax: null }));
+  await expect(page.locator("tr.body-row")).toHaveCount(2);
+
+  const toolbar = page.getByTestId("dashboard-toolbar");
+  const table = page.getByTestId("body-table");
+  const scroller = page.getByTestId("body-table-scroll");
+  const probeRow = page.locator("tr.body-row").filter({ hasText: "Probe-Alpha" });
+  await expect(probeRow).toHaveCount(1);
+  const relativeHeight = await toolbar.evaluate((element) => element.getBoundingClientRect().height);
+
+  await scroller.evaluate((element) => { element.scrollLeft = 640; });
+  const baseline = await page.evaluate(() => {
+    const targetTable = document.querySelector<HTMLElement>("[data-testid='body-table']")!;
+    const targetScroller = document.querySelector<HTMLElement>("[data-testid='body-table-scroll']")!;
+    const row = Array.from(document.querySelectorAll<HTMLElement>("tr.body-row")).find((item) => item.textContent?.includes("Probe-Alpha"))!;
+    return {
+      tableWidth: targetTable.getBoundingClientRect().width,
+      rowHeight: row.getBoundingClientRect().height,
+      nameWidth: row.querySelector<HTMLElement>("td")!.getBoundingClientRect().width,
+      scrollLeft: targetScroller.scrollLeft,
+    };
+  });
+  expect(baseline.scrollLeft).toBeGreaterThan(0);
+  expect(baseline.nameWidth).toBeLessThan(260);
+  const stickyGroup = await page.evaluate(() => {
+    const scrollerRect = document.querySelector<HTMLElement>("[data-testid='body-table-scroll']")!.getBoundingClientRect();
+    const groupRect = document.querySelector<HTMLElement>("tbody[data-group='star'] .group-toggle")!.getBoundingClientRect();
+    return { scrollerLeft: scrollerRect.left, groupLeft: groupRect.left };
+  });
+  expect(stickyGroup.groupLeft).toBeGreaterThanOrEqual(stickyGroup.scrollerLeft);
+
+  mock.send(initPacket(true));
+  mock.send(statePacket(123_456_789_012, { x: 0.00999, ax: -9.999e-14 }));
+  await expect.poll(() => workerProbeX(page)).toBe(0.00999);
+  await expect(probeRow.locator("td").nth(3)).toHaveText("9.990e-3");
+  const absoluteHeight = await toolbar.evaluate((element) => element.getBoundingClientRect().height);
+  expect(absoluteHeight).toBe(relativeHeight);
+
+  const changed = await page.evaluate(() => {
+    const targetTable = document.querySelector<HTMLElement>("[data-testid='body-table']")!;
+    const targetScroller = document.querySelector<HTMLElement>("[data-testid='body-table-scroll']")!;
+    const row = Array.from(document.querySelectorAll<HTMLElement>("tr.body-row")).find((item) => item.textContent?.includes("Probe-Alpha"))!;
+    return {
+      tableWidth: targetTable.getBoundingClientRect().width,
+      rowHeight: row.getBoundingClientRect().height,
+      nameWidth: row.querySelector<HTMLElement>("td")!.getBoundingClientRect().width,
+      scrollLeft: targetScroller.scrollLeft,
+    };
+  });
+  expect(changed.tableWidth).toBeCloseTo(baseline.tableWidth, 5);
+  expect(changed.rowHeight).toBeCloseTo(baseline.rowHeight, 5);
+  expect(changed.nameWidth).toBeCloseTo(baseline.nameWidth, 5);
+  expect(changed.scrollLeft).toBe(baseline.scrollLeft);
+
+  const catalogUpdates = await page.locator(".bodies-panel").getAttribute("data-catalog-updates");
+  mock.send(statePacket(123_456_789_013, { x: 42.25, ax: null }));
+  await expect.poll(() => workerProbeX(page)).toBe(42.25);
+  await expect(probeRow.locator("td").nth(3)).toHaveText("42.25");
+  await expect(page.locator(".bodies-panel")).toHaveAttribute("data-catalog-updates", catalogUpdates!);
+
+  await page.getByTestId("distance-unit").selectOption("AU");
+  await page.getByTestId("time-unit").selectOption("yr");
+  expect(await toolbar.evaluate((element) => element.getBoundingClientRect().height)).toBe(relativeHeight);
+  expect(await table.evaluate((element) => element.getBoundingClientRect().width)).toBeCloseTo(baseline.tableWidth, 5);
+  expect(await scroller.evaluate((element) => element.scrollLeft)).toBe(baseline.scrollLeft);
+  await page.screenshot({ path: testInfo.outputPath("desktop-mock-stream.png"), fullPage: false });
+
+  mock.send({
+    ...initPacket(true),
+    bodies: [
+      ...SAMPLE_BODIES,
+      { idx: 2, id: "Lander-Beta", m: 100, r: 0.01, tags: { group: "lander" } },
+    ],
+  });
+  await expect(page.locator("tr.body-row")).toHaveCount(3);
+  await expect(page.locator("tbody[data-group='lander']")).toContainText("Lander-Beta");
+  await expect(page.locator(".bodies-panel .panel-header .muted")).toContainText("3/3");
+});
+
+test("a viewer frame is applied once and tablet drawers suspend Orbit controls", async ({ page }, testInfo) => {
+  await page.setViewportSize({ width: 1440, height: 900 });
+  const mock = await seedDashboard(page);
+  await expect.poll(() => viewerApplyCount(page)).toBeGreaterThan(0);
+  const before = await viewerApplyCount(page);
+  mock.send(statePacket(13.5, { x: -9.99e9, ax: 0.00999 }));
+  await expect.poll(() => viewerApplyCount(page)).toBe(before + 1);
+  const snapshot = await exportWorkerSnapshot(page);
+  expect(snapshot.energyHistory).toHaveLength(2);
+  await expect(page.locator(".energy-panel .panel-header .muted")).toHaveText("2 samples");
+
+  const viewer = page.getByTestId("three-viewer");
+  const zoomFromHud = async (): Promise<number> => {
+    const text = await viewer.locator(".orbit-hud").innerText();
+    return Number(text.match(/zoom\s+([\d.]+)x/)?.[1] || 0);
+  };
+  const initialZoom = await zoomFromHud();
+  await expect(viewer).toHaveAttribute("data-grid-axes", "xy");
+  await viewer.hover();
+  await page.mouse.wheel(0, -500);
+  await expect.poll(zoomFromHud).toBeGreaterThan(initialZoom);
+  const userZoom = await zoomFromHud();
+
+  await page.setViewportSize({ width: 1023, height: 768 });
+  await expect(page.locator(".tablet-tools")).toBeVisible();
+  await expect.poll(zoomFromHud).toBeCloseTo(userZoom, 2);
+  const dataButton = page.getByRole("button", { name: "Data", exact: true });
+  await expect(dataButton).toHaveCount(1);
+  await dataButton.click();
+  await expect(page.locator("dialog.tablet-drawer[open]")).toBeVisible();
+  await expect(page.getByTestId("three-viewer")).toHaveAttribute("data-controls-enabled", "false");
+  await page.screenshot({ path: testInfo.outputPath("tablet-data-drawer.png"), fullPage: false });
+
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await expect(page.locator(".grid-stack")).toBeVisible();
+  await expect.poll(zoomFromHud).toBeCloseTo(userZoom, 2);
+  await page.setViewportSize({ width: 1023, height: 768 });
+  await expect(page.locator("dialog.tablet-drawer[open]")).toHaveCount(0);
+  await expect(page.getByTestId("three-viewer")).toHaveAttribute("data-controls-enabled", "true");
+
+  await dataButton.click();
+  await expect(page.locator("dialog.tablet-drawer[open]")).toBeVisible();
+  await page.getByRole("button", { name: "Close", exact: true }).click();
+  await expect(page.getByTestId("three-viewer")).toHaveAttribute("data-controls-enabled", "true");
+});
+
+test("trajectory draft survives responsive remounts and drawer tab changes", async ({ page }) => {
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await seedDashboard(page);
+  const horizonInput = (scope: ReturnType<typeof page.locator>) => scope.getByLabel(/^Horizon s$/);
+  await expect(horizonInput(page.locator(".trajectory-panel"))).toHaveValue("86400");
+  await expect(page.locator(".trajectory-panel").getByLabel("Table Hz")).toHaveValue("4");
+  await horizonInput(page.locator(".trajectory-panel")).fill("12345");
+
+  await page.setViewportSize({ width: 1023, height: 768 });
+  await page.getByRole("button", { name: "Trajectory", exact: true }).click();
+  const drawer = page.locator("dialog.tablet-drawer[open]");
+  await expect(horizonInput(drawer)).toHaveValue("12345");
+  await drawer.getByRole("button", { name: "Data", exact: true }).click();
+  await drawer.getByRole("button", { name: "Trajectory", exact: true }).click();
+  await expect(horizonInput(drawer)).toHaveValue("12345");
+
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await expect(horizonInput(page.locator(".trajectory-panel"))).toHaveValue("12345");
+});
+
+test("desktop layout survives tablet round-trips and ignores legacy v2 coordinates", async ({ page }) => {
+  await page.addInitScript(() => {
+    localStorage.setItem("cde2.panelLayout.v2", JSON.stringify([{ id: "orbit", x: 9, y: 30, w: 2, h: 2 }]));
+  });
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await seedDashboard(page);
+  const orbit = page.locator(".grid-stack-item[gs-id='orbit']");
+  await expect(orbit).toHaveCount(1);
+  await expect(orbit).toHaveAttribute("gs-x", "0");
+  await expect(orbit).toHaveAttribute("gs-w", "8");
+  await expect(orbit).toHaveAttribute("gs-h", "8");
+
+  await page.setViewportSize({ width: 1023, height: 768 });
+  await expect(page.locator(".tablet-tools")).toBeVisible();
+  const savedLayout = await page.evaluate(() => localStorage.getItem("cde2.panelLayout.v3"));
+  expect(savedLayout).not.toBeNull();
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await expect(orbit).toBeVisible();
+  await expect(orbit).toHaveAttribute("gs-w", "8");
+  expect(await page.evaluate(() => localStorage.getItem("cde2.panelLayout.v3"))).toBe(savedLayout);
+  await page.reload();
+  await expect(page.locator(".grid-stack-item[gs-id='orbit']")).toHaveAttribute("gs-w", "8");
+});
+
+test("maneuver duration stays canonical and draft edits invalidate the preview", async ({ page }) => {
+  await page.setViewportSize({ width: 1440, height: 900 });
+  const mock = await seedDashboard(page);
+  const panel = page.locator(".maneuver-panel");
+  const duration = panel.getByLabel("Duration s", { exact: true });
+  await expect(duration).toHaveValue("60");
+  await page.getByTestId("time-unit").selectOption("min");
+  const durationMinutes = panel.getByLabel("Duration min", { exact: true });
+  await expect(durationMinutes).toHaveValue("1");
+
+  const preview = panel.getByRole("button", { name: "Preview", exact: true });
+  await expect(preview).toBeEnabled();
+  await preview.click();
+  await expect.poll(() => mock.commands.some((item) => item.command === "plan_finite_burn")).toBe(true);
+  const planCommand = [...mock.commands].reverse().find((item) => item.command === "plan_finite_burn");
+  expect(planCommand?.duration_s).toBe(60);
+  mock.send({
+    type: "maneuver_plan",
+    ok: true,
+    command: "plan_finite_burn",
+    source_index: 1,
+    body_id: SAMPLE_BODIES[1].id,
+    burn_id: "preview-1",
+    trail: { dt: 1, points: [[0, 0.01001, 0, 0], [1, 0.02, 0, 0]] },
+  });
+  const commit = panel.getByRole("button", { name: "Commit", exact: true });
+  await expect(commit).toBeEnabled();
+  await panel.getByLabel("Thrust N", { exact: true }).fill("1001");
+  await expect(commit).toBeDisabled();
+  await expect(panel.locator(".result-strip")).toContainText("preview stale");
+});
+
+test("unknown events keep stable ids, a 500 item cap, and a 50 row view", async ({ page }) => {
+  await page.setViewportSize({ width: 1440, height: 900 });
+  const mock = await seedDashboard(page);
+  for (let index = 0; index < 501; index += 1) {
+    mock.send({ type: `telemetry_extension_${index}`, value: index, note: "extension payload" });
+  }
+  const panel = page.locator(".events-panel");
+  await expect(panel.locator(".panel-header .muted")).toHaveText("500/500");
+  const rows = panel.locator(".event-row");
+  await expect(rows).toHaveCount(50);
+  const ids = await rows.evaluateAll((elements) => elements.map((element) => Number((element as HTMLElement).dataset.eventId)));
+  expect(new Set(ids).size).toBe(50);
+  expect(ids).toEqual([...ids].sort((left, right) => left - right));
+  await expect(rows.last()).toContainText("telemetry_extension_500");
+  await expect(rows.last().locator(".event-label")).toHaveText("telemetry_extension_500");
+});
+
+async function openPopoutHarness(browser: Browser): Promise<void> {
+  const context = await browser.newContext({ viewport: { width: 1440, height: 900 } });
+  const sockets: WebSocketRoute[] = [];
+  await context.routeWebSocket(/\/ws$/, (socket) => { sockets.push(socket); });
+  const page = await context.newPage();
+  const pageErrors: string[] = [];
+  page.on("pageerror", (error) => pageErrors.push(error.message));
+  await page.goto("/static/");
+  await expect.poll(() => sockets.length).toBe(1);
+  sockets[0]!.send(JSON.stringify(initPacket(true)));
+  sockets[0]!.send(JSON.stringify(statePacket(20)));
+  await expect(page.locator("tr.body-row")).toHaveCount(2);
+  await page.evaluate(() => {
+    const channel = new BroadcastChannel("cde2.dashboard.sync.v1");
+    channel.postMessage({
+      kind: "shared_settings",
+      sourceWindowId: "legacy-v1-peer",
+      sourceIsViewer: false,
+      sentAt: Date.now(),
+      syncVersion: 1,
+      settings: {
+        distanceUnit: "Mm",
+        timeUnit: "h",
+        sceneDistanceUnit: "km",
+        projection: "yz",
+        globalTrajectory: { futureHorizon: 7_200, futureSamples: 64, maxTrail: 120 },
+      },
+    });
+    channel.close();
+  });
+  await expect(page.getByTestId("distance-unit")).toHaveValue("Mm");
+  await expect(page.getByTestId("time-unit")).toHaveValue("h");
+  await expect(page.getByTestId("three-viewer")).toHaveAttribute("data-projection", "yz");
+  await page.evaluate(() => {
+    const channel = new BroadcastChannel("cde2.dashboard.sync.v1");
+    channel.postMessage({
+      kind: "camera_state",
+      sourceWindowId: "malformed-peer",
+      syncVersion: 1,
+      cameraState: { zoom: 1 },
+    });
+    channel.close();
+  });
+  await page.waitForTimeout(50);
+  expect(pageErrors).toEqual([]);
+  const popupPromise = page.waitForEvent("popup");
+  await page.getByRole("button", { name: "Popout", exact: true }).click();
+  const popup = await popupPromise;
+  await expect.poll(() => sockets.length).toBe(2);
+  sockets[1]!.send(JSON.stringify(initPacket(true)));
+  sockets[1]!.send(JSON.stringify(statePacket(20)));
+  await expect(popup.getByTestId("three-viewer")).toBeVisible();
+
+  const probeRow = page.locator("tr.body-row").filter({ hasText: "Probe-Alpha" });
+  await probeRow.click({ button: "right" });
+  await page.getByRole("button", { name: "聚焦视角", exact: true }).click();
+  await page.getByRole("button", { name: "XZ", exact: true }).click();
+  await expect(popup.locator(".orbit-hud")).toContainText("focus Probe-Alpha");
+  await expect(popup.getByRole("button", { name: "XZ", exact: true })).toHaveClass(/active/);
+  await expect(page.getByTestId("three-viewer")).toHaveAttribute("data-projection", "xz");
+  await expect(popup.getByTestId("three-viewer")).toHaveAttribute("data-projection", "xz");
+  await context.close();
+}
+
+test("popout receives focus, projection, and camera state through the existing channel", async ({ browser }) => {
+  test.setTimeout(60_000);
+  await openPopoutHarness(browser);
+});

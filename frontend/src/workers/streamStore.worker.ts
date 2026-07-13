@@ -1,6 +1,44 @@
+type AnyRecord = Record<string, any>;
+type TrailPoint = AnyRecord;
+type Trail = TrailPoint[] & { _lastSampleT?: number | null };
+
+interface WorkerState {
+  bodies: AnyRecord[];
+  bodyMeta: Map<string, AnyRecord>;
+  bodyState: Map<string, AnyRecord>;
+  bodyOrbit: Map<string, AnyRecord>;
+  trails: Map<string, Trail>;
+  futureTrails: Map<string, AnyRecord>;
+  maneuverTrails: Map<string, AnyRecord>;
+  simTime: number;
+  G: number;
+  streamInfo: AnyRecord;
+  runtimeTiming: AnyRecord;
+  energyHistory: AnyRecord[];
+  totalHistoryPoints: number;
+  futureAvailableHorizon: number;
+  futureDt: number;
+  futureSourceTime: number;
+  version: number;
+  catalogVersion: number;
+}
+
+interface WorkerConfig extends AnyRecord {
+  nextHistoryCompactT: number;
+  defaultTrajectory: AnyRecord;
+  bodyTrajectory: Record<string, AnyRecord>;
+  focusBodyIdx: any;
+  referenceBodyIdx: any;
+  displayFrameOverrides: Record<string, AnyRecord>;
+  viewExtentOverride: number | null;
+  seekPreviewTargetTime: number | null;
+  tableIntervalMs: number;
+  viewerIntervalMs: number;
+}
+
 const GROUP_ORDER = ["star", "planet", "dwarf_planet", "moon", "asteroid", "kbo", "ship", "probe", "debris", "unknown"];
 const ORBIT_KEYS = ["a", "e", "inc", "Omega", "omega", "f", "P", "n", "h", "d", "v", "rhill", "r_peri", "r_apo"];
-const DISPLAY_PARENT_IDS = {
+const DISPLAY_PARENT_IDS: Record<string, string[]> = {
   mercury: ["sun"],
   venus: ["sun"],
   earth: ["sun"],
@@ -47,7 +85,7 @@ const DISPLAY_PARENT_IDS = {
   sedna: ["sun"],
 };
 
-const state = {
+const state: WorkerState = {
   bodies: [],
   bodyMeta: new Map(),
   bodyState: new Map(),
@@ -61,10 +99,14 @@ const state = {
   runtimeTiming: { time_scale: 1, output_fps: 30, dt_out: 1 / 30, paused: false },
   energyHistory: [],
   totalHistoryPoints: 0,
+  futureAvailableHorizon: 0,
+  futureDt: 0,
+  futureSourceTime: 0,
   version: 0,
+  catalogVersion: 0,
 };
 
-const config = {
+const config: WorkerConfig = {
   nextHistoryCompactT: 0,
   defaultTrajectory: {
     maxTrail: 300,
@@ -76,7 +118,6 @@ const config = {
     historyFarInterval: 60,
     futureHorizon: 86400,
     futureSamples: 720,
-    futureSmooth: true,
   },
   bodyTrajectory: {},
   focusBodyIdx: null,
@@ -88,15 +129,16 @@ const config = {
   viewerIntervalMs: 50,
 };
 
-let viewerTimer = null;
-let tableTimer = null;
+let viewerTimer: ReturnType<typeof setTimeout> | null = null;
+let tableTimer: ReturnType<typeof setTimeout> | null = null;
 let lastViewerPostAt = 0;
 let lastTablePostAt = 0;
+let lastTableCatalogVersion = -1;
 const FUTURE_MAGIC = "CDE2FT1\u0000";
 const FUTURE_PREFIX_BYTES = 16;
 const decoder = new TextDecoder();
 
-function sanitizeTrajectorySettings(settings, fallback = config.defaultTrajectory) {
+function sanitizeTrajectorySettings(settings: any, fallback: any = config.defaultTrajectory) {
   const source = settings || {};
   return {
     maxTrail: Math.max(1, Math.floor(num(source.maxTrail, fallback.maxTrail))),
@@ -108,31 +150,30 @@ function sanitizeTrajectorySettings(settings, fallback = config.defaultTrajector
     historyFarInterval: Math.max(0, num(source.historyFarInterval, fallback.historyFarInterval)),
     futureHorizon: Math.max(0, num(source.futureHorizon, fallback.futureHorizon)),
     futureSamples: Math.max(2, Math.floor(num(source.futureSamples, fallback.futureSamples))),
-    futureSmooth: source.futureSmooth == null ? fallback.futureSmooth !== false : Boolean(source.futureSmooth),
   };
 }
 
-function trajectorySettingsForBody(idx) {
+function trajectorySettingsForBody(idx: any) {
   return config.bodyTrajectory[String(idx)] || config.defaultTrajectory;
 }
 
-function num(value, fallback = 0) {
+function num(value: any, fallback: any = 0) {
   const parsed = Number(value);
   return Number.isFinite(parsed) ? parsed : fallback;
 }
 
-function sameBodyIndex(a, b) {
+function sameBodyIndex(a: any, b: any) {
   if (a == null || b == null || a === "" || b === "") return false;
   const aa = Number(a);
   const bb = Number(b);
   return Number.isFinite(aa) && Number.isFinite(bb) && aa === bb;
 }
 
-function normalizeBodyId(value) {
+function normalizeBodyId(value: any) {
   return String(value || "").toLowerCase().replace(/\s+/g, "_");
 }
 
-function sanitizeDisplayFrameOverride(value) {
+function sanitizeDisplayFrameOverride(value: any) {
   if (value == null) return null;
   if (typeof value === "string") {
     const mode = value.toLowerCase();
@@ -149,8 +190,8 @@ function sanitizeDisplayFrameOverride(value) {
   return null;
 }
 
-function sanitizeDisplayFrameOverrides(source) {
-  const out = {};
+function sanitizeDisplayFrameOverrides(source: any) {
+  const out: AnyRecord = {};
   if (!source || typeof source !== "object") return out;
   for (const [key, value] of Object.entries(source)) {
     const idx = Number(key);
@@ -160,19 +201,19 @@ function sanitizeDisplayFrameOverrides(source) {
   return out;
 }
 
-function bodyMetaByIdx(idx) {
+function bodyMetaByIdx(idx: any) {
   return state.bodyMeta.get(String(idx)) || null;
 }
 
-function bodyName(idx) {
+function bodyName(idx: any) {
   return bodyMetaByIdx(idx)?.id || `body ${idx}`;
 }
 
-function bodyStateByIdx(idx) {
+function bodyStateByIdx(idx: any) {
   return state.bodyState.get(String(idx)) || null;
 }
 
-function bodyIdCandidates(meta) {
+function bodyIdCandidates(meta: any) {
   const current = bodyStateByIdx(meta?.idx);
   const tags = meta?.tags && typeof meta.tags === "object" ? meta.tags : {};
   return [
@@ -189,7 +230,7 @@ function bodyIdCandidates(meta) {
   ].map(normalizeBodyId).filter(Boolean);
 }
 
-function bodyIdxById(value) {
+function bodyIdxById(value: any) {
   const wanted = normalizeBodyId(value);
   if (!wanted) return null;
   for (const meta of state.bodies) {
@@ -198,19 +239,19 @@ function bodyIdxById(value) {
   return null;
 }
 
-function bodyMass(meta) {
+function bodyMass(meta: any) {
   const current = bodyStateByIdx(meta?.idx) || {};
   const mass = current.m != null ? num(current.m) : num(meta?.m);
   return Number.isFinite(mass) ? mass : 0;
 }
 
-function futureTrailLength(trail) {
+function futureTrailLength(trail: any) {
   if (!trail) return 0;
   if (trail.data instanceof Float64Array) return Math.max(0, Number(trail.count) || 0);
   return Array.isArray(trail.points) ? trail.points.length : 0;
 }
 
-function futurePointAt(trail, index) {
+function futurePointAt(trail: any, index: any) {
   if (!trail) return null;
   if (trail.data instanceof Float64Array) {
     const count = futureTrailLength(trail);
@@ -226,12 +267,12 @@ function futurePointAt(trail, index) {
   return Array.isArray(trail.points) ? trail.points[index] || null : null;
 }
 
-function futurePointTime(trail, index) {
+function futurePointTime(trail: any, index: any) {
   const point = futurePointAt(trail, index);
   return point ? point.t : null;
 }
 
-function classifyBody(mass, tags) {
+function classifyBody(mass: any, tags: any) {
   if (tags?.group) return tags.group;
   if (mass <= 0) return "probe";
   if (mass >= 1e28) return "star";
@@ -240,18 +281,18 @@ function classifyBody(mass, tags) {
   return "debris";
 }
 
-function bodyGroup(meta) {
+function bodyGroup(meta: any) {
   const current = state.bodyState.get(String(meta.idx)) || {};
   const mass = current.m != null ? num(current.m) : num(meta.m);
   return meta.group || meta.tags?.group || classifyBody(mass, meta.tags);
 }
 
-function currentRadius(body, meta, scale) {
+function currentRadius(body: any, meta: any, scale: any) {
   const radius = body?.r != null ? num(body.r) : num(meta?.r);
   return radius > 0 ? radius * scale : 0;
 }
 
-function defaultVisual(radius = 0) {
+function defaultVisual(radius: any = 0) {
   const r = Math.max(num(radius), 1.0e-9);
   return {
     geometry: "sphere",
@@ -260,22 +301,22 @@ function defaultVisual(radius = 0) {
   };
 }
 
-function bodyVisual(body, meta) {
+function bodyVisual(body: any, meta: any) {
   const visual = body?.visual && typeof body.visual === "object" ? body.visual : meta?.visual;
   if (visual && typeof visual === "object") return visual;
   const radius = body?.r != null ? body.r : meta?.r;
   return defaultVisual(radius);
 }
 
-function point3D(body) {
+function point3D(body: any) {
   return { x: num(body?.x), y: num(body?.y), z: num(body?.z), t: body?.t };
 }
 
-function velocity3D(body) {
+function velocity3D(body: any) {
   return { x: num(body?.vx), y: num(body?.vy), z: num(body?.vz) };
 }
 
-function subtractPoint(a, b) {
+function subtractPoint(a: any, b: any) {
   return {
     x: num(a?.x) - num(b?.x),
     y: num(a?.y) - num(b?.y),
@@ -285,20 +326,20 @@ function subtractPoint(a, b) {
 }
 
 function nullOrbit() {
-  const out = {};
+  const out: AnyRecord = {};
   for (const key of ORBIT_KEYS) out[key] = null;
   return out;
 }
 
-function vecFromKeys(item, x, y, z) {
+function vecFromKeys(item: any, x: any, y: any, z: any) {
   return [num(item?.[x]), num(item?.[y]), num(item?.[z])];
 }
 
-function dot3(a, b) {
+function dot3(a: any, b: any) {
   return a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
 }
 
-function cross3(a, b) {
+function cross3(a: any, b: any) {
   return [
     a[1] * b[2] - a[2] * b[1],
     a[2] * b[0] - a[0] * b[2],
@@ -306,28 +347,28 @@ function cross3(a, b) {
   ];
 }
 
-function norm3(a) {
+function norm3(a: any) {
   return Math.sqrt(dot3(a, a));
 }
 
-function scale3(a, scale) {
+function scale3(a: any, scale: any) {
   return [a[0] * scale, a[1] * scale, a[2] * scale];
 }
 
-function sub3(a, b) {
+function sub3(a: any, b: any) {
   return [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
 }
 
-function safeAcos(value) {
+function safeAcos(value: any) {
   return Math.acos(Math.max(-1, Math.min(1, value)));
 }
 
-function normalizeAngle(value) {
+function normalizeAngle(value: any) {
   const twoPi = Math.PI * 2;
   return ((value % twoPi) + twoPi) % twoPi;
 }
 
-function computeDisplayOrbit(body, primary) {
+function computeDisplayOrbit(body: any, primary: any) {
   if (!body || !primary) return nullOrbit();
   try {
     const r = sub3(vecFromKeys(body, "x", "y", "z"), vecFromKeys(primary, "x", "y", "z"));
@@ -407,7 +448,7 @@ function computeDisplayOrbit(body, primary) {
   }
 }
 
-function currentBodyPoint(idx) {
+function currentBodyPoint(idx: any) {
   const body = state.bodyState.get(String(idx));
   return body ? point3D(body) : null;
 }
@@ -417,7 +458,7 @@ function currentReferencePoint() {
   return currentBodyPoint(config.referenceBodyIdx);
 }
 
-function currentBodyVelocity(idx) {
+function currentBodyVelocity(idx: any) {
   const body = state.bodyState.get(String(idx));
   return body ? velocity3D(body) : null;
 }
@@ -427,37 +468,37 @@ function currentReferenceVelocity() {
   return currentBodyVelocity(config.referenceBodyIdx);
 }
 
-function relativeVelocityForBody(body) {
+function relativeVelocityForBody(body: any) {
   return subtractPoint(velocity3D(body), currentReferenceVelocity());
 }
 
-function vectorLengthSq(vec) {
+function vectorLengthSq(vec: any) {
   return num(vec?.x) * num(vec?.x) + num(vec?.y) * num(vec?.y) + num(vec?.z) * num(vec?.z);
 }
 
-function validDisplayReferenceIdx(targetIdx, refIdx) {
+function validDisplayReferenceIdx(targetIdx: any, refIdx: any) {
   if (refIdx == null) return false;
   if (sameBodyIndex(targetIdx, refIdx)) return false;
   return state.bodies.some((body) => sameBodyIndex(body.idx, refIdx));
 }
 
-function finiteBodyIndex(value) {
+function finiteBodyIndex(value: any) {
   if (value == null || value === "") return null;
   const parsed = Number(value);
   return Number.isFinite(parsed) ? parsed : null;
 }
 
-function displayFrameInertial(source = "inertial") {
+function displayFrameInertial(source: any = "inertial") {
   return { mode: "inertial", refIdx: null, refName: "inertial", source };
 }
 
-function displayFrameForRef(targetIdx, refIdx, mode, source) {
+function displayFrameForRef(targetIdx: any, refIdx: any, mode: any, source: any) {
   const numericRef = finiteBodyIndex(refIdx);
   if (!validDisplayReferenceIdx(targetIdx, numericRef)) return null;
   return { mode, refIdx: numericRef, refName: bodyName(numericRef), source };
 }
 
-function referenceFromIds(targetIdx, ids, mode, source) {
+function referenceFromIds(targetIdx: any, ids: any, mode: any, source: any) {
   for (const id of ids || []) {
     const refIdx = bodyIdxById(id);
     const frame = displayFrameForRef(targetIdx, refIdx, mode, source);
@@ -466,7 +507,7 @@ function referenceFromIds(targetIdx, ids, mode, source) {
   return null;
 }
 
-function referenceFromMetadata(meta) {
+function referenceFromMetadata(meta: any) {
   const targetIdx = Number(meta.idx);
   const tags = meta.tags && typeof meta.tags === "object" ? meta.tags : {};
   const current = bodyStateByIdx(targetIdx) || {};
@@ -493,7 +534,7 @@ function referenceFromMetadata(meta) {
   return null;
 }
 
-function referenceFromParentMap(meta) {
+function referenceFromParentMap(meta: any) {
   const targetIdx = Number(meta.idx);
   for (const id of bodyIdCandidates(meta)) {
     const frame = referenceFromIds(targetIdx, DISPLAY_PARENT_IDS[id], "auto", "parent_map");
@@ -502,7 +543,7 @@ function referenceFromParentMap(meta) {
   return null;
 }
 
-function nearestMassiveReference(meta) {
+function nearestMassiveReference(meta: any) {
   const targetIdx = Number(meta.idx);
   const targetPoint = currentBodyPoint(targetIdx);
   if (!targetPoint) return null;
@@ -522,12 +563,12 @@ function nearestMassiveReference(meta) {
   return best ? displayFrameForRef(targetIdx, best.idx, "auto", "nearest_massive") : null;
 }
 
-function primaryReference(meta) {
+function primaryReference(meta: any) {
   if (!state.bodies.length) return null;
   return displayFrameForRef(Number(meta.idx), state.bodies[0].idx, "auto", "primary");
 }
 
-function autoDisplayFrame(meta) {
+function autoDisplayFrame(meta: any) {
   return referenceFromMetadata(meta)
     || referenceFromParentMap(meta)
     || nearestMassiveReference(meta)
@@ -535,7 +576,7 @@ function autoDisplayFrame(meta) {
     || displayFrameInertial("primary");
 }
 
-function resolveDisplayFrame(meta) {
+function resolveDisplayFrame(meta: any) {
   const targetIdx = Number(meta.idx);
   const override = config.displayFrameOverrides[String(targetIdx)];
   if (override?.mode === "inertial") return displayFrameInertial("manual");
@@ -546,7 +587,7 @@ function resolveDisplayFrame(meta) {
   return autoDisplayFrame(meta);
 }
 
-function tableBaseState(raw, meta) {
+function tableBaseState(raw: any, meta: any) {
   return {
     idx: meta.idx,
     id: raw?.id ?? meta.bodyId ?? meta.id,
@@ -560,12 +601,12 @@ function tableBaseState(raw, meta) {
   };
 }
 
-function relativeComponent(body, reference, key) {
+function relativeComponent(body: any, reference: any, key: any) {
   if (!reference) return body[key];
   return num(body[key]) - num(reference[key]);
 }
 
-function displayStateForBody(raw, meta, frame) {
+function displayStateForBody(raw: any, meta: any, frame: any) {
   const body = tableBaseState(raw, meta);
   const reference = frame.refIdx == null ? null : bodyStateByIdx(frame.refIdx);
   for (const key of ["x", "y", "z", "vx", "vy", "vz", "ax", "ay", "az", "gax", "gay", "gaz", "ngax", "ngay", "ngaz"]) {
@@ -575,9 +616,9 @@ function displayStateForBody(raw, meta, frame) {
 }
 
 function buildDisplayTableMaps() {
-  const displayBodyState = {};
-  const displayBodyOrbit = {};
-  const displayFrames = {};
+  const displayBodyState: AnyRecord = {};
+  const displayBodyOrbit: AnyRecord = {};
+  const displayFrames: AnyRecord = {};
   for (const meta of state.bodies) {
     const key = String(meta.idx);
     const raw = bodyStateByIdx(meta.idx);
@@ -590,7 +631,7 @@ function buildDisplayTableMaps() {
   return { displayBodyState, displayBodyOrbit, displayFrames };
 }
 
-function sameTime(a, b) {
+function sameTime(a: any, b: any) {
   if (a == null || b == null) return false;
   const aa = Number(a);
   const bb = Number(b);
@@ -599,7 +640,7 @@ function sameTime(a, b) {
   return Math.abs(aa - bb) <= scale * 1.0e-9;
 }
 
-function interpolatePoint(a, b, time) {
+function interpolatePoint(a: any, b: any, time: any) {
   const t0 = Number(a?.t);
   const t1 = Number(b?.t);
   const target = Number(time);
@@ -614,7 +655,7 @@ function interpolatePoint(a, b, time) {
   };
 }
 
-function trailPointAtTime(trail, time) {
+function trailPointAtTime(trail: any, time: any) {
   if (!Array.isArray(trail) || trail.length === 0 || time == null) return null;
   let lo = 0;
   let hi = trail.length - 1;
@@ -639,7 +680,7 @@ function focusCenterPoint() {
   return subtractPoint(focus, currentReferencePoint());
 }
 
-function referencePointForTrail(trail, index) {
+function referencePointForTrail(trail: any, index: any) {
   if (config.referenceBodyIdx == null) return null;
   const refTrail = state.trails.get(String(config.referenceBodyIdx)) || [];
   const point = trail?.[index];
@@ -650,16 +691,16 @@ function referencePointForTrail(trail, index) {
   return currentReferencePoint();
 }
 
-function toReferencePoint(point, trail = null, index = 0) {
+function toReferencePoint(point: any, trail: any = null, index: any = 0) {
   const ref = trail ? referencePointForTrail(trail, index) : currentReferencePoint();
   return subtractPoint(point, ref);
 }
 
-function toViewPoint(point, trail = null, index = 0) {
+function toViewPoint(point: any, trail: any = null, index: any = 0) {
   return subtractPoint(toReferencePoint(point, trail, index), focusCenterPoint());
 }
 
-function motionVectorFromTrail(point, trail) {
+function motionVectorFromTrail(point: any, trail: any) {
   if (!point || !Array.isArray(trail) || trail.length < 2) return null;
   const currentT = Number(point.t != null ? point.t : state.simTime);
   if (!Number.isFinite(currentT)) return null;
@@ -680,10 +721,10 @@ function motionVectorFromTrail(point, trail) {
   return vectorLengthSq(motion) > 1.0e-30 ? motion : null;
 }
 
-function futureTrailForBody(idx) {
+function futureTrailForBody(idx: any) {
   const direct = state.futureTrails.get(String(idx));
   const meta = bodyMetaByIdx(idx);
-  if (futureTrailLength(direct) > 0 && (!meta || !direct.id || normalizeBodyId(direct.id) === normalizeBodyId(meta.id))) return direct;
+  if (direct && futureTrailLength(direct) > 0 && (!meta || !direct.id || normalizeBodyId(direct.id) === normalizeBodyId(meta.id))) return direct;
   if (!meta) return direct || null;
   const targetId = normalizeBodyId(meta.id);
   for (const trail of state.futureTrails.values()) {
@@ -692,10 +733,10 @@ function futureTrailForBody(idx) {
   return direct || null;
 }
 
-function maneuverTrailForBody(idx) {
+function maneuverTrailForBody(idx: any) {
   const direct = state.maneuverTrails.get(String(idx));
   const meta = bodyMetaByIdx(idx);
-  if (futureTrailLength(direct) > 0 && (!meta || !direct.id || normalizeBodyId(direct.id) === normalizeBodyId(meta.id))) return direct;
+  if (direct && futureTrailLength(direct) > 0 && (!meta || !direct.id || normalizeBodyId(direct.id) === normalizeBodyId(meta.id))) return direct;
   if (!meta) return direct || null;
   const targetId = normalizeBodyId(meta.id);
   for (const trail of state.maneuverTrails.values()) {
@@ -704,13 +745,13 @@ function maneuverTrailForBody(idx) {
   return direct || null;
 }
 
-function sameFutureTime(a, b) {
+function sameFutureTime(a: any, b: any) {
   if (a == null || b == null) return false;
   const scale = Math.max(1, Math.abs(a), Math.abs(b));
   return Math.abs(a - b) <= scale * 1.0e-9;
 }
 
-function interpolateFuturePoint(left, right, time) {
+function interpolateFuturePoint(left: any, right: any, time: any) {
   if (!left || !right || time == null) return null;
   const leftTime = Number(left.t);
   const rightTime = Number(right.t);
@@ -730,7 +771,7 @@ function interpolateFuturePoint(left, right, time) {
   };
 }
 
-function futurePointForBodyAt(idx, time) {
+function futurePointForBodyAt(idx: any, time: any) {
   const trail = futureTrailForBody(idx);
   const length = futureTrailLength(trail);
   if (length <= 0 || time == null) return null;
@@ -749,20 +790,20 @@ function futurePointForBodyAt(idx, time) {
   return null;
 }
 
-function referencePointForFuture(point) {
+function referencePointForFuture(point: any) {
   if (config.referenceBodyIdx == null) return null;
   return futurePointForBodyAt(config.referenceBodyIdx, point.t) || currentReferencePoint();
 }
 
-function toFutureReferencePoint(point) {
+function toFutureReferencePoint(point: any) {
   return subtractPoint(point, referencePointForFuture(point));
 }
 
-function toFutureViewPoint(point) {
+function toFutureViewPoint(point: any) {
   return subtractPoint(toFutureReferencePoint(point), focusCenterPoint());
 }
 
-function futureLowerBound(trail, time) {
+function futureLowerBound(trail: any, time: any) {
   let lo = 0;
   let hi = futureTrailLength(trail);
   while (lo < hi) {
@@ -774,7 +815,7 @@ function futureLowerBound(trail, time) {
   return lo;
 }
 
-function futureUpperBound(trail, time) {
+function futureUpperBound(trail: any, time: any) {
   let lo = 0;
   let hi = futureTrailLength(trail);
   while (lo < hi) {
@@ -786,13 +827,13 @@ function futureUpperBound(trail, time) {
   return lo;
 }
 
-function sampleWindow(source, first, last, maxPoints) {
+function sampleWindow(source: any, first: any, last: any, maxPoints: any) {
   const count = last - first + 1;
   if (count <= 0) return [];
   const limit = Math.max(2, Math.floor(maxPoints || count));
   const stride = Math.max(1, Math.ceil(count / limit));
   const out = [];
-  const getPoint = Array.isArray(source) ? (index) => source[index] : (index) => futurePointAt(source, index);
+  const getPoint = Array.isArray(source) ? (index: any) => source[index] : (index: any) => futurePointAt(source, index);
   for (let i = first; i <= last; i += stride) {
     const point = getPoint(i);
     if (point) out.push(point);
@@ -802,17 +843,12 @@ function sampleWindow(source, first, last, maxPoints) {
   return out;
 }
 
-function maybeSmoothFuturePoints(points, settings) {
-  // Sparse orbital samples must be fixed at the streamer; curve-fitting here can distort trajectories.
-  return points;
-}
-
-function visibleFuturePoints(idx) {
+function visibleFuturePoints(idx: any) {
   const trail = futureTrailForBody(idx);
   const settings = trajectorySettingsForBody(idx);
   const length = futureTrailLength(trail);
   if (length <= 0 || settings.futureHorizon <= 0) return [];
-  if (futurePointTime(trail, 0) == null) return maybeSmoothFuturePoints(sampleWindow(trail, 0, length - 1, settings.futureSamples), settings);
+  if (futurePointTime(trail, 0) == null) return sampleWindow(trail, 0, length - 1, settings.futureSamples);
   const start = num(state.simTime);
   const end = start + num(settings.futureHorizon);
   let first = futureLowerBound(trail, start - 1.0e-9);
@@ -824,15 +860,15 @@ function visibleFuturePoints(idx) {
   }
   const current = currentBodyPoint(idx);
   const windowPoints = sampleWindow(trail, first, last, settings.futureSamples);
-  if (!current) return maybeSmoothFuturePoints(windowPoints, settings);
+  if (!current) return windowPoints;
   const currentTime = num(state.simTime);
   const tolerance = Math.max(1, Math.abs(currentTime)) * 1.0e-9;
-  return maybeSmoothFuturePoints([{ t: currentTime, x: current.x, y: current.y, z: current.z }].concat(
+  return [{ t: currentTime, x: current.x, y: current.y, z: current.z }].concat(
     windowPoints.filter((point) => point.t == null || point.t > currentTime + tolerance),
-  ), settings);
+  );
 }
 
-function visibleManeuverPoints(idx) {
+function visibleManeuverPoints(idx: any) {
   const trail = maneuverTrailForBody(idx);
   const length = futureTrailLength(trail);
   if (length <= 0) return [];
@@ -844,7 +880,7 @@ function visibleManeuverPoints(idx) {
   return out;
 }
 
-function futureMotionVectorForBodyAt(idx, time) {
+function futureMotionVectorForBodyAt(idx: any, time: any) {
   const trail = futureTrailForBody(idx);
   const length = futureTrailLength(trail);
   if (length < 2 || time == null) return null;
@@ -889,7 +925,7 @@ function buildSeekPreviewEntries() {
   return entries;
 }
 
-function normalizeFuturePoint(point) {
+function normalizeFuturePoint(point: any): AnyRecord | null {
   if (Array.isArray(point)) {
     if (point.length >= 4) return { t: num(point[0]), x: num(point[1]), y: num(point[2]), z: num(point[3]) };
     if (point.length >= 3) return { t: null, x: num(point[0]), y: num(point[1]), z: num(point[2]) };
@@ -903,7 +939,7 @@ function normalizeFuturePoint(point) {
   return { t: num(point.t != null ? point.t : point.time), x: num(point.x), y: num(point.y), z: num(point.z) };
 }
 
-function applyFutureMetadata(packet) {
+function applyFutureMetadata(packet: any) {
   state.futureAvailableHorizon = num(packet.horizon);
   state.futureDt = num(packet.dt);
   state.futureSourceTime = num(packet.t0 != null ? packet.t0 : packet.t, state.simTime);
@@ -912,7 +948,7 @@ function applyFutureMetadata(packet) {
   scheduleTable(true);
 }
 
-function decodeFutureTrailsBinary(buffer) {
+function decodeFutureTrailsBinary(buffer: any) {
   const bytes = buffer instanceof ArrayBuffer ? new Uint8Array(buffer) : new Uint8Array(buffer.buffer, buffer.byteOffset || 0, buffer.byteLength);
   if (bytes.byteLength < FUTURE_PREFIX_BYTES) return null;
   const magic = decoder.decode(bytes.subarray(0, 8));
@@ -929,7 +965,7 @@ function decodeFutureTrailsBinary(buffer) {
   return { header, data };
 }
 
-function applyFutureTrailsBinary(buffer) {
+function applyFutureTrailsBinary(buffer: any) {
   const decoded = decodeFutureTrailsBinary(buffer);
   if (!decoded) return false;
   const { header, data } = decoded;
@@ -954,7 +990,7 @@ function applyFutureTrailsBinary(buffer) {
   return true;
 }
 
-function appendTrailPoint(idx, trail, point) {
+function appendTrailPoint(idx: any, trail: any, point: any) {
   if (!trail || !point) return;
   const settings = trajectorySettingsForBody(idx);
   const currentT = Number(point.t);
@@ -966,7 +1002,7 @@ function appendTrailPoint(idx, trail, point) {
     trail._lastSampleT = null;
     last = null;
   }
-  const pushPoint = (next) => {
+  const pushPoint = (next: any) => {
     trail.push(next);
     state.totalHistoryPoints += 1;
   };
@@ -994,7 +1030,7 @@ function appendTrailPoint(idx, trail, point) {
   trimTrail(idx, trail);
 }
 
-function trimTrail(idx, trail) {
+function trimTrail(idx: any, trail: any) {
   const settings = trajectorySettingsForBody(idx);
   if (trail && trail.length > settings.maxTrail) {
     const removed = trail.length - settings.maxTrail;
@@ -1004,7 +1040,7 @@ function trimTrail(idx, trail) {
   }
 }
 
-function refreshTrailSampleTime(trail) {
+function refreshTrailSampleTime(trail: any) {
   if (!trail) return;
   trail._lastSampleT = null;
   for (let i = trail.length - 1; i >= 0; i -= 1) {
@@ -1015,7 +1051,7 @@ function refreshTrailSampleTime(trail) {
   }
 }
 
-function compactTrailByAge(idx, trail, now, force) {
+function compactTrailByAge(idx: any, trail: any, now: any, force: any) {
   const settings = trajectorySettingsForBody(idx);
   if (!trail || trail.length < 3 || (!force && !settings.historyCompactEnabled)) return false;
   const nearAge = Math.max(0, num(settings.historyNearAge));
@@ -1023,7 +1059,7 @@ function compactTrailByAge(idx, trail, now, force) {
   const midInterval = Math.max(0, num(settings.historyMidInterval));
   const farInterval = Math.max(0, num(settings.historyFarInterval));
   const out = [];
-  const lastKeys = {};
+  const lastKeys: AnyRecord = {};
   let changed = false;
   const tail = trail[trail.length - 1];
   for (const point of trail) {
@@ -1068,7 +1104,7 @@ function compactTrailByAge(idx, trail, now, force) {
   return changed;
 }
 
-function compactHistory(force) {
+function compactHistory(force: any) {
   const now = num(state.simTime);
   let changed = false;
   for (const [idx, trail] of state.trails.entries()) {
@@ -1081,7 +1117,7 @@ function compactHistory(force) {
   }
 }
 
-function maybeCompactHistory(now) {
+function maybeCompactHistory(now: any) {
   const t = Number(now);
   if (!Number.isFinite(t)) return;
   if (t + 1.0e-9 < config.nextHistoryCompactT) return;
@@ -1090,11 +1126,11 @@ function maybeCompactHistory(now) {
   config.nextHistoryCompactT = t + Math.min(60, Math.max(5, far * 0.25));
 }
 
-function upsertBodyMeta(raw) {
+function upsertBodyMeta(raw: any) {
   if (raw == null || raw.idx == null) return null;
   const idx = raw.idx;
-  const tags = raw.tags && typeof raw.tags === "object" ? raw.tags : {};
   const previous = bodyMetaByIdx(idx);
+  const tags = raw.tags && typeof raw.tags === "object" ? raw.tags : (previous?.tags || {});
   const meta = {
     id: raw.display_name || raw.id || previous?.id || `body ${idx}`,
     bodyId: raw.body_id || raw.bodyId || raw.id || previous?.bodyId || "",
@@ -1105,6 +1141,7 @@ function upsertBodyMeta(raw) {
     visual: raw.visual && typeof raw.visual === "object" ? raw.visual : previous?.visual,
     group: raw.group || tags.group || previous?.group || classifyBody(num(raw.m != null ? raw.m : previous?.m), tags),
   };
+  if (JSON.stringify(previous || null) !== JSON.stringify(meta)) state.catalogVersion += 1;
   state.bodyMeta.set(String(idx), meta);
   if (!state.trails.has(String(idx))) state.trails.set(String(idx), []);
   return meta;
@@ -1114,7 +1151,7 @@ function rebuildBodiesFromMeta() {
   state.bodies = Array.from(state.bodyMeta.values()).sort((a, b) => num(a.idx) - num(b.idx));
 }
 
-function applyInit(packet) {
+function applyInit(packet: any) {
   state.streamInfo = {
     units: packet.units,
     G: packet.G,
@@ -1126,6 +1163,7 @@ function applyInit(packet) {
   const previousFocus = config.focusBodyIdx;
   const previousReference = config.referenceBodyIdx;
   state.bodyMeta.clear();
+  state.catalogVersion += 1;
   state.futureTrails.clear();
   for (const raw of packet.bodies || []) upsertBodyMeta(raw);
   rebuildBodiesFromMeta();
@@ -1145,7 +1183,7 @@ function applyInit(packet) {
   scheduleTable(true);
 }
 
-function applyState(packet) {
+function applyState(packet: any) {
   state.simTime = num(packet.t, state.simTime);
   for (const raw of packet.bodies || []) {
     upsertBodyMeta(raw);
@@ -1168,7 +1206,7 @@ function applyState(packet) {
   scheduleTable(false);
 }
 
-function applyFutureTrails(packet) {
+function applyFutureTrails(packet: any) {
   state.futureTrails.clear();
   for (const trail of packet.trails || []) {
     let idx = Number(trail.idx != null ? trail.idx : (trail.source_index != null ? trail.source_index : trail.sourceIndex));
@@ -1187,7 +1225,7 @@ function applyFutureTrails(packet) {
   applyFutureMetadata(packet);
 }
 
-function applyManeuverPacket(packet) {
+function applyManeuverPacket(packet: any) {
   const idx = Number(packet.source_index != null ? packet.source_index : packet.idx);
   const id = packet.body_id || packet.bodyId;
   if (!Number.isFinite(idx) && !id) {
@@ -1202,7 +1240,7 @@ function applyManeuverPacket(packet) {
   if (Number.isFinite(targetIdx) && packet.ok !== false && packet.trail && Array.isArray(packet.trail.points)) {
     const startTime = num(packet.start_time != null ? packet.start_time : packet.time, state.simTime);
     const dt = num(packet.trail.dt);
-    const points = packet.trail.points.map((point, index) => {
+    const points = packet.trail.points.map((point: any, index: any) => {
       const normalized = normalizeFuturePoint(point);
       if (!normalized) return null;
       if (normalized.t == null && Number.isFinite(dt)) normalized.t = startTime + dt * index;
@@ -1220,13 +1258,13 @@ function applyManeuverPacket(packet) {
   self.postMessage({ type: "event", event: packet });
 }
 
-function handleBinaryPacket(buffer) {
+function handleBinaryPacket(buffer: any) {
   if (!applyFutureTrailsBinary(buffer)) {
     self.postMessage({ type: "parse_error", error: "Unsupported binary stream packet" });
   }
 }
 
-function applyRuntimeTiming(packet) {
+function applyRuntimeTiming(packet: any) {
   const scale = num(packet.time_scale, state.runtimeTiming.time_scale);
   const fps = num(packet.output_fps, state.runtimeTiming.output_fps);
   const dt = num(packet.dt_out, state.runtimeTiming.dt_out);
@@ -1240,7 +1278,7 @@ function applyRuntimeTiming(packet) {
   scheduleTable(true);
 }
 
-function applyRuntimeSeek(packet) {
+function applyRuntimeSeek(packet: any) {
   const target = num(packet.target_time, NaN);
   if (packet.ok !== false && Number.isFinite(target)) state.simTime = target;
   if (packet.ok !== false && "paused" in packet) {
@@ -1250,7 +1288,7 @@ function applyRuntimeSeek(packet) {
   scheduleTable(true);
 }
 
-function handlePacket(packet) {
+function handlePacket(packet: any) {
   if (!packet || typeof packet !== "object") return;
   if (packet.type === "init") applyInit(packet);
   else if (packet.type === "state") applyState(packet);
@@ -1262,18 +1300,18 @@ function handlePacket(packet) {
   else if (packet.type === "end") {
     state.simTime = num(packet.t, state.simTime);
     scheduleTable(true);
-  }
+  } else self.postMessage({ type: "event", event: packet });
 }
 
-function ingestText(text) {
+function ingestText(text: any) {
   try {
     handlePacket(JSON.parse(text));
-  } catch (error) {
+  } catch (error: any) {
     self.postMessage({ type: "parse_error", error: error?.message || String(error) });
   }
 }
 
-function extentOfPoint(extent, point) {
+function extentOfPoint(extent: any, point: any) {
   return Math.max(extent, Math.abs(point.x), Math.abs(point.y), Math.abs(point.z));
 }
 
@@ -1293,13 +1331,13 @@ function computeFitExtent() {
   return extent;
 }
 
-function writeVec(out, offset, point, scale) {
+function writeVec(out: any, offset: any, point: any, scale: any) {
   out[offset] = point.x * scale;
   out[offset + 1] = point.z * scale;
   out[offset + 2] = -point.y * scale;
 }
 
-function buildLineArray(points, transform, scale) {
+function buildLineArray(points: any, transform: any, scale: any) {
   const out = new Float32Array(points.length * 3);
   for (let i = 0; i < points.length; i += 1) writeVec(out, i * 3, transform(points[i], i), scale);
   return out;
@@ -1355,21 +1393,21 @@ function buildViewerFrame() {
     }
 
     if (trail.length >= 2) {
-      const points = buildLineArray(trail, (trailPoint, index) => toViewPoint(trailPoint, trail, index), scale);
+      const points = buildLineArray(trail, (trailPoint: any, index: any) => toViewPoint(trailPoint, trail, index), scale);
       transfers.push(points.buffer);
       historySegments.push({ idx: meta.idx, group, points });
     }
 
     const futurePoints = visibleFuturePoints(meta.idx);
     if (futurePoints.length >= 2) {
-      const points = buildLineArray(futurePoints, (futurePoint) => toFutureViewPoint(futurePoint), scale);
+      const points = buildLineArray(futurePoints, (futurePoint: any) => toFutureViewPoint(futurePoint), scale);
       transfers.push(points.buffer);
       futureSegments.push({ idx: meta.idx, group, points });
     }
 
     const maneuverPoints = visibleManeuverPoints(meta.idx);
     if (maneuverPoints.length >= 2) {
-      const points = buildLineArray(maneuverPoints, (maneuverPoint) => toFutureViewPoint(maneuverPoint), scale);
+      const points = buildLineArray(maneuverPoints, (maneuverPoint: any) => toFutureViewPoint(maneuverPoint), scale);
       transfers.push(points.buffer);
       const maneuverTrail = maneuverTrailForBody(meta.idx);
       maneuverSegments.push({ idx: meta.idx, group, kind: maneuverTrail?.kind || "finite_burn_preview", points });
@@ -1434,14 +1472,14 @@ function buildViewerFrame() {
   return { frame, transfers };
 }
 
-function plainObjectFromMap(map) {
-  const out = {};
+function plainObjectFromMap(map: any) {
+  const out: AnyRecord = {};
   for (const [key, value] of map.entries()) out[key] = value;
   return out;
 }
 
 function exportTrailMap() {
-  const out = {};
+  const out: AnyRecord = {};
   for (const [key, trail] of state.trails.entries()) {
     out[key] = {
       points: Array.isArray(trail) ? trail.map((point) => ({ ...point })) : [],
@@ -1452,7 +1490,7 @@ function exportTrailMap() {
 }
 
 function exportFutureTrailMap() {
-  const out = {};
+  const out: AnyRecord = {};
   for (const [key, trail] of state.futureTrails.entries()) {
     const points = [];
     const length = futureTrailLength(trail);
@@ -1470,7 +1508,7 @@ function exportFutureTrailMap() {
 }
 
 function exportManeuverTrailMap() {
-  const out = {};
+  const out: AnyRecord = {};
   for (const [key, trail] of state.maneuverTrails.entries()) {
     const points = [];
     const length = futureTrailLength(trail);
@@ -1488,7 +1526,7 @@ function exportManeuverTrailMap() {
   return out;
 }
 
-function exportState(requestId = null) {
+function exportState(requestId: any = null) {
   self.postMessage({
     type: "export_state",
     requestId,
@@ -1513,19 +1551,19 @@ function exportState(requestId = null) {
   });
 }
 
-function importPlainMap(target, source) {
+function importPlainMap(target: any, source: any) {
   target.clear();
   if (!source || typeof source !== "object") return;
   for (const [key, value] of Object.entries(source)) target.set(String(key), value);
 }
 
-function importTrails(source) {
+function importTrails(source: any) {
   state.trails.clear();
   state.totalHistoryPoints = 0;
   if (!source || typeof source !== "object") return;
-  for (const [key, encoded] of Object.entries(source)) {
+  for (const [key, encoded] of Object.entries(source) as Array<[string, any]>) {
     const points = Array.isArray(encoded) ? encoded : encoded?.points;
-    const trail = (points || []).map((point) => ({ ...point }));
+    const trail = (points || []).map((point: any) => ({ ...point })) as Trail;
     trail._lastSampleT = encoded && !Array.isArray(encoded) ? encoded.lastSampleT : null;
     state.trails.set(String(key), trail);
     const settings = trajectorySettingsForBody(key);
@@ -1537,34 +1575,34 @@ function importTrails(source) {
   }
 }
 
-function importFutureTrails(source) {
+function importFutureTrails(source: any) {
   state.futureTrails.clear();
   if (!source || typeof source !== "object") return;
-  for (const [key, trail] of Object.entries(source)) {
+  for (const [key, trail] of Object.entries(source) as Array<[string, any]>) {
     state.futureTrails.set(String(key), {
       id: trail?.id || bodyName(key),
       kind: trail?.kind || "prediction",
-      points: Array.isArray(trail?.points) ? trail.points.map((point) => ({ ...point })) : [],
+      points: Array.isArray(trail?.points) ? trail.points.map((point: any) => ({ ...point })) : [],
     });
   }
 }
 
-function importManeuverTrails(source) {
+function importManeuverTrails(source: any) {
   state.maneuverTrails.clear();
   if (!source || typeof source !== "object") return;
-  for (const [key, trail] of Object.entries(source)) {
+  for (const [key, trail] of Object.entries(source) as Array<[string, any]>) {
     state.maneuverTrails.set(String(key), {
       id: trail?.id || bodyName(key),
       kind: trail?.kind || "finite_burn_preview",
       burnId: trail?.burnId || null,
-      points: Array.isArray(trail?.points) ? trail.points.map((point) => ({ ...point })) : [],
+      points: Array.isArray(trail?.points) ? trail.points.map((point: any) => ({ ...point })) : [],
     });
   }
 }
 
-function importState(snapshot) {
+function importState(snapshot: any) {
   if (!snapshot || typeof snapshot !== "object") return;
-  state.bodies = Array.isArray(snapshot.bodies) ? snapshot.bodies.map((body) => ({ ...body })) : [];
+  state.bodies = Array.isArray(snapshot.bodies) ? snapshot.bodies.map((body: any) => ({ ...body })) : [];
   importPlainMap(state.bodyMeta, snapshot.bodyMeta);
   if (state.bodyMeta.size === 0) {
     for (const body of state.bodies) upsertBodyMeta(body);
@@ -1578,17 +1616,19 @@ function importState(snapshot) {
   state.G = num(snapshot.G, state.G);
   state.streamInfo = snapshot.streamInfo && typeof snapshot.streamInfo === "object" ? { ...snapshot.streamInfo } : {};
   if (snapshot.runtimeTiming && typeof snapshot.runtimeTiming === "object") state.runtimeTiming = { ...state.runtimeTiming, ...snapshot.runtimeTiming };
-  state.energyHistory = Array.isArray(snapshot.energyHistory) ? snapshot.energyHistory.map((entry) => ({ ...entry })) : [];
+  state.energyHistory = Array.isArray(snapshot.energyHistory) ? snapshot.energyHistory.map((entry: any) => ({ ...entry })) : [];
   state.futureAvailableHorizon = num(snapshot.futureAvailableHorizon);
   state.futureDt = num(snapshot.futureDt);
   state.futureSourceTime = num(snapshot.futureSourceTime, state.simTime);
   state.version += 1;
+  state.catalogVersion += 1;
+  lastTableCatalogVersion = -1;
   rebuildBodiesFromMeta();
   scheduleViewer(true);
   scheduleTable(true);
 }
 
-function postViewer(force = false) {
+function postViewer(force: any = false) {
   if (viewerTimer != null) {
     clearTimeout(viewerTimer);
     viewerTimer = null;
@@ -1603,7 +1643,7 @@ function postViewer(force = false) {
   self.postMessage({ type: "viewer_frame", frame }, transfers);
 }
 
-function postTable(force = false) {
+function postTable(force: any = false) {
   if (tableTimer != null) {
     clearTimeout(tableTimer);
     tableTimer = null;
@@ -1615,9 +1655,9 @@ function postTable(force = false) {
   }
   lastTablePostAt = now;
   const displayMaps = buildDisplayTableMaps();
-  self.postMessage({
+  const message: AnyRecord = {
     type: "table_frame",
-    bodies: state.bodies,
+    catalogVersion: state.catalogVersion,
     bodyState: plainObjectFromMap(state.bodyState),
     bodyOrbit: plainObjectFromMap(state.bodyOrbit),
     displayBodyState: displayMaps.displayBodyState,
@@ -1632,10 +1672,15 @@ function postTable(force = false) {
     futureDt: state.futureDt || 0,
     futureSourceTime: state.futureSourceTime || state.simTime,
     energyHistory: state.energyHistory,
-  });
+  };
+  if (state.catalogVersion !== lastTableCatalogVersion) {
+    message.bodies = state.bodies;
+    lastTableCatalogVersion = state.catalogVersion;
+  }
+  self.postMessage(message);
 }
 
-function scheduleViewer(force = false) {
+function scheduleViewer(force: any = false) {
   if (force) {
     postViewer(true);
     return;
@@ -1645,7 +1690,7 @@ function scheduleViewer(force = false) {
   viewerTimer = setTimeout(() => postViewer(false), wait);
 }
 
-function scheduleTable(force = false) {
+function scheduleTable(force: any = false) {
   if (force) {
     postTable(true);
     return;
@@ -1665,10 +1710,10 @@ function clearHistory() {
   scheduleTable(true);
 }
 
-function configure(next) {
+function configure(next: any) {
   if (next?.defaultTrajectory) config.defaultTrajectory = sanitizeTrajectorySettings(next.defaultTrajectory, config.defaultTrajectory);
   if (next?.bodyTrajectory && typeof next.bodyTrajectory === "object") {
-    const nextBody = {};
+    const nextBody: Record<string, AnyRecord> = {};
     for (const [idx, settings] of Object.entries(next.bodyTrajectory)) nextBody[idx] = sanitizeTrajectorySettings(settings, config.defaultTrajectory);
     config.bodyTrajectory = nextBody;
   }

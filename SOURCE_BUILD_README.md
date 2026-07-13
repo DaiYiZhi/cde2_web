@@ -34,6 +34,7 @@ build entry remains in this repository; CMake selects the installed generator.
 
 ```powershell
 cd path\to\cde2_web
+npm ci
 .\.conda\python.exe -m pip install -r requirements.txt
 .\.conda\python.exe -m pip install -e rebound-main
 ```
@@ -42,12 +43,16 @@ Validate with the canonical development commands:
 
 ```powershell
 npm run check
+npm run test:frontend
 .\scripts\run_tests.ps1 -Config Debug
 .\scripts\build_jolt_consumer.ps1 -Config Debug
 npm run build
 ```
 
-npm run check writes only to temp/test-output/frontend-build/.
+npm run check runs strict Vue/TypeScript checking and writes its isolated build
+only to temp/test-output/frontend-build/.
+npm run test:frontend writes Playwright reports and artifacts under
+temp/test-output/.
 npm run build refreshes the tracked deployable assets under static/.
 Python bytecode, native build trees, test outputs, caches, and logs remain
 under temp/.
@@ -120,10 +125,11 @@ Expected:
 - table updates continuously
 - Orbit View draws 3D trajectories
 
-Current web runtime features include GridStack panel drag/resize layout,
-synchronized popout viewer windows, retained history/future snapshot hydration,
-session-local visual geometry metadata, and rail-mode dynamic overlay bodies
-driven by `rails_to_jolt.py --dynamic-backend rebound`.
+Current web runtime features include a typed Vue/Pinia frontend, persisted
+`cde2.panelLayout.v3` GridStack panels, a grouped tablet drawer, synchronized
+popout viewer windows, retained history/future snapshot hydration, session-local
+visual geometry metadata, and rail-mode dynamic overlay bodies driven by
+`rails_to_jolt.py --dynamic-backend rebound`.
 
 ## Files To Avoid In This Repo
 

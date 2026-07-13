@@ -1,4 +1,5 @@
 import { createApp } from "vue";
+import { createPinia } from "pinia";
 import App from "./App.vue";
 import "./styles.css";
 
@@ -10,4 +11,4 @@ if (query.has("v") && window.history && window.history.replaceState) {
   window.history.replaceState(null, document.title, cleanUrl.pathname + cleanUrl.search + cleanUrl.hash);
 }
 
-createApp(App).mount("#app");
+createApp(App).use(createPinia()).mount("#app");
