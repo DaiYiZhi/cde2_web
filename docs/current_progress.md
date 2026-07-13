@@ -41,6 +41,10 @@ TypeScript frontend architecture checkpoint, as a handoff for future work.
   event feed.
 - Components do not send WebSocket payloads directly. Runtime/workspace actions
   build typed commands and route them through `useStreamStore().sendCommand()`.
+- Numeric controls use `frontend/src/components/NumericInput.vue`, which keeps
+  transient editing text local and writes only finite numbers to Pinia. Do not
+  bind unit-conversion computed setters directly to native number inputs;
+  clearing an input would otherwise coerce the empty string to zero.
 - To add a panel, add its Vue component, extend the `PanelDefinition` id union,
   add one `PANEL_MANIFEST` entry with desktop layout/minimum size and tablet
   group, then register the component in `App.vue`'s `componentMap`. The same

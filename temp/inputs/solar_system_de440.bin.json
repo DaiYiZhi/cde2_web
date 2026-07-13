@@ -139,7 +139,8 @@
       "tags": {
         "group": "moon",
         "source": "spice",
-        "barycenter": false
+        "barycenter": false,
+        "parent_body_id": "earth"
       }
     },
     {
@@ -294,7 +295,8 @@
         "group": "moon",
         "source": "spice",
         "barycenter": false,
-        "requires_kernel": "mars_moons"
+        "requires_kernel": "mars_moons",
+        "parent_body_id": "mars"
       }
     },
     {
@@ -317,7 +319,8 @@
         "group": "moon",
         "source": "spice",
         "barycenter": false,
-        "requires_kernel": "mars_moons"
+        "requires_kernel": "mars_moons",
+        "parent_body_id": "mars"
       }
     },
     {
@@ -340,7 +343,8 @@
         "group": "moon",
         "source": "spice",
         "barycenter": false,
-        "requires_kernel": "jupiter_moons"
+        "requires_kernel": "jupiter_moons",
+        "parent_body_id": "jupiter_barycenter"
       }
     },
     {
@@ -363,7 +367,8 @@
         "group": "moon",
         "source": "spice",
         "barycenter": false,
-        "requires_kernel": "jupiter_moons"
+        "requires_kernel": "jupiter_moons",
+        "parent_body_id": "jupiter_barycenter"
       }
     },
     {
@@ -386,7 +391,8 @@
         "group": "moon",
         "source": "spice",
         "barycenter": false,
-        "requires_kernel": "jupiter_moons"
+        "requires_kernel": "jupiter_moons",
+        "parent_body_id": "jupiter_barycenter"
       }
     },
     {
@@ -409,7 +415,8 @@
         "group": "moon",
         "source": "spice",
         "barycenter": false,
-        "requires_kernel": "jupiter_moons"
+        "requires_kernel": "jupiter_moons",
+        "parent_body_id": "jupiter_barycenter"
       }
     },
     {
@@ -432,7 +439,8 @@
         "group": "moon",
         "source": "spice",
         "barycenter": false,
-        "requires_kernel": "saturn_moons"
+        "requires_kernel": "saturn_moons",
+        "parent_body_id": "saturn_barycenter"
       }
     },
     {
@@ -455,7 +463,8 @@
         "group": "moon",
         "source": "spice",
         "barycenter": false,
-        "requires_kernel": "saturn_moons"
+        "requires_kernel": "saturn_moons",
+        "parent_body_id": "saturn_barycenter"
       }
     },
     {
@@ -478,7 +487,8 @@
         "group": "moon",
         "source": "spice",
         "barycenter": false,
-        "requires_kernel": "saturn_moons"
+        "requires_kernel": "saturn_moons",
+        "parent_body_id": "saturn_barycenter"
       }
     },
     {
@@ -501,7 +511,8 @@
         "group": "moon",
         "source": "spice",
         "barycenter": false,
-        "requires_kernel": "saturn_moons"
+        "requires_kernel": "saturn_moons",
+        "parent_body_id": "saturn_barycenter"
       }
     },
     {
@@ -524,7 +535,8 @@
         "group": "moon",
         "source": "spice",
         "barycenter": false,
-        "requires_kernel": "saturn_moons"
+        "requires_kernel": "saturn_moons",
+        "parent_body_id": "saturn_barycenter"
       }
     },
     {
@@ -547,7 +559,8 @@
         "group": "moon",
         "source": "spice",
         "barycenter": false,
-        "requires_kernel": "saturn_moons"
+        "requires_kernel": "saturn_moons",
+        "parent_body_id": "saturn_barycenter"
       }
     },
     {
@@ -570,7 +583,8 @@
         "group": "moon",
         "source": "spice",
         "barycenter": false,
-        "requires_kernel": "saturn_moons"
+        "requires_kernel": "saturn_moons",
+        "parent_body_id": "saturn_barycenter"
       }
     },
     {
@@ -616,7 +630,8 @@
         "group": "moon",
         "source": "spice",
         "barycenter": false,
-        "requires_kernel": "pluto_moons"
+        "requires_kernel": "pluto_moons",
+        "parent_body_id": "pluto"
       }
     },
     {
@@ -639,7 +654,8 @@
         "group": "moon",
         "source": "spice",
         "barycenter": false,
-        "requires_kernel": "pluto_moons"
+        "requires_kernel": "pluto_moons",
+        "parent_body_id": "pluto"
       }
     },
     {
@@ -662,8 +678,16 @@
         "group": "moon",
         "source": "spice",
         "barycenter": false,
-        "requires_kernel": "pluto_moons"
+        "requires_kernel": "pluto_moons",
+        "parent_body_id": "pluto"
       }
     }
-  ]
+  ],
+  "time_basis": {
+    "type": "seconds_since_epoch",
+    "unit": "s",
+    "epoch_utcgregorian": "21 May 2026 00:00:00.000",
+    "epoch_et_seconds_tdb": 832593669.1851524,
+    "source": "spice"
+  }
 }

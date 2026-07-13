@@ -5,15 +5,15 @@
       <label class="field wide-field"><span>Target</span><select v-model="runtime.maneuver.targetIdx"><option :value="null">dynamic body</option><option v-for="body in runtime.maneuverTargets" :key="body.idx" :value="body.idx">{{ body.id }}</option></select></label>
       <label class="field"><span>Central</span><select v-model="runtime.maneuver.centralBody"><option v-for="body in runtime.gmatCentralBodies" :key="body" :value="body">{{ body }}</option></select></label>
       <label class="field"><span>Axes</span><select v-model="runtime.maneuver.axes"><option>VNB</option><option>LVLH</option><option>MJ2000Eq</option></select></label>
-      <label class="field"><span>Duration {{ workspace.timeUnit }}</span><input v-model.number="durationDisplay" type="number" min="0" step="any"></label>
-      <label class="field"><span>Thrust N</span><input v-model.number="runtime.maneuver.thrust" type="number" min="0" step="any"></label>
-      <label class="field"><span>Isp s</span><input v-model.number="runtime.maneuver.isp" type="number" min="0" step="any"></label>
-      <label class="field"><span>Dry kg</span><input v-model.number="runtime.maneuver.dryMass" type="number" min="0" step="any"></label>
-      <label class="field"><span>Fuel kg</span><input v-model.number="runtime.maneuver.fuelMass" type="number" min="0" step="any"></label>
-      <label class="field"><span>Dir X</span><input v-model.number="runtime.maneuver.direction.x" type="number" step="any"></label>
-      <label class="field"><span>Dir Y</span><input v-model.number="runtime.maneuver.direction.y" type="number" step="any"></label>
-      <label class="field"><span>Dir Z</span><input v-model.number="runtime.maneuver.direction.z" type="number" step="any"></label>
-      <label class="field"><span>Samples</span><input v-model.number="runtime.maneuver.samples" type="number" min="2" max="4096" step="1"></label>
+      <label class="field"><span>Duration {{ workspace.timeUnit }}</span><NumericInput v-model="durationDisplay" min="0" step="any" /></label>
+      <label class="field"><span>Thrust N</span><NumericInput v-model="runtime.maneuver.thrust" min="0" step="any" /></label>
+      <label class="field"><span>Isp s</span><NumericInput v-model="runtime.maneuver.isp" min="0" step="any" /></label>
+      <label class="field"><span>Dry kg</span><NumericInput v-model="runtime.maneuver.dryMass" min="0" step="any" /></label>
+      <label class="field"><span>Fuel kg</span><NumericInput v-model="runtime.maneuver.fuelMass" min="0" step="any" /></label>
+      <label class="field"><span>Dir X</span><NumericInput v-model="runtime.maneuver.direction.x" step="any" /></label>
+      <label class="field"><span>Dir Y</span><NumericInput v-model="runtime.maneuver.direction.y" step="any" /></label>
+      <label class="field"><span>Dir Z</span><NumericInput v-model="runtime.maneuver.direction.z" step="any" /></label>
+      <label class="field"><span>Samples</span><NumericInput v-model="runtime.maneuver.samples" min="2" max="4096" step="1" /></label>
     </div>
     <div class="panel-actions">
       <button type="button" @click="runtime.useFocusForManeuver">Use Focus</button>
@@ -35,6 +35,7 @@
 <script setup lang="ts">
 import { computed } from "vue";
 import { formatNumber } from "../domain/dashboard";
+import NumericInput from "./NumericInput.vue";
 import { useRuntimeStore } from "../stores/runtime";
 import { useWorkspaceStore } from "../stores/workspace";
 

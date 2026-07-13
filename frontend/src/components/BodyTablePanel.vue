@@ -77,11 +77,11 @@
           <div class="panel-header"><span>Visual · {{ contextBody.id }}</span><button type="button" @click="closeVisualEditor">Close</button></div>
           <div class="compact-form visual-form">
             <label class="field"><span>Geometry</span><select :value="visualDraft.geometry" @change="setVisualGeometry"><option v-for="item in VISUAL_GEOMETRIES" :key="item" :value="item">{{ item }}</option></select></label>
-            <label v-for="field in visualFields" :key="field" class="field"><span>{{ field }} {{ workspace.distanceUnit }}</span><input :value="visualDimensionDisplay(field)" type="number" min="0" step="any" @input="setVisualDimension(field, eventNumber($event))"></label>
+            <label v-for="field in visualFields" :key="field" class="field"><span>{{ field }} {{ workspace.distanceUnit }}</span><NumericInput :model-value="visualDimensionDisplay(field)" min="0" step="any" @update:model-value="setVisualDimension(field, $event)" /></label>
             <label class="field"><span>Orient</span><select :value="visualDraft.orientation?.mode || 'velocity'" @change="setOrientationField('mode', ($event.target as HTMLSelectElement).value)"><option v-for="item in VISUAL_ORIENTATION_MODES" :key="item" :value="item">{{ item }}</option></select></label>
             <label class="field"><span>Axis</span><select :value="visualDraft.orientation?.forward_axis || defaultForwardAxis(String(visualDraft.geometry))" @change="setOrientationField('forward_axis', ($event.target as HTMLSelectElement).value)"><option v-for="item in VISUAL_FORWARD_AXES" :key="item" :value="item">{{ item }}</option></select></label>
             <template v-if="visualDraft.orientation?.mode === 'euler'">
-              <label v-for="key in eulerKeys" :key="key" class="field"><span>{{ key }} deg</span><input :value="Number(visualDraft.orientation?.[key] || 0)" type="number" step="any" @input="setOrientationField(key, eventNumber($event))"></label>
+              <label v-for="key in eulerKeys" :key="key" class="field"><span>{{ key }} deg</span><NumericInput :model-value="Number(visualDraft.orientation?.[key] || 0)" step="any" @update:model-value="setOrientationField(key, $event)" /></label>
             </template>
           </div>
           <div class="panel-actions">
@@ -96,6 +96,7 @@
 
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, reactive, ref } from "vue";
+import NumericInput from "./NumericInput.vue";
 import {
   GROUP_COLORS,
   GROUP_LABELS,
@@ -368,10 +369,6 @@ function closeVisualEditor(): void {
 function handleVisualDialogClose(): void {
   emit("overlay-change", false);
   visualDraft.value = null;
-}
-
-function eventNumber(event: Event): number {
-  return Number((event.target as HTMLInputElement).value);
 }
 
 function ensureVisualDimensions(): Record<string, number> {

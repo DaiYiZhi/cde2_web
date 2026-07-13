@@ -410,6 +410,36 @@ test("maneuver duration stays canonical and draft edits invalidate the preview",
   await expect(panel.locator(".result-strip")).toContainText("preview stale");
 });
 
+test("create body numeric input keeps its value and focus while live frames arrive", async ({ page }, testInfo) => {
+  await page.setViewportSize({ width: 1440, height: 900 });
+  const mock = await seedDashboard(page);
+  const input = page.locator(".spawn-panel").getByLabel(/^a km$/);
+  await input.click();
+  await input.press("Control+A");
+  await input.press("Backspace");
+  await expect(input).toHaveValue("");
+
+  let frameIndex = 0;
+  const frameTimer = setInterval(() => {
+    mock.send(statePacket(20 + frameIndex * 0.1, { x: frameIndex }));
+    frameIndex += 1;
+  }, 25);
+  try {
+    await input.pressSequentially("10000", { delay: 90 });
+  } finally {
+    clearInterval(frameTimer);
+  }
+
+  await expect(input).toHaveValue("10000");
+  await expect(input).toBeFocused();
+  expect(mock.commands.filter((command) => command.command === "add_body")).toHaveLength(0);
+  await page.screenshot({ path: testInfo.outputPath("create-body-10000-km.png"), fullPage: false });
+
+  await input.press("Tab");
+  await page.getByTestId("distance-unit").selectOption("m");
+  await expect(page.locator(".spawn-panel").getByLabel(/^a m$/)).toHaveValue("10000000");
+});
+
 test("unknown events keep stable ids, a 500 item cap, and a 50 row view", async ({ page }) => {
   await page.setViewportSize({ width: 1440, height: 900 });
   const mock = await seedDashboard(page);

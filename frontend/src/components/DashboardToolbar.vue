@@ -25,27 +25,25 @@
       <div class="command-group">
         <label class="compact-control number-control">
           <span>Speed</span>
-          <input
-            v-model.number="runtime.timingDraft.timeScale"
-            type="number"
+          <NumericInput
+            v-model="runtime.timingDraft.timeScale"
             min="0"
             step="any"
             @focus="runtime.timingEditing.timeScale = true"
             @blur="runtime.timingEditing.timeScale = false"
             @keydown.enter="runtime.sendRuntimeTiming"
-          >
+          />
         </label>
         <label class="compact-control number-control">
           <span>FPS</span>
-          <input
-            v-model.number="runtime.timingDraft.outputFps"
-            type="number"
+          <NumericInput
+            v-model="runtime.timingDraft.outputFps"
             min="0.001"
             step="any"
             @focus="runtime.timingEditing.outputFps = true"
             @blur="runtime.timingEditing.outputFps = false"
             @keydown.enter="runtime.sendRuntimeTiming"
-          >
+          />
         </label>
         <button type="button" :class="{ active: runtime.paused }" @click="runtime.togglePaused">{{ runtime.paused ? "Resume" : "Pause" }}</button>
         <button type="button" @click="runtime.sendRuntimeTiming">Apply</button>
@@ -75,6 +73,7 @@
 
 <script setup lang="ts">
 import { computed } from "vue";
+import NumericInput from "./NumericInput.vue";
 import { formatNumber } from "../domain/dashboard";
 import { useRuntimeStore } from "../stores/runtime";
 import { useStreamStore } from "../stores/stream";

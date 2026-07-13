@@ -6,18 +6,18 @@
     </div>
     <div class="panel-scroll trajectory-form">
       <div class="form-section-title">Future</div>
-      <label class="field wide-field"><span>Horizon {{ workspace.timeUnit }}</span><input v-model.number="futureHorizonDisplay" type="number" min="0" step="any"></label>
-      <label class="field"><span>Samples</span><input v-model.number="draft.futureSamples" type="number" min="2" max="8192" step="1"></label>
-      <label class="field"><span>Refresh {{ workspace.timeUnit }}</span><input v-model.number="futureRefreshDisplay" type="number" min="0" step="any"></label>
+      <label class="field wide-field"><span>Horizon {{ workspace.timeUnit }}</span><NumericInput v-model="futureHorizonDisplay" min="0" step="any" /></label>
+      <label class="field"><span>Samples</span><NumericInput v-model="draft.futureSamples" min="2" max="8192" step="1" /></label>
+      <label class="field"><span>Refresh {{ workspace.timeUnit }}</span><NumericInput v-model="futureRefreshDisplay" min="0" step="any" /></label>
 
       <div class="form-section-title">History</div>
-      <label class="field"><span>Trail pts</span><input v-model.number="draft.maxTrail" type="number" min="1" max="20000" step="1"></label>
-      <label class="field"><span>Trail dt {{ workspace.timeUnit }}</span><input v-model.number="trailSampleDisplay" type="number" min="0" step="any"></label>
-      <label class="field"><span>Near {{ workspace.timeUnit }}</span><input v-model.number="historyNearDisplay" type="number" min="0" step="any"></label>
-      <label class="field"><span>Mid {{ workspace.timeUnit }}</span><input v-model.number="historyMidDisplay" type="number" min="0" step="any"></label>
-      <label class="field"><span>Mid dt {{ workspace.timeUnit }}</span><input v-model.number="historyMidIntervalDisplay" type="number" min="0" step="any"></label>
-      <label class="field"><span>Far dt {{ workspace.timeUnit }}</span><input v-model.number="historyFarIntervalDisplay" type="number" min="0" step="any"></label>
-      <label class="field"><span>Table Hz</span><input v-model.number="tableRefreshHz" type="number" min="0.2" max="60" step="0.1"></label>
+      <label class="field"><span>Trail pts</span><NumericInput v-model="draft.maxTrail" min="1" max="20000" step="1" /></label>
+      <label class="field"><span>Trail dt {{ workspace.timeUnit }}</span><NumericInput v-model="trailSampleDisplay" min="0" step="any" /></label>
+      <label class="field"><span>Near {{ workspace.timeUnit }}</span><NumericInput v-model="historyNearDisplay" min="0" step="any" /></label>
+      <label class="field"><span>Mid {{ workspace.timeUnit }}</span><NumericInput v-model="historyMidDisplay" min="0" step="any" /></label>
+      <label class="field"><span>Mid dt {{ workspace.timeUnit }}</span><NumericInput v-model="historyMidIntervalDisplay" min="0" step="any" /></label>
+      <label class="field"><span>Far dt {{ workspace.timeUnit }}</span><NumericInput v-model="historyFarIntervalDisplay" min="0" step="any" /></label>
+      <label class="field"><span>Table Hz</span><NumericInput v-model="tableRefreshHz" min="0.2" max="60" step="0.1" /></label>
       <label class="toggle-field"><input v-model="draft.historyCompactEnabled" type="checkbox"><span>Auto compact</span></label>
 
       <div class="panel-actions trajectory-actions">
@@ -39,6 +39,7 @@
 import { storeToRefs } from "pinia";
 import { computed } from "vue";
 import { FUTURE_SAMPLES_MAX, clamp } from "../domain/dashboard";
+import NumericInput from "./NumericInput.vue";
 import { useStreamStore } from "../stores/stream";
 import { useWorkspaceStore } from "../stores/workspace";
 import type { TrajectorySettings } from "../types/dashboard";

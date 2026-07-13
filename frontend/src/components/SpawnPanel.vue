@@ -6,30 +6,30 @@
       <label class="field"><span>Kind</span><select v-model="runtime.spawn.group"><option>probe</option><option>ship</option><option>debris</option></select></label>
       <label class="field"><span>Mode</span><select v-model="runtime.spawn.mode"><option value="orbit">elements</option><option value="state">state</option></select></label>
       <label class="field"><span>Frame</span><select v-model="runtime.spawn.frame"><option value="reference">reference</option><option value="focus">focus</option><option value="primary">primary</option><option value="inertial">inertial</option></select></label>
-      <label class="field"><span>Radius {{ workspace.distanceUnit }}</span><input v-model.number="radiusDisplay" type="number" min="0" step="any"></label>
+      <label class="field"><span>Radius {{ workspace.distanceUnit }}</span><NumericInput v-model="radiusDisplay" min="0" step="any" /></label>
 
       <template v-if="runtime.spawn.mode === 'orbit'">
-        <label class="field"><span>a {{ workspace.distanceUnit }}</span><input v-model.number="aDisplay" type="number" min="0" step="any"></label>
-        <label class="field"><span>e</span><input v-model.number="runtime.spawn.e" type="number" min="0" max="0.999999" step="any"></label>
-        <label class="field"><span>i deg</span><input v-model.number="runtime.spawn.inc" type="number" step="any"></label>
-        <label class="field"><span>RAAN deg</span><input v-model.number="runtime.spawn.raan" type="number" step="any"></label>
-        <label class="field"><span>argp deg</span><input v-model.number="runtime.spawn.argp" type="number" step="any"></label>
-        <label class="field"><span>phi deg</span><input v-model.number="runtime.spawn.phi" type="number" step="any"></label>
-        <label class="field"><span>T {{ workspace.timeUnit }}</span><input v-model.number="timeDisplay" type="number" step="any"></label>
+        <label class="field"><span>a {{ workspace.distanceUnit }}</span><NumericInput v-model="aDisplay" min="0" step="any" /></label>
+        <label class="field"><span>e</span><NumericInput v-model="runtime.spawn.e" min="0" max="0.999999" step="any" /></label>
+        <label class="field"><span>i deg</span><NumericInput v-model="runtime.spawn.inc" step="any" /></label>
+        <label class="field"><span>RAAN deg</span><NumericInput v-model="runtime.spawn.raan" step="any" /></label>
+        <label class="field"><span>argp deg</span><NumericInput v-model="runtime.spawn.argp" step="any" /></label>
+        <label class="field"><span>phi deg</span><NumericInput v-model="runtime.spawn.phi" step="any" /></label>
+        <label class="field"><span>T {{ workspace.timeUnit }}</span><NumericInput v-model="timeDisplay" step="any" /></label>
       </template>
 
       <template v-else>
-        <label v-for="key in positionKeys" :key="key" class="field"><span>{{ key }} {{ workspace.distanceUnit }}</span><input :value="positionDisplay[key].value" type="number" step="any" @input="positionDisplay[key].value = eventNumber($event)"></label>
-        <label v-for="key in velocityKeys" :key="key" class="field"><span>{{ key }} {{ workspace.distanceUnit }}/{{ workspace.timeUnit }}</span><input :value="velocityDisplay[key].value" type="number" step="any" @input="velocityDisplay[key].value = eventNumber($event)"></label>
+        <label v-for="key in positionKeys" :key="key" class="field"><span>{{ key }} {{ workspace.distanceUnit }}</span><NumericInput v-model="positionDisplay[key].value" step="any" /></label>
+        <label v-for="key in velocityKeys" :key="key" class="field"><span>{{ key }} {{ workspace.distanceUnit }}/{{ workspace.timeUnit }}</span><NumericInput v-model="velocityDisplay[key].value" step="any" /></label>
       </template>
 
       <div class="form-section-title">Appearance</div>
       <label class="field"><span>Geometry</span><select :value="geometry" @change="setGeometry"><option v-for="item in VISUAL_GEOMETRIES" :key="item" :value="item">{{ item }}</option></select></label>
-      <label v-for="field in visualFields" :key="field" class="field"><span>{{ field }} {{ workspace.distanceUnit }}</span><input :value="visualDimensionDisplay(field)" type="number" min="0" step="any" @input="setVisualDimension(field, eventNumber($event))"></label>
+      <label v-for="field in visualFields" :key="field" class="field"><span>{{ field }} {{ workspace.distanceUnit }}</span><NumericInput :model-value="visualDimensionDisplay(field)" min="0" step="any" @update:model-value="setVisualDimension(field, $event)" /></label>
       <label class="field"><span>Orient</span><select v-model="orientationMode"><option v-for="item in VISUAL_ORIENTATION_MODES" :key="item" :value="item">{{ item }}</option></select></label>
       <label class="field"><span>Axis</span><select v-model="forwardAxis"><option v-for="item in VISUAL_FORWARD_AXES" :key="item" :value="item">{{ item }}</option></select></label>
       <template v-if="orientationMode === 'euler'">
-        <label v-for="key in eulerKeys" :key="key" class="field"><span>{{ key }} deg</span><input :value="orientationNumber(key)" type="number" step="any" @input="setOrientationNumber(key, eventNumber($event))"></label>
+        <label v-for="key in eulerKeys" :key="key" class="field"><span>{{ key }} deg</span><NumericInput :model-value="orientationNumber(key)" step="any" @update:model-value="setOrientationNumber(key, $event)" /></label>
       </template>
     </div>
     <div class="panel-actions"><button class="primary" type="button" :disabled="!stream.isConnected" @click="runtime.sendAddBody">Create body</button></div>
@@ -38,6 +38,7 @@
 
 <script setup lang="ts">
 import { computed } from "vue";
+import NumericInput from "./NumericInput.vue";
 import {
   VISUAL_DIMENSION_FIELDS,
   VISUAL_FORWARD_AXES,
@@ -78,10 +79,6 @@ const forwardAxis = computed({
   get: () => String(runtime.spawn.visual.orientation?.forward_axis || defaultForwardAxis(geometry.value)),
   set: (value: string) => { ensureOrientation().forward_axis = value; },
 });
-
-function eventNumber(event: Event): number {
-  return Number((event.target as HTMLInputElement).value);
-}
 
 function distanceAdapter(key: "radius" | "a" | PositionKey) {
   return computed({
