@@ -1,0 +1,279 @@
+export type OperatorRoute = "run" | "jolt" | "ephemeris" | "gmat" | "components";
+export type ProcessState = "stopped" | "starting" | "ready" | "running" | "stopping" | "succeeded" | "failed";
+
+export interface RuntimeConfig {
+  timeScale: string;
+  outputFps: string;
+  paused: boolean;
+}
+
+export interface DashboardConfig {
+  source: "listen" | "connect" | "replay";
+  listenHost: string;
+  listenPort: string;
+  connectEndpoint: string;
+  replayPath: string;
+  webPort: string;
+  replaySpeed: string;
+  gravityConstant: string;
+  controlTargets: string[];
+}
+
+export interface StreamFutureConfig {
+  horizon: string;
+  samples: string;
+  every: string;
+  maxPoints: string;
+  workers: string;
+  backend: "native" | "gmat" | "auto";
+  gmatCentralBody: string;
+  gmatCentralIndex: string;
+  gmatUnits: "auto" | "cm" | "m" | "km";
+  gmatGroups: string[];
+}
+
+export interface StreamerConfig {
+  source: "rebound" | "rails";
+  inputPath: string;
+  railsPath: string;
+  snapshot: string;
+  integrator: string;
+  dt: string;
+  epochUtcGregorian: string;
+  tEnd: string;
+  dtOut: string;
+  future: StreamFutureConfig;
+  dynamicBackend: "rebound" | "rk4" | "constant";
+  positionScale: string;
+  radiusScale: string;
+  defaultRadius: string;
+  objectLayer: string;
+  includeStatic: boolean;
+  realtime: boolean;
+  timeScale: string;
+  mode: "stdout" | "file" | "tcp" | "udp";
+  outputPath: string;
+  host: string;
+  port: string;
+  controlHost: string;
+  controlPort: string;
+}
+
+export interface JoltConfig {
+  exePath: string;
+  buildConfig: "Debug" | "Release" | "Distribution";
+  mode: "rails" | "stream";
+  railsPath: string;
+  streamPort: string;
+  streamTimeScale: string;
+  controlPort: string;
+  duration: string;
+  physicsDt: string;
+  timeScale: string;
+  positionScale: string;
+  radiusScale: string;
+  originBody: string;
+  threads: string;
+  collisionSteps: string;
+  realtime: boolean;
+}
+
+export interface EphemerisConfig {
+  bspPaths: string[];
+  downloadKernels: string[];
+  tlsPath: string;
+  bodyConfigPath: string;
+  epoch: string;
+  frame: string;
+  bodies: string[];
+  snapshotJsonPath: string;
+  reboundOutputPath: string;
+  writeRebound: boolean;
+  railsOutputPath: string;
+  writeRails: boolean;
+  durationDays: string;
+  sampleDtHours: string;
+  railsUnits: "cm" | "m" | "km";
+  moveToCom: boolean;
+}
+
+export interface GmatConfig {
+  rootPath: string;
+  exePath: string;
+  consolePath: string;
+  scriptPath: string;
+  version: string;
+  batchScripts: string[];
+  batchListPaths: string[];
+  batchWorkers: string;
+  batchOutputPath: string;
+  batchTimeout: string;
+}
+
+export interface OperatorConfig {
+  runtime: RuntimeConfig;
+  dashboard: DashboardConfig;
+  streamer: StreamerConfig;
+  jolt: JoltConfig;
+  ephemeris: EphemerisConfig;
+  gmat: GmatConfig;
+}
+
+export interface ValidationIssue {
+  path: string;
+  code?: string;
+  message: string;
+}
+
+export interface CommandSpec {
+  kind: string;
+  argv: string[];
+  cwd?: string;
+  display: string;
+}
+
+export interface PreviewBundle {
+  commands: CommandSpec[];
+  previewHash: string;
+  issues: ValidationIssue[];
+}
+
+export interface ProcessSnapshot {
+  key: string;
+  label?: string;
+  state: ProcessState;
+  runId?: string;
+  pid?: number;
+  startedAt?: string;
+  exitCode?: number | null;
+  message?: string;
+  activeConfigRevision?: number;
+  activeCommand?: CommandSpec;
+}
+
+export interface LogEntry {
+  seq: number;
+  timestamp?: string;
+  runId?: string;
+  process?: string;
+  level?: "debug" | "info" | "warning" | "error" | string;
+  message: string;
+}
+
+export interface BootstrapResponse {
+  schemaVersion: number;
+  revision: number;
+  config: OperatorConfig;
+  previews: PreviewBundle;
+  processes: ProcessSnapshot[] | Record<string, ProcessSnapshot>;
+  eventSeq: number;
+  dashboardUrl?: string;
+  authHeader?: string;
+}
+
+export interface PreviewResponse extends PreviewBundle {
+  config: OperatorConfig;
+}
+
+export interface FilePickRequest {
+  kind: "open" | "openMultiple" | "save" | "directory";
+  title?: string;
+  initialPath?: string;
+  filters?: Array<{ name: string; patterns: string[] }>;
+  defaultExtension?: string;
+}
+
+export interface FilePickResponse {
+  cancelled: boolean;
+  paths: string[];
+}
+
+export type OperatorAction =
+  | "workflow.startRealtime"
+  | "process.startDashboard" | "process.stopDashboard"
+  | "process.startStreamer" | "process.stopStreamer"
+  | "process.startJolt" | "process.stopJolt" | "process.buildJolt" | "process.stopJoltBuild"
+  | "ephemeris.downloadKernels" | "ephemeris.listKernels" | "ephemeris.convert" | "ephemeris.stop"
+  | "ephemeris.useDownloadKeys" | "ephemeris.useReboundOutput" | "ephemeris.useRailsOutput"
+  | "gmat.validate" | "gmat.download" | "gmat.startGui" | "gmat.startConsole" | "gmat.startBatch"
+  | "gmat.stop" | "gmat.openFolder" | "gmat.openBatchOutput"
+  | "runtime.applyTiming" | "system.stopAll" | "system.shutdown" | "system.openDashboard";
+
+export interface ActionRequest {
+  action: OperatorAction;
+  configRevision: number;
+  previewHash: string;
+  runId?: string;
+  params?: Record<string, unknown>;
+}
+
+export interface ActionResponse {
+  ok: boolean;
+  action: OperatorAction;
+  processes?: ProcessSnapshot[] | Record<string, ProcessSnapshot>;
+  dashboardUrl?: string;
+  message?: string;
+  config?: OperatorConfig;
+  revision?: number;
+  previews?: PreviewBundle;
+  [key: string]: unknown;
+}
+
+export interface EventEnvelope {
+  type: string;
+  seq: number;
+  payload: unknown;
+}
+
+export const EMPTY_CONFIG: OperatorConfig = {
+  runtime: { timeScale: "1.0", outputFps: "30", paused: false },
+  dashboard: {
+    source: "listen", listenHost: "127.0.0.1", listenPort: "7777", connectEndpoint: "127.0.0.1:7777",
+    replayPath: "test_data.jsonl", webPort: "8788", replaySpeed: "1", gravityConstant: "1.0",
+    controlTargets: ["127.0.0.1:7778", "127.0.0.1:7779"],
+  },
+  streamer: {
+    source: "rebound", inputPath: "temp/inputs/many_body_100.bin", railsPath: "temp/inputs/solar_system.trk",
+    snapshot: "-1", integrator: "", dt: "", epochUtcGregorian: "", tEnd: "3600", dtOut: "0.1",
+    future: { horizon: "3600", samples: "720", every: "60", maxPoints: "24000", workers: "1", backend: "native", gmatCentralBody: "Earth", gmatCentralIndex: "-1", gmatUnits: "auto", gmatGroups: ["ship", "probe", "debris"] },
+    dynamicBackend: "rebound", positionScale: "1.0", radiusScale: "1.0", defaultRadius: "0.02",
+    objectLayer: "MOVING", includeStatic: true, realtime: true, timeScale: "1.0", mode: "tcp",
+    outputPath: "temp/streams/rebound.jsonl", host: "127.0.0.1", port: "7777", controlHost: "127.0.0.1", controlPort: "7778",
+  },
+  jolt: {
+    exePath: "temp/build/jolt-consumer/Release/JoltConsumer.exe", buildConfig: "Release", mode: "rails",
+    railsPath: "temp/inputs/solar_system.trk", streamPort: "7777", streamTimeScale: "1.0", controlPort: "7779",
+    duration: "3600", physicsDt: "0.0166667", timeScale: "1.0", positionScale: "1e-11", radiusScale: "1e-11",
+    originBody: "earth", threads: "", collisionSteps: "1", realtime: true,
+  },
+  ephemeris: {
+    bspPaths: [], downloadKernels: [], tlsPath: "", bodyConfigPath: "", epoch: "2026-05-21 00:00:00 UTC",
+    frame: "ECLIPJ2000", bodies: [], snapshotJsonPath: "temp/inputs/solar_system.json",
+    reboundOutputPath: "temp/inputs/solar_system.bin", writeRebound: true, railsOutputPath: "temp/inputs/solar_system.trk",
+    writeRails: true, durationDays: "365", sampleDtHours: "1", railsUnits: "cm", moveToCom: false,
+  },
+  gmat: {
+    rootPath: "third_party/gmat/R2026a", exePath: "", consolePath: "", scriptPath: "", version: "R2026a",
+    batchScripts: [], batchListPaths: [], batchWorkers: "1", batchOutputPath: "temp/gmat-maneuver", batchTimeout: "0",
+  },
+};
+
+export function cloneConfig(config: OperatorConfig): OperatorConfig {
+  return JSON.parse(JSON.stringify(config)) as OperatorConfig;
+}
+
+function normalizeEditable(template: unknown, value: unknown): unknown {
+  if (typeof template === "string") return value === null || value === undefined ? template : String(value);
+  if (typeof template === "boolean") return typeof value === "boolean" ? value : template;
+  if (Array.isArray(template)) return Array.isArray(value) ? value.map((item) => String(item ?? "")) : [...template];
+  if (template && typeof template === "object") {
+    const source = value && typeof value === "object" ? value as Record<string, unknown> : {};
+    return Object.fromEntries(Object.entries(template as Record<string, unknown>).map(([key, child]) => [key, normalizeEditable(child, source[key])]));
+  }
+  return value ?? template;
+}
+
+/** Keep numeric editor drafts as strings even when the Python DTO emits numbers/null. */
+export function normalizeConfig(value: unknown): OperatorConfig {
+  return normalizeEditable(EMPTY_CONFIG, value) as OperatorConfig;
+}

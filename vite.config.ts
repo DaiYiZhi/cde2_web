@@ -24,5 +24,11 @@ export default defineConfig({
     outDir: staticDir,
     emptyOutDir: true,
     assetsDir: "assets",
+    rollupOptions: {
+      input: {
+        dashboard: fileURLToPath(new URL("./frontend/index.html", import.meta.url)),
+        operator: fileURLToPath(new URL("./frontend/operator.html", import.meta.url)),
+      },
+    },
   },
 });

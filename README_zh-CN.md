@@ -6,7 +6,7 @@ Unreal 相关插件、桥接服务和 UnrealJolt 集成不放在本仓库，请�
 
 ## 当前进度
 
-- `launcher.py` 可以启动和管理 Dashboard、Streamer、JoltConsumer、Ephemeris Import 和 GMAT。小屏幕下支持横向/纵向滚动，日志窗口默认收起，可手动展开。
+- `launcher.py` 会在 `http://127.0.0.1:8787` 启动仅限本机访问的 Web Operator，用工作流页面管理 Dashboard、Streamer、JoltConsumer、Ephemeris Import 和 GMAT，并集中显示命令预览、进程状态和有界日志。
 - Dashboard 前端已经迁移到 Vue 3 + Vite；生产构建输出仍由 `server.py` 从 `static/` 提供。
 - 高速 WebSocket 数据由 `streamStore` Web Worker 解析和缓存；Orbit View 使用 typed-array 帧渲染，左侧表格刷新率可手动调整。
 - Orbit View 已迁移到 Three.js/WebGL，支持右键聚焦、设置参考系、轨迹拖尾长度、预测轨迹采样参数、自适应网格/坐标轴、表格与 viewer 宽度拖拽，以及独立 viewer 窗口。
@@ -22,7 +22,8 @@ Unreal 相关插件、桥接服务和 UnrealJolt 集成不放在本仓库，请�
 ```text
 cde2_web/
   dashboard.py                  Web 仪表盘入口
-  launcher.py                   Tkinter GUI 启动器
+  launcher.py                   本机 Web Operator 入口
+  cde2_operator/                配置、命令构造、进程监管和本地 API
   server.py                     aiohttp 静态文件与 WebSocket 服务
   data_feed.py                  JSONL 回放、TCP 客户端和 TCP 监听适配
   orbital.py                    纯 Python 轨道根数计算
@@ -50,11 +51,15 @@ cde2_web/
 
 ## 快速开始
 
-启动 GUI launcher：
+启动本机 Web Operator：
 
 ```powershell
 .\.conda\python.exe launcher.py
 ```
+
+它只监听 `127.0.0.1:8787`，通常会自动打开浏览器。配置保存在
+`temp/operator/config-v1.json`。关闭浏览器标签不会停止后台监管器或其子进程；
+请使用页面里的显式关闭操作，或在启动终端按 Ctrl+C，以停止全部托管进程并退出。
 
 也可以手动开两个 PowerShell。
 
@@ -107,7 +112,7 @@ third_party/gmat/R2026a/bin/GMAT.exe
 third_party/gmat/R2026a/bin/GmatConsole.exe
 ```
 
-`launcher.py` 的 GMAT 页也提供下载、校验、启动 GMAT GUI、选择 `.script` 后运行 `GmatConsole.exe`，以及并行运行 GMAT batch 的按钮。
+Web Operator 的 GMAT 工作流也提供下载、校验、启动 GMAT GUI、选择 `.script` 后运行 `GmatConsole.exe`，以及并行运行 GMAT batch 的操作。
 
 ### 并行 GMAT Batch
 
@@ -154,7 +159,7 @@ NASA TechPort 项目 17827，`Parallel Enhancements of the General Mission Analy
   --future-gmat-groups ship,probe,debris
 ```
 
-`launcher.py` 的 streamer 面板也有对应控制项：`future-backend`、GMAT units、中心体/中心体 index，以及允许交给 GMAT 预测的 metadata group。`auto` 单位会读取 `.bin` 旁边的 metadata JSON。当前第一版 GMAT 后端会把选中的动态对象转换到单一中心体相对状态中预测，再映射回 streamer 的全局坐标；大天体和 SPICE rail 仍然作为 kinematic ephemeris bodies。
+Web Operator 的 Run 工作流也有对应控制项：`future-backend`、GMAT units、中心体/中心体 index，以及允许交给 GMAT 预测的 metadata group。`auto` 单位会读取 `.bin` 旁边的 metadata JSON。当前第一版 GMAT 后端会把选中的动态对象转换到单一中心体相对状态中预测，再映射回 streamer 的全局坐标；大天体和 SPICE rail 仍然作为 kinematic ephemeris bodies。
 
 ## Orbit View 操作
 
@@ -282,8 +287,10 @@ browser Maneuver panel
 默认使用本仓库的 `.conda`：
 
 ```powershell
+npm run check
+npm run test:frontend
+.\scripts\run_tests.ps1 -Config Debug
 npm run build
-.\.conda\python.exe -m py_compile dashboard.py data_feed.py orbital.py gmat_future.py rebound_to_jolt.py rebound_binary_stream.py launcher.py scripts\download_gmat.py scripts\run_gmat_batch.py
 .\.conda\python.exe scripts\download_gmat.py --check
 .\.conda\python.exe test_binary_protocol.py
 .\.conda\python.exe test_collision.py --scenario two_groups --n 10 --t-end 1 --dt-out 0.2

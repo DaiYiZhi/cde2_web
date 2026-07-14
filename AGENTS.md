@@ -16,6 +16,8 @@ Unreal-specific code is intentionally out of scope here. Keep UE plugins, Unreal
 | `gmat_future.py` | GMAT-backed dynamic-object future trajectory prediction |
 | `time_basis.py` | GMAT UTCGregorian stream epoch parsing/formatting helpers |
 | `runtime_timing.py` | Runtime time-scale, output FPS, pause, and control-port helpers |
+| `launcher.py` | Loopback Web Operator entry point; binds to `127.0.0.1:8787` |
+| `cde2_operator/` | Typed operator config, command construction, process supervision, and local API |
 | `frontend/` | Strict TypeScript Vue 3/Pinia dashboard, typed Web Worker stream store, and Three.js viewer; build with Vite |
 | `static/` | Built frontend assets served by `server.py` |
 | `rebound_to_jolt.py` | JSONL REBOUND trajectory streamer used by the current dashboard path |
@@ -37,6 +39,21 @@ Unreal-specific code is intentionally out of scope here. Keep UE plugins, Unreal
 | `.conda/` | Local Python runtime; ignored by git |
 
 ## Main Runtime
+
+Start the recommended local Web Operator:
+
+```powershell
+.\.conda\python.exe launcher.py
+```
+
+Open `http://127.0.0.1:8787` if the browser does not open automatically. The
+Operator is a loopback-only, workflow-first control surface for Run, Jolt,
+Ephemeris, GMAT, and component processes. Its normalized configuration lives at
+`temp/operator/config-v1.json`. Closing the browser tab does not stop the
+supervisor or child processes; use the explicit shutdown action or Ctrl+C in
+the launching terminal to stop all managed processes.
+
+The direct dashboard/streamer CLI path remains available:
 
 Start the web dashboard:
 
@@ -84,7 +101,15 @@ The dashboard now supports both live simulation streams and baked ephemeris rail
 - Dashboard panels use the typed `PANEL_MANIFEST`. Desktop uses the persisted 12-column GridStack layout key `cde2.panelLayout.v3`; below 1024 px, Orbit View remains primary and tool panels move into a grouped tablet drawer. To add a panel, extend the `PanelDefinition` id union, add one manifest entry, and register the component in `App.vue`'s `componentMap` rather than creating separate desktop/tablet layouts.
 - Popout viewer windows synchronize state through same-origin `BroadcastChannel` snapshots, including retained history, future trails, focus/reference body, units, projection, and camera state.
 - Body viewer appearance is stored in `visual` metadata and is decoupled from collision shape. Supported geometries are sphere, box, cone, cylinder, capsule, and disk. Orientation supports velocity, reverse velocity, orbit normal, reverse normal, Euler angles, and `forward_axis` (`+x/-x/+y/-y/+z/-z`) for online geometry-axis debugging.
-- `launcher.py` is the primary local operator UI for starting processes, importing ephemerides, selecting generated REBOUND or rail inputs, and managing the local GMAT runtime.
+- `launcher.py` serves the primary local browser Operator on
+  `127.0.0.1:8787`. Keep it loopback-only. The Run workflow coordinates
+  dashboard and streamer readiness; Jolt, Ephemeris, GMAT, and Components keep
+  their own validated command previews, process state, and bounded logs.
+- Operator configuration belongs in `temp/operator/config-v1.json`. Browser
+  local storage is for UI preferences only; it is not the source of truth for
+  runtime commands.
+- Closing an Operator tab must not terminate managed processes. Explicit UI
+  shutdown and terminal Ctrl+C are the clean all-process shutdown paths.
 
 ## JoltConsumer Role
 
@@ -200,8 +225,9 @@ only to temp/test-output/frontend-build/.
 npm run test:frontend keeps Playwright reports and artifacts under
 temp/test-output/.
 npm run build refreshes the tracked deployable assets under static/.
-Python bytecode, native build trees, test outputs, caches, and logs remain
-under temp/.
+`scripts/run_tests.ps1` compiles `cde2_operator/` recursively and runs
+root-level `test_operator_*.py` files when present. Python bytecode, native
+build trees, test outputs, caches, and logs remain under temp/.
 
 Optional local GMAT runtime check:
 
@@ -245,6 +271,7 @@ Ignored:
 - `temp/build/`
 - `temp/vite-cache/`
 - `temp/pycache/`
+- `temp/operator/`
 - `temp/gmat-maneuver/`
 - `temp/package-stage/`
 - `temp/logs/`

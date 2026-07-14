@@ -1,13 +1,32 @@
 # Current CDE2 Web Progress
 
-Last updated: 2026-07-13.
+Last updated: 2026-07-14.
 
 This note summarizes the current dashboard/runtime state, including the
-TypeScript frontend architecture checkpoint, as a handoff for future work.
+TypeScript frontend architecture and local Operator checkpoints, as a handoff
+for future work.
+
+## Local Web Operator
+
+- `launcher.py` is now the thin entry point for a loopback-only browser
+  Operator at `http://127.0.0.1:8787`; `cde2_operator/` owns typed
+  configuration, command construction, process supervision, and the local API.
+- The UI is workflow-first: Run coordinates Dashboard and REBOUND/rail
+  streamers, while Jolt, Ephemeris, GMAT, and Components expose focused
+  process controls, validated command previews, status, and bounded logs.
+- Normalized configuration is persisted to
+  `temp/operator/config-v1.json`. Browser storage holds UI preferences, not
+  authoritative process commands.
+- The Operator remains a local control surface and must stay bound to loopback.
+  It does not add a remote control plane or change the dashboard, streamer, or
+  Jolt protocols.
+- Closing the browser tab does not stop the supervisor or child processes.
+  Explicit UI shutdown and Ctrl+C in the terminal running `launcher.py` are the
+  clean shutdown paths for all managed processes.
 
 ## Implemented Dashboard Runtime
 
-- `launcher.py` is the main local operator UI for dashboard, streamers,
+- The Operator remains the main local control surface for dashboard, streamers,
   JoltConsumer, SPICE import, rail cache selection, GMAT tools, and command
   preview.
 - Desktop layout uses a 12-column draggable/resizable GridStack workspace. The
@@ -127,6 +146,8 @@ TypeScript frontend architecture checkpoint, as a handoff for future work.
   `temp/README.md`; only `temp/inputs/` is tracked.
 - `scripts/run_tests.ps1` and `scripts/build_all.ps1` fail nonzero when native
   commands fail.
+- `scripts/run_tests.ps1` recursively compiles `cde2_operator/` and discovers
+  root-level `test_operator_*.py` tests when present.
 
 ## Useful Verification Commands
 

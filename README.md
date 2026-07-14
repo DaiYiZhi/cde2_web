@@ -9,9 +9,11 @@ Unreal-specific plugins and bridge code were split out of this repo. Keep Unreal
 The project has moved beyond a simple REBOUND visualizer. The current working
 shape is:
 
-- `launcher.py` starts and supervises the dashboard, streamers, JoltConsumer,
-  and SPICE ephemeris import tools. The launcher has scrollable small-screen
-  layout support and a collapsible log panel.
+- `launcher.py` starts a loopback-only Web Operator at
+  `http://127.0.0.1:8787`. Its workflow-first pages supervise the dashboard,
+  streamers, JoltConsumer, SPICE ephemeris tools, and the local GMAT runtime;
+  command previews, process status, and bounded logs stay visible in the
+  browser UI.
 - The dashboard can visualize live JSONL streams, REBOUND-generated streams,
   and baked SPICE rail streams. Orbit View supports body focus, reference-frame
   switching, adjustable trail length, adaptive grid/axis scaling, resizable
@@ -56,7 +58,8 @@ shape is:
 ```text
 cde2_web/
   dashboard.py                  Web dashboard entry point
-  launcher.py                   Tkinter GUI launcher for dashboard and streamer
+  launcher.py                   Loopback Web Operator entry point
+  cde2_operator/                Typed config, commands, process supervision, and local API
   server.py                     aiohttp static + WebSocket server
   data_feed.py                  JSONL replay/TCP receiver adapter
   orbital.py                    Orbital element calculation for the table
@@ -87,27 +90,45 @@ cde2_web/
 
 ## Quick Start: Realtime Web Dashboard
 
-### GUI Launcher
+### Local Web Operator
 
-Start the local launcher:
+Start the local operator:
 
 ```powershell
 .\.conda\python.exe launcher.py
 ```
 
-Use `启动实时组合` to start the usual realtime path:
+The command binds only to `127.0.0.1:8787` and opens the browser UI. If the
+browser does not open automatically, visit:
+
+```text
+http://127.0.0.1:8787
+```
+
+The Run workflow starts the usual realtime path:
 
 ```text
 dashboard.py --listen 127.0.0.1:7777 --port 8788
 rebound_to_jolt.py --input temp\inputs\many_body_100.bin --mode tcp --host 127.0.0.1 --port 7777 --include-static-source --realtime
 ```
 
-The launcher also exposes individual Dashboard and REBOUND Streamer parameters, command previews, process logs, stop buttons, and a browser open button.
-It can import local SPICE ephemerides; the default kernel keys cover `de440`,
+Operator pages group work by Run, Jolt, Ephemeris, GMAT, and Components rather
+than mirroring command-line argument order. They expose individual parameters,
+validated command previews, process status and logs, explicit start/stop
+actions, and native local file selection. Configuration is normalized and
+saved under `temp/operator/config-v1.json`; browser storage is reserved for UI
+preferences.
+
+Closing the browser tab does not stop the operator or its child processes. Use
+the UI's explicit shutdown action, or press Ctrl+C in the terminal that started
+`launcher.py`, to stop managed processes and exit cleanly. The Operator is a
+local control surface, not a remotely exposed service.
+
+The Ephemeris workflow can import local SPICE data; the default kernel keys cover `de440`,
 `naif0012`, Mars moons, Galilean moons, major Saturn moons, large main-belt
 asteroids, and the Pluto system. Some optional kernels are large and may take
-time to download. The launcher also has a GMAT tab for installing, validating,
-and launching the required local NASA GMAT runtime.
+time to download. The GMAT workflow installs, validates, and launches the
+required local NASA GMAT runtime.
 
 ### CLI
 
@@ -183,7 +204,7 @@ third_party/gmat/R2026a/bin/GMAT.exe
 third_party/gmat/R2026a/bin/GmatConsole.exe
 ```
 
-The launcher GMAT tab exposes the same download/check path plus buttons to
+The Operator GMAT workflow exposes the same download/check path plus actions to
 start the GMAT GUI, run `GmatConsole.exe` with a selected `.script` file, or
 run a parallel GMAT batch.
 
@@ -242,14 +263,14 @@ predictor to GMAT:
   --future-gmat-groups ship,probe,debris
 ```
 
-The launcher exposes the same controls in the streamer panel:
+The Operator Run workflow exposes the same streamer controls:
 `future-backend`, GMAT units, central body/index, and eligible metadata groups.
 `auto` units are read from the REBOUND input metadata JSON generated beside the
 `.bin` file. The first GMAT backend predicts selected dynamic bodies relative to
 one central body and then maps the result back into the streamed global frame;
 large SPICE/rail bodies remain kinematic ephemeris bodies. When a stream has
 `time_basis`, GMAT future requests derive the GMAT script epoch as
-`epoch_utcgregorian + current relative t`. The streamer and launcher also accept
+`epoch_utcgregorian + current relative t`. The streamer and Operator also accept
 an optional `--epoch-utcgregorian` override for inputs that do not carry epoch
 metadata.
 
@@ -327,7 +348,7 @@ for those major moons. The converter automatically loads broad `de*.bsp`
 planetary kernels after satellite/small-body kernels, matching CSPICE's
 later-loaded-kernel priority.
 
-The REBOUND output can be selected in `launcher.py` or passed to
+The REBOUND output can be selected in the local Operator or passed to
 `rebound_to_jolt.py --input`. The rail cache can be consumed directly by
 `JoltConsumer` so large solar-system bodies run as kinematic ephemeris rails
 while dynamic entities are driven by game logic, REBOUND, Jolt, or custom

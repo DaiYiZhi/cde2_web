@@ -75,7 +75,30 @@ tables, not browser `Date.parse`.
 
 ## 2. Start The Realtime Dashboard
 
-### 2.1 Start Dashboard
+### 2.1 Local Web Operator
+
+The recommended local entry point is the workflow-first Web Operator:
+
+```powershell
+cd path\to\cde2_web
+.\.conda\python.exe launcher.py
+```
+
+It binds only to `http://127.0.0.1:8787` and normally opens that address in the
+default browser. The Run page coordinates Dashboard and REBOUND/rail streamer
+workflows; Jolt, Ephemeris, GMAT, and Components pages expose the corresponding
+processes and tools with validated command previews, status, and logs. This
+control surface remains local and does not change the runtime protocols or
+Jolt's collision/event authority.
+
+Normalized configuration is stored in `temp/operator/config-v1.json`.
+Closing the browser tab leaves the supervisor and managed processes running.
+Use the explicit shutdown action in the UI, or press Ctrl+C in the launching
+terminal, when the operator and all of its managed processes should stop.
+
+The following sections show the equivalent direct CLI path.
+
+### 2.2 Start Dashboard
 
 ```powershell
 cd path\to\cde2_web
@@ -87,7 +110,7 @@ cd path\to\cde2_web
 | `--listen 127.0.0.1:7777` | Dashboard listens for an incoming CDE2 JSONL TCP stream |
 | `--port 8766` | Browser HTTP/WebSocket port |
 
-### 2.2 Start REBOUND Realtime Integration
+### 2.3 Start REBOUND Realtime Integration
 
 ```powershell
 cd path\to\cde2_web
@@ -113,7 +136,7 @@ cd path\to\cde2_web
 | `--t-end` | Simulation end time |
 | `--epoch-utcgregorian` | Optional GMAT UTCGregorian epoch override when the input metadata has no epoch |
 
-### 2.3 Open Browser
+### 2.4 Open Browser
 
 ```text
 http://localhost:8766
@@ -126,7 +149,7 @@ Expected state:
 - table updates position, velocity, acceleration, non-gravity acceleration, and orbital elements
 - Orbit View supports drag-to-rotate and wheel-to-zoom
 
-### 2.4 Rail Cache Streamer
+### 2.5 Rail Cache Streamer
 
 For generated SPICE rail caches:
 
@@ -306,8 +329,10 @@ Axis dropdown to debug any geometry that appears rotated or reversed.
 - npm run test:frontend runs Playwright browser tests; reports and artifacts stay
   under temp/test-output/.
 - npm run build creates the deployable frontend and removes stale hashed assets.
-- .\scripts\run_tests.ps1 -Config Debug compiles all first-party Python files,
-  runs the isolated frontend check, and executes lightweight runtime tests.
+- .\scripts\run_tests.ps1 -Config Debug compiles root and scripts Python files
+  plus `cde2_operator/` recursively, runs the isolated frontend check, executes
+  lightweight runtime tests, and discovers root-level `test_operator_*.py`
+  checks when present.
 - .\scripts\build_jolt_consumer.ps1 -Config Debug writes native products under
   temp/build/jolt-consumer/.
 
@@ -322,6 +347,12 @@ drive both GridStack and the tablet drawer. Components should call Pinia store
 actions; only the stream store owns WebSocket command transport.
 
 ## 10. Troubleshooting
+
+### Operator Does Not Open
+
+Open `http://127.0.0.1:8787` directly and confirm the terminal running
+`launcher.py` is still active. Port 8787 is the local Operator; the dashboard
+it supervises normally remains on port 8788.
 
 ### Browser Shows `disconnected`
 

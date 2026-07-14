@@ -6,6 +6,14 @@ This file provides guidance to Claude Code when working in cde2_web.
 
 cde2_web is a realtime orbital physics web dashboard and local mission-analysis runtime workspace. REBOUND/Jolt streams still drive the current dashboard path, SPICE rail caches drive large solar-system bodies, and NASA GMAT is a required local runtime for maneuver design, targeting, optimization, and high-fidelity spacecraft/probe analysis.
 
+`launcher.py` is the primary local entry point. It serves a workflow-first Web
+Operator only on `http://127.0.0.1:8787`, backed by `cde2_operator/`. Operator
+configuration is normalized to `temp/operator/config-v1.json`. Keep this
+surface loopback-only: it is a local process supervisor, not a remote control
+service. Closing its browser tab leaves the supervisor and children running;
+the explicit shutdown action or Ctrl+C in the launching terminal stops all
+managed processes.
+
 Data flow:
 
 ```text
@@ -86,6 +94,9 @@ npm run build refreshes the tracked deployable assets under static/.
 Python bytecode, native build trees, test outputs, caches, and logs remain
 under temp/.
 
+`scripts/run_tests.ps1` compiles `cde2_operator/` recursively and automatically
+runs root-level `test_operator_*.py` files when present.
+
 Optional local GMAT runtime check:
 
 ```powershell
@@ -98,7 +109,17 @@ Optional collision fixture smoke test:
 .\.conda\python.exe test_collision.py --scenario two_groups --n 10 --t-end 1 --dt-out 0.2
 ```
 
-Start dashboard:
+Start the local Web Operator (recommended):
+
+```powershell
+.\.conda\python.exe launcher.py
+```
+
+The UI at `http://127.0.0.1:8787` groups Run, Jolt, Ephemeris, GMAT, and
+Components workflows with validated command previews, per-process status, and
+bounded logs. The direct dashboard path remains available:
+
+Start dashboard directly:
 
 ```powershell
 .\.conda\python.exe dashboard.py --listen 127.0.0.1:7777 --port 8766
@@ -142,6 +163,8 @@ Use `*_jolt.jsonl` files for dashboard replay, not `*_rebound.jsonl`.
 
 | File | Role |
 |---|---|
+| `launcher.py` | Loopback Web Operator entry point on `127.0.0.1:8787` |
+| `cde2_operator/` | Typed config, command construction, process supervision, workflow orchestration, and local API |
 | `dashboard.py` | CLI entry point for `--listen`, `--replay`, and `--connect`; computes derived acceleration/orbit fields and broadcasts frames |
 | `server.py` | aiohttp HTTP + WebSocket server |
 | `data_feed.py` | Packet parsing, JSONL replay, TCP server/client adapters |
@@ -175,6 +198,7 @@ receives typed-array render frames.
 | `frontend/src/workers/streamStore.worker.ts` | JSON/binary parse, body/trail/future cache, coordinate transforms, typed-array viewer frames |
 | `frontend/src/components/ThreeOrbitView.vue` | Persistent Three.js/WebGL Orbit View consuming typed-array frames |
 | `frontend/src/styles.css` | Dashboard styling |
+| `frontend/operator.html` and `frontend/src/operator/` | Isolated workflow-first local Operator frontend |
 | `static/` | Built browser assets served by `server.py` |
 
 Frontend state boundaries:

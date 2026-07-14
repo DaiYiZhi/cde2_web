@@ -86,8 +86,13 @@ def test_frontend_build_paths_are_anchored_and_isolated() -> None:
         "cacheDir",
         "emptyOutDir: true",
         'order: "pre"',
+        "rollupOptions",
+        'new URL("./frontend/index.html", import.meta.url)',
+        'new URL("./frontend/operator.html", import.meta.url)',
     ):
         check(value in vite, f"Vite config contains {value}")
+
+    check((ROOT / "frontend" / "operator.html").is_file(), "Operator frontend entry exists")
 
     package = json.loads(_read(ROOT / "package.json"))
     check(
@@ -144,6 +149,8 @@ def test_runner_discovers_sources_and_centralizes_outputs() -> None:
         'Join-Path $WorkspaceRoot "temp\\pycache"',
         'Get-ChildItem -LiteralPath $WorkspaceRoot -Filter "*.py" -File',
         'Get-ChildItem -LiteralPath (Join-Path $WorkspaceRoot "scripts") -Filter "*.py" -File',
+        'Get-ChildItem -LiteralPath (Join-Path $WorkspaceRoot "cde2_operator") -Filter "*.py" -File -Recurse',
+        'Get-ChildItem -LiteralPath $WorkspaceRoot -Filter "test_operator_*.py" -File',
         "npm.cmd",
         "run check",
         '"temp\\build\\jolt-consumer\\$Config\\JoltConsumer.exe"',

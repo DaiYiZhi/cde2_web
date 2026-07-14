@@ -50,6 +50,9 @@ else {
 $PythonSources = @(
     Get-ChildItem -LiteralPath $WorkspaceRoot -Filter "*.py" -File
     Get-ChildItem -LiteralPath (Join-Path $WorkspaceRoot "scripts") -Filter "*.py" -File
+    if (Test-Path -LiteralPath (Join-Path $WorkspaceRoot "cde2_operator")) {
+        Get-ChildItem -LiteralPath (Join-Path $WorkspaceRoot "cde2_operator") -Filter "*.py" -File -Recurse
+    }
 ) | Sort-Object FullName -Unique | ForEach-Object { $_.FullName }
 
 Write-Host "[tests] Python: $Python"
@@ -70,6 +73,14 @@ $QuickTests = @(
 )
 foreach ($TestFile in $QuickTests) {
     Invoke-Checked $TestFile { & $Python (Join-Path $WorkspaceRoot $TestFile) }
+}
+
+$OperatorTests = @(
+    Get-ChildItem -LiteralPath $WorkspaceRoot -Filter "test_operator_*.py" -File |
+        Sort-Object FullName
+)
+foreach ($TestFile in $OperatorTests) {
+    Invoke-Checked $TestFile.Name { & $Python $TestFile.FullName }
 }
 
 if ($Full) {
