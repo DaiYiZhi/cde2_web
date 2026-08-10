@@ -23,12 +23,15 @@ from cde2_gmat_bridge.protocol import (
     MAX_FINITE_BURN_SAMPLES,
     MAX_FUTURE_SAMPLES,
     MAX_HORIZON_S,
+    MAX_JSON_BODY_BYTES,
     MAX_TOTAL_POINTS,
     FuturePredictionRequest,
     ProtocolError,
     finite_burn_request_to_wire,
     finite_burn_result_to_wire,
+    canonical_json_bytes,
     future_request_to_wire,
+    future_response_size_budget,
     future_result_from_legacy,
     future_result_to_wire,
     parse_finite_burn_request,
@@ -113,6 +116,27 @@ class FutureProtocolTests(unittest.TestCase):
         with self.assertRaisesRegex(ProtocolError, "states \* samples"):
             future_request_to_wire(too_many)
 
+    def test_future_response_budget_is_enforced_before_execution(self) -> None:
+        # This request respects the public 100,000-point cap but its worst-case
+        # JSON response cannot fit the locked 4 MiB transport boundary.
+        oversized = future_request(samples=MAX_FUTURE_SAMPLES, body_count=48)
+        self.assertLessEqual(len(oversized.states) * oversized.samples, MAX_TOTAL_POINTS)
+        self.assertGreater(future_response_size_budget(oversized), MAX_JSON_BODY_BYTES)
+        with self.assertRaisesRegex(ProtocolError, "worst-case JSON size") as captured:
+            future_request_to_wire(oversized)
+        self.assertEqual(captured.exception.code, "limit_exceeded")
+        self.assertEqual(captured.exception.details["maximumBytes"], MAX_JSON_BODY_BYTES)
+
+        admitted = future_request(samples=MAX_FUTURE_SAMPLES, body_count=1)
+        future_request_to_wire(admitted)
+        points = {
+            1: [(-999_999_999_999_999.9, 5e-324, 999_999_999_999_999.9)]
+            * admitted.samples
+        }
+        response = future_result_to_wire(future_result_from_legacy(admitted, points))
+        self.assertLessEqual(len(canonical_json_bytes(response)), future_response_size_budget(admitted))
+        self.assertLessEqual(len(canonical_json_bytes(response)), MAX_JSON_BODY_BYTES)
+
     def test_future_limits_epoch_and_envelope_statuses(self) -> None:
         accepted = replace(future_request(samples=2), horizon_s=MAX_HORIZON_S)
         self.assertEqual(parse_future_request(future_request_to_wire(accepted)), accepted)
@@ -171,6 +195,7 @@ class FutureProtocolTests(unittest.TestCase):
         )
         mutations = (
             ("central body", lambda payload: payload["result"].__setitem__("central_body", "Mars")),
+            ("central body canonical form", lambda payload: payload["result"].__setitem__("central_body", "earth")),
             ("coordinate system", lambda payload: payload["result"].__setitem__("coordinate_system", "EarthFixed")),
             ("epoch", lambda payload: payload["result"].__setitem__("epoch_utcgregorian", "21 May 2026 00:00:06.000")),
             ("body identity", lambda payload: payload["result"]["results"][0].__setitem__("body_id", "another_probe")),
@@ -182,6 +207,30 @@ class FutureProtocolTests(unittest.TestCase):
                 with self.assertRaises(ProtocolError) as captured:
                     parse_future_result(changed, expected=request)
                 self.assertEqual(captured.exception.status, 502)
+
+    def test_future_result_binds_default_frame_and_source_to_body_mapping(self) -> None:
+        request = replace(future_request(body_count=2), coordinate_system="")
+        result = future_result_from_legacy(
+            request,
+            {
+                state.source_index: [(state.x_km, state.y_km, state.z_km)] * request.samples
+                for state in request.states
+            },
+        )
+        wire = future_result_to_wire(result)
+        self.assertEqual(wire["result"]["coordinate_system"], "EarthMJ2000Eq")
+        parse_future_result(wire, expected=request)
+
+        wrong_frame = copy.deepcopy(wire)
+        wrong_frame["result"]["coordinate_system"] = "EarthFixed"
+        with self.assertRaisesRegex(ProtocolError, "coordinate system"):
+            parse_future_result(wrong_frame, expected=request)
+
+        swapped_identity = copy.deepcopy(wire)
+        first, second = swapped_identity["result"]["results"]
+        first["body_id"], second["body_id"] = second["body_id"], first["body_id"]
+        with self.assertRaisesRegex(ProtocolError, "body identity"):
+            parse_future_result(swapped_identity, expected=request)
 
 
 class FiniteBurnProtocolTests(unittest.TestCase):
@@ -286,11 +335,15 @@ class FiniteBurnProtocolTests(unittest.TestCase):
         with self.assertRaisesRegex(ProtocolError, "end at duration"):
             parse_finite_burn_result(bad, expected_request=self.request)
 
-        explicit_frame_request = replace(self.request, coordinate_system="EarthMJ2000Eq")
         wrong_frame = copy.deepcopy(result_wire)
         wrong_frame["result"]["coordinate_system"] = "EarthFixed"
         with self.assertRaisesRegex(ProtocolError, "coordinate system"):
-            parse_finite_burn_result(wrong_frame, expected_request=explicit_frame_request)
+            parse_finite_burn_result(wrong_frame, expected_request=self.request)
+
+        wrong_central_body = copy.deepcopy(result_wire)
+        wrong_central_body["result"]["central_body"] = "earth"
+        with self.assertRaisesRegex(ProtocolError, "frame"):
+            parse_finite_burn_result(wrong_central_body, expected_request=self.request)
 
 
 class VersionProtocolTests(unittest.TestCase):

@@ -16,6 +16,7 @@ from aiohttp import web
 from .protocol import (
     API_PREFIX,
     AUTH_HEADER,
+    MAX_JSON_BODY_BYTES,
     ProtocolError,
     error_to_wire,
     health_to_wire,
@@ -29,7 +30,7 @@ from .supervisor import GmatWorkerSupervisor, SupervisorError, WorkerConfig
 
 
 LOGGER = logging.getLogger("cde2.gmat_bridge")
-MAX_BODY_BYTES = 4 * 1024 * 1024
+MAX_BODY_BYTES = MAX_JSON_BODY_BYTES
 _PUBLIC_STATUSES = frozenset({400, 401, 409, 422, 429, 502, 503, 504})
 SUPERVISOR_KEY = web.AppKey("gmat_supervisor", GmatWorkerSupervisor)
 PROBE_TASK_KEY = web.AppKey("gmat_probe_task", asyncio.Task)
@@ -307,6 +308,13 @@ def _json_response(
     headers: Mapping[str, str] | None = None,
 ) -> web.Response:
     text = json.dumps(payload, ensure_ascii=False, allow_nan=False, separators=(",", ":"))
+    if len(text.encode("utf-8")) > MAX_BODY_BYTES:
+        raise ProtocolError(
+            "response_too_large",
+            "GMAT bridge response exceeds the 4 MiB limit",
+            status=502,
+            retryable=False,
+        )
     response_headers = dict(headers or {})
     response_headers.setdefault("Cache-Control", "no-store")
     response_headers.setdefault("X-Content-Type-Options", "nosniff")

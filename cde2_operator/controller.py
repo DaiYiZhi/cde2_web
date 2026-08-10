@@ -8,7 +8,6 @@ from datetime import datetime, timezone
 import os
 import platform
 import socket
-import subprocess
 import sys
 import urllib.error
 import urllib.request
@@ -16,6 +15,7 @@ from pathlib import Path
 from typing import Any, Awaitable, Callable, Mapping
 
 from runtime_timing import send_control_command
+from source_revision import git_source_revision, source_revision_state
 from cde2_gmat_bridge.client import BridgeClientError, GmatBridgeClient
 
 from .commands import CommandFactory, CommandPreview, CommandSpec
@@ -276,27 +276,38 @@ class OperatorController:
                 health = await asyncio.to_thread(client.health)
                 version = await asyncio.to_thread(client.version)
                 local_revision = await asyncio.to_thread(_git_revision, self.root)
-                state = "online" if health.ready else "degraded"
+                worker_commit, worker_source_state = source_revision_state(version.source_revision)
+                local_commit, local_source_state = source_revision_state(local_revision)
                 code: str | None = None
-                message = "Windows GMAT bridge is ready." if health.ready else "Windows GMAT engine is not ready."
-                if version.protocol_version != "1":
-                    state = "degraded"
+                message = "Windows GMAT bridge is ready."
+                if not health.ready:
+                    code = "engine_not_ready"
+                    message = "Windows GMAT engine is not ready."
+                elif version.protocol_version.split(".", 1)[0] != "1":
                     code = "protocol_incompatible"
                     message = f"GMAT bridge protocol {version.protocol_version!r} is incompatible with v1."
                 elif gmat.expected_version and version.gmat_release != gmat.expected_version:
-                    state = "degraded"
                     code = "runtime_version_mismatch"
                     message = (
                         f"GMAT runtime {version.gmat_release!r} does not match "
                         f"{gmat.expected_version!r}."
                     )
-                elif local_revision and version.source_revision and version.source_revision != local_revision:
-                    state = "degraded"
+                elif local_source_state != "clean":
+                    code = f"local_source_{local_source_state}"
+                    message = "WSL source checkout is not a verified clean commit."
+                elif worker_source_state != "clean":
+                    code = f"worker_source_{worker_source_state}"
+                    message = "Windows GMAT worker source checkout is not a verified clean commit."
+                elif worker_commit != local_commit:
                     code = "source_revision_mismatch"
                     message = "WSL runtime and Windows GMAT worker are on different source commits."
+                elif not {"future_prediction", "finite_burn"}.issubset(version.capabilities):
+                    code = "capability_incomplete"
+                    message = "GMAT bridge does not advertise all required calculation capabilities."
+                ready = bool(health.ready and code is None)
                 status = {
-                    "state": state,
-                    "ready": bool(health.ready),
+                    "state": "online" if ready else "degraded",
+                    "ready": ready,
                     "message": message,
                     "checkedAt": checked_at,
                     "endpoint": endpoint,
@@ -304,6 +315,8 @@ class OperatorController:
                     "runtimeVersion": version.gmat_release,
                     "sourceCommit": version.source_revision,
                     "localSourceCommit": local_revision,
+                    "sourceDirty": worker_source_state == "dirty",
+                    "localSourceDirty": local_source_state == "dirty",
                     "capabilities": list(version.capabilities),
                     "queueDepth": health.queue_depth,
                     "generation": health.generation,
@@ -1131,31 +1144,7 @@ def _open_path(path: Path) -> None:
 
 
 def _git_revision(root: Path) -> str:
-    try:
-        completed = subprocess.run(
-            ["git", "rev-parse", "HEAD"],
-            cwd=root,
-            check=True,
-            capture_output=True,
-            text=True,
-            timeout=2.0,
-        )
-    except (OSError, subprocess.SubprocessError):
-        return ""
-    revision = completed.stdout.strip()
-    try:
-        status = subprocess.run(
-            ["git", "status", "--porcelain", "--untracked-files=normal"],
-            cwd=root,
-            check=True,
-            capture_output=True,
-            text=True,
-            timeout=2.0,
-        ).stdout.splitlines()
-    except (OSError, subprocess.SubprocessError):
-        return f"{revision}-unknown-status" if revision else ""
-    dirty = [line for line in status if line[3:] != ".codex/config.toml"]
-    return f"{revision}-dirty" if revision and dirty else revision
+    return git_source_revision(root, allow_personal_codex_config=True)
 
 
 def _service_signature(status: Mapping[str, Any]) -> tuple[Any, ...]:
@@ -1170,6 +1159,8 @@ def _service_signature(status: Mapping[str, Any]) -> tuple[Any, ...]:
         status.get("runtimeVersion"),
         status.get("sourceCommit"),
         status.get("localSourceCommit"),
+        status.get("sourceDirty"),
+        status.get("localSourceDirty"),
         tuple(status.get("capabilities") or ()),
         status.get("queueDepth"),
         status.get("generation"),

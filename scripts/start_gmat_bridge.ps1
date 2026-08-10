@@ -32,6 +32,23 @@ if ($HostAddress -ne "127.0.0.1" -and $HostAddress -ne "::1") {
     throw "GMAT bridge is loopback-only; -HostAddress must be 127.0.0.1 or ::1."
 }
 
+$GitCommand = Get-Command git.exe -ErrorAction SilentlyContinue
+if (-not $GitCommand) {
+    throw "git.exe is required to verify the Windows GMAT worker checkout."
+}
+$GitStatus = @(& $GitCommand.Source -C $WorkspaceRoot status --porcelain=v1 --untracked-files=normal)
+if ($LASTEXITCODE -ne 0) {
+    throw "Could not verify the Windows GMAT worker checkout status."
+}
+if ($GitStatus.Count -ne 0) {
+    throw "The Windows GMAT worker checkout is dirty. Commit/fetch a clean worker revision before starting."
+}
+$SourceCommit = (& $GitCommand.Source -C $WorkspaceRoot rev-parse HEAD).Trim()
+if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($SourceCommit)) {
+    throw "Could not determine the Windows GMAT worker source commit."
+}
+Write-Host "[gmat-bridge] Source commit: $SourceCommit"
+
 if ([string]::IsNullOrWhiteSpace($Python) -and [string]::IsNullOrWhiteSpace($CondaExe)) {
     $CondaCommand = Get-Command conda.exe -ErrorAction SilentlyContinue
     if ($CondaCommand) {

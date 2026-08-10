@@ -11,7 +11,7 @@ import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from gmat_future import GmatInitialState
+from gmat_future import GmatInitialState, default_coordinate_system, normalize_gmat_body_name
 from gmat_maneuver import GmatFiniteBurnRequest, GmatFiniteBurnResult, GmatFiniteBurnSample
 
 from cde2_gmat_bridge.engine import _execute
@@ -131,10 +131,11 @@ def burn_result(request: GmatFiniteBurnRequest) -> GmatFiniteBurnResult:
         )
         for index in range(request.samples)
     ]
+    central_body = normalize_gmat_body_name(request.central_body)
     return GmatFiniteBurnResult(
         body_id=request.body_id,
-        central_body=request.central_body,
-        coordinate_system=request.coordinate_system,
+        central_body=central_body,
+        coordinate_system=request.coordinate_system.strip() or default_coordinate_system(central_body),
         axes=request.axes,
         duration_s=request.duration_s,
         thrust_n=request.thrust_n,
@@ -179,14 +180,26 @@ class EngineFiniteBurnTests(unittest.TestCase):
             WorkerConfig(gmat_dir=".", idempotency_cache_size=129).validated()
         with self.assertRaises(ValueError):
             WorkerConfig(gmat_dir=".", start_method="fork").validated()
-        for changes in (
-            {"future_timeout_s": math.nan},
-            {"crash_window_s": math.inf},
-            {"restart_backoff_s": (0.5, math.nan)},
-        ):
-            with self.subTest(changes=changes):
+        finite_fields = (
+            "probe_timeout_s",
+            "future_timeout_s",
+            "finite_burn_timeout_s",
+            "crash_window_s",
+            "circuit_cooldown_s",
+            "idempotency_ttl_s",
+        )
+        for field in finite_fields:
+            for invalid in (math.nan, math.inf, -math.inf):
+                with self.subTest(field=field, invalid=invalid):
+                    with self.assertRaises(ValueError):
+                        WorkerConfig(gmat_dir=".", **{field: invalid}).validated()
+        for invalid in (math.nan, math.inf, -math.inf):
+            with self.subTest(field="restart_backoff_s", invalid=invalid):
                 with self.assertRaises(ValueError):
-                    WorkerConfig(gmat_dir=".", **changes).validated()
+                    WorkerConfig(
+                        gmat_dir=".",
+                        restart_backoff_s=(0.5, invalid),
+                    ).validated()
 
 
 class SupervisorTests(unittest.IsolatedAsyncioTestCase):
@@ -228,6 +241,36 @@ class SupervisorTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(captured.exception.status, 409)
         finally:
             await supervisor.shutdown()
+
+    async def test_cancelled_idempotent_waiter_does_not_cancel_shared_job(self) -> None:
+        supervisor = GmatWorkerSupervisor(self.config(), engine_target=fake_engine)
+        first = None
+        try:
+            await supervisor.start(probe=False)
+            payload = request(body_id="slow")
+            first = asyncio.create_task(supervisor.submit_future(payload))
+            for _ in range(100):
+                if supervisor.status()["active_operation"] == "future_prediction":
+                    break
+                await asyncio.sleep(0.005)
+            else:
+                self.fail("shared future did not become active")
+
+            with self.assertRaises(asyncio.TimeoutError):
+                await asyncio.wait_for(first, timeout=0.01)
+            self.assertTrue(first.cancelled())
+
+            # A later identical waiter must join the still-live response
+            # Future. It must not receive CancelledError or start another job.
+            second = await submit_with_timeout(supervisor.submit_future(payload))
+            cached = await submit_with_timeout(supervisor.submit_future(payload))
+            self.assertEqual(second, cached)
+            calls = (Path(self.temporary.name) / "fake-gmat.calls").read_text(encoding="ascii").splitlines()
+            self.assertEqual(calls.count("future_prediction"), 1)
+        finally:
+            await supervisor.shutdown()
+            if first is not None:
+                await asyncio.gather(first, return_exceptions=True)
 
     async def test_finite_burn_preserves_state_token_through_spawned_child(self) -> None:
         supervisor = GmatWorkerSupervisor(self.config(), engine_target=fake_engine)

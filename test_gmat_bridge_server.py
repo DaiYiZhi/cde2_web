@@ -8,12 +8,13 @@ import unittest
 
 from aiohttp.test_utils import TestClient, TestServer
 
-from gmat_future import GmatInitialState
+from gmat_future import GmatInitialState, default_coordinate_system, normalize_gmat_body_name
 from gmat_maneuver import GmatFiniteBurnRequest, GmatFiniteBurnResult, GmatFiniteBurnSample
 
 from cde2_gmat_bridge.protocol import (
     AUTH_HEADER,
     FuturePredictionRequest,
+    ProtocolError,
     finite_burn_request_to_wire,
     finite_burn_result_to_wire,
     future_request_to_wire,
@@ -22,7 +23,7 @@ from cde2_gmat_bridge.protocol import (
     parse_finite_burn_request,
     parse_future_request,
 )
-from cde2_gmat_bridge.server import MAX_BODY_BYTES, ServerConfig, create_app
+from cde2_gmat_bridge.server import MAX_BODY_BYTES, ServerConfig, _json_response, create_app
 from cde2_gmat_bridge.supervisor import WorkerConfig
 
 
@@ -84,10 +85,11 @@ class FakeSupervisor:
             )
             for index in range(request.samples)
         ]
+        central_body = normalize_gmat_body_name(request.central_body)
         result = GmatFiniteBurnResult(
             body_id=request.body_id,
-            central_body=request.central_body,
-            coordinate_system=request.coordinate_system,
+            central_body=central_body,
+            coordinate_system=request.coordinate_system.strip() or default_coordinate_system(central_body),
             axes=request.axes,
             duration_s=request.duration_s,
             thrust_n=request.thrust_n,
@@ -291,6 +293,10 @@ class ServerTests(unittest.IsolatedAsyncioTestCase):
                 worker=worker,
                 client_max_size=MAX_BODY_BYTES + 1,
             ).validated()
+        with self.assertRaises(ProtocolError) as captured:
+            _json_response({"blob": "x" * MAX_BODY_BYTES})
+        self.assertEqual(captured.exception.code, "response_too_large")
+        self.assertEqual(captured.exception.status, 502)
 
 
 if __name__ == "__main__":

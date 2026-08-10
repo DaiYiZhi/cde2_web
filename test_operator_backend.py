@@ -440,6 +440,77 @@ def test_gmat_service_refresh_caches_and_coalesces_concurrent_requests(
     asyncio.run(scenario())
 
 
+def test_gmat_service_ready_requires_health_version_source_and_capabilities(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async def direct_to_thread(function, /, *args, **kwargs):
+        # This test exercises readiness classification, not executor behavior.
+        # Keeping the fake calls inline also makes it independent from any
+        # process-wide executor work left by lifecycle tests running in parallel.
+        return function(*args, **kwargs)
+
+    monkeypatch.setattr(asyncio, "to_thread", direct_to_thread)
+
+    async def scenario() -> None:
+        controller = OperatorController(ROOT, config_path=tmp_path / "config.json")
+        current = {
+            "health_ready": True,
+            "runtime": "R2026a",
+            "worker_source": "same-revision",
+            "local_source": "same-revision",
+            "capabilities": ("health", "version", "future_prediction", "finite_burn"),
+        }
+
+        class FakeClient:
+            def health(self):
+                return SimpleNamespace(
+                    ready=current["health_ready"], queue_depth=0, generation=1
+                )
+
+            def version(self):
+                return SimpleNamespace(
+                    protocol_version="1",
+                    worker_version="worker-test",
+                    gmat_release=current["runtime"],
+                    source_revision=current["worker_source"],
+                    capabilities=current["capabilities"],
+                )
+
+        controller._gmat_client = lambda gmat=None: FakeClient()  # type: ignore[method-assign]
+        monkeypatch.setattr(
+            "cde2_operator.controller._git_revision",
+            lambda root: current["local_source"],
+        )
+        try:
+            healthy = await controller._probe_gmat_service(controller.config.gmat)
+            assert healthy["state"] == "online"
+            assert healthy["ready"] is True
+            assert healthy["sourceDirty"] is False
+            assert healthy["localSourceDirty"] is False
+
+            cases = (
+                ({"health_ready": False}, "engine_not_ready"),
+                ({"runtime": "R2027a"}, "runtime_version_mismatch"),
+                ({"worker_source": "other-revision"}, "source_revision_mismatch"),
+                ({"local_source": "same-revision-dirty"}, "local_source_dirty"),
+                ({"worker_source": "same-revision-dirty"}, "worker_source_dirty"),
+                ({"capabilities": ("health", "version")}, "capability_incomplete"),
+            )
+            baseline = dict(current)
+            for changes, expected_code in cases:
+                current.clear()
+                current.update(baseline)
+                current.update(changes)
+                status = await controller._probe_gmat_service(controller.config.gmat)
+                assert status["state"] == "degraded", expected_code
+                assert status["ready"] is False, expected_code
+                assert status["code"] == expected_code
+        finally:
+            await controller.shutdown()
+
+    asyncio.run(scenario())
+
+
 def test_gmat_service_signature_covers_freshness_and_worker_state() -> None:
     baseline = {
         "state": "online",
@@ -452,6 +523,8 @@ def test_gmat_service_signature_covers_freshness_and_worker_state() -> None:
         "runtimeVersion": "R2026a",
         "sourceCommit": "windows-commit",
         "localSourceCommit": "wsl-commit",
+        "sourceDirty": False,
+        "localSourceDirty": False,
         "capabilities": ["health", "version"],
         "queueDepth": 0,
         "generation": 1,
@@ -467,6 +540,8 @@ def test_gmat_service_signature_covers_freshness_and_worker_state() -> None:
         "runtimeVersion": "R2027a",
         "sourceCommit": "other-windows-commit",
         "localSourceCommit": "other-wsl-commit",
+        "sourceDirty": True,
+        "localSourceDirty": True,
         "capabilities": ["health"],
         "queueDepth": 3,
         "generation": 2,

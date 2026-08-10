@@ -124,6 +124,10 @@ def test_windows_gmat_worker_has_an_explicit_conda_environment() -> None:
     check('"--prefix", $EnvironmentPrefix' in setup, "worker setup bypasses global Conda env directories")
     check("runtime-config\\conda-envs" in setup and "OneDrive" in setup, "worker setup pins a non-OneDrive runtime-config prefix")
     check("Start-Process" in setup and "CondaProcess.ExitCode" in setup and "WorkerPython" in setup, "worker setup waits for native Windows processes and checks their exit codes")
+    probe_match = re.search(r'^\$PythonProbe = "([^"]+)"$', setup, flags=re.MULTILINE)
+    check(probe_match is not None and not re.search(r"\s", probe_match.group(1)), "worker setup Python -c probe survives PowerShell 5.1 argument joining")
+    probe = probe_match.group(1)
+    check("sys.version_info[:2]!=(3,11)" in probe and "__import__('aiohttp')" in probe and "__import__('numpy')" in probe, "worker setup verifies Python 3.11 with aiohttp and numpy")
 
 
 def test_windows_gmat_worker_launcher_is_loopback_and_user_scoped() -> None:
@@ -134,7 +138,10 @@ def test_windows_gmat_worker_launcher_is_loopback_and_user_scoped() -> None:
     check('ROOT.parent / "runtime-config" / "gmat-bridge.token"' in runner, "bridge token defaults outside the checkout")
     check("RotatingFileHandler" in runner and '"LOCALAPPDATA"' in runner, "bridge logs rotate under local app data")
     check('len(token.encode("utf-8")) < 32' in runner, "bridge runner enforces a 32-byte token floor")
-    check("--create-token" not in runner, "bridge runner cannot bypass the Windows token ACL wrapper")
+    check('"--create-token"' in runner and "--create-token is disabled" in runner and "start_gmat_bridge.ps1" in runner, "bridge runner rejects insecure token creation and points to the Windows ACL wrapper")
+    check('raise SystemExit("could not determine the GMAT worker source commit")' in runner and 'return ""' not in runner, "bridge source probe requires a traceable Git commit")
+    check("dirty = status.stdout.splitlines()" in runner and 'line[3:] != ".codex/config.toml"' not in runner, "bridge source probe rejects every dirty checkout entry")
+    check("shutdown_timeout=HTTP_SHUTDOWN_TIMEOUT_S" in runner and "handler_cancellation=True" in runner, "bridge bounds HTTP shutdown and cancels disconnected handlers")
     check('$HostAddress = "127.0.0.1"' in wrapper and '"0.0.0.0"' not in wrapper, "PowerShell bridge wrapper is loopback-only")
     check("runtime-config\\gmat-bridge.token" in wrapper, "PowerShell bridge wrapper uses the sibling runtime-config directory")
     check("cde2-gmat-worker" in wrapper and "conda.exe" in wrapper and "EnvironmentPrefix" in wrapper, "PowerShell bridge wrapper uses the dedicated Conda worker environment")
@@ -142,7 +149,11 @@ def test_windows_gmat_worker_launcher_is_loopback_and_user_scoped() -> None:
     check("Start-Process" in wrapper and "BridgeProcess.ExitCode" in wrapper and "WorkerPython" in wrapper, "PowerShell bridge wrapper waits for the worker and propagates its exit code")
     check(".conda" not in wrapper and ".venv" not in wrapper, "PowerShell bridge wrapper never reuses repository environments")
     check("SetAccessRuleProtection($true, $false)" in wrapper and "Set-Acl" in wrapper, "PowerShell bridge wrapper restricts the token ACL")
-    check("sys.version_info[:2]!=(3,11)" in wrapper, "PowerShell bridge wrapper verifies Python 3.11 before launch")
+    check("status --porcelain=v1 --untracked-files=normal" in wrapper and "$GitStatus.Count -ne 0" in wrapper, "PowerShell bridge wrapper refuses a dirty Windows worker checkout")
+    probe_match = re.search(r'^\$PythonProbe = "([^"]+)"$', wrapper, flags=re.MULTILINE)
+    check(probe_match is not None and not re.search(r"\s", probe_match.group(1)), "PowerShell bridge Python -c probe survives PowerShell 5.1 argument joining")
+    probe = probe_match.group(1)
+    check("sys.version_info[:2]!=(3,11)" in probe and "__import__('aiohttp')" in probe and "__import__('numpy')" in probe, "PowerShell bridge wrapper verifies Python 3.11 with aiohttp and numpy")
     vscode = _read(ROOT / ".vscode" / "settings.json")
     check(".local/share/anaconda3/envs/cde2-wsl/bin/python" in vscode, "VS Code uses the official Anaconda project environment")
 

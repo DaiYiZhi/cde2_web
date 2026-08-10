@@ -22,6 +22,7 @@ from .protocol import (
     BridgeVersion,
     FuturePredictionRequest,
     FuturePredictionResult,
+    MAX_JSON_BODY_BYTES,
     ProtocolError,
     canonical_json_bytes,
     finite_burn_request_to_wire,
@@ -35,10 +36,8 @@ from .protocol import (
 )
 
 
-# The locked 4 MiB boundary applies to request bodies admitted by the HTTP
-# server. A valid future response can contain up to 100,000 three-dimensional
-# points and therefore needs a separate bounded receive budget.
-MAX_RESPONSE_BYTES = 16 * 1024 * 1024
+# Request admission guarantees that every valid response fits this same bound.
+MAX_RESPONSE_BYTES = MAX_JSON_BODY_BYTES
 
 
 class BridgeClientError(RuntimeError):

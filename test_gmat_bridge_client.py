@@ -11,7 +11,7 @@ import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from unittest import mock
 
-from gmat_future import GmatInitialState
+from gmat_future import GmatInitialState, default_coordinate_system, normalize_gmat_body_name
 from gmat_maneuver import GmatFiniteBurnRequest, GmatFiniteBurnResult, GmatFiniteBurnSample
 
 from cde2_gmat_bridge.client import (
@@ -89,10 +89,11 @@ class BridgeHandler(BaseHTTPRequestHandler):
                 )
                 for index in range(request.samples)
             ]
+            central_body = normalize_gmat_body_name(request.central_body)
             result = GmatFiniteBurnResult(
                 body_id=request.body_id,
-                central_body=request.central_body,
-                coordinate_system=request.coordinate_system,
+                central_body=central_body,
+                coordinate_system=request.coordinate_system.strip() or default_coordinate_system(central_body),
                 axes=request.axes,
                 duration_s=request.duration_s,
                 thrust_n=request.thrust_n,
@@ -241,7 +242,7 @@ class ClientTests(unittest.TestCase):
     def test_token_and_bounded_future_response_limit_are_enforced(self) -> None:
         with self.assertRaises(ValueError):
             GmatBridgeClient("http://127.0.0.1:8791", "too-short")
-        self.assertEqual(MAX_RESPONSE_BYTES, 16 * 1024 * 1024)
+        self.assertEqual(MAX_RESPONSE_BYTES, 4 * 1024 * 1024)
 
         class FakeResponse(io.BytesIO):
             headers = {"Content-Length": str(MAX_RESPONSE_BYTES + 1)}

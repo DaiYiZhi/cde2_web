@@ -35,6 +35,20 @@ def test_default_config_round_trips_as_frontend_strings() -> None:
     assert parsed == config
 
 
+def test_default_token_path_is_server_derived_from_home_or_xdg(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("HOME", "/home/codexdev")
+    monkeypatch.delenv("XDG_CONFIG_HOME", raising=False)
+    assert default_config(ROOT).gmat.token_file == "/home/codexdev/.config/cde2/gmat-bridge.token"
+
+    monkeypatch.setenv("XDG_CONFIG_HOME", "/home/codexdev/.local/config")
+    assert default_config(ROOT).gmat.token_file == "/home/codexdev/.local/config/cde2/gmat-bridge.token"
+
+    monkeypatch.setenv("XDG_CONFIG_HOME", "relative-config")
+    assert default_config(ROOT).gmat.token_file == "/home/codexdev/.config/cde2/gmat-bridge.token"
+
+
 def test_command_factory_preserves_launcher_semantics_and_precision() -> None:
     factory = CommandFactory(ROOT, python=Path(sys.executable))
     base = default_config(ROOT)

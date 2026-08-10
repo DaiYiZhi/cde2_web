@@ -37,6 +37,12 @@ function isStaleServiceStatus(current: GmatBridgeStatus, incoming: GmatBridgeSta
   return currentCheckedAt !== null && incomingCheckedAt !== null && incomingCheckedAt < currentCheckedAt;
 }
 
+function isGmatBridgeReady(status: GmatBridgeStatus): boolean {
+  // A degraded service is diagnostic-only even if an older backend happened
+  // to forward health.ready=true alongside a version/source mismatch.
+  return status.state === "online" && status.ready === true;
+}
+
 export const useOperatorRuntimeStore = defineStore("operatorRuntime", {
   state: () => ({
     processes: [] as ProcessSnapshot[],
@@ -73,9 +79,9 @@ export const useOperatorRuntimeStore = defineStore("operatorRuntime", {
     canExecute: (state) => (action: OperatorAction): boolean => {
       if (!capabilityFor(state.capabilities, action).available) return false;
       if (!state.servicesAdvertised || !GMAT_BRIDGE_ACTIONS.has(action)) return true;
-      return state.services.gmatBridge.ready === true;
+      return isGmatBridgeReady(state.services.gmatBridge);
     },
-    gmatBridgeReady: (state) => !state.servicesAdvertised || state.services.gmatBridge.ready === true,
+    gmatBridgeReady: (state) => !state.servicesAdvertised || isGmatBridgeReady(state.services.gmatBridge),
   },
   actions: {
     setProcesses(source: ProcessSnapshot[] | Record<string, ProcessSnapshot> | undefined) {
@@ -172,7 +178,7 @@ export const useOperatorRuntimeStore = defineStore("operatorRuntime", {
         this.error = availability.reason || "此操作在当前运行环境中不可用。";
         return null;
       }
-      if (this.servicesAdvertised && GMAT_BRIDGE_ACTIONS.has(action) && this.services.gmatBridge.ready !== true) {
+      if (this.servicesAdvertised && GMAT_BRIDGE_ACTIONS.has(action) && !isGmatBridgeReady(this.services.gmatBridge)) {
         this.error = this.services.gmatBridge.message || "Windows GMAT bridge 当前离线，请先重新检测。";
         return null;
       }
@@ -218,7 +224,7 @@ export const useOperatorRuntimeStore = defineStore("operatorRuntime", {
           };
           if (payload.service?.key === "gmatBridge" && payload.service.status) this.applyGmatBridgeStatus(payload.service.status);
           else if (payload.code && GMAT_BRIDGE_ERROR_CODES.has(payload.code)) {
-            this.applyGmatBridgeStatus({ state: "offline", code: payload.code, message: payload.message || error.message });
+            this.applyGmatBridgeStatus({ state: "offline", ready: false, code: payload.code, message: payload.message || error.message });
           }
           if (error.status === 409 && (payload.code === "revision_conflict" || payload.code === "preview_conflict")) {
             this.error = "配置或命令预览已变化，请重新载入后重试。";

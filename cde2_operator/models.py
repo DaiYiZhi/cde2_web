@@ -21,7 +21,13 @@ def _default_jolt_executable(config: str = "Release") -> str:
 
 
 def _default_gmat_token_file() -> str:
-    return str(Path.home() / ".config" / "cde2" / "gmat-bridge.token")
+    configured = os.environ.get("XDG_CONFIG_HOME", "").strip()
+    base = Path(configured).expanduser() if configured else Path.home() / ".config"
+    # XDG_CONFIG_HOME is required to be absolute.  Ignore a relative value so
+    # an inherited shell setting cannot make the secret path checkout-relative.
+    if not base.is_absolute():
+        base = Path.home() / ".config"
+    return str(base / "cde2" / "gmat-bridge.token")
 
 
 @dataclass(frozen=True, slots=True)

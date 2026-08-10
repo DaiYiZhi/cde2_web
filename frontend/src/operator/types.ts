@@ -222,7 +222,7 @@ export interface OperatorCapabilities {
 
 export interface GmatBridgeStatus {
   state: ServiceState;
-  ready?: boolean;
+  ready: boolean;
   code?: string;
   message?: string;
   checkedAt?: string;
@@ -231,6 +231,8 @@ export interface GmatBridgeStatus {
   runtimeVersion?: string;
   sourceCommit?: string;
   localSourceCommit?: string;
+  sourceDirty?: boolean;
+  localSourceDirty?: boolean;
   capabilities?: string[];
   queueDepth?: number;
   generation?: number;
@@ -318,7 +320,7 @@ export const EMPTY_CONFIG: OperatorConfig = {
     writeRails: true, durationDays: "365", sampleDtHours: "1", railsUnits: "cm", moveToCom: false,
   },
   gmat: {
-    mode: "bridge", bridgeUrl: "http://127.0.0.1:8791", tokenFile: "~/.config/cde2/gmat-bridge.token",
+    mode: "bridge", bridgeUrl: "http://127.0.0.1:8791", tokenFile: "",
     healthTimeoutS: "2.0", futureTimeoutS: "120.0", finiteBurnTimeoutS: "180.0", futureFallback: "native", expectedVersion: "R2026a",
   },
 };

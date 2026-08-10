@@ -383,7 +383,7 @@ test("WSL capability contract hides native-only GMAT controls and uses Linux Jol
   await expect(page.locator("body")).not.toContainText("playwright-token");
 });
 
-test("engine readiness is independent from the degraded display state", async ({ page }) => {
+test("degraded bridge status is never executable even with stale ready=true", async ({ page }) => {
   const mock = await openOperator(page);
   await page.getByRole("button", { name: "组件", exact: true }).click();
   await page.getByRole("button", { name: /Future trail prediction/ }).click();
@@ -402,6 +402,14 @@ test("engine readiness is independent from the degraded display state", async ({
     ready: true,
     code: "source_revision_mismatch",
     message: "Worker source commit differs",
+  });
+  await expect(page.getByTestId("gmat-future-fallback")).toContainText("Worker source commit differs");
+
+  mock.setGmatBridge({
+    state: "online",
+    ready: true,
+    code: undefined,
+    message: "Windows GMAT bridge is ready",
   });
   await expect(page.getByTestId("gmat-future-fallback")).toHaveCount(0);
 });
@@ -456,6 +464,7 @@ test("config save applies the refreshed GMAT service and capabilities response",
   await expect.poll(() => mock.previewCalls).toBe(1);
   mock.stageSaveEnvironment({
     state: "offline",
+    ready: false,
     code: "disabled",
     message: "GMAT bridge disabled by the saved configuration",
     checkedAt: "2026-08-10T12:34:56Z",

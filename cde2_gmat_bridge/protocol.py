@@ -16,7 +16,7 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any, Mapping, Sequence
 
-from gmat_future import GmatInitialState, normalize_gmat_body_name
+from gmat_future import GmatInitialState, default_coordinate_system, normalize_gmat_body_name
 from gmat_maneuver import (
     ALLOWED_THRUSTER_AXES,
     GMATManeuverError,
@@ -49,6 +49,7 @@ MAX_FINITE_BURN_SAMPLES = 4096
 # Compatibility alias for callers that used the original future-only limit.
 MAX_SAMPLES = MAX_FUTURE_SAMPLES
 MAX_TOTAL_POINTS = 100_000
+MAX_JSON_BODY_BYTES = 4 * 1024 * 1024
 MAX_HORIZON_S = 31_536_000.0
 MAX_BODY_ID_LENGTH = 256
 MAX_TEXT_LENGTH = 512
@@ -59,6 +60,11 @@ MAX_ABS_VELOCITY_KM_S = 1.0e9
 MAX_MASS_KG = 1.0e30
 MAX_THRUST_N = 1.0e30
 MAX_ISP_S = 1.0e12
+
+# CPython serializes a finite IEEE-754 double with at most 24 ASCII bytes.
+# Keep additional headroom so the admission calculation remains conservative
+# if the JSON encoder's representation changes in a future Python release.
+_MAX_JSON_NUMBER_BYTES = 32
 
 _UTCGREGORIAN_RE = re.compile(
     r"^(?P<day>\d{1,2})\s+"
@@ -204,6 +210,15 @@ def canonical_request_hash(value: Any) -> str:
     return hashlib.sha256(canonical_json_bytes(value)).hexdigest()
 
 
+def _resolved_frame(central_body: str, coordinate_system: str) -> tuple[str, str]:
+    resolved_central_body = normalize_gmat_body_name(central_body)
+    resolved_coordinate_system = (
+        coordinate_system.strip()
+        or default_coordinate_system(resolved_central_body)
+    )
+    return resolved_central_body, resolved_coordinate_system
+
+
 def validate_future_request(request: FuturePredictionRequest) -> None:
     _request_id(request.request_id, "request_id")
     _text(request.central_body, "central_body", required=True)
@@ -262,6 +277,70 @@ def validate_future_request(request: FuturePredictionRequest) -> None:
                 details={"path": f"states[{index}].source_index", "sourceIndex": state.source_index},
             )
         seen.add(state.source_index)
+    response_budget = future_response_size_budget(request)
+    if response_budget > MAX_JSON_BODY_BYTES:
+        raise ProtocolError(
+            "limit_exceeded",
+            "future response worst-case JSON size exceeds the 4 MiB bridge limit",
+            details={
+                "path": "states",
+                "maximumBytes": MAX_JSON_BODY_BYTES,
+                "estimatedBytes": response_budget,
+            },
+        )
+
+
+def future_response_size_budget(request: FuturePredictionRequest) -> int:
+    """Return a conservative UTF-8 byte ceiling for a future response.
+
+    The calculation is deterministic from validated request metadata and does
+    not allocate the requested point arrays.  It uses exact JSON sizes for all
+    strings and integers, then budgets 32 bytes for every finite number emitted
+    by the engine.  A request admitted under this ceiling therefore cannot
+    produce a valid response larger than the shared 4 MiB HTTP body limit.
+    """
+
+    central_body, coordinate_system = _resolved_frame(
+        request.central_body,
+        request.coordinate_system,
+    )
+    skeleton = {
+        "schema": FUTURE_RESULT_SCHEMA,
+        "request_id": request.request_id,
+        "ok": True,
+        "result": {
+            "central_body": central_body,
+            "coordinate_system": coordinate_system,
+            "epoch_utcgregorian": request.epoch_utcgregorian,
+            "horizon_s": request.horizon_s,
+            "samples": request.samples,
+            "sample_times_s": [],
+            "results": [
+                {
+                    "source_index": state.source_index,
+                    "body_id": state.body_id,
+                    "points_km": [],
+                }
+                for state in request.states
+            ],
+        },
+    }
+    # Replacing [] with n JSON numbers adds n * number_bytes plus n - 1
+    # separators.  A point is itself [x,y,z], including two commas.
+    samples = int(request.samples)
+    number_array_extra = samples * _MAX_JSON_NUMBER_BYTES + samples - 1
+    point_bytes = 2 + (3 * _MAX_JSON_NUMBER_BYTES) + 2
+    point_array_extra = samples * point_bytes + samples - 1
+    horizon_extra = max(
+        0,
+        _MAX_JSON_NUMBER_BYTES - len(canonical_json_bytes(request.horizon_s)),
+    )
+    return (
+        len(canonical_json_bytes(skeleton))
+        + horizon_extra
+        + number_array_extra
+        + len(request.states) * point_array_extra
+    )
 
 
 def future_request_to_wire(request: FuturePredictionRequest) -> dict[str, Any]:
@@ -324,6 +403,10 @@ def future_result_from_legacy(
     coordinate_system: str | None = None,
 ) -> FuturePredictionResult:
     validate_future_request(request)
+    resolved_central_body, resolved_coordinate_system = _resolved_frame(
+        request.central_body,
+        request.coordinate_system,
+    )
     bodies: list[FutureBodyPrediction] = []
     expected_indices = {state.source_index for state in request.states}
     received_indices = set(points_by_source_index)
@@ -358,8 +441,12 @@ def future_result_from_legacy(
         bodies.append(FutureBodyPrediction(state.source_index, state.body_id, points))
     return FuturePredictionResult(
         request_id=request.request_id,
-        central_body=central_body or request.central_body,
-        coordinate_system=request.coordinate_system if coordinate_system is None else coordinate_system,
+        central_body=resolved_central_body if central_body is None else central_body,
+        coordinate_system=(
+            resolved_coordinate_system
+            if coordinate_system is None
+            else coordinate_system
+        ),
         epoch_utcgregorian=request.epoch_utcgregorian,
         horizon_s=request.horizon_s,
         samples=request.samples,
@@ -472,9 +559,13 @@ def parse_future_result(value: Any, *, expected: FuturePredictionRequest | None 
         expected_indices = set(expected_bodies)
         if seen != expected_indices or result.samples != expected.samples:
             raise ProtocolError("invalid_response", "future response shape does not match request", status=502, request_id=request_id)
-        if normalize_gmat_body_name(result.central_body) != normalize_gmat_body_name(expected.central_body):
+        expected_central_body, expected_coordinate_system = _resolved_frame(
+            expected.central_body,
+            expected.coordinate_system,
+        )
+        if result.central_body != expected_central_body:
             raise ProtocolError("invalid_response", "future response central body does not match request", status=502, request_id=request_id)
-        if expected.coordinate_system and result.coordinate_system != expected.coordinate_system:
+        if result.coordinate_system != expected_coordinate_system:
             raise ProtocolError("invalid_response", "future response coordinate system does not match request", status=502, request_id=request_id)
         if result.epoch_utcgregorian != expected.epoch_utcgregorian:
             raise ProtocolError("invalid_response", "future response epoch does not match request", status=502, request_id=request_id)
@@ -746,16 +837,16 @@ def parse_finite_burn_result(
         validate_finite_burn_request(expected_request)
         if result.body_id != expected_request.body_id or len(result.samples) != expected_request.samples:
             raise ProtocolError("invalid_response", "finite-burn response shape does not match request", status=502, request_id=request_id)
+        expected_central_body, expected_coordinate_system = _resolved_frame(
+            expected_request.central_body,
+            expected_request.coordinate_system,
+        )
         if (
-            normalize_gmat_body_name(result.central_body)
-            != normalize_gmat_body_name(expected_request.central_body)
+            result.central_body != expected_central_body
             or result.axes != expected_request.axes
         ):
             raise ProtocolError("invalid_response", "finite-burn response frame does not match request", status=502, request_id=request_id)
-        if (
-            expected_request.coordinate_system
-            and result.coordinate_system != expected_request.coordinate_system
-        ):
+        if result.coordinate_system != expected_coordinate_system:
             raise ProtocolError("invalid_response", "finite-burn response coordinate system does not match request", status=502, request_id=request_id)
         if not math.isclose(result.duration_s, expected_request.duration_s, rel_tol=0.0, abs_tol=1.0e-9):
             raise ProtocolError("invalid_response", "finite-burn response duration does not match request", status=502, request_id=request_id)

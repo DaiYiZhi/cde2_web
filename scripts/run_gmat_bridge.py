@@ -24,6 +24,9 @@ from cde2_gmat_bridge.server import ServerConfig, create_app  # noqa: E402
 from cde2_gmat_bridge.supervisor import WorkerConfig  # noqa: E402
 
 
+HTTP_SHUTDOWN_TIMEOUT_S = 5.0
+
+
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Run the CDE2 Windows GMAT calculation bridge.")
     parser.add_argument("--host", default=os.environ.get("CDE2_GMAT_BRIDGE_HOST", "127.0.0.1"))
@@ -43,18 +46,28 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--idempotency-cache-size", type=int, default=128)
     parser.add_argument("--log-level", choices=("DEBUG", "INFO", "WARNING", "ERROR"), default="INFO")
     parser.add_argument("--log-file", default=str(_default_log_file()))
+    parser.add_argument(
+        "--create-token",
+        action="store_true",
+        help=argparse.SUPPRESS,
+    )
     return parser.parse_args(argv)
 
 
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
+    if args.create_token:
+        raise SystemExit(
+            "--create-token is disabled; run scripts\\start_gmat_bridge.ps1 on Windows "
+            "so the token receives a current-user-only ACL"
+        )
     if not 1 <= args.port <= 65535:
         raise SystemExit("--port must be between 1 and 65535")
     _require_loopback(args.host)
+    source_revision = _detect_source_revision()
     _configure_logging(args.log_level, _resolve_path(args.log_file, relative_to_root=False))
     token_file = _resolve_path(args.token_file)
     token = _load_token(args.token_env, token_file)
-    source_revision = _detect_source_revision()
     worker = WorkerConfig(
         gmat_dir=_resolve_path(args.gmat_dir),
         gmat_release=args.gmat_release,
@@ -79,7 +92,14 @@ def main(argv: list[str] | None = None) -> int:
         args.gmat_release,
         source_revision or "unknown",
     )
-    web.run_app(app, host=args.host, port=args.port, print=None)
+    web.run_app(
+        app,
+        host=args.host,
+        port=args.port,
+        print=None,
+        shutdown_timeout=HTTP_SHUTDOWN_TIMEOUT_S,
+        handler_cancellation=True,
+    )
     return 0
 
 
@@ -160,11 +180,11 @@ def _detect_source_revision() -> str:
             timeout=5.0,
             check=False,
         )
-    except (OSError, subprocess.SubprocessError):
-        return ""
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise SystemExit("could not determine the GMAT worker source commit") from exc
     value = completed.stdout.strip()
     if completed.returncode != 0 or not value or len(value) > 128:
-        return ""
+        raise SystemExit("could not determine the GMAT worker source commit")
     try:
         status = subprocess.run(
             ["git", "status", "--porcelain", "--untracked-files=normal"],
@@ -177,7 +197,7 @@ def _detect_source_revision() -> str:
         )
     except (OSError, subprocess.SubprocessError):
         raise SystemExit("could not verify that the GMAT worker checkout is clean")
-    dirty = [line for line in status.stdout.splitlines() if line[3:] != ".codex/config.toml"]
+    dirty = status.stdout.splitlines()
     if status.returncode != 0 or dirty:
         raise SystemExit(
             "GMAT worker checkout has source changes; commit/fetch a clean worker revision before starting"

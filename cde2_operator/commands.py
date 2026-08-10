@@ -159,6 +159,7 @@ class CommandFactory:
             "--gmat-future-timeout", _number(gmat.future_timeout_s),
             "--gmat-finite-burn-timeout", _number(gmat.finite_burn_timeout_s),
             "--gmat-future-fallback", gmat.future_fallback,
+            "--gmat-expected-version", gmat.expected_version,
         ]
 
     def jolt(self, config: OperatorConfig) -> CommandSpec:

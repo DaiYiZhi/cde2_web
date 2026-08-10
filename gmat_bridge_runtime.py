@@ -7,11 +7,92 @@ import os
 from pathlib import Path
 from typing import Any
 
-from cde2_gmat_bridge.client import GmatBridgeClient
+from cde2_gmat_bridge.client import BridgeClientError, GmatBridgeClient
+from source_revision import git_source_revision, source_revision_state
 
 
 DEFAULT_BRIDGE_URL = "http://127.0.0.1:8791"
-DEFAULT_TOKEN_FILE = Path.home() / ".config" / "cde2" / "gmat-bridge.token"
+
+
+def default_token_file() -> Path:
+    configured = os.environ.get("XDG_CONFIG_HOME", "").strip()
+    base = Path(configured).expanduser() if configured else Path.home() / ".config"
+    if not base.is_absolute():
+        base = Path.home() / ".config"
+    return base / "cde2" / "gmat-bridge.token"
+
+
+# Compatibility constant for external callers. Argument defaults below are
+# resolved when parsers/clients are created so XDG_CONFIG_HOME is authoritative.
+DEFAULT_TOKEN_FILE = default_token_file()
+
+
+class RuntimeGmatBridgeClient(GmatBridgeClient):
+    """Bridge client that fails closed before a state-changing finite burn."""
+
+    expected_gmat_version: str = "R2026a"
+    source_root: Path = Path(__file__).resolve().parent
+
+    def require_finite_burn_ready(self) -> None:
+        health = self.health()
+        if not health.ready:
+            raise BridgeClientError(
+                "engine_not_ready",
+                "Windows GMAT engine is not ready for finite burn",
+                status=503,
+                retryable=True,
+            )
+        version = self.version()
+        if version.protocol_version.split(".", 1)[0] != "1":
+            raise BridgeClientError(
+                "protocol_incompatible",
+                f"GMAT bridge protocol {version.protocol_version!r} is incompatible with v1",
+                status=409,
+            )
+        if self.expected_gmat_version and version.gmat_release != self.expected_gmat_version:
+            raise BridgeClientError(
+                "runtime_version_mismatch",
+                f"GMAT runtime {version.gmat_release!r} does not match {self.expected_gmat_version!r}",
+                status=409,
+            )
+        local_revision = git_source_revision(
+            self.source_root,
+            allow_personal_codex_config=os.name != "nt",
+        )
+        local_commit, local_state = source_revision_state(local_revision)
+        worker_commit, worker_state = source_revision_state(version.source_revision)
+        if local_state != "clean":
+            raise BridgeClientError(
+                f"local_source_{local_state}",
+                "WSL source checkout is not a verified clean commit",
+                status=409,
+            )
+        if worker_state != "clean":
+            raise BridgeClientError(
+                f"worker_source_{worker_state}",
+                "Windows GMAT worker source checkout is not a verified clean commit",
+                status=409,
+            )
+        if local_commit != worker_commit:
+            raise BridgeClientError(
+                "source_revision_mismatch",
+                "WSL runtime and Windows GMAT worker are on different source commits",
+                status=409,
+            )
+        if "finite_burn" not in version.capabilities:
+            raise BridgeClientError(
+                "finite_burn_unavailable",
+                "Windows GMAT bridge does not advertise finite-burn capability",
+                status=409,
+            )
+
+    def plan_finite_burn(self, request, *, state_token: str = "", request_id: str | None = None):
+        self.require_finite_burn_ready()
+        return super().plan_finite_burn(
+            request,
+            state_token=state_token,
+            request_id=request_id,
+        )
 
 
 def add_gmat_bridge_arguments(parser: argparse.ArgumentParser) -> None:
@@ -28,7 +109,7 @@ def add_gmat_bridge_arguments(parser: argparse.ArgumentParser) -> None:
     )
     parser.add_argument(
         "--gmat-bridge-token-file",
-        default=str(DEFAULT_TOKEN_FILE),
+        default=str(default_token_file()),
         help="Server-side token file. The token itself is never placed on argv.",
     )
     parser.add_argument("--gmat-health-timeout", type=float, default=2.0)
@@ -46,6 +127,11 @@ def add_gmat_bridge_arguments(parser: argparse.ArgumentParser) -> None:
         default="native",
         help="Fallback used only for future prediction; finite burns never fall back.",
     )
+    parser.add_argument(
+        "--gmat-expected-version",
+        default="R2026a",
+        help="GMAT release required before state-changing finite burns are sent.",
+    )
 
 
 def bridge_client_from_args(args: argparse.Namespace) -> GmatBridgeClient:
@@ -58,7 +144,7 @@ def bridge_client_from_args(args: argparse.Namespace) -> GmatBridgeClient:
 
     token = os.environ.get("CDE2_GMAT_BRIDGE_TOKEN", "").strip()
     if not token:
-        token_path = Path(str(getattr(args, "gmat_bridge_token_file", DEFAULT_TOKEN_FILE))).expanduser()
+        token_path = Path(str(getattr(args, "gmat_bridge_token_file", default_token_file()))).expanduser()
         try:
             token = token_path.read_text(encoding="utf-8").strip()
         except OSError as exc:
@@ -73,7 +159,7 @@ def bridge_client_from_args(args: argparse.Namespace) -> GmatBridgeClient:
         raise RuntimeError("GMAT bridge token is empty")
 
     health_timeout = float(getattr(args, "gmat_health_timeout", 2.0))
-    client = GmatBridgeClient(
+    client = RuntimeGmatBridgeClient(
         base_url=str(getattr(args, "gmat_bridge_url", DEFAULT_BRIDGE_URL)),
         token=token,
         connect_timeout_s=max(0.1, min(health_timeout, 5.0)),
@@ -81,6 +167,7 @@ def bridge_client_from_args(args: argparse.Namespace) -> GmatBridgeClient:
         future_timeout_s=float(getattr(args, "gmat_future_timeout", 120.0)),
         finite_burn_timeout_s=float(getattr(args, "gmat_finite_burn_timeout", 180.0)),
     )
+    client.expected_gmat_version = str(getattr(args, "gmat_expected_version", "R2026a"))
     setattr(args, "_gmat_bridge_client", client)
     return client
 
