@@ -38,19 +38,15 @@ if (-not $CondaExe -or -not (Test-Path -LiteralPath $CondaExe)) {
     throw "Official Anaconda/Miniconda conda.exe was not found. Install it under the current user or pass -CondaExe."
 }
 
-# Use an explicit conda-forge-only solve.  This avoids silently mixing
-# defaults into the worker and does not accept repository terms on the user's
-# behalf.
-$packages = @(
-    "python=3.11",
-    "pip>=25,<27",
-    "setuptools>=75",
-    "wheel>=0.45",
-    "aiohttp>=3.9",
-    "numpy",
-    "pytest>=8"
-)
-& $CondaExe create --prefix $EnvironmentPrefix --yes --override-channels --channel conda-forge @packages
+$EnvironmentFile = Join-Path $root "environment-gmat-worker.yml"
+if (-not (Test-Path -LiteralPath $EnvironmentFile)) {
+    throw "GMAT worker Conda specification not found: $EnvironmentFile"
+}
+
+# The YAML locks conda-forge plus nodefaults. Using env update here both creates
+# and converges the explicit prefix without depending on machine-level envs_dirs
+# or PowerShell 5.1's native array argument expansion.
+& $CondaExe env update --prefix $EnvironmentPrefix --file $EnvironmentFile --prune
 if ($LASTEXITCODE -ne 0) {
     throw "Failed to create Conda environment at '$EnvironmentPrefix'."
 }

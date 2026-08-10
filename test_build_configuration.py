@@ -119,7 +119,7 @@ def test_windows_gmat_worker_has_a_named_conda_environment() -> None:
     for value in ("name: cde2-gmat-worker", "conda-forge", "nodefaults", "python=3.11", "aiohttp>=3.9"):
         check(value in environment, f"GMAT worker environment contains {value}")
     setup = _read(ROOT / "scripts" / "setup_gmat_worker.ps1")
-    check("--override-channels" in setup and "conda-forge" in setup, "worker setup uses a conda-forge-only solve")
+    check("environment-gmat-worker.yml" in setup and "env update" in setup and "--prune" in setup, "worker setup converges from the declarative Conda specification")
     check(".conda" not in setup and ".venv" not in setup, "worker setup never reuses repository environments")
     check("--prefix $EnvironmentPrefix" in setup, "worker setup bypasses global Conda env directories")
     check("runtime-config\\conda-envs" in setup and "OneDrive" in setup, "worker setup pins a non-OneDrive runtime-config prefix")
