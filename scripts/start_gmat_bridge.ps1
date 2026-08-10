@@ -99,7 +99,7 @@ Write-Host "[gmat-bridge] Token file: $TokenFile"
 if (-not (Test-Path -LiteralPath $WorkerPython)) {
     throw "GMAT bridge Python was not found: $WorkerPython"
 }
-$PythonProbe = "import sys,aiohttp,numpy;assert sys.version_info[:2]==(3,11),sys.version;print(sys.executable);print(sys.version)"
+$PythonProbe = "sys=__import__('sys');__import__('aiohttp');__import__('numpy');print(sys.executable);print(sys.version);sys.exit(sys.version_info[:2]!=(3,11))"
 $ProbeProcess = Start-Process -FilePath $WorkerPython -ArgumentList @("-c", $PythonProbe) -NoNewWindow -Wait -PassThru
 if ($ProbeProcess.ExitCode -ne 0) {
     throw "GMAT bridge requires Python 3.11 with aiohttp and numpy."

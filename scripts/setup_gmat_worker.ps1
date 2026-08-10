@@ -61,7 +61,7 @@ $WorkerPython = Join-Path $EnvironmentPrefix "python.exe"
 if (-not (Test-Path -LiteralPath $WorkerPython)) {
     throw "Conda environment did not produce Python: $WorkerPython"
 }
-$PythonProbe = "import sys,aiohttp,numpy;assert sys.version_info[:2]==(3,11);print(sys.executable);print(sys.version);print('aiohttp',aiohttp.__version__);print('numpy',numpy.__version__)"
+$PythonProbe = "sys=__import__('sys');aiohttp=__import__('aiohttp');numpy=__import__('numpy');print(sys.executable);print(sys.version);print('aiohttp',aiohttp.__version__);print('numpy',numpy.__version__);sys.exit(sys.version_info[:2]!=(3,11))"
 $ProbeProcess = Start-Process -FilePath $WorkerPython -ArgumentList @("-c", $PythonProbe) -NoNewWindow -Wait -PassThru
 if ($ProbeProcess.ExitCode -ne 0) {
     throw "Conda environment '$EnvironmentPrefix' failed its Python 3.11 import check."

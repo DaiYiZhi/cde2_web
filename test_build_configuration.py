@@ -142,7 +142,7 @@ def test_windows_gmat_worker_launcher_is_loopback_and_user_scoped() -> None:
     check("Start-Process" in wrapper and "BridgeProcess.ExitCode" in wrapper and "WorkerPython" in wrapper, "PowerShell bridge wrapper waits for the worker and propagates its exit code")
     check(".conda" not in wrapper and ".venv" not in wrapper, "PowerShell bridge wrapper never reuses repository environments")
     check("SetAccessRuleProtection($true, $false)" in wrapper and "Set-Acl" in wrapper, "PowerShell bridge wrapper restricts the token ACL")
-    check("sys.version_info[:2]==(3,11)" in wrapper, "PowerShell bridge wrapper verifies Python 3.11 before launch")
+    check("sys.version_info[:2]!=(3,11)" in wrapper, "PowerShell bridge wrapper verifies Python 3.11 before launch")
     vscode = _read(ROOT / ".vscode" / "settings.json")
     check(".local/share/anaconda3/envs/cde2-wsl/bin/python" in vscode, "VS Code uses the official Anaconda project environment")
 
