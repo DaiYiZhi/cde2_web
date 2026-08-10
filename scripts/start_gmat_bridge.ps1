@@ -36,15 +36,55 @@ $GitCommand = Get-Command git.exe -ErrorAction SilentlyContinue
 if (-not $GitCommand) {
     throw "git.exe is required to verify the Windows GMAT worker checkout."
 }
-$GitStatus = @(& $GitCommand.Source -C $WorkspaceRoot status --porcelain=v1 --untracked-files=normal)
-if ($LASTEXITCODE -ne 0) {
-    throw "Could not verify the Windows GMAT worker checkout status."
+
+function Invoke-GitChecked {
+    param([string[]]$Arguments)
+
+    $StdoutPath = [System.IO.Path]::GetTempFileName()
+    $StderrPath = [System.IO.Path]::GetTempFileName()
+    try {
+        $GitProcess = Start-Process `
+            -FilePath $GitCommand.Source `
+            -ArgumentList $Arguments `
+            -RedirectStandardOutput $StdoutPath `
+            -RedirectStandardError $StderrPath `
+            -NoNewWindow `
+            -Wait `
+            -PassThru
+        if ($GitProcess.ExitCode -ne 0) {
+            $GitError = [System.IO.File]::ReadAllText($StderrPath).Trim()
+            if ([string]::IsNullOrWhiteSpace($GitError)) {
+                $GitError = "git.exe exited with status $($GitProcess.ExitCode)"
+            }
+            throw $GitError
+        }
+        return [System.IO.File]::ReadAllText($StdoutPath)
+    }
+    finally {
+        Remove-Item -LiteralPath $StdoutPath, $StderrPath -Force -ErrorAction SilentlyContinue
+    }
 }
+
+$QuotedWorkspaceRoot = '"' + $WorkspaceRoot.Replace('"', '\"') + '"'
+try {
+    $GitStatusText = Invoke-GitChecked @(
+        "-C", $QuotedWorkspaceRoot, "status", "--porcelain=v1", "--untracked-files=normal"
+    )
+}
+catch {
+    throw "Could not verify the Windows GMAT worker checkout status: $($_.Exception.Message)"
+}
+$GitStatus = @($GitStatusText -split "`r?`n" | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
 if ($GitStatus.Count -ne 0) {
     throw "The Windows GMAT worker checkout is dirty. Commit/fetch a clean worker revision before starting."
 }
-$SourceCommit = (& $GitCommand.Source -C $WorkspaceRoot rev-parse HEAD).Trim()
-if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($SourceCommit)) {
+try {
+    $SourceCommit = (Invoke-GitChecked @("-C", $QuotedWorkspaceRoot, "rev-parse", "HEAD")).Trim()
+}
+catch {
+    throw "Could not determine the Windows GMAT worker source commit: $($_.Exception.Message)"
+}
+if ([string]::IsNullOrWhiteSpace($SourceCommit)) {
     throw "Could not determine the Windows GMAT worker source commit."
 }
 Write-Host "[gmat-bridge] Source commit: $SourceCommit"
