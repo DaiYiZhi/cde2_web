@@ -129,19 +129,35 @@ if (-not (Test-Path -LiteralPath $TokenFile)) {
 }
 
 $CurrentIdentity = [System.Security.Principal.WindowsIdentity]::GetCurrent().Name
-$IdentityReference = [System.Security.Principal.NTAccount]::new($CurrentIdentity)
-$TokenAcl = Get-Acl -LiteralPath $TokenFile
-$TokenAcl.SetAccessRuleProtection($true, $false)
-foreach ($ExistingRule in @($TokenAcl.Access)) {
-    [void]$TokenAcl.RemoveAccessRuleAll($ExistingRule)
+$IcaclsPath = Join-Path $env:SystemRoot "System32\icacls.exe"
+if (-not (Test-Path -LiteralPath $IcaclsPath)) {
+    throw "Windows icacls.exe was not found: $IcaclsPath"
 }
-$TokenRule = [System.Security.AccessControl.FileSystemAccessRule]::new(
-    $IdentityReference,
-    [System.Security.AccessControl.FileSystemRights]::FullControl,
-    [System.Security.AccessControl.AccessControlType]::Allow
+$QuotedTokenFile = '"' + $TokenFile.Replace('"', '\"') + '"'
+$QuotedGrant = '"' + ($CurrentIdentity + ":(F)").Replace('"', '\"') + '"'
+$AclProcess = Start-Process `
+    -FilePath $IcaclsPath `
+    -ArgumentList @($QuotedTokenFile, "/inheritance:r", "/grant:r", $QuotedGrant) `
+    -NoNewWindow `
+    -Wait `
+    -PassThru
+if ($AclProcess.ExitCode -ne 0) {
+    throw "Could not restrict the GMAT bridge token ACL (icacls exit $($AclProcess.ExitCode))."
+}
+$TokenAcl = Get-Acl -LiteralPath $TokenFile
+$TokenRules = @($TokenAcl.Access)
+$ExpectedRights = [System.Security.AccessControl.FileSystemRights]::FullControl
+if (
+    -not $TokenAcl.AreAccessRulesProtected `
+    -or $TokenRules.Count -ne 1 `
+    -or $TokenRules[0].IdentityReference.Value -ne $CurrentIdentity `
+    -or $TokenRules[0].AccessControlType -ne [System.Security.AccessControl.AccessControlType]::Allow `
+    -or $TokenRules[0].IsInherited `
+    -or (($TokenRules[0].FileSystemRights -band $ExpectedRights) -ne $ExpectedRights)
 )
-$TokenAcl.SetAccessRule($TokenRule)
-Set-Acl -LiteralPath $TokenFile -AclObject $TokenAcl
+{
+    throw "GMAT bridge token ACL verification failed; expected only $CurrentIdentity with FullControl."
+}
 
 $BridgeScript = Join-Path $WorkspaceRoot "scripts\run_gmat_bridge.py"
 if ($Python) {
