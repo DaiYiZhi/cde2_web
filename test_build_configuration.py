@@ -121,6 +121,8 @@ def test_windows_gmat_worker_has_a_named_conda_environment() -> None:
     setup = _read(ROOT / "scripts" / "setup_gmat_worker.ps1")
     check("--override-channels" in setup and "conda-forge" in setup, "worker setup uses a conda-forge-only solve")
     check(".conda" not in setup and ".venv" not in setup, "worker setup never reuses repository environments")
+    check("--prefix $EnvironmentPrefix" in setup, "worker setup bypasses global Conda env directories")
+    check("runtime-config\\conda-envs" in setup and "OneDrive" in setup, "worker setup pins a non-OneDrive runtime-config prefix")
 
 
 def test_windows_gmat_worker_launcher_is_loopback_and_user_scoped() -> None:
@@ -134,7 +136,8 @@ def test_windows_gmat_worker_launcher_is_loopback_and_user_scoped() -> None:
     check("--create-token" not in runner, "bridge runner cannot bypass the Windows token ACL wrapper")
     check('$HostAddress = "127.0.0.1"' in wrapper and '"0.0.0.0"' not in wrapper, "PowerShell bridge wrapper is loopback-only")
     check("runtime-config\\gmat-bridge.token" in wrapper, "PowerShell bridge wrapper uses the sibling runtime-config directory")
-    check("cde2-gmat-worker" in wrapper and "conda.exe" in wrapper and "--no-capture-output" in wrapper, "PowerShell bridge wrapper uses the named Conda worker environment")
+    check("cde2-gmat-worker" in wrapper and "conda.exe" in wrapper and "--no-capture-output" in wrapper, "PowerShell bridge wrapper uses the dedicated Conda worker environment")
+    check("--prefix $EnvironmentPrefix" in wrapper and "runtime-config\\conda-envs" in wrapper, "PowerShell bridge wrapper bypasses global Conda env directories")
     check(".conda" not in wrapper and ".venv" not in wrapper, "PowerShell bridge wrapper never reuses repository environments")
     check("SetAccessRuleProtection($true, $false)" in wrapper and "Set-Acl" in wrapper, "PowerShell bridge wrapper restricts the token ACL")
     check("sys.version_info[:2] == (3, 11)" in wrapper, "PowerShell bridge wrapper verifies Python 3.11 before launch")

@@ -49,7 +49,7 @@ python scripts/dev.py build-frontend
 ## 2.1 Windows GMAT Worker Only
 
 Windows is not a second dashboard/frontend runtime. Its checkout only hosts the
-GMAT bridge and a fresh named Python 3.11 Conda environment; never copy the old
+GMAT bridge and a fresh Python 3.11 Conda environment; never copy the old
 repository `.conda/` into it:
 
 ```powershell
@@ -58,9 +58,12 @@ repository `.conda/` into it:
 ```
 
 The declarative package list is `environment-gmat-worker.yml`; the setup script
-uses an explicit conda-forge-only solve for `cde2-gmat-worker`, validates Python
-3.11 and bridge imports, then validates the local `third_party\gmat\R2026a`
-runtime. It does not install frontend dependencies or build Jolt on Windows.
+uses an explicit conda-forge-only solve and an explicit prefix under
+`%USERPROFILE%\Projects\CDE2\runtime-config\conda-envs\cde2-gmat-worker`.
+That prefix deliberately bypasses machine-level `envs_dirs` settings, validates
+Python 3.11 and bridge imports, then validates the local
+`third_party\gmat\R2026a` runtime. It does not install frontend dependencies or
+build Jolt on Windows.
 
 ## 3. Dashboard Dependencies
 

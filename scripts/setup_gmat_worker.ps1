@@ -1,10 +1,25 @@
 param(
     [string]$CondaExe = "",
-    [string]$EnvironmentName = "cde2-gmat-worker"
+    [string]$EnvironmentName = "cde2-gmat-worker",
+    [string]$EnvironmentPrefix = ""
 )
 
 $ErrorActionPreference = "Stop"
 $root = Split-Path -Parent $PSScriptRoot
+$projectParent = Split-Path -Parent $root
+
+if ([string]::IsNullOrWhiteSpace($EnvironmentPrefix)) {
+    $EnvironmentPrefix = Join-Path $projectParent "runtime-config\conda-envs\$EnvironmentName"
+}
+$EnvironmentPrefix = [System.IO.Path]::GetFullPath($EnvironmentPrefix)
+$rootWithSeparator = [System.IO.Path]::GetFullPath($root).TrimEnd('\') + '\'
+if ($EnvironmentPrefix.StartsWith($rootWithSeparator, [System.StringComparison]::OrdinalIgnoreCase)) {
+    throw "The GMAT worker Conda environment must live outside the checkout: $EnvironmentPrefix"
+}
+if ($EnvironmentPrefix.IndexOf("\OneDrive\", [System.StringComparison]::OrdinalIgnoreCase) -ge 0) {
+    throw "The GMAT worker Conda environment must not live in OneDrive: $EnvironmentPrefix"
+}
+New-Item -ItemType Directory -Force -Path (Split-Path -Parent $EnvironmentPrefix) | Out-Null
 
 if (-not $CondaExe) {
     $command = Get-Command conda.exe -ErrorAction SilentlyContinue
@@ -35,19 +50,19 @@ $packages = @(
     "numpy",
     "pytest>=8"
 )
-& $CondaExe create --name $EnvironmentName --yes --override-channels --channel conda-forge @packages
+& $CondaExe create --prefix $EnvironmentPrefix --yes --override-channels --channel conda-forge @packages
 if ($LASTEXITCODE -ne 0) {
-    throw "Failed to create Conda environment '$EnvironmentName'."
+    throw "Failed to create Conda environment at '$EnvironmentPrefix'."
 }
 
-& $CondaExe run --name $EnvironmentName python -c "import sys, aiohttp, numpy; assert sys.version_info[:2] == (3, 11); print(sys.executable); print(sys.version); print('aiohttp', aiohttp.__version__); print('numpy', numpy.__version__)"
+& $CondaExe run --prefix $EnvironmentPrefix python -c "import sys, aiohttp, numpy; assert sys.version_info[:2] == (3, 11); print(sys.executable); print(sys.version); print('aiohttp', aiohttp.__version__); print('numpy', numpy.__version__)"
 if ($LASTEXITCODE -ne 0) {
-    throw "Conda environment '$EnvironmentName' failed its Python 3.11 import check."
+    throw "Conda environment '$EnvironmentPrefix' failed its Python 3.11 import check."
 }
 
 Push-Location $root
 try {
-    & $CondaExe run --name $EnvironmentName python scripts/download_gmat.py --check
+    & $CondaExe run --prefix $EnvironmentPrefix python scripts/download_gmat.py --check
     if ($LASTEXITCODE -ne 0) {
         throw "GMAT runtime validation failed. Copy R2026a into third_party\gmat\R2026a before starting the worker."
     }
@@ -55,4 +70,4 @@ try {
     Pop-Location
 }
 
-Write-Host "GMAT worker environment '$EnvironmentName' is ready."
+Write-Host "GMAT worker environment is ready: $EnvironmentPrefix"

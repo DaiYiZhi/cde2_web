@@ -3,6 +3,7 @@ param(
     [string]$Python = "",
     [string]$CondaExe = "",
     [string]$EnvironmentName = "cde2-gmat-worker",
+    [string]$EnvironmentPrefix = "",
     [string]$HostAddress = "127.0.0.1",
     [ValidateRange(1, 65535)]
     [int]$Port = 8791,
@@ -13,6 +14,19 @@ param(
 
 $ErrorActionPreference = "Stop"
 $WorkspaceRoot = (Resolve-Path -LiteralPath $WorkspaceRoot).Path
+$ProjectParent = Split-Path -Parent $WorkspaceRoot
+
+if ([string]::IsNullOrWhiteSpace($EnvironmentPrefix)) {
+    $EnvironmentPrefix = Join-Path $ProjectParent "runtime-config\conda-envs\$EnvironmentName"
+}
+$EnvironmentPrefix = [System.IO.Path]::GetFullPath($EnvironmentPrefix)
+$workspaceWithSeparator = [System.IO.Path]::GetFullPath($WorkspaceRoot).TrimEnd('\') + '\'
+if ($EnvironmentPrefix.StartsWith($workspaceWithSeparator, [System.StringComparison]::OrdinalIgnoreCase)) {
+    throw "The GMAT worker Conda environment must live outside the checkout: $EnvironmentPrefix"
+}
+if ($EnvironmentPrefix.IndexOf("\OneDrive\", [System.StringComparison]::OrdinalIgnoreCase) -ge 0) {
+    throw "The GMAT worker Conda environment must not live in OneDrive: $EnvironmentPrefix"
+}
 
 if ($HostAddress -ne "127.0.0.1" -and $HostAddress -ne "::1") {
     throw "GMAT bridge is loopback-only; -HostAddress must be 127.0.0.1 or ::1."
@@ -39,7 +53,6 @@ if ([string]::IsNullOrWhiteSpace($GmatDir)) {
     $GmatDir = Join-Path $WorkspaceRoot "third_party\gmat\$GmatRelease"
 }
 if ([string]::IsNullOrWhiteSpace($TokenFile)) {
-    $ProjectParent = Split-Path -Parent $WorkspaceRoot
     $TokenFile = Join-Path $ProjectParent "runtime-config\gmat-bridge.token"
 }
 
@@ -75,7 +88,7 @@ $BridgeScript = Join-Path $WorkspaceRoot "scripts\run_gmat_bridge.py"
 if ($Python) {
     Write-Host "[gmat-bridge] Python: $Python"
 } else {
-    Write-Host "[gmat-bridge] Conda environment: $EnvironmentName"
+    Write-Host "[gmat-bridge] Conda environment: $EnvironmentPrefix"
 }
 Write-Host "[gmat-bridge] Endpoint: http://$HostAddress`:$Port/api/gmat/v1"
 Write-Host "[gmat-bridge] GMAT: $GmatDir"
@@ -94,11 +107,11 @@ if ($Python) {
         --gmat-release $GmatRelease `
         --token-file $TokenFile
 } else {
-    & $CondaExe run --name $EnvironmentName python -c $PythonProbe
+    & $CondaExe run --prefix $EnvironmentPrefix python -c $PythonProbe
     if ($LASTEXITCODE -ne 0) {
-        throw "Conda environment '$EnvironmentName' must provide Python 3.11, aiohttp, and numpy."
+        throw "Conda environment '$EnvironmentPrefix' must provide Python 3.11, aiohttp, and numpy."
     }
-    & $CondaExe run --no-capture-output --name $EnvironmentName python $BridgeScript `
+    & $CondaExe run --no-capture-output --prefix $EnvironmentPrefix python $BridgeScript `
         --host $HostAddress `
         --port $Port `
         --gmat-dir $GmatDir `

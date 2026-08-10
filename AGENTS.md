@@ -44,7 +44,7 @@ a later migration explicitly changes this boundary.
 | `reboundx-main/` | Vendored REBOUNDx source tree |
 | `JoltPhysics-master/` | Vendored JoltPhysics source tree |
 | `environment-wsl.yml` | Named `cde2-wsl` Conda environment for the WSL primary runtime |
-| `environment-gmat-worker.yml` | Named Windows Python 3.11 Conda environment for the GMAT worker only |
+| `environment-gmat-worker.yml` | Windows Python 3.11 Conda specification for the GMAT worker-only runtime-config prefix |
 | `third_party/gmat/` | Windows-worker-only NASA GMAT runtime; ignored by git |
 
 ## Main Runtime

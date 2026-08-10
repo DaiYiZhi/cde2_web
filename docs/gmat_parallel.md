@@ -95,16 +95,17 @@ This batch runner, `GMAT.exe` GUI use, arbitrary Console execution, downloads,
 and general mission scripts are **manual Windows-worker operations only**. They
 are not exposed by the WSL Operator, are not part of the WSL runtime, and must
 not be added to the loopback calculation bridge. Start them explicitly from
-the dedicated Windows worker checkout after activating its separate named
-Conda environment `cde2-gmat-worker`. The environment may be managed by the
-official Anaconda Distribution; it must never be copied from the legacy
-checkout-local `.conda` directory.
+the dedicated Windows worker checkout using its separate Conda environment
+under `runtime-config\conda-envs\cde2-gmat-worker`. The environment may be
+managed by the official Anaconda Distribution; it must never be copied from the
+legacy checkout-local `.conda` directory or resolved through a machine-level
+`envs_dirs` entry.
 
 Example:
 
 ```powershell
-conda activate cde2-gmat-worker
-python scripts\run_gmat_batch.py `
+$WorkerEnv = Join-Path $env:USERPROFILE "Projects\CDE2\runtime-config\conda-envs\cde2-gmat-worker"
+conda run --prefix $WorkerEnv python scripts\run_gmat_batch.py `
   --script mission_a.script `
   --script mission_b.script `
   --jobs 4 `
@@ -114,8 +115,8 @@ python scripts\run_gmat_batch.py `
 Or use a text file containing one script path per line:
 
 ```powershell
-conda activate cde2-gmat-worker
-python scripts\run_gmat_batch.py `
+$WorkerEnv = Join-Path $env:USERPROFILE "Projects\CDE2\runtime-config\conda-envs\cde2-gmat-worker"
+conda run --prefix $WorkerEnv python scripts\run_gmat_batch.py `
   --script-list temp\gmat_studies\cases.txt `
   --jobs 8
 ```

@@ -174,8 +174,9 @@ python scripts/create_many_body_input.py --output temp/inputs/many_body_100.bin 
 ```
 
 Independent GMAT scripts and the GMAT GUI are intentionally not run from WSL.
-Run them manually from the dedicated Windows worker checkout using its
-`cde2-gmat-worker` named environment; see `docs/gmat_parallel.md`.
+Run them manually from the dedicated Windows worker checkout using the explicit
+`runtime-config\conda-envs\cde2-gmat-worker` prefix; see
+`docs/gmat_parallel.md`.
 
 Run the canonical Linux Jolt binary through the cross-platform orchestrator:
 

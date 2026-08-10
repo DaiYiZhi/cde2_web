@@ -57,7 +57,8 @@ the tracked deployable frontend under `static/`. See
 workflow.
 
 Windows is intentionally limited to the GMAT worker checkout. Rebuild its
-minimal named Conda environment and start the authenticated loopback worker:
+minimal Conda environment under the explicit sibling `runtime-config` prefix
+and start the authenticated loopback worker:
 
 ```powershell
 .\scripts\setup_gmat_worker.ps1
