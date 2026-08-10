@@ -130,15 +130,17 @@ if (-not (Test-Path -LiteralPath $TokenFile)) {
 
 $CurrentIdentity = [System.Security.Principal.WindowsIdentity]::GetCurrent().Name
 $IdentityReference = [System.Security.Principal.NTAccount]::new($CurrentIdentity)
-$TokenAcl = [System.Security.AccessControl.FileSecurity]::new()
-$TokenAcl.SetOwner($IdentityReference)
+$TokenAcl = Get-Acl -LiteralPath $TokenFile
 $TokenAcl.SetAccessRuleProtection($true, $false)
+foreach ($ExistingRule in @($TokenAcl.Access)) {
+    [void]$TokenAcl.RemoveAccessRuleAll($ExistingRule)
+}
 $TokenRule = [System.Security.AccessControl.FileSystemAccessRule]::new(
     $IdentityReference,
     [System.Security.AccessControl.FileSystemRights]::FullControl,
     [System.Security.AccessControl.AccessControlType]::Allow
 )
-$TokenAcl.AddAccessRule($TokenRule)
+$TokenAcl.SetAccessRule($TokenRule)
 Set-Acl -LiteralPath $TokenFile -AclObject $TokenAcl
 
 $BridgeScript = Join-Path $WorkspaceRoot "scripts\run_gmat_bridge.py"

@@ -148,7 +148,7 @@ def test_windows_gmat_worker_launcher_is_loopback_and_user_scoped() -> None:
     check('Join-Path $EnvironmentPrefix "python.exe"' in wrapper and "runtime-config\\conda-envs" in wrapper, "PowerShell bridge wrapper bypasses global Conda env directories")
     check("Start-Process" in wrapper and "BridgeProcess.ExitCode" in wrapper and "WorkerPython" in wrapper, "PowerShell bridge wrapper waits for the worker and propagates its exit code")
     check(".conda" not in wrapper and ".venv" not in wrapper, "PowerShell bridge wrapper never reuses repository environments")
-    check("SetAccessRuleProtection($true, $false)" in wrapper and "Set-Acl" in wrapper, "PowerShell bridge wrapper restricts the token ACL")
+    check("Get-Acl -LiteralPath $TokenFile" in wrapper and "SetAccessRuleProtection($true, $false)" in wrapper and "RemoveAccessRuleAll" in wrapper and "Set-Acl" in wrapper and "SetOwner" not in wrapper, "PowerShell bridge wrapper idempotently restricts the token ACL without owner privileges")
     check('"status"' in wrapper and '"--porcelain=v1"' in wrapper and '"--untracked-files=normal"' in wrapper and "$GitStatus.Count -ne 0" in wrapper, "PowerShell bridge wrapper refuses a dirty Windows worker checkout")
     check("$GitProcess.ExitCode" in wrapper and "$LASTEXITCODE" not in wrapper, "PowerShell bridge Git probes use the native process exit code")
     probe_match = re.search(r'^\$PythonProbe = "([^"]+)"$', wrapper, flags=re.MULTILINE)
