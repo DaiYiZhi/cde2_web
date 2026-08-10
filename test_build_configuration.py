@@ -114,15 +114,16 @@ def test_dev_driver_exposes_portable_commands() -> None:
     check('"test:frontend"' in source, "dev test command includes Playwright frontend tests")
 
 
-def test_windows_gmat_worker_has_a_named_conda_environment() -> None:
+def test_windows_gmat_worker_has_an_explicit_conda_environment() -> None:
     environment = _read(ROOT / "environment-gmat-worker.yml")
     for value in ("name: cde2-gmat-worker", "conda-forge", "nodefaults", "python=3.11", "aiohttp>=3.9"):
         check(value in environment, f"GMAT worker environment contains {value}")
     setup = _read(ROOT / "scripts" / "setup_gmat_worker.ps1")
     check("environment-gmat-worker.yml" in setup and "env update" in setup and "--prune" in setup, "worker setup converges from the declarative Conda specification")
     check(".conda" not in setup and ".venv" not in setup, "worker setup never reuses repository environments")
-    check("--prefix $EnvironmentPrefix" in setup, "worker setup bypasses global Conda env directories")
+    check('"--prefix", $EnvironmentPrefix' in setup, "worker setup bypasses global Conda env directories")
     check("runtime-config\\conda-envs" in setup and "OneDrive" in setup, "worker setup pins a non-OneDrive runtime-config prefix")
+    check("Start-Process" in setup and "CondaProcess.ExitCode" in setup and "WorkerPython" in setup, "worker setup waits for native Windows processes and checks their exit codes")
 
 
 def test_windows_gmat_worker_launcher_is_loopback_and_user_scoped() -> None:
@@ -136,11 +137,12 @@ def test_windows_gmat_worker_launcher_is_loopback_and_user_scoped() -> None:
     check("--create-token" not in runner, "bridge runner cannot bypass the Windows token ACL wrapper")
     check('$HostAddress = "127.0.0.1"' in wrapper and '"0.0.0.0"' not in wrapper, "PowerShell bridge wrapper is loopback-only")
     check("runtime-config\\gmat-bridge.token" in wrapper, "PowerShell bridge wrapper uses the sibling runtime-config directory")
-    check("cde2-gmat-worker" in wrapper and "conda.exe" in wrapper and "--no-capture-output" in wrapper, "PowerShell bridge wrapper uses the dedicated Conda worker environment")
-    check("--prefix $EnvironmentPrefix" in wrapper and "runtime-config\\conda-envs" in wrapper, "PowerShell bridge wrapper bypasses global Conda env directories")
+    check("cde2-gmat-worker" in wrapper and "conda.exe" in wrapper and "EnvironmentPrefix" in wrapper, "PowerShell bridge wrapper uses the dedicated Conda worker environment")
+    check('Join-Path $EnvironmentPrefix "python.exe"' in wrapper and "runtime-config\\conda-envs" in wrapper, "PowerShell bridge wrapper bypasses global Conda env directories")
+    check("Start-Process" in wrapper and "BridgeProcess.ExitCode" in wrapper and "WorkerPython" in wrapper, "PowerShell bridge wrapper waits for the worker and propagates its exit code")
     check(".conda" not in wrapper and ".venv" not in wrapper, "PowerShell bridge wrapper never reuses repository environments")
     check("SetAccessRuleProtection($true, $false)" in wrapper and "Set-Acl" in wrapper, "PowerShell bridge wrapper restricts the token ACL")
-    check("sys.version_info[:2] == (3, 11)" in wrapper, "PowerShell bridge wrapper verifies Python 3.11 before launch")
+    check("sys.version_info[:2]==(3,11)" in wrapper, "PowerShell bridge wrapper verifies Python 3.11 before launch")
     vscode = _read(ROOT / ".vscode" / "settings.json")
     check(".local/share/anaconda3/envs/cde2-wsl/bin/python" in vscode, "VS Code uses the official Anaconda project environment")
 
@@ -309,7 +311,7 @@ def main() -> None:
     test_build_all_has_no_unreal_parameters()
     test_wsl_environment_is_reproducible_and_miniconda_compatible()
     test_dev_driver_exposes_portable_commands()
-    test_windows_gmat_worker_has_a_named_conda_environment()
+    test_windows_gmat_worker_has_an_explicit_conda_environment()
     test_windows_gmat_worker_launcher_is_loopback_and_user_scoped()
     test_jolt_driver_uses_platform_artifacts_and_cmake_discovery()
     test_frontend_build_paths_are_anchored_and_isolated()

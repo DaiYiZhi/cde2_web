@@ -46,24 +46,36 @@ if (-not (Test-Path -LiteralPath $EnvironmentFile)) {
 # The YAML locks conda-forge plus nodefaults. Using env update here both creates
 # and converges the explicit prefix without depending on machine-level envs_dirs
 # or PowerShell 5.1's native array argument expansion.
-& $CondaExe env update --prefix $EnvironmentPrefix --file $EnvironmentFile --prune
-if ($LASTEXITCODE -ne 0) {
+$CondaArguments = @(
+    "env", "update",
+    "--prefix", $EnvironmentPrefix,
+    "--file", $EnvironmentFile,
+    "--prune"
+)
+$CondaProcess = Start-Process -FilePath $CondaExe -ArgumentList $CondaArguments -NoNewWindow -Wait -PassThru
+if ($CondaProcess.ExitCode -ne 0) {
     throw "Failed to create Conda environment at '$EnvironmentPrefix'."
 }
 
-& $CondaExe run --prefix $EnvironmentPrefix python -c "import sys, aiohttp, numpy; assert sys.version_info[:2] == (3, 11); print(sys.executable); print(sys.version); print('aiohttp', aiohttp.__version__); print('numpy', numpy.__version__)"
-if ($LASTEXITCODE -ne 0) {
+$WorkerPython = Join-Path $EnvironmentPrefix "python.exe"
+if (-not (Test-Path -LiteralPath $WorkerPython)) {
+    throw "Conda environment did not produce Python: $WorkerPython"
+}
+$PythonProbe = "import sys,aiohttp,numpy;assert sys.version_info[:2]==(3,11);print(sys.executable);print(sys.version);print('aiohttp',aiohttp.__version__);print('numpy',numpy.__version__)"
+$ProbeProcess = Start-Process -FilePath $WorkerPython -ArgumentList @("-c", $PythonProbe) -NoNewWindow -Wait -PassThru
+if ($ProbeProcess.ExitCode -ne 0) {
     throw "Conda environment '$EnvironmentPrefix' failed its Python 3.11 import check."
 }
 
-Push-Location $root
-try {
-    & $CondaExe run --prefix $EnvironmentPrefix python scripts/download_gmat.py --check
-    if ($LASTEXITCODE -ne 0) {
-        throw "GMAT runtime validation failed. Copy R2026a into third_party\gmat\R2026a before starting the worker."
-    }
-} finally {
-    Pop-Location
+$GmatCheck = Start-Process `
+    -FilePath $WorkerPython `
+    -ArgumentList @("scripts/download_gmat.py", "--check") `
+    -WorkingDirectory $root `
+    -NoNewWindow `
+    -Wait `
+    -PassThru
+if ($GmatCheck.ExitCode -ne 0) {
+    throw "GMAT runtime validation failed. Copy R2026a into third_party\gmat\R2026a before starting the worker."
 }
 
 Write-Host "GMAT worker environment is ready: $EnvironmentPrefix"

@@ -87,35 +87,37 @@ Set-Acl -LiteralPath $TokenFile -AclObject $TokenAcl
 $BridgeScript = Join-Path $WorkspaceRoot "scripts\run_gmat_bridge.py"
 if ($Python) {
     Write-Host "[gmat-bridge] Python: $Python"
+    $WorkerPython = $Python
 } else {
     Write-Host "[gmat-bridge] Conda environment: $EnvironmentPrefix"
+    $WorkerPython = Join-Path $EnvironmentPrefix "python.exe"
 }
 Write-Host "[gmat-bridge] Endpoint: http://$HostAddress`:$Port/api/gmat/v1"
 Write-Host "[gmat-bridge] GMAT: $GmatDir"
 Write-Host "[gmat-bridge] Token file: $TokenFile"
 
-$PythonProbe = "import sys, aiohttp, numpy; assert sys.version_info[:2] == (3, 11), sys.version; print(sys.executable); print(sys.version)"
-if ($Python) {
-    & $Python -c $PythonProbe
-    if ($LASTEXITCODE -ne 0) {
-        throw "GMAT bridge requires Python 3.11 with aiohttp and numpy."
-    }
-    & $Python $BridgeScript `
-        --host $HostAddress `
-        --port $Port `
-        --gmat-dir $GmatDir `
-        --gmat-release $GmatRelease `
-        --token-file $TokenFile
-} else {
-    & $CondaExe run --prefix $EnvironmentPrefix python -c $PythonProbe
-    if ($LASTEXITCODE -ne 0) {
-        throw "Conda environment '$EnvironmentPrefix' must provide Python 3.11, aiohttp, and numpy."
-    }
-    & $CondaExe run --no-capture-output --prefix $EnvironmentPrefix python $BridgeScript `
-        --host $HostAddress `
-        --port $Port `
-        --gmat-dir $GmatDir `
-        --gmat-release $GmatRelease `
-        --token-file $TokenFile
+if (-not (Test-Path -LiteralPath $WorkerPython)) {
+    throw "GMAT bridge Python was not found: $WorkerPython"
 }
-exit $LASTEXITCODE
+$PythonProbe = "import sys,aiohttp,numpy;assert sys.version_info[:2]==(3,11),sys.version;print(sys.executable);print(sys.version)"
+$ProbeProcess = Start-Process -FilePath $WorkerPython -ArgumentList @("-c", $PythonProbe) -NoNewWindow -Wait -PassThru
+if ($ProbeProcess.ExitCode -ne 0) {
+    throw "GMAT bridge requires Python 3.11 with aiohttp and numpy."
+}
+
+$BridgeArguments = @(
+    $BridgeScript,
+    "--host", $HostAddress,
+    "--port", [string]$Port,
+    "--gmat-dir", $GmatDir,
+    "--gmat-release", $GmatRelease,
+    "--token-file", $TokenFile
+)
+$BridgeProcess = Start-Process `
+    -FilePath $WorkerPython `
+    -ArgumentList $BridgeArguments `
+    -WorkingDirectory $WorkspaceRoot `
+    -NoNewWindow `
+    -Wait `
+    -PassThru
+exit $BridgeProcess.ExitCode
