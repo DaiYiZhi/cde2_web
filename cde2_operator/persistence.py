@@ -24,12 +24,24 @@ class StoredConfig:
 class ConfigStore:
     def __init__(self, root: Path, path: Path | None = None) -> None:
         self.root = root.resolve()
-        self.path = (path or self.root / "temp/operator/config-v1.json").resolve()
+        self.path = (path or self.root / "temp/operator/config-v2.wsl.json").resolve()
+        self.legacy_path = (
+            self.root / "temp/operator/config-v1.json" if path is None else None
+        )
         self._lock = threading.RLock()
 
     def load(self) -> StoredConfig:
         with self._lock:
             if not self.path.exists():
+                migrated = self._migrate_legacy_v1()
+                if migrated is not None:
+                    stored = self.save(migrated.config, migrated.revision)
+                    return StoredConfig(
+                        stored.config,
+                        stored.revision,
+                        stored.updated_at,
+                        migrated.diagnostic,
+                    )
                 return StoredConfig(default_config(self.root), 0, _utc_now())
             try:
                 payload: Any = json.loads(self.path.read_text(encoding="utf-8"))
@@ -56,6 +68,114 @@ class ConfigStore:
             except (OSError, ValueError, json.JSONDecodeError) as exc:
                 backup = self._quarantine("corrupt")
                 return StoredConfig(default_config(self.root), 0, _utc_now(), f"{exc}; moved to {backup}")
+
+    def _migrate_legacy_v1(self) -> StoredConfig | None:
+        """Read legacy v1 without moving, deleting, or rewriting it."""
+        path = self.legacy_path
+        if path is None or not path.is_file():
+            return None
+        try:
+            payload: Any = json.loads(path.read_text(encoding="utf-8"))
+            if not isinstance(payload, dict) or payload.get("schemaVersion") != 1:
+                return None
+            legacy = payload.get("config")
+            if not isinstance(legacy, dict):
+                raise ValueError("legacy config must contain an object config")
+
+            defaults = default_config(self.root)
+            migrated: dict[str, Any] = defaults.to_dict()
+
+            # Never transplant path-bearing Windows values into the WSL
+            # profile.  Preserve only portable scalar policy/settings; all
+            # checkout paths are regenerated from WSL defaults.
+            _merge_known(
+                migrated["runtime"],
+                legacy.get("runtime"),
+                {"timeScale", "outputFps", "paused"},
+            )
+            _merge_known(
+                migrated["dashboard"],
+                legacy.get("dashboard"),
+                {
+                    "source", "listenHost", "listenPort", "connectEndpoint",
+                    "webPort", "replaySpeed", "gravityConstant", "controlTargets",
+                },
+            )
+            _merge_known(
+                migrated["streamer"],
+                legacy.get("streamer"),
+                {
+                    "source", "snapshot", "integrator", "dt", "epochUtcGregorian",
+                    "tEnd", "dtOut", "dynamicBackend", "positionScale", "radiusScale",
+                    "defaultRadius", "objectLayer", "includeStatic", "realtime",
+                    "timeScale", "mode", "host", "port", "controlHost", "controlPort",
+                },
+            )
+            legacy_streamer = legacy.get("streamer")
+            if isinstance(legacy_streamer, dict):
+                _merge_known(
+                    migrated["streamer"]["future"],
+                    legacy_streamer.get("future"),
+                    {
+                        "horizon", "samples", "every", "maxPoints", "workers",
+                        "backend", "gmatCentralBody", "gmatCentralIndex", "gmatUnits",
+                        "gmatGroups",
+                    },
+                )
+            _merge_known(
+                migrated["ephemeris"],
+                legacy.get("ephemeris"),
+                {
+                    "downloadKernels", "epoch", "frame", "bodies", "writeRebound",
+                    "writeRails", "durationDays", "sampleDtHours", "railsUnits",
+                    "moveToCom",
+                },
+            )
+
+            legacy_jolt = legacy.get("jolt")
+            if isinstance(legacy_jolt, dict):
+                _merge_known(
+                    migrated["jolt"],
+                    legacy_jolt,
+                    {
+                        "buildConfig", "mode", "streamPort", "streamTimeScale",
+                        "controlPort", "duration", "physicsDt", "timeScale",
+                        "positionScale", "radiusScale", "originBody", "threads",
+                        "collisionSteps", "realtime",
+                    },
+                )
+
+            legacy_gmat = legacy.get("gmat")
+            expected_version = defaults.gmat.expected_version
+            if isinstance(legacy_gmat, dict):
+                candidate = legacy_gmat.get("version")
+                if isinstance(candidate, str) and candidate.strip():
+                    expected_version = candidate.strip()
+            migrated["gmat"] = {
+                **defaults.to_dict()["gmat"],
+                "expectedVersion": expected_version,
+            }
+
+            config, issues = parse_config(migrated, self.root)
+            if issues:
+                joined = "; ".join(f"{issue.path}: {issue.message}" for issue in issues[:5])
+                raise ValueError(f"legacy v1 migration failed validation: {joined}")
+            revision = payload.get("revision", 0)
+            if not isinstance(revision, int) or isinstance(revision, bool) or revision < 0:
+                revision = 0
+            return StoredConfig(
+                portable_config(config, self.root),
+                revision,
+                _utc_now(),
+                f"migrated read-only legacy config from {path} to schema v{SCHEMA_VERSION}",
+            )
+        except (OSError, ValueError, json.JSONDecodeError) as exc:
+            return StoredConfig(
+                default_config(self.root),
+                0,
+                _utc_now(),
+                f"legacy config was preserved but could not be migrated: {exc}",
+            )
 
     def save(self, config: OperatorConfig, revision: int) -> StoredConfig:
         with self._lock:
@@ -97,6 +217,14 @@ class ConfigStore:
 
 class IncompatibleConfig(ValueError):
     pass
+
+
+def _merge_known(target: dict[str, Any], value: Any, keys: set[str]) -> None:
+    if not isinstance(value, dict):
+        return
+    for key in keys:
+        if key in value:
+            target[key] = value[key]
 
 
 def _utc_now() -> str:

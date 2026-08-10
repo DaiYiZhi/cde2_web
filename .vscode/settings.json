@@ -1,18 +1,9 @@
 {
     "cmake.ignoreCMakeListsMissing": true,
-    "python.defaultInterpreterPath": "${workspaceFolder}\\.conda\\python.exe",
-    "python.terminal.activateEnvironment": false,
-    "python-envs.terminal.autoActivationType": "off",
-    "terminal.integrated.profiles.windows": {
-        "PowerShell (cde2 .conda)": {
-            "source": "PowerShell",
-            "args": [
-                "-NoLogo",
-                "-NoProfile"
-            ]
-        }
-    },
-    "terminal.integrated.defaultProfile.windows": "PowerShell (cde2 .conda)",
+    "python.defaultInterpreterPath": "${env:HOME}/.local/share/anaconda3/envs/cde2-wsl/bin/python",
+    "python.terminal.activateEnvironment": true,
+    "python-envs.terminal.autoActivationType": "command",
+    "terminal.integrated.defaultProfile.linux": "bash",
     "python-envs.defaultEnvManager": "ms-python.python:conda",
     "python-envs.defaultPackageManager": "ms-python.python:conda"
 }

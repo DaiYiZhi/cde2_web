@@ -2,6 +2,10 @@
 
 This file records how cde2_web relates to source builds after the workspace split.
 
+It supersedes older source-build notes that assume a Windows full runtime,
+repository-local `.conda`, `config-v1.json`, or Windows Jolt executable. Those
+instructions are pre-cutover history only.
+
 ## Workspace Split
 
 The old combined CDE2 workspace has been split into:
@@ -32,22 +36,37 @@ build entry remains in this repository; CMake selects the installed generator.
 
 ## Minimal Local Build
 
-```powershell
-cd path\to\cde2_web
+Primary WSL build, from a checkout on the Linux filesystem:
+
+```bash
+source "$HOME/.local/share/anaconda3/etc/profile.d/conda.sh"
+conda env create --file environment-wsl.yml
+conda activate cde2-wsl
+python scripts/dev.py bootstrap-python
 npm ci
-.\.conda\python.exe -m pip install -r requirements.txt
-.\.conda\python.exe -m pip install -e rebound-main
+npx playwright install chromium
+python scripts/dev.py doctor --profile wsl
+python scripts/dev.py check --config Release
+python scripts/dev.py build-jolt --config Release
+python scripts/dev.py test --config Release --full
 ```
 
-Validate with the canonical development commands:
+Use `python scripts/dev.py build-frontend` only when intentionally refreshing
+the tracked deployable frontend under `static/`. See
+`docs/wsl_development.md` for the official Anaconda installation and update
+workflow.
+
+Windows is intentionally limited to the GMAT worker checkout. Rebuild its
+minimal named Conda environment and start the authenticated loopback worker:
 
 ```powershell
-npm run check
-npm run test:frontend
-.\scripts\run_tests.ps1 -Config Debug
-.\scripts\build_jolt_consumer.ps1 -Config Debug
-npm run build
+.\scripts\setup_gmat_worker.ps1
+.\scripts\start_gmat_bridge.ps1
 ```
+
+Do not run npm, build Jolt, refresh `static/`, or copy a repository `.conda/`
+on the Windows worker checkout. All normal validation runs in the WSL checkout
+through `scripts/dev.py`.
 
 npm run check runs strict Vue/TypeScript checking and writes its isolated build
 only to temp/test-output/frontend-build/.
@@ -57,36 +76,30 @@ npm run build refreshes the tracked deployable assets under static/.
 Python bytecode, native build trees, test outputs, caches, and logs remain
 under temp/.
 
-For the complete setup, deploy build, native build, test, and package flow:
-
-```powershell
-.\scripts\build_all.ps1 -Config Release -Package
-```
-
-The build report is `temp/logs/source_build_report.json`. Packaging stages
-under `temp/package-stage/`, writes `dist/CDE2_SourceBuild-<Version>.zip`, and
-excludes local dependency trees, third-party runtimes, scratch data, and native
-products.
+For the complete WSL validation flow, run `check`, `build-jolt`, `test --full`,
+then `build-frontend` twice and confirm the second build leaves tracked
+`static/` unchanged.
 
 ## JoltConsumer Runtime
 
 JoltConsumer is required for the intended collision/event runtime. It receives REBOUND trajectories, drives Jolt bodies, and must be extended/validated to emit collision or proximity events for the dashboard and future encounter/docking scene.
 
-The canonical Debug executable produced above is:
+The canonical Jolt executable is the Linux artifact produced in the WSL
+checkout:
 
 ```text
-temp\build\jolt-consumer\Debug\JoltConsumer.exe
+temp/bin/linux/Release/JoltConsumer
 ```
 
 Then run a binary stream:
 
-```powershell
-.\.conda\python.exe rebound_binary_stream.py `
-  --input temp\inputs\many_body_100.bin `
-  --mode tcp `
-  --host 127.0.0.1 `
-  --port 7777 `
-  --include-static-source `
+```bash
+python rebound_binary_stream.py \
+  --input temp/inputs/many_body_100.bin \
+  --mode tcp \
+  --host 127.0.0.1 \
+  --port 7777 \
+  --include-static-source \
   --realtime
 ```
 
@@ -94,28 +107,28 @@ Then run a binary stream:
 
 Terminal 1:
 
-```powershell
-.\.conda\python.exe dashboard.py --listen 127.0.0.1:7777 --port 8766
+```bash
+python dashboard.py --listen 127.0.0.1:7777 --port 8788
 ```
 
 Terminal 2:
 
-```powershell
-.\.conda\python.exe rebound_to_jolt.py `
-  --input temp\inputs\many_body_100.bin `
-  --mode tcp `
-  --host 127.0.0.1 `
-  --port 7777 `
-  --include-static-source `
-  --realtime `
-  --dt-out 0.1 `
+```bash
+python rebound_to_jolt.py \
+  --input temp/inputs/many_body_100.bin \
+  --mode tcp \
+  --host 127.0.0.1 \
+  --port 7777 \
+  --include-static-source \
+  --realtime \
+  --dt-out 0.1 \
   --t-end 60
 ```
 
 Open:
 
 ```text
-http://localhost:8766
+http://127.0.0.1:8788
 ```
 
 Expected:

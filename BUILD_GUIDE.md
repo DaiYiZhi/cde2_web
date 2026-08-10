@@ -15,30 +15,52 @@ cde2_web is a git repository for:
 
 Unreal plugins and Unreal bridge code belong in `cde2_unreal`, not here.
 
-## 2. Python Runtime
+## 2. Primary WSL Runtime
 
-The copied `.conda` environment is the preferred runtime on this machine:
+The primary development and backend environment is the named Conda environment
+declared by `environment-wsl.yml`. Install the official Anaconda Distribution
+under the WSL user's home directory, then create and validate the environment
+from the repository root:
 
-```powershell
-.\.conda\python.exe --version
-.\.conda\python.exe -c "import rebound; print(rebound.__version__)"
+```bash
+source "$HOME/.local/share/anaconda3/etc/profile.d/conda.sh"
+conda env create --file environment-wsl.yml
+conda activate cde2-wsl
+python scripts/dev.py bootstrap-python
+npm ci
+npx playwright install chromium
+python scripts/dev.py doctor --profile wsl
 ```
 
-`.conda/` is ignored by git. It is useful locally, but do not commit it.
+The checkout must live on the native WSL filesystem rather than `/mnt/c`.
+Complete setup, update, build, test, and troubleshooting details are in
+[`docs/wsl_development.md`](docs/wsl_development.md).
 
-If you need to recreate the environment:
+Canonical WSL commands are:
 
-```powershell
-conda create -p .\.conda python=3.11 numpy pytest aiohttp
-.\.conda\python.exe -m pip install --upgrade pip setuptools wheel
-.\.conda\python.exe -m pip install -e rebound-main
+```bash
+python scripts/dev.py check --config Release
+python scripts/dev.py test --config Release
+python scripts/dev.py build-jolt --config Release
+python scripts/dev.py test --config Release --full
+python scripts/dev.py build-frontend
 ```
 
-Optional REBOUNDx:
+## 2.1 Windows GMAT Worker Only
+
+Windows is not a second dashboard/frontend runtime. Its checkout only hosts the
+GMAT bridge and a fresh named Python 3.11 Conda environment; never copy the old
+repository `.conda/` into it:
 
 ```powershell
-.\.conda\python.exe -m pip install -e reboundx-main
+.\scripts\setup_gmat_worker.ps1
+.\scripts\start_gmat_bridge.ps1
 ```
+
+The declarative package list is `environment-gmat-worker.yml`; the setup script
+uses an explicit conda-forge-only solve for `cde2-gmat-worker`, validates Python
+3.11 and bridge imports, then validates the local `third_party\gmat\R2026a`
+runtime. It does not install frontend dependencies or build Jolt on Windows.
 
 ## 3. Dashboard Dependencies
 
@@ -52,9 +74,9 @@ The dashboard uses:
 
 Install dependencies if needed:
 
-```powershell
+```bash
 npm ci
-.\.conda\python.exe -m pip install -r requirements.txt
+npx playwright install chromium
 ```
 
 Use `npm run check` for strict Vue/TypeScript checking plus an isolated frontend
@@ -65,29 +87,29 @@ If Playwright reports that Chromium is missing, install it once with
 
 Run:
 
-```powershell
-.\.conda\python.exe dashboard.py --listen 127.0.0.1:7777 --port 8766
+```bash
+python dashboard.py --listen 127.0.0.1:7777 --port 8788
 ```
 
 ## 4. Realtime Stream Validation
 
 Generate or verify the input fixture:
 
-```powershell
-.\.conda\python.exe scripts\create_many_body_input.py `
-  --output temp\inputs\many_body_100.bin `
+```bash
+python scripts/create_many_body_input.py \
+  --output temp/inputs/many_body_100.bin \
   --n-bodies 100
 ```
 
 Validate that `rebound_to_jolt.py` can produce JSONL:
 
-```powershell
-.\.conda\python.exe rebound_to_jolt.py `
-  --input temp\inputs\many_body_100.bin `
-  --mode file `
-  --output temp\streams\probe.jsonl `
-  --include-static-source `
-  --t-end 0.1 `
+```bash
+python rebound_to_jolt.py \
+  --input temp/inputs/many_body_100.bin \
+  --mode file \
+  --output temp/streams/probe.jsonl \
+  --include-static-source \
+  --t-end 0.1 \
   --dt-out 0.1
 ```
 
@@ -97,16 +119,16 @@ If the input or CLI override provides an epoch, `create_bodies` may include
 
 Validate a rail-cache stream with the current dynamic overlay backend:
 
-```powershell
-.\.conda\python.exe rails_to_jolt.py `
-  --input temp\rails\solar_system_de440.trk `
-  --mode file `
-  --output temp\streams\rails_probe.jsonl `
-  --t-end 3600 `
-  --dt-out 600 `
-  --future-horizon 3600 `
-  --future-samples 64 `
-  --future-max-points 24000 `
+```bash
+python rails_to_jolt.py \
+  --input temp/rails/solar_system_de440.trk \
+  --mode file \
+  --output temp/streams/rails_probe.jsonl \
+  --t-end 3600 \
+  --dt-out 600 \
+  --future-horizon 3600 \
+  --future-samples 64 \
+  --future-max-points 24000 \
   --dynamic-backend rebound
 ```
 
@@ -127,43 +149,53 @@ The current JoltConsumer may still need event-output work; build it before modif
 
 Recommended script:
 
-```powershell
-.\scripts\build_jolt_consumer.ps1 -Config Debug
+```bash
+python scripts/dev.py build-jolt --config Release
 ```
 
-The wrapper lets CMake select the installed generator and normalizes both
-single-configuration and multi-configuration output to:
+The WSL Python driver keeps CMake build trees separate from canonical
+runtime artifacts:
 
 ```text
-temp\build\jolt-consumer\<Config>\JoltConsumer.exe
+Linux build tree: temp/build/linux/jolt-consumer/<Config>/
+Linux runtime:    temp/bin/linux/<Config>/JoltConsumer
 ```
 
 Do not add compiler, SDK, Visual Studio installation, or checkout-specific
-absolute paths to the build scripts.
+absolute paths to the build scripts. The Windows checkout is GMAT-worker-only;
+building or running a Windows JoltConsumer is not part of the supported
+deployment.
 
 ## 6. Binary Stream Validation
 
 Write a short binary trajectory file:
 
-```powershell
-.\.conda\python.exe rebound_binary_stream.py `
-  --input temp\inputs\many_body_100.bin `
-  --mode file `
-  --output temp\streams\trajectory.bin `
-  --include-static-source `
-  --t-end 1 `
+```bash
+python rebound_binary_stream.py \
+  --input temp/inputs/many_body_100.bin \
+  --mode file \
+  --output temp/streams/trajectory.bin \
+  --include-static-source \
+  --t-end 1 \
   --dt-out 0.1
 ```
 
-For TCP validation, start `JoltConsumer.exe` first, then run:
+For TCP validation, start the canonical Linux JoltConsumer in one WSL
+terminal:
 
-```powershell
-.\.conda\python.exe rebound_binary_stream.py `
-  --input temp\inputs\many_body_100.bin `
-  --mode tcp `
-  --host 127.0.0.1 `
-  --port 7777 `
-  --include-static-source `
+```bash
+python scripts/dev.py run-jolt --config Release -- --port 7777
+```
+
+Then run the producer in a second WSL terminal:
+
+```bash
+python rebound_binary_stream.py \
+  --input temp/inputs/many_body_100.bin \
+  --mode tcp \
+  --host 127.0.0.1 \
+  --port 7777 \
+  --include-static-source \
   --realtime
 ```
 
@@ -171,12 +203,13 @@ For TCP validation, start `JoltConsumer.exe` first, then run:
 
 Use the canonical development checks:
 
-```powershell
-npm run check
-npm run test:frontend
-.\scripts\run_tests.ps1 -Config Debug
-.\scripts\build_jolt_consumer.ps1 -Config Debug
-npm run build
+```bash
+conda activate cde2-wsl
+python scripts/dev.py doctor --profile wsl
+python scripts/dev.py check --config Release
+python scripts/dev.py build-jolt --config Release
+python scripts/dev.py test --config Release --full
+python scripts/dev.py build-frontend
 ```
 
 npm run check writes its isolated build only to
@@ -188,24 +221,24 @@ under temp/.
 
 Optional collision fixture smoke test:
 
-```powershell
-.\.conda\python.exe test_collision.py --scenario two_groups --n 10 --t-end 1 --dt-out 0.2
+```bash
+python test_collision.py --scenario two_groups --n 10 --t-end 1 --dt-out 0.2
 ```
 
 `test_collision.py` is a fixture/protocol test. Production physical-contact events must be triggered by Jolt collision output, not REBOUND-only collision callbacks.
 
 REBOUND upstream tests:
 
-```powershell
-.\.conda\python.exe -m pytest rebound-main\rebound\tests\
+```bash
+python -m pytest rebound-main/rebound/tests/
 ```
 
 ## 8. Git Hygiene
 
 Ignored:
 
-- `.conda/`
-- `third_party/gmat/`
+- `.conda/` (unsupported pre-cutover Windows environment; do not recreate)
+- `third_party/gmat/` (present only in the dedicated Windows worker checkout)
 - generated scratch directories under `temp/`, except tracked `temp/inputs/`
 - `dist/`, `build/`, `out/`, and native binaries
 
@@ -218,7 +251,7 @@ Tracked:
 
 Before committing:
 
-```powershell
+```bash
 git status --short
 git status --ignored --short
 ```

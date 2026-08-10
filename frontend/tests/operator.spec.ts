@@ -1,26 +1,75 @@
 import { expect, test, type Browser, type Page } from "@playwright/test";
-import { cloneConfig, EMPTY_CONFIG, type OperatorConfig } from "../src/operator/types";
+import {
+  cloneConfig,
+  EMPTY_CONFIG,
+  normalizeConfig,
+  type GmatBridgeStatus,
+  type OperatorCapabilities,
+  type OperatorConfig,
+  type OperatorPlatform,
+  type OperatorServices,
+} from "../src/operator/types";
+
+test("normalizes the bridge-only schema-v2 DTO without dropping fields", () => {
+  const normalized = normalizeConfig(backendConfig());
+  expect(normalized.runtimeProfile).toBe("wsl");
+  expect(normalized.jolt.binary).toBe("/workspace/temp/bin/linux/Release/JoltConsumer");
+  expect(normalized.gmat).toEqual({
+    mode: "bridge",
+    bridgeUrl: "http://127.0.0.1:8791",
+    tokenFile: "/home/codexdev/.config/cde2/gmat-bridge.token",
+    healthTimeoutS: "2",
+    futureTimeoutS: "120",
+    finiteBurnTimeoutS: "180",
+    futureFallback: "native",
+    expectedVersion: "R2026a",
+  });
+});
 
 interface MockOperator {
   actions: Array<Record<string, unknown>>;
   authFrames: Array<Record<string, unknown>>;
   bootstrapCalls: number;
+  filePickCalls: number;
   previewCalls: number;
   saveCalls: number;
+  serviceCalls: number;
   sendEvent: (event: Record<string, unknown>) => void;
+  setGmatBridge: (status: GmatBridgeStatus) => void;
+  stageSaveEnvironment: (status: GmatBridgeStatus, validateAvailable: boolean) => void;
   updateServerTimeScale: (value: string) => void;
   rejectNextAction: (payload: Record<string, unknown>) => void;
 }
 
+const platform: OperatorPlatform = {
+  os: "linux",
+  environment: "wsl",
+  pathStyle: "posix",
+  executableSuffix: "",
+};
+
+const capabilities: OperatorCapabilities = {
+  filePicker: { available: false, reason: "WSL Operator 不提供 Tk 文件选择器，请输入 POSIX 路径。" },
+  openExternal: { available: false, reason: "网页由当前 Windows 浏览器打开。" },
+  actions: {
+    "gmat.download": { available: false, reason: "GMAT bridge v1 不管理 Windows 安装。" },
+    "gmat.startGui": { available: false, reason: "GMAT bridge v1 不启动 GUI。" },
+    "gmat.startConsole": { available: false, reason: "GMAT bridge v1 不暴露交互式任务。" },
+    "gmat.startBatch": { available: false, reason: "GMAT bridge v1 不暴露脚本批处理。" },
+    "gmat.stop": { available: false, reason: "GMAT bridge v1 任务由 worker 管理。" },
+    "gmat.openFolder": { available: false, reason: "WSL Operator 不打开 Windows 目录。" },
+    "gmat.openBatchOutput": { available: false, reason: "请从 Windows 侧查看 bridge 输出。" },
+  },
+};
+
 function commands() {
   return [
-    { kind: "workflow.dashboard", argv: ["python", "dashboard.py"], cwd: "C:/workspace", display: "python dashboard.py --listen 127.0.0.1:7777" },
-    { kind: "workflow.streamer", argv: ["python", "rebound_to_jolt.py"], cwd: "C:/workspace", display: "python rebound_to_jolt.py --mode tcp --port 7777" },
-    { kind: "dashboard", argv: ["python", "dashboard.py"], cwd: "C:/workspace", display: "python dashboard.py --listen 127.0.0.1:7777" },
-    { kind: "streamer", argv: ["python", "rebound_to_jolt.py"], cwd: "C:/workspace", display: "python rebound_to_jolt.py --mode tcp --port 7777" },
-    { kind: "jolt", argv: ["JoltConsumer.exe"], cwd: "C:/workspace", display: "JoltConsumer.exe --rails solar.trk" },
-    { kind: "ephemeris", argv: ["python", "scripts/create_solar_system_from_spice.py"], cwd: "C:/workspace", display: "python scripts/create_solar_system_from_spice.py" },
-    { kind: "gmat.batch", argv: ["python", "scripts/run_gmat_batch.py"], cwd: "C:/workspace", display: "python scripts/run_gmat_batch.py --jobs 4" },
+    { kind: "workflow.dashboard", argv: ["python", "dashboard.py"], cwd: "/workspace", display: "python dashboard.py --listen 127.0.0.1:7777" },
+    { kind: "workflow.streamer", argv: ["python", "rebound_to_jolt.py"], cwd: "/workspace", display: "python rebound_to_jolt.py --mode tcp --port 7777" },
+    { kind: "dashboard", argv: ["python", "dashboard.py"], cwd: "/workspace", display: "python dashboard.py --listen 127.0.0.1:7777" },
+    { kind: "streamer", argv: ["python", "rebound_to_jolt.py"], cwd: "/workspace", display: "python rebound_to_jolt.py --mode tcp --port 7777" },
+    { kind: "jolt", argv: ["/workspace/temp/bin/linux/Release/JoltConsumer"], cwd: "/workspace", display: "/workspace/temp/bin/linux/Release/JoltConsumer --rails temp/rails/solar_system_de440.trk" },
+    { kind: "ephemeris", argv: ["python", "scripts/create_solar_system_from_spice.py"], cwd: "/workspace", display: "python scripts/create_solar_system_from_spice.py" },
   ];
 }
 
@@ -30,23 +79,74 @@ function backendConfig(): OperatorConfig {
   (config.runtime as unknown as Record<string, unknown>).timeScale = 2;
   (config.runtime as unknown as Record<string, unknown>).outputFps = 24;
   (config.dashboard as unknown as Record<string, unknown>).webPort = 9099;
-  config.dashboard.replayPath = "C:/fixtures/original.jsonl";
-  config.gmat.batchWorkers = "4";
+  config.dashboard.replayPath = "/workspace/fixtures/original.jsonl";
+  config.jolt.binary = "/workspace/temp/bin/linux/Release/JoltConsumer";
+  config.gmat.bridgeUrl = "http://127.0.0.1:8791";
+  config.gmat.tokenFile = "/home/codexdev/.config/cde2/gmat-bridge.token";
+  (config.gmat as unknown as Record<string, unknown>).healthTimeoutS = 2;
+  (config.gmat as unknown as Record<string, unknown>).futureTimeoutS = 120;
+  (config.gmat as unknown as Record<string, unknown>).finiteBurnTimeoutS = 180;
   return config;
 }
 
 async function installOperatorMock(page: Page): Promise<MockOperator> {
   const state: MockOperator = {
-    actions: [], authFrames: [], bootstrapCalls: 0, previewCalls: 0, saveCalls: 0,
+    actions: [], authFrames: [], bootstrapCalls: 0, filePickCalls: 0, previewCalls: 0, saveCalls: 0, serviceCalls: 0,
     sendEvent: () => undefined,
+    setGmatBridge: () => undefined,
+    stageSaveEnvironment: () => undefined,
     updateServerTimeScale: () => undefined,
     rejectNextAction: () => undefined,
   };
   let revision = 7;
   let eventSeq = 11;
   let config = backendConfig();
+  let currentCapabilities = JSON.parse(JSON.stringify(capabilities)) as OperatorCapabilities;
+  let services: OperatorServices = {
+    gmatBridge: {
+      state: "online",
+      ready: true,
+      endpoint: "http://127.0.0.1:8791",
+      bridgeVersion: "0.1.0",
+      runtimeVersion: "R2026a",
+      message: "Windows GMAT runtime ready",
+      checkedAt: "2026-07-14T04:00:00.000Z",
+      sourceCommit: "1234567890abcdef1234567890abcdef12345678",
+      localSourceCommit: "1234567890abcdef1234567890abcdef12345678",
+      capabilities: ["health", "version", "future_prediction", "finite_burn"],
+      queueDepth: 0,
+      generation: 3,
+    },
+  };
+  let pendingSaveEnvironment: { services: OperatorServices; capabilities: OperatorCapabilities } | null = null;
   let nextActionError: Record<string, unknown> | null = null;
   state.rejectNextAction = (payload) => { nextActionError = payload; };
+  state.setGmatBridge = (status) => {
+    eventSeq += 1;
+    services = {
+      gmatBridge: {
+        ...services.gmatBridge,
+        ...status,
+        checkedAt: status.checkedAt || new Date(Date.UTC(2026, 6, 14, 4, 0, eventSeq)).toISOString(),
+      },
+    };
+    state.sendEvent({ type: "service", seq: eventSeq, payload: { key: "gmatBridge", status: services.gmatBridge } });
+  };
+  state.stageSaveEnvironment = (status, validateAvailable) => {
+    pendingSaveEnvironment = {
+      services: { gmatBridge: { ...services.gmatBridge, ...status } },
+      capabilities: {
+        ...currentCapabilities,
+        actions: {
+          ...currentCapabilities.actions,
+          "gmat.validate": {
+            available: validateAvailable,
+            ...(validateAvailable ? {} : { reason: "GMAT bridge is disabled after save." }),
+          },
+        },
+      },
+    };
+  };
   const processes = {
     dashboard: { key: "dashboard", state: "running", runId: "dash-run-1", pid: 4100, activeConfigRevision: 7 },
     streamer: { key: "streamer", state: "stopped" },
@@ -77,6 +177,10 @@ async function installOperatorMock(page: Page): Promise<MockOperator> {
     });
   });
 
+  await page.context().route(/\/dashboard-target$/, async (route) => {
+    await route.fulfill({ contentType: "text/html", body: "<!doctype html><title>CDE2 Dashboard target</title><h1>Dashboard target</h1>" });
+  });
+
   await page.route(/\/api\/operator\/v1\//, async (route) => {
     const request = route.request();
     const url = new URL(request.url());
@@ -88,7 +192,12 @@ async function installOperatorMock(page: Page): Promise<MockOperator> {
     }
     if (path.endsWith("/bootstrap")) {
       state.bootstrapCalls += 1;
-      await route.fulfill({ json: { schemaVersion: 1, revision, config, previews: previews(), processes, eventSeq, dashboardUrl: "http://127.0.0.1:9099", authHeader: "X-CDE2-Operator-Token" } });
+      await route.fulfill({ json: { schemaVersion: 2, revision, config, previews: previews(), processes, eventSeq, dashboardUrl: "/dashboard-target", authHeader: "X-CDE2-Operator-Token", platform, capabilities: currentCapabilities, services } });
+      return;
+    }
+    if (path.endsWith("/services/gmat-bridge")) {
+      state.serviceCalls += 1;
+      await route.fulfill({ json: { capabilities: currentCapabilities, services } });
       return;
     }
     if (path.endsWith("/preview")) {
@@ -98,6 +207,8 @@ async function installOperatorMock(page: Page): Promise<MockOperator> {
         ? [{ path: "dashboard.listenPort", code: "required", message: "Port is required" }]
         : body.config.dashboard.webPort === "abc"
           ? [{ path: "dashboard.webPort", code: "integer", message: "Port must be an integer" }]
+          : body.config.gmat.bridgeUrl === ""
+            ? [{ path: "gmat.bridgeUrl", code: "required", message: "Bridge URL is required" }]
           : [];
       const normalized = cloneConfig(body.config);
       if (body.config.dashboard.webPort === "abc") normalized.dashboard.webPort = "8788";
@@ -110,7 +221,12 @@ async function installOperatorMock(page: Page): Promise<MockOperator> {
       const body = request.postDataJSON() as { config: OperatorConfig };
       config = body.config;
       revision += 1;
-      await route.fulfill({ json: { schemaVersion: 1, revision, config, previews: previews(), processes, eventSeq: 12 } });
+      if (pendingSaveEnvironment) {
+        services = pendingSaveEnvironment.services;
+        currentCapabilities = pendingSaveEnvironment.capabilities;
+        pendingSaveEnvironment = null;
+      }
+      await route.fulfill({ json: { schemaVersion: 2, revision, config, previews: previews(), processes, eventSeq: 12, platform, capabilities: currentCapabilities, services } });
       return;
     }
     if (path.endsWith("/actions")) {
@@ -122,11 +238,12 @@ async function installOperatorMock(page: Page): Promise<MockOperator> {
         await route.fulfill({ status: 409, json: payload });
         return;
       }
-      await route.fulfill({ json: { ok: true, action: body.action, processes, dashboardUrl: "http://127.0.0.1:9099", message: "accepted" } });
+      await route.fulfill({ json: { ok: true, action: body.action, processes, dashboardUrl: "/dashboard-target", message: "accepted", services } });
       return;
     }
     if (path.endsWith("/files/pick")) {
-      await route.fulfill({ json: { cancelled: false, paths: ["C:/fixtures/picked.jsonl"] } });
+      state.filePickCalls += 1;
+      await route.fulfill({ status: 501, json: { code: "file_picker_unavailable", message: "WSL Operator does not provide a native picker" } });
       return;
     }
     if (path.endsWith("/logs")) {
@@ -146,8 +263,9 @@ async function openOperator(page: Page): Promise<MockOperator> {
   return mock;
 }
 
-test("hydrates backend values, previews once per edit, picks files, and preserves stop runId", async ({ page }, testInfo) => {
+test("hydrates WSL values, previews once per edit, accepts manual paths, and preserves stop runId", async ({ page }, testInfo) => {
   const mock = await openOperator(page);
+  await expect(page.getByTestId("operator-platform")).toContainText("LINUX · WSL · POSIX");
   await expect(page.getByLabel("Time scale", { exact: true })).toHaveValue("2");
   await expect(page.locator(".op-process").filter({ hasText: "Dashboard" })).toContainText("PID 4100");
   await page.waitForTimeout(700);
@@ -166,8 +284,11 @@ test("hydrates backend values, previews once per edit, picks files, and preserve
   await expect(page.getByLabel("Web port", { exact: true })).toHaveValue("9099");
   await page.getByRole("button", { name: "回放 JSONL", exact: true }).click();
   const replay = page.getByLabel("Replay JSONL", { exact: true });
-  await replay.locator("xpath=..").getByRole("button", { name: "浏览", exact: true }).click();
-  await expect(replay).toHaveValue("C:/fixtures/picked.jsonl");
+  await expect(page.getByRole("button", { name: "浏览", exact: true })).toHaveCount(0);
+  await expect(page.getByText(/WSL Operator 不提供 Tk 文件选择器/).first()).toBeVisible();
+  await replay.fill("/workspace/fixtures/picked.jsonl");
+  await expect(replay).toHaveValue("/workspace/fixtures/picked.jsonl");
+  expect(mock.filePickCalls).toBe(0);
 
   const savesBeforeStop = mock.saveCalls;
   await page.getByRole("button", { name: "停止 Dashboard", exact: true }).click();
@@ -189,7 +310,7 @@ test("hydrates backend values, previews once per edit, picks files, and preserve
 });
 
 test("component fields follow source, output, and future backend modes", async ({ page }) => {
-  await openOperator(page);
+  const mock = await openOperator(page);
   await page.getByRole("button", { name: "组件", exact: true }).click();
   const source = page.getByLabel("Source", { exact: true });
   await source.selectOption("rails");
@@ -205,6 +326,9 @@ test("component fields follow source, output, and future backend modes", async (
   await page.getByLabel("Future backend", { exact: true }).selectOption("gmat");
   await expect(page.getByLabel("GMAT central body", { exact: true })).toBeVisible();
   await expect(page.getByLabel("Eligible metadata groups", { exact: true })).toBeVisible();
+  await expect(page.getByTestId("gmat-future-fallback")).toHaveCount(0);
+  mock.setGmatBridge({ state: "offline", ready: false, code: "gmat_bridge_offline", message: "Windows GMAT bridge is not reachable" });
+  await expect(page.getByTestId("gmat-future-fallback")).toContainText("Windows GMAT bridge is not reachable");
 });
 
 test("preview validation preserves invalid text and intentionally blank path rows", async ({ page }) => {
@@ -227,12 +351,141 @@ test("preview validation preserves invalid text and intentionally blank path row
   await expect(bspField.locator(".op-path-item")).toHaveCount(rowsBefore + 1);
 });
 
-test("changing the GMAT root keeps executable paths coherent", async ({ page }) => {
+test("WSL capability contract hides native-only GMAT controls and uses Linux Jolt", async ({ page }) => {
   await openOperator(page);
+
+  await page.getByRole("button", { name: "Jolt", exact: true }).click();
+  const joltBinary = page.getByLabel("JoltConsumer binary", { exact: true });
+  await expect(joltBinary).toHaveValue("/workspace/temp/bin/linux/Release/JoltConsumer");
+  expect(await joltBinary.inputValue()).not.toMatch(/\.exe$/i);
+  await expect(page.getByTestId("operator-preview")).toContainText("/workspace/temp/bin/linux/Release/JoltConsumer");
+
   await page.getByRole("button", { name: "GMAT", exact: true }).click();
-  await page.getByLabel("GMAT root", { exact: true }).fill("D:\\GMAT\\R2027a");
-  await expect(page.getByLabel("GMAT.exe", { exact: true })).toHaveValue("D:\\GMAT\\R2027a\\bin\\GMAT.exe");
-  await expect(page.getByLabel("GmatConsole.exe", { exact: true })).toHaveValue("D:\\GMAT\\R2027a\\bin\\GmatConsole.exe");
+  await expect(page.getByTestId("gmat-bridge-status")).toContainText("GMAT bridge 在线");
+  await expect(page.getByTestId("gmat-bridge-status")).toContainText("R2026a");
+  await expect(page.getByTestId("gmat-bridge-status")).toContainText("Source: 1234567890ab");
+  await expect(page.getByTestId("gmat-bridge-status")).toContainText("future prediction");
+  await expect(page.getByTestId("gmat-bridge-status")).toContainText("finite burn");
+  await expect(page.getByLabel("GMAT mode", { exact: true })).toHaveValue("bridge");
+  await expect(page.getByLabel("Bridge URL", { exact: true })).toHaveValue("http://127.0.0.1:8791");
+  await expect(page.getByLabel("Bridge token file (WSL path)", { exact: true })).toHaveValue("/home/codexdev/.config/cde2/gmat-bridge.token");
+  await expect(page.getByLabel("Health timeout (s)", { exact: true })).toHaveValue("2");
+  await expect(page.getByLabel("Future timeout (s)", { exact: true })).toHaveValue("120");
+  await expect(page.getByLabel("Finite burn timeout (s)", { exact: true })).toHaveValue("180");
+  await expect(page.getByLabel("Expected GMAT version", { exact: true })).toHaveValue("R2026a");
+  await expect(page.getByLabel("GMAT root", { exact: true })).toHaveCount(0);
+  await expect(page.getByRole("button", { name: "下载 / 安装", exact: true })).toHaveCount(0);
+  await expect(page.getByRole("button", { name: "启动 GMAT GUI", exact: true })).toHaveCount(0);
+  await expect(page.getByRole("button", { name: "打开 GMAT 目录", exact: true })).toHaveCount(0);
+  await expect(page.getByRole("button", { name: "打开 Batch 输出", exact: true })).toHaveCount(0);
+  await expect(page.getByRole("button", { name: "运行 Console", exact: true })).toHaveCount(0);
+  await expect(page.getByRole("button", { name: "运行并行 Batch", exact: true })).toHaveCount(0);
+  await expect(page.locator("body")).not.toContainText("playwright-token");
+});
+
+test("engine readiness is independent from the degraded display state", async ({ page }) => {
+  const mock = await openOperator(page);
+  await page.getByRole("button", { name: "组件", exact: true }).click();
+  await page.getByRole("button", { name: /Future trail prediction/ }).click();
+  await page.getByLabel("Future backend", { exact: true }).selectOption("gmat");
+
+  mock.setGmatBridge({
+    state: "degraded",
+    ready: false,
+    code: "engine_unavailable",
+    message: "Windows GMAT engine is restarting",
+  });
+  await expect(page.getByTestId("gmat-future-fallback")).toContainText("Windows GMAT engine is restarting");
+
+  mock.setGmatBridge({
+    state: "degraded",
+    ready: true,
+    code: "source_revision_mismatch",
+    message: "Worker source commit differs",
+  });
+  await expect(page.getByTestId("gmat-future-fallback")).toHaveCount(0);
+});
+
+test("GMAT health stays actionable while config is invalid and service events recover without reload", async ({ page }) => {
+  const mock = await openOperator(page);
+  await page.getByRole("button", { name: "GMAT", exact: true }).click();
+  const detect = page.getByRole("button", { name: "重新检测 bridge", exact: true });
+  await expect(detect).toBeEnabled();
+
+  mock.setGmatBridge({ state: "offline", ready: false, code: "gmat_bridge_offline", message: "Start the Windows GMAT bridge and retry" });
+  await expect(page.getByTestId("gmat-bridge-status")).toContainText("GMAT bridge 离线");
+  await expect(page.getByTestId("gmat-bridge-status")).toContainText("Start the Windows GMAT bridge");
+  await expect(detect).toBeEnabled();
+
+  await page.getByLabel("Bridge URL", { exact: true }).fill("");
+  await expect.poll(() => mock.previewCalls).toBe(1);
+  await expect(page.getByText("Bridge URL is required", { exact: true })).toBeVisible();
+  await expect(detect).toBeEnabled();
+  const savesBeforeHealth = mock.saveCalls;
+  await detect.click();
+  await expect.poll(() => mock.actions.some((action) => action.action === "gmat.validate")).toBe(true);
+  expect(mock.saveCalls).toBe(savesBeforeHealth);
+
+  mock.setGmatBridge({ state: "online", ready: true, code: undefined, message: "Windows GMAT runtime ready" });
+  await expect(page.getByTestId("gmat-bridge-status")).toContainText("GMAT bridge 在线");
+  await expect(detect).toBeEnabled();
+});
+
+test("GMAT page refreshes every ten seconds and stops refreshing after unmount", async ({ page }) => {
+  const mock = await openOperator(page);
+  await page.clock.install();
+  await page.getByRole("button", { name: "GMAT", exact: true }).click();
+  await expect.poll(() => mock.serviceCalls).toBe(1);
+
+  await page.clock.fastForward(10_000);
+  await expect.poll(() => mock.serviceCalls).toBe(2);
+
+  await page.getByRole("button", { name: "运行", exact: true }).click();
+  await expect(page.getByTestId("operator-run-page")).toBeVisible();
+  const callsAfterUnmount = mock.serviceCalls;
+  await page.clock.fastForward(20_000);
+  expect(mock.serviceCalls).toBe(callsAfterUnmount);
+});
+
+test("config save applies the refreshed GMAT service and capabilities response", async ({ page }) => {
+  const mock = await openOperator(page);
+  await page.getByRole("button", { name: "GMAT", exact: true }).click();
+  await expect.poll(() => mock.serviceCalls).toBe(1);
+
+  await page.getByLabel("Expected GMAT version", { exact: true }).fill("R2027a");
+  await expect.poll(() => mock.previewCalls).toBe(1);
+  mock.stageSaveEnvironment({
+    state: "offline",
+    code: "disabled",
+    message: "GMAT bridge disabled by the saved configuration",
+    checkedAt: "2026-08-10T12:34:56Z",
+    bridgeVersion: "worker-2",
+    runtimeVersion: "R2027a",
+    sourceCommit: "fedcba9876543210fedcba9876543210fedcba98",
+    localSourceCommit: "fedcba9876543210fedcba9876543210fedcba98",
+    capabilities: ["health", "version"],
+    queueDepth: 4,
+    generation: 8,
+  }, false);
+
+  await page.getByRole("button", { name: "保存草稿", exact: true }).click();
+  await expect.poll(() => mock.saveCalls).toBe(1);
+  await expect(page.getByTestId("gmat-bridge-status")).toContainText("GMAT bridge 离线");
+  await expect(page.getByTestId("gmat-bridge-status")).toContainText("disabled by the saved configuration");
+  await expect(page.getByTestId("gmat-bridge-status")).toContainText("worker-2");
+  await expect(page.getByTestId("gmat-bridge-status")).toContainText("Queue 4 · generation 8");
+  await expect(page.getByRole("button", { name: "重新检测 bridge", exact: true })).toHaveCount(0);
+});
+
+test("opens Dashboard in the current Windows browser when the WSL server cannot", async ({ page }) => {
+  const mock = await openOperator(page);
+  const popupPromise = page.waitForEvent("popup");
+  await page.getByRole("button", { name: "打开 Dashboard", exact: true }).click();
+  const popup = await popupPromise;
+  await expect(popup).toHaveURL(/\/dashboard-target$/);
+  await expect(popup.getByRole("heading", { name: "Dashboard target" })).toBeVisible();
+  await expect.poll(() => mock.actions.some((action) => action.action === "system.openDashboard")).toBe(true);
+  await popup.close();
 });
 
 test("action conflicts retain actionable backend details", async ({ page }) => {

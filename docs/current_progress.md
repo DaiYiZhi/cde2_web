@@ -1,10 +1,42 @@
 # Current CDE2 Web Progress
 
-Last updated: 2026-07-14.
+Last updated: 2026-08-10.
 
 This note summarizes the current dashboard/runtime state, including the
 TypeScript frontend architecture and local Operator checkpoints, as a handoff
 for future work.
+
+## WSL Cutover Status
+
+- The original OneDrive checkout is frozen as the rollback environment. A
+  source-only Git bundle/archive/patch/manifest snapshot has been independently
+  verified, and the WSL and Windows-worker checkouts were created outside
+  OneDrive.
+- SPICE kernels, the rail cache, and the Windows GMAT tree were copied rather
+  than moved and checked with SHA-256.
+- Official Anaconda Distribution is installed user-locally in WSL. The named
+  Python 3.11 `cde2-wsl` environment passes the WSL doctor. The complete local
+  WSL validation driver passes, including strict frontend checks, 21 Playwright
+  Chromium tests, bridge protocol/client/server/supervisor tests, the Release
+  Jolt build, binary streaming, and the real Jolt contact-event TCP test.
+  Two consecutive production frontend builds also produce the same tracked
+  `static/` diff. Windows-worker GMAT numerical validation, the live cross-host
+  bridge, and restart acceptance checks remain cutover gates; do not treat
+  local code completion alone as a production switch.
+- The three cold starts, Windows reboot recovery, `wsl --shutdown` recovery,
+  and 14-day rollback observation period are operational gates that cannot be
+  satisfied by source changes and remain pending until actually performed.
+
+## Documentation Authority
+
+- `AGENTS.md`, the two top-level READMEs, `BUILD_GUIDE.md`,
+  `SOURCE_BUILD_README.md`, and `docs/wsl_development.md` describe the active
+  cutover model.
+- Other tracked guides and dated design plans may still show the former
+  repository-local Windows `.conda`, `config-v1.json`, or Windows
+  Jolt/frontend runtime. Those commands are legacy records and must not guide a
+  new Codex task. The only supported Windows runtime is the dedicated GMAT
+  worker; the frozen OneDrive checkout is rollback-only.
 
 ## Local Web Operator
 
@@ -12,23 +44,26 @@ for future work.
   Operator at `http://127.0.0.1:8787`; `cde2_operator/` owns typed
   configuration, command construction, process supervision, and the local API.
 - The UI is workflow-first: Run coordinates Dashboard and REBOUND/rail
-  streamers, while Jolt, Ephemeris, GMAT, and Components expose focused
-  process controls, validated command previews, status, and bounded logs.
+  streamers, while Jolt, Ephemeris, the GMAT bridge, and Components expose
+  focused status, validated command previews, and bounded logs.
 - Normalized configuration is persisted to
-  `temp/operator/config-v1.json`. Browser storage holds UI preferences, not
+  `temp/operator/config-v2.wsl.json`. Browser storage holds UI preferences, not
   authoritative process commands.
-- The Operator remains a local control surface and must stay bound to loopback.
-  It does not add a remote control plane or change the dashboard, streamer, or
-  Jolt protocols.
+- The Operator is the WSL-local control surface and must stay bound to
+  `127.0.0.1`. Bootstrap now advertises the Linux/WSL/POSIX platform,
+  action-level capabilities, and independent GMAT bridge service status.
+- GMAT being offline never invalidates global `config.canRun`; Dashboard,
+  REBOUND, SPICE, rails, and Jolt remain independently runnable.
 - Closing the browser tab does not stop the supervisor or child processes.
   Explicit UI shutdown and Ctrl+C in the terminal running `launcher.py` are the
   clean shutdown paths for all managed processes.
 
 ## Implemented Dashboard Runtime
 
-- The Operator remains the main local control surface for dashboard, streamers,
-  JoltConsumer, SPICE import, rail cache selection, GMAT tools, and command
-  preview.
+- The Operator remains the main WSL control surface for dashboard, streamers,
+  Linux JoltConsumer, SPICE import, rail cache selection, bridge health, and
+  command preview. Windows GMAT GUI/Console/batch/download actions are not
+  advertised by the WSL profile.
 - Desktop layout uses a 12-column draggable/resizable GridStack workspace. The
   `cde2.panelLayout.v3` layout is persisted in local storage and can be reset
   from Orbit View. Below 1024 px, Orbit View stays primary and the remaining
@@ -122,41 +157,50 @@ for future work.
   `Edit Visual` modal that sends `set_visual` to the active streamer. Visual
   edits are session-local streamer metadata updates and are not file-persistent.
 
-## Maneuver Work Starting Point
+## Maneuver And GMAT Bridge State
 
-- The intended first maneuver feature is an immediate impulsive `delta-v` command
-  for dynamic entities such as `ship`, `probe`, and `debris`.
-- Do not implement committed maneuvers as frontend-only offsets. The browser
-  should send a WebSocket command to the runtime that owns the dynamic body.
-- Large rail/SPICE bodies should remain kinematic and should not accept maneuver
-  commands.
-- Recommended first backend target: `rails_to_jolt.py` dynamic overlay bodies,
-  because they already have a runtime state list, source indices, command intake,
-  and REBOUND dynamic backend.
-- Keep Jolt collision/event authority unchanged. Maneuvers update dynamic state;
-  production contact outcomes must still originate from Jolt/JoltConsumer or a
-  Jolt-derived consumer.
+- WSL calls a crash-isolated Windows GMAT worker through authenticated
+  HTTP/JSON on `127.0.0.1:8791`. The bridge v1 surface is limited to
+  health/version, future prediction, and finite burn.
+- The HTTP supervisor never imports `gmatpy`; a single spawned engine child owns
+  GMAT and receives serialized jobs through a private multiprocessing pipe.
+- Future prediction may fall back to native REBOUND on connection/queue/engine
+  availability failures. Authentication and protocol-major errors are
+  suppressed after the first failure to avoid a retry storm.
+- Finite burn never has a numerical fallback. Calculation is asynchronous so
+  the rail stream loop cannot block for the network/GMAT timeout.
+- The Windows worker performs pure calculation. The WSL runtime alone decides
+  whether an opaque state token is still valid and is the only component that
+  can publish `maneuver_commit` or mutate position, velocity, mass, fuel, and
+  maneuver generation.
+- Large rail/SPICE bodies remain kinematic and cannot accept maneuver commands.
+- Jolt remains the sole contact/collision authority; frontend and REBOUND code
+  do not synthesize production collision events.
 
 ## Build Hygiene
 
 - No supported ICX or Unreal build entry remains in `cde2_web`.
-- CMake chooses the installed generator instead of naming a machine-specific
-  compiler, SDK, or Visual Studio installation.
+- `scripts/dev.py` is the canonical WSL orchestrator. It uses a fresh Ninja
+  build under `temp/build/linux/jolt-consumer/<Config>` and publishes
+  `temp/bin/linux/<Config>/JoltConsumer`. Any remaining platform path helpers
+  are compatibility implementation details, not a supported Windows
+  Jolt/frontend runtime.
 - Repository scratch paths follow the ignored `temp/` layout documented in
   `temp/README.md`; only `temp/inputs/` is tracked.
-- `scripts/run_tests.ps1` and `scripts/build_all.ps1` fail nonzero when native
-  commands fail.
-- `scripts/run_tests.ps1` recursively compiles `cde2_operator/` and discovers
-  root-level `test_operator_*.py` tests when present.
+- The supported Windows entry points are the GMAT-worker setup/start scripts.
+  Other PowerShell build/test wrappers are pre-cutover compatibility artifacts,
+  not a second Windows frontend/Jolt runtime and not the canonical validation
+  path.
 
 ## Useful Verification Commands
 
-```powershell
-npm run check
-npm run test:frontend
-.\scripts\run_tests.ps1 -Config Debug
-.\scripts\build_jolt_consumer.ps1 -Config Debug
-npm run build
+```bash
+conda activate cde2-wsl
+python scripts/dev.py doctor --profile wsl
+python scripts/dev.py check --config Release
+python scripts/dev.py build-jolt --config Release
+python scripts/dev.py test --config Release --full
+python scripts/dev.py build-frontend
 ```
 
 npm run check runs strict Vue/TypeScript checking and an isolated Vite build
@@ -167,14 +211,15 @@ npm run build refreshes the tracked deployable assets under static/.
 Python bytecode, native build trees, test outputs, caches, and logs remain
 under temp/.
 
-Optional local GMAT runtime check:
+The GMAT runtime is validated only in the Windows worker checkout:
 
 ```powershell
-.\.conda\python.exe scripts\download_gmat.py --check
+.\scripts\setup_gmat_worker.ps1
+.\scripts\start_gmat_bridge.ps1
 ```
 
 Optional collision fixture smoke test:
 
-```powershell
-.\.conda\python.exe test_collision.py --scenario two_groups --n 10 --t-end 1 --dt-out 0.2
+```bash
+python test_collision.py --scenario two_groups --n 10 --t-end 1 --dt-out 0.2
 ```

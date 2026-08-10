@@ -24,9 +24,12 @@ def option(argv: tuple[str, ...], name: str) -> str:
 def test_default_config_round_trips_as_frontend_strings() -> None:
     config = default_config(ROOT)
     payload = config.to_dict()
+    assert payload["runtimeProfile"] == "wsl"
     assert isinstance(payload["dashboard"]["webPort"], str)
     assert isinstance(payload["streamer"]["future"]["workers"], str)
     assert payload["jolt"]["threads"] == ""
+    assert payload["jolt"]["binary"].endswith("/JoltConsumer")
+    assert "exePath" not in payload["jolt"]
     parsed, issues = parse_config(payload, ROOT)
     assert not issues
     assert parsed == config
@@ -90,7 +93,7 @@ def test_workflow_preview_is_explicit_and_connectable() -> None:
     preview = factory.preview(config)
     dashboard = preview.commands["workflow.dashboard"].argv
     streamer = preview.commands["workflow.streamer"].argv
-    assert option(dashboard, "--listen") == "0.0.0.0:7777"
+    assert option(dashboard, "--listen") == "127.0.0.1:7777"
     assert "--control-target" not in dashboard
     assert option(streamer, "--mode") == "tcp"
     assert option(streamer, "--host") == "127.0.0.1"
@@ -109,6 +112,47 @@ def test_validation_rejects_non_finite_and_boolean_numbers() -> None:
     assert {"dashboard.webPort", "streamer.dtOut", "jolt.physicsDt"} <= paths
 
 
+def test_validation_keeps_runtime_network_endpoints_on_loopback() -> None:
+    payload = default_config(ROOT).to_dict()
+    payload["dashboard"]["listenHost"] = "0.0.0.0"
+    payload["dashboard"]["controlTargets"] = ["192.0.2.10:7778"]
+    payload["streamer"]["host"] = "192.0.2.11"
+    payload["streamer"]["controlHost"] = "0.0.0.0"
+    _, issues = parse_config(payload, ROOT)
+    paths = {issue.path for issue in issues if issue.code == "loopback"}
+    assert {
+        "dashboard.listenHost",
+        "dashboard.controlTargets[0]",
+        "streamer.host",
+        "streamer.controlHost",
+    } <= paths
+
+
+def test_disabled_gmat_does_not_gate_non_gmat_runtime_on_bridge_fields() -> None:
+    payload = default_config(ROOT).to_dict()
+    payload["gmat"].update(
+        {
+            "mode": "disabled",
+            "bridgeUrl": "",
+            "tokenFile": "",
+            "expectedVersion": "",
+        }
+    )
+    parsed, issues = parse_config(payload, ROOT)
+    assert parsed.gmat.mode == "disabled"
+    issue_paths = {issue.path for issue in issues}
+    assert not {"gmat.bridgeUrl", "gmat.tokenFile", "gmat.expectedVersion"} & issue_paths
+
+
+def test_wsl_profile_rejects_absolute_and_relative_windows_paths() -> None:
+    payload = default_config(ROOT).to_dict()
+    payload["streamer"]["inputPath"] = r"temp\\inputs\\many_body.bin"
+    payload["jolt"]["binary"] = r"C:\\Users\\example\\legacy-checkout\\JoltConsumer.exe"
+    _, issues = parse_config(payload, ROOT)
+    path_style = {issue.path for issue in issues if issue.code == "path_style"}
+    assert {"streamer.inputPath", "jolt.binary"} <= path_style
+
+
 def test_persistence_is_atomic_portable_and_quarantines_bad_files(tmp_path: Path) -> None:
     root = tmp_path / "checkout"
     root.mkdir()
@@ -125,14 +169,51 @@ def test_persistence_is_atomic_portable_and_quarantines_bad_files(tmp_path: Path
     saved = store.save(external, 3)
     assert saved.revision == 3
     document = json.loads(store.path.read_text(encoding="utf-8"))
-    assert document["schemaVersion"] == 1
+    assert document["schemaVersion"] == 2
     assert document["revision"] == 3
     loaded = store.load()
     assert loaded.config == external
     store.path.write_text("{ definitely not json", encoding="utf-8")
     recovered = store.load()
     assert recovered.revision == 0 and recovered.diagnostic
-    assert list(store.path.parent.glob("config-v1.corrupt-*.json"))
+    assert list(store.path.parent.glob("config-v2.wsl.corrupt-*.json"))
+
+
+def test_v1_migration_preserves_legacy_file_but_drops_windows_paths(tmp_path: Path) -> None:
+    root = tmp_path / "checkout"
+    legacy_path = root / "temp/operator/config-v1.json"
+    legacy_path.parent.mkdir(parents=True)
+    defaults = default_config(root).to_dict()
+    legacy = {
+        **defaults,
+        "jolt": {
+            **defaults["jolt"],
+            "exePath": r"C:\\Users\\legacy\\old-checkout\\JoltConsumer.exe",
+            "railsPath": r"C:\\Users\\legacy\\old-checkout\\temp\\rails\\old.trk",
+        },
+        "gmat": {
+            "rootPath": r"C:\\Users\\legacy\\old-checkout\\third_party\\gmat\\R2026a",
+            "version": "R2026a",
+        },
+        "streamer": {
+            **defaults["streamer"],
+            "inputPath": r"C:\\Users\\legacy\\old-checkout\\temp\\inputs\\old.bin",
+        },
+    }
+    legacy_path.write_text(
+        json.dumps({"schemaVersion": 1, "revision": 7, "config": legacy}),
+        encoding="utf-8",
+    )
+
+    store = ConfigStore(root)
+    loaded = store.load()
+
+    assert legacy_path.is_file()
+    assert loaded.revision == 7
+    assert loaded.diagnostic and "migrated read-only legacy config" in loaded.diagnostic
+    assert loaded.config.jolt.binary.endswith("/JoltConsumer")
+    assert "old-checkout" not in json.dumps(loaded.config.to_dict())
+    assert store.path.is_file()
 
 
 if __name__ == "__main__":

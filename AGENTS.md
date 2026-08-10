@@ -4,6 +4,13 @@ cde2_web is the web dashboard and local physics runtime repo for CDE2. The repos
 
 Unreal-specific code is intentionally out of scope here. Keep UE plugins, Unreal bridge services, and UnrealJolt integration work in `cde2_unreal`.
 
+This file, `README.md`, `BUILD_GUIDE.md`, and `docs/wsl_development.md` are the
+post-cutover operational authority. Any other note that tells a new task to use
+the repository-local Windows `.conda`, `config-v1.json`, a Windows
+`JoltConsumer.exe`, or a live OneDrive checkout is legacy history and must not
+be followed. Windows execution is limited to the dedicated GMAT worker unless
+a later migration explicitly changes this boundary.
+
 ## Project Layout
 
 | Path | Purpose |
@@ -13,7 +20,7 @@ Unreal-specific code is intentionally out of scope here. Keep UE plugins, Unreal
 | `data_feed.py` | JSONL replay, TCP client, and TCP listener adapters |
 | `orbital.py` | Pure-Python orbital element calculation |
 | `grouping.py` | Body display classification |
-| `gmat_future.py` | GMAT-backed dynamic-object future trajectory prediction |
+| `gmat_future.py` | WSL future-prediction adapter with native fallback and Windows-worker bridge support |
 | `time_basis.py` | GMAT UTCGregorian stream epoch parsing/formatting helpers |
 | `runtime_timing.py` | Runtime time-scale, output FPS, pause, and control-port helpers |
 | `launcher.py` | Loopback Web Operator entry point; binds to `127.0.0.1:8787` |
@@ -24,8 +31,9 @@ Unreal-specific code is intentionally out of scope here. Keep UE plugins, Unreal
 | `rails_to_jolt.py` | JSONL streamer for baked `CDE2TRK1` rail caches |
 | `rebound_binary_stream.py` | Binary trajectory streamer used by the JoltConsumer runtime path |
 | `JoltPhysics-master/JoltConsumer/` | Required collision/event runtime consumer; receives trajectories and runs Jolt bodies |
-| `scripts/download_gmat.py` | Downloads and validates the required local NASA GMAT runtime |
-| `scripts/run_gmat_batch.py` | Process-level parallel runner for independent GMAT scripts |
+| `cde2_gmat_bridge/` | Authenticated loopback HTTP/JSON bridge shared by the WSL client and Windows GMAT worker |
+| `scripts/download_gmat.py` | Downloads and validates NASA GMAT in the dedicated Windows worker checkout |
+| `scripts/run_gmat_batch.py` | Windows-worker-only parallel runner for manually launched independent GMAT scripts |
 | `scripts/download_spice_kernels.py` | Resumable NAIF/SPICE kernel downloader |
 | `scripts/create_solar_system_from_spice.py` | Converts local BSP kernels into snapshots, REBOUND inputs, and rail caches |
 | `scripts/create_many_body_input.py` | Generates reusable REBOUND input fixtures |
@@ -35,21 +43,25 @@ Unreal-specific code is intentionally out of scope here. Keep UE plugins, Unreal
 | `rebound-main/` | Vendored REBOUND source tree |
 | `reboundx-main/` | Vendored REBOUNDx source tree |
 | `JoltPhysics-master/` | Vendored JoltPhysics source tree |
-| `third_party/gmat/` | Required local NASA GMAT runtime; ignored by git |
-| `.conda/` | Local Python runtime; ignored by git |
+| `environment-wsl.yml` | Named `cde2-wsl` Conda environment for the WSL primary runtime |
+| `environment-gmat-worker.yml` | Named Windows Python 3.11 Conda environment for the GMAT worker only |
+| `third_party/gmat/` | Windows-worker-only NASA GMAT runtime; ignored by git |
 
 ## Main Runtime
 
 Start the recommended local Web Operator:
 
-```powershell
-.\.conda\python.exe launcher.py
+```bash
+conda activate cde2-wsl
+python scripts/dev.py doctor --profile wsl
+python launcher.py
 ```
 
-Open `http://127.0.0.1:8787` if the browser does not open automatically. The
+Open `http://127.0.0.1:8787` in the Windows browser; the WSL launcher does not
+own browser startup. The
 Operator is a loopback-only, workflow-first control surface for Run, Jolt,
 Ephemeris, GMAT, and component processes. Its normalized configuration lives at
-`temp/operator/config-v1.json`. Closing the browser tab does not stop the
+`temp/operator/config-v2.wsl.json`. Closing the browser tab does not stop the
 supervisor or child processes; use the explicit shutdown action or Ctrl+C in
 the launching terminal to stop all managed processes.
 
@@ -57,21 +69,21 @@ The direct dashboard/streamer CLI path remains available:
 
 Start the web dashboard:
 
-```powershell
-.\.conda\python.exe dashboard.py --listen 127.0.0.1:7777 --port 8788
+```bash
+python dashboard.py --listen 127.0.0.1:7777 --port 8788
 ```
 
 Start realtime REBOUND streaming:
 
-```powershell
-.\.conda\python.exe rebound_to_jolt.py `
-  --input temp\inputs\many_body_100.bin `
-  --mode tcp `
-  --host 127.0.0.1 `
-  --port 7777 `
-  --include-static-source `
-  --realtime `
-  --dt-out 0.1 `
+```bash
+python rebound_to_jolt.py \
+  --input temp/inputs/many_body_100.bin \
+  --mode tcp \
+  --host 127.0.0.1 \
+  --port 7777 \
+  --include-static-source \
+  --realtime \
+  --dt-out 0.1 \
   --t-end 3600
 ```
 
@@ -87,8 +99,8 @@ The dashboard now supports both live simulation streams and baked ephemeris rail
 
 - Large solar-system bodies should use local SPICE BSP data converted into `CDE2TRK1` rail caches. At runtime they are sampled as kinematic bodies or trigger volumes.
 - Dynamic entities such as spacecraft, probes, debris, and player objects should remain runtime-driven by game logic, REBOUND, Jolt, or a dedicated flight-dynamics layer.
-- NASA GMAT is a required local third-party runtime for the maneuver-control and high-fidelity mission-analysis roadmap. Keep the default install under `third_party/gmat/R2026a`, and use `scripts/download_gmat.py --check` when validating a workspace.
-- NASA TechPort project 17827, "Parallel Enhancements of the General Mission Analysis Tool", is the reference for project-level GMAT parallelization. Use `scripts/run_gmat_batch.py` for multicore batches of independent GMAT scripts such as parametric studies, Monte Carlo, dispersion analysis, launch-window sweeps, and large targeting case sets.
+- NASA GMAT is hosted only by the independent Windows worker checkout under `third_party/gmat/R2026a`. The WSL runtime uses the authenticated `127.0.0.1:8791` bridge for health/version, future prediction, and finite burn; it never loads `gmatpy` or executes a Windows GMAT binary.
+- NASA TechPort project 17827, "Parallel Enhancements of the General Mission Analysis Tool", is the reference for project-level GMAT parallelization. If a manual multicore study is needed, run `scripts/run_gmat_batch.py` only inside the Windows worker checkout; it is not a WSL Operator or bridge-v1 action.
 - Repo-owned absolute time metadata uses optional `time_basis` with GMAT
   `UTCGregorian` in `epoch_utcgregorian`. Keep high-rate `time` / `t` as
   relative seconds for REBOUND, Jolt, rails, interpolation, and future trails;
@@ -105,7 +117,7 @@ The dashboard now supports both live simulation streams and baked ephemeris rail
   `127.0.0.1:8787`. Keep it loopback-only. The Run workflow coordinates
   dashboard and streamer readiness; Jolt, Ephemeris, GMAT, and Components keep
   their own validated command previews, process state, and bounded logs.
-- Operator configuration belongs in `temp/operator/config-v1.json`. Browser
+- WSL Operator configuration belongs in `temp/operator/config-v2.wsl.json`. Browser
   local storage is for UI preferences only; it is not the source of truth for
   runtime commands.
 - Closing an Operator tab must not terminate managed processes. Explicit UI
@@ -205,19 +217,19 @@ The current dashboard/runtime handoff is summarized in `docs/current_progress.md
 The required collision/event runtime path uses JoltConsumer:
 
 ```text
-rebound_binary_stream.py -> JoltConsumer.exe
+rebound_binary_stream.py -> temp/bin/linux/Release/JoltConsumer
 ```
 
 ## Build And Test
 
-Use the local `.conda` interpreter by default:
+Use the active named `cde2-wsl` Conda environment from the WSL-native checkout:
 
-```powershell
-npm run check
-npm run test:frontend
-.\scripts\run_tests.ps1 -Config Debug
-.\scripts\build_jolt_consumer.ps1 -Config Debug
-npm run build
+```bash
+python scripts/dev.py doctor --profile wsl
+python scripts/dev.py check --config Release
+python scripts/dev.py build-jolt --config Release
+python scripts/dev.py test --config Release --full
+python scripts/dev.py build-frontend
 ```
 
 npm run check runs strict Vue/TypeScript checking and writes its isolated build
@@ -225,32 +237,34 @@ only to temp/test-output/frontend-build/.
 npm run test:frontend keeps Playwright reports and artifacts under
 temp/test-output/.
 npm run build refreshes the tracked deployable assets under static/.
-`scripts/run_tests.ps1` compiles `cde2_operator/` recursively and runs
-root-level `test_operator_*.py` files when present. Python bytecode, native
-build trees, test outputs, caches, and logs remain under temp/.
+The old PowerShell build/test wrappers are compatibility artifacts, not the
+canonical WSL workflow and not evidence of a supported Windows frontend/Jolt
+runtime. Python bytecode, native build trees, test outputs, caches, and logs
+remain under `temp/`.
 
-Optional local GMAT runtime check:
+The optional GMAT runtime check runs only in the Windows worker checkout:
 
 ```powershell
-.\.conda\python.exe scripts\download_gmat.py --check
+.\scripts\setup_gmat_worker.ps1
+.\scripts\start_gmat_bridge.ps1
 ```
 
 Optional collision fixture smoke test:
 
-```powershell
-.\.conda\python.exe test_collision.py --scenario two_groups --n 10 --t-end 1 --dt-out 0.2
+```bash
+python test_collision.py --scenario two_groups --n 10 --t-end 1 --dt-out 0.2
 ```
 
 If REBOUND import fails:
 
-```powershell
-.\.conda\python.exe -m pip install -e rebound-main
+```bash
+python scripts/dev.py bootstrap-python
 ```
 
-Build paths are checkout-relative. CMake selects the installed generator, all
-repository scratch data belongs under `temp/`, and `run_tests.ps1` plus
-`build_all.ps1` exit nonzero on native command failures. No supported ICX or
-Unreal build entry remains in this repository.
+Build paths are checkout-relative. CMake selects the installed WSL toolchain,
+all repository scratch data belongs under `temp/`, and `scripts/dev.py` exits
+nonzero on child failures. No supported Windows full-runtime, ICX, or Unreal
+build entry remains in this repository.
 
 ## Git Rules
 
@@ -264,8 +278,8 @@ Tracked:
 
 Ignored:
 
-- `.conda/`
-- `third_party/gmat/`
+- `.conda/` (ignored legacy Windows environment; do not recreate or reuse)
+- `third_party/gmat/` (Windows worker checkout only)
 - `temp/streams/`
 - `temp/test-output/`
 - `temp/build/`
