@@ -12,54 +12,55 @@ The actual kernel files are intentionally ignored by git:
 
 Download the default kernels:
 
-```powershell
-.\.conda\python.exe scripts\download_spice_kernels.py
+```bash
+conda activate cde2-wsl
+python scripts/download_spice_kernels.py
 ```
 
 List optional kernels:
 
-```powershell
-.\.conda\python.exe scripts\download_spice_kernels.py --list
+```bash
+python scripts/download_spice_kernels.py --list
 ```
 
 Download common optional bodies:
 
-```powershell
-.\.conda\python.exe scripts\download_spice_kernels.py `
-  --kernel de440 `
-  --kernel naif0012 `
-  --kernel mars_moons `
-  --kernel jupiter_moons `
-  --kernel saturn_moons `
-  --kernel asteroids_300 `
+```bash
+python scripts/download_spice_kernels.py \
+  --kernel de440 \
+  --kernel naif0012 \
+  --kernel mars_moons \
+  --kernel jupiter_moons \
+  --kernel saturn_moons \
+  --kernel asteroids_300 \
   --kernel pluto_moons
 ```
 
 Convert one epoch into a REBOUND input and optionally bake a CDE2 trajectory
 rail cache:
 
-```powershell
-.\.conda\python.exe scripts\create_solar_system_from_spice.py `
-  --bsp data\ephemeris\de440.bsp `
-  --tls data\ephemeris\naif0012.tls `
-  --epoch "2026-05-21 00:00:00 UTC" `
-  --snapshot-json temp\inputs\solar_system_de440.json `
-  --rebound-output temp\inputs\solar_system_de440.bin `
-  --rails-output temp\rails\solar_system_de440.trk `
-  --duration-days 365 `
+```bash
+python scripts/create_solar_system_from_spice.py \
+  --bsp data/ephemeris/de440.bsp \
+  --tls data/ephemeris/naif0012.tls \
+  --epoch "2026-05-21 00:00:00 UTC" \
+  --snapshot-json temp/inputs/solar_system_de440.json \
+  --rebound-output temp/inputs/solar_system_de440.bin \
+  --rails-output temp/rails/solar_system_de440.trk \
+  --duration-days 365 \
   --sample-dt-hours 1
 ```
 
 Multiple SPK kernels can be loaded by repeating `--bsp`:
 
-```powershell
-.\.conda\python.exe scripts\create_solar_system_from_spice.py `
-  --bsp data\ephemeris\jup365.bsp `
-  --bsp data\ephemeris\sat441.bsp `
-  --bsp data\ephemeris\codes_300ast_20100725.bsp `
-  --bsp data\ephemeris\de440.bsp `
-  --tls data\ephemeris\naif0012.tls `
-  --rails-output temp\rails\solar_system_de440.trk
+```bash
+python scripts/create_solar_system_from_spice.py \
+  --bsp data/ephemeris/jup365.bsp \
+  --bsp data/ephemeris/sat441.bsp \
+  --bsp data/ephemeris/codes_300ast_20100725.bsp \
+  --bsp data/ephemeris/de440.bsp \
+  --tls data/ephemeris/naif0012.tls \
+  --rails-output temp/rails/solar_system_de440.trk
 ```
 
 Notes:
@@ -83,14 +84,19 @@ Notes:
 
 Example C++ rail-mode smoke test after building `JoltConsumer`:
 
-```powershell
-temp\build\jolt-consumer\Debug\JoltConsumer.exe `
-  --rails temp\rails\solar_system_de440.trk `
-  --duration 3600 `
-  --physics-dt 0.0166667 `
-  --time-scale 3600 `
-  --position-scale 1e-11 `
-  --radius-scale 1e-11 `
-  --origin-body earth `
+```bash
+python scripts/dev.py build-jolt --config Release
+python scripts/dev.py run-jolt --config Release -- \
+  --rails temp/rails/solar_system_de440.trk \
+  --duration 3600 \
+  --physics-dt 0.0166667 \
+  --time-scale 3600 \
+  --position-scale 1e-11 \
+  --radius-scale 1e-11 \
+  --origin-body earth \
   --no-realtime
 ```
+
+The canonical binary for this command is
+`temp/bin/linux/Release/JoltConsumer`. A Windows `JoltConsumer.exe` path is a
+legacy Windows-build artifact and must not be selected by the WSL profile.
