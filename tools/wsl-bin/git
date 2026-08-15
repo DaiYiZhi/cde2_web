@@ -1,0 +1,4 @@
+#!/usr/bin/env bash
+printf '%s\n' 'Git commands for the CDE2 checkout are Windows-owned.' >&2
+printf '%s\n' 'Run git from Windows PowerShell in D:\Code\cde2_web.' >&2
+exit 64

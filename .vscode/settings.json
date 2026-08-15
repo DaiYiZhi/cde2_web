@@ -1,9 +1,25 @@
 {
     "cmake.ignoreCMakeListsMissing": true,
-    "python.defaultInterpreterPath": "${env:HOME}/.local/share/anaconda3/envs/cde2-wsl/bin/python",
-    "python.terminal.activateEnvironment": true,
-    "python-envs.terminal.autoActivationType": "command",
-    "terminal.integrated.defaultProfile.linux": "bash",
-    "python-envs.defaultEnvManager": "ms-python.python:conda",
-    "python-envs.defaultPackageManager": "ms-python.python:conda"
+    "files.eol": "\n",
+    "[powershell]": {
+        "files.eol": "\r\n"
+    },
+    "python.terminal.activateEnvironment": false,
+    "terminal.integrated.profiles.windows": {
+        "CDE2 Debian WSL": {
+            "path": "C:\\Windows\\System32\\wsl.exe",
+            "args": [
+                "-d",
+                "Debian",
+                "-u",
+                "codexdev",
+                "--cd",
+                "/mnt/d/Code/cde2_web",
+                "--",
+                "bash",
+                "/mnt/d/Code/cde2_web/tools/wsl-shell.sh"
+            ]
+        }
+    },
+    "terminal.integrated.defaultProfile.windows": "CDE2 Debian WSL"
 }

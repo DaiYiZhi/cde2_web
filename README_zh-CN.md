@@ -1,15 +1,19 @@
 # CDE2 Web Runtime
 
 CDE2 由浏览器 Dashboard、本地轨道/星历运行时、任务分析与碰撞运行时组成。
-当前唯一支持的部署边界是：
+当前唯一支持的是以下 Windows/WSL 混合边界：
 
-- WSL2 是源码、日常开发、构建、测试和主运行环境，负责 Vue/Vite、
-  Operator、Dashboard、streamer、REBOUND/REBOUNDx、SPICE、rails 和 Linux
-  版 `JoltConsumer`。
-- Windows 只承载浏览器与独立 NASA GMAT worker。WSL 通过
+- Windows Codex 在 `D:\Code\cde2_web` 打开并编辑唯一可写源码/Git 根；所有
+  Git 操作都在 Windows 中从该目录执行。
+- Debian WSL 通过 `/mnt/d/Code/cde2_web` 读取同一份源码，并且只由 WSL 执行
+  Linux 构建、测试、包管理、Shell 脚本、Vue/Vite、Operator、Dashboard、
+  streamer、REBOUND/REBOUNDx、SPICE、rails 与 Linux `JoltConsumer`。
+- `scripts/dev.py` 把 Linux 工作同步到
+  `$CDE2_WSL_STATE_ROOT/workspace` 的 ext4 shadow；该变量默认是
+  `/home/codexdev/.local/state/cde2_web`。Linux 的 `node_modules`、Conda 状态、
+  build tree、cache、log 与 native binary 绝不能和 Windows 版本混用。
+- Windows 还承载浏览器与独立 NASA GMAT worker。WSL 通过
   `127.0.0.1:8791` 上经过 token 认证的 HTTP/JSON API 调用它。
-- Windows 与 WSL 使用两个完整而独立的 Git checkout；源码只通过
-  commit/push/fetch 同步，绝不共享 native dependency 或构建缓存。
 
 本文档覆盖迁移前的旧说明。凡是要求使用仓库内 Windows `.conda`、
 `temp/operator/config-v1.json`、Windows `JoltConsumer.exe` 或活动 OneDrive
@@ -27,40 +31,95 @@ flowchart LR
 所有服务都必须保持 loopback-only。不要为了绕过 WSL 网络问题把地址改成
 `0.0.0.0`；应修复 WSL mirrored networking。
 
-## 目录与环境
+## 当前 Codex 项目
 
-WSL checkout 必须位于 Linux 文件系统，例如：
+混合源码/运行路由已于 2026-08-14 完成实现和测试。请先在 Codex Desktop
+选择新工作区；之后 Windows 项目与唯一可写 Git checkout 都必须指向：
 
 ```text
-/home/<user>/projects/CDE2/cde2_web
+D:\Code\cde2_web
 ```
 
-Windows worker 必须位于当前用户目录下，不能放在 `C:\` 根目录，也不能放在
-OneDrive 中，例如：
+新任务应在 Windows PowerShell 中确认当前目录和
+`git rev-parse --show-toplevel` 都解析到上述路径。Debian WSL 只能把以下映射
+作为 Linux 命令的启动点：
+
+```text
+/mnt/d/Code/cde2_web
+```
+
+Linux executor 会把源码复制到
+`/home/codexdev/.local/state/cde2_web/workspace` 的 ext4 shadow；shadow 是生成
+状态，不是可编辑 checkout 或 Git 根。`cde2_wsl` 只是这套混合工作流的 Codex
+项目别名，不是仓库名；不要创建 `D:\Code\cde2_wsl`。
+
+运行时继承此前 WSL 验收的三次冷启动、完整 Windows Restart 与显式
+`wsl --shutdown` 恢复证据；2026-08-14 的混合路由另行通过 WSL doctor、
+`check`、完整测试流、浏览器 smoke 与原生 Jolt 验证。
+旧 `/home/codexdev/projects/CDE2/cde2_web` 与 OneDrive checkout 在
+[`docs/current_progress.md`](docs/current_progress.md) 记录的观察期内只作为冻结
+回滚环境；之后若要删除或移动，仍须另行明确批准。它们都不是第二个开发目录。
+
+## 目录与环境
+
+只保留一个可写源码 checkout：
+
+```text
+Windows 源码与 Git： D:\Code\cde2_web
+同一源码的 WSL 映射：/mnt/d/Code/cde2_web
+Linux 原生状态根：   /home/codexdev/.local/state/cde2_web
+Linux shadow executor：/home/codexdev/.local/state/cde2_web/workspace
+```
+
+固定的 Windows worker runtime mirror 必须位于当前用户目录下，不能放在
+`C:\` 根目录，也不能放在 OneDrive 中，例如：
 
 ```text
 %USERPROFILE%\Projects\CDE2\cde2_web-gmat-worker
 %USERPROFILE%\Projects\CDE2\runtime-config
 ```
 
-禁止在两个 checkout 之间复制或共享 `.git`、`node_modules`、Conda 环境、
-CMake build tree 或 native binary；也禁止从 `/mnt/c` 执行 Linux build。
+禁止用 Linux `git` 操作 Windows 源码映射，也不要在 WSL 中手工执行 Git 命令或
+编辑 shadow workspace。driver 可以通过 WSL interop 调用 Windows `git.exe`，
+但仅用于只读的根目录、revision 与 status 校验；用户发起的 Git 操作仍只在
+Windows PowerShell 中执行。Linux `node_modules`、Conda 环境、CMake build
+tree、测试输出与 native binary 不得进入 Windows 源码树，更不能复用 Windows
+原生依赖；到 ext4 shadow 的源码同步由 driver 管理。
 
 ## WSL 快速开始
+
+从 Windows PowerShell 日常操作时，使用受支持的 WSL 调度器：
+
+```powershell
+Set-Location D:\Code\cde2_web
+.\tools\wsl-run.ps1 -DevArguments @("doctor", "--profile", "wsl")
+.\tools\wsl-run.ps1 -DevArguments @("check", "--config", "Release")
+.\tools\wsl-run.ps1 -DevArguments @("build-jolt", "--config", "Release")
+.\tools\wsl-run.ps1 -DevArguments @("test", "--config", "Release", "--full")
+.\tools\wsl-run.ps1 -DevArguments @("exec", "--", "python", "launcher.py")
+```
+
+调度器会固定 Debian/codexdev、激活 Linux Conda，并统一临时目录、缓存、代理
+与参数传递。以下 Bash 形式用于已经进入配置好的 Debian 终端时。
 
 在 WSL 用户目录安装官方 Anaconda Distribution，然后创建仓库声明的 named
 environment。Anaconda base 不是项目解释器；`environment-wsl.yml` 会把项目
 Python 固定为 3.11：
 
 ```bash
+cd /mnt/d/Code/cde2_web
+export CDE2_WSL_STATE_ROOT="${CDE2_WSL_STATE_ROOT:-/home/codexdev/.local/state/cde2_web}"
 source "$HOME/.local/share/anaconda3/etc/profile.d/conda.sh"
 conda env create --file environment-wsl.yml
 conda activate cde2-wsl
 python scripts/dev.py bootstrap-python
-npm ci
-npx playwright install chromium
+python scripts/dev.py bootstrap-frontend
 python scripts/dev.py doctor --profile wsl
 ```
+
+`bootstrap-frontend` 会把 Linux `node_modules` 安装到 workspace shadow，
+并把 Playwright Chromium 安装到 native state root 下的
+`$CDE2_WSL_STATE_ROOT/playwright`。
 
 如果某个官方 Conda 版本在处理 YAML 的 `nodefaults` 前仍要求接受 defaults
 channel 条款，不要替用户静默接受。只使用 conda-forge 的显式 fallback 命令
@@ -75,8 +134,10 @@ python scripts/dev.py test --config Release --full
 python scripts/dev.py build-frontend
 ```
 
-`check` 的隔离构建写入 `temp/test-output/`；只有 `build-frontend` 会刷新
-tracked `static/`。Linux Jolt 标准产物是：
+`check` 的隔离构建写入 shadow 的 `temp/test-output/`。`build-frontend` 是
+Windows 文件编辑边界的唯一例外：它在 Linux 中构建，再把生成的 tracked
+`static/` 受控回写到 Windows 源码树；其他源码文件仍只由 Windows 编辑。
+Linux Jolt 标准产物是：
 
 ```text
 temp/bin/linux/Release/JoltConsumer
@@ -86,16 +147,16 @@ temp/bin/linux/Release/JoltConsumer
 
 ```bash
 conda activate cde2-wsl
-python launcher.py
+python scripts/dev.py exec -- python launcher.py
 ```
 
-打开 `http://127.0.0.1:8787`。配置权威文件是
+打开 `http://127.0.0.1:8787`。配置权威文件是 Linux shadow 内的
 `temp/operator/config-v2.wsl.json`；浏览器 localStorage 只保存 UI 偏好。
 关闭浏览器不会结束子进程，必须使用显式 shutdown 或启动终端中的 Ctrl+C。
 
 ## Windows GMAT worker
 
-Windows worker checkout 内必须有复制或重新下载的
+固定且不具源码权威性的 Windows worker runtime mirror 内必须有复制或重新下载的
 `third_party\gmat\R2026a`。从零创建最小 Python 3.11 Conda 环境，禁止复用旧
 工程的 `.conda`：
 
@@ -124,7 +185,7 @@ Bridge v1 只暴露四个 API：
 命令行或日志。
 
 GMAT GUI、任意 Console script、batch、download 和任意文件路径都不是 bridge
-能力；确有需要时只能在 Windows worker checkout 手工执行。
+能力；确有需要时只能在 Windows worker runtime mirror 手工执行。
 
 ## 运行时职责
 
@@ -154,18 +215,24 @@ trajectory、rails、Jolt 和前端插值继续使用相对秒。
 | `environment-gmat-worker.yml` | Windows worker 最小 Conda 环境 |
 | `temp/inputs/` | tracked reusable input |
 | `data/ephemeris/`、`temp/rails/` | 本地 SPICE kernel 与 rail cache |
+| `$CDE2_WSL_STATE_ROOT/workspace` | Linux 命令使用的生成式 ext4 shadow |
 
 ## Git 与回滚
 
-WSL checkout 是常规源码写入权威。Windows worker 固定在明确的 commit/tag，
-并用 `/version.source_commit` 与 WSL commit 对比。禁止 rsync worktree、OneDrive
-双向同步或跨系统 Git worktree。
+`D:\Code\cde2_web` 是唯一源码写入与 Git 权威。编辑与用户发起的 Git 命令只在
+Windows 执行；Linux 命令从 `/mnt/d/Code/cde2_web` 通过 `scripts/dev.py`
+启动，不得用 Linux `git` 操作该映射或 ext4 shadow。driver 可以经 WSL
+interop 调 Windows `git.exe`，但只用于只读 root/revision/status 校验。Windows
+worker runtime mirror 固定在明确的 commit/tag，并用
+`/version.source_commit` 与 Windows 源码 commit 对比。禁止 rsync worktree、
+OneDrive 双向同步或跨系统 Git worktree。
 
-迁移前的 Windows/OneDrive checkout 是回滚环境，不是活动源码镜像。观察期内
-不得 pull、clean、reset、移动或删除。回滚时先停止 WSL 全部进程与 Windows
-worker，确认共享端口释放，再直接启动未修改的旧 Operator。删除旧 checkout
-必须再次取得明确批准。
+旧 `/home` checkout 与迁移前的 OneDrive checkout 都是回滚环境，不是活动源码
+镜像。观察期内不得 pull、clean、reset、移动或删除。回滚时先停止 WSL 全部
+进程与 Windows worker，确认共享端口释放，再启动经批准的未修改旧环境。删除
+任一旧 checkout 必须再次取得明确批准。
 
-更多信息见 [`docs/wsl_development.md`](docs/wsl_development.md)、
-[`BUILD_GUIDE.md`](BUILD_GUIDE.md) 与
+WSL 安装与恢复见 [`docs/wsl_development.md`](docs/wsl_development.md)，构建、
+测试与运行时验收见 [`BUILD_GUIDE.md`](BUILD_GUIDE.md)，Dashboard 使用方法见
+[`GUIDE.md`](GUIDE.md)，带日期的验收与实现状态见
 [`docs/current_progress.md`](docs/current_progress.md)。

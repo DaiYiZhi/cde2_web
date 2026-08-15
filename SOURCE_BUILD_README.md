@@ -36,29 +36,39 @@ build entry remains in this repository; CMake selects the installed generator.
 
 ## Minimal Local Build
 
-Primary WSL build, from a checkout on the Linux filesystem:
+The sole writable source/Git root is `D:\Code\cde2_web`. Edit and run Git in
+Windows only. Start Linux work from its Debian WSL mapping
+`/mnt/d/Code/cde2_web`; `scripts/dev.py` synchronizes execution into the native
+shadow at `$CDE2_WSL_STATE_ROOT/workspace`, whose default state root is
+`/home/codexdev/.local/state/cde2_web`:
 
 ```bash
+cd /mnt/d/Code/cde2_web
+export CDE2_WSL_STATE_ROOT="${CDE2_WSL_STATE_ROOT:-/home/codexdev/.local/state/cde2_web}"
 source "$HOME/.local/share/anaconda3/etc/profile.d/conda.sh"
 conda env create --file environment-wsl.yml
 conda activate cde2-wsl
 python scripts/dev.py bootstrap-python
-npm ci
-npx playwright install chromium
+python scripts/dev.py bootstrap-frontend
 python scripts/dev.py doctor --profile wsl
 python scripts/dev.py check --config Release
 python scripts/dev.py build-jolt --config Release
 python scripts/dev.py test --config Release --full
 ```
 
+`bootstrap-frontend` installs Linux `node_modules` inside the workspace shadow
+and Playwright Chromium under the native state root at
+`$CDE2_WSL_STATE_ROOT/playwright`.
+
 Use `python scripts/dev.py build-frontend` only when intentionally refreshing
 the tracked deployable frontend under `static/`. See
 `docs/wsl_development.md` for the official Anaconda installation and update
 workflow.
 
-Windows is intentionally limited to the GMAT worker checkout. Rebuild its
-minimal Conda environment under the explicit sibling `runtime-config` prefix
-and start the authenticated loopback worker:
+Windows owns source editing and Git but does not run Linux builds. The separate
+Windows GMAT worker runtime mirror keeps its minimal Conda environment under
+the explicit sibling `runtime-config` prefix and starts the authenticated
+loopback worker:
 
 ```powershell
 .\scripts\setup_gmat_worker.ps1
@@ -66,16 +76,21 @@ and start the authenticated loopback worker:
 ```
 
 Do not run npm, build Jolt, refresh `static/`, or copy a repository `.conda/`
-on the Windows worker checkout. All normal validation runs in the WSL checkout
-through `scripts/dev.py`.
+with Windows-native tools. All normal validation runs in Debian WSL through
+`scripts/dev.py`; `build-frontend` is the only exception to the Windows
+file-editing boundary, performing a controlled export of generated tracked
+`static/` output to the Windows source tree. All other source edits remain
+Windows operations.
 
-npm run check runs strict Vue/TypeScript checking and writes its isolated build
-only to temp/test-output/frontend-build/.
-npm run test:frontend writes Playwright reports and artifacts under
-temp/test-output/.
-npm run build refreshes the tracked deployable assets under static/.
-Python bytecode, native build trees, test outputs, caches, and logs remain
-under temp/.
+The `check` driver command runs strict Vue/TypeScript checking and writes its
+isolated build only to the shadow's `temp/test-output/frontend-build/`. The
+`test` driver command writes Playwright reports and artifacts under the
+shadow's `temp/test-output/`. `build-frontend` performs the sole controlled
+Linux export of generated tracked assets to the Windows source tree's
+`static/`.
+Python bytecode, `node_modules`, native build trees, test outputs, caches, and
+logs remain in the Linux-native state/shadow tree. Do not mix them with Windows
+dependencies or native binaries.
 
 For the complete WSL validation flow, run `check`, `build-jolt`, `test --full`,
 then `build-frontend` twice and confirm the second build leaves tracked
@@ -83,10 +98,14 @@ then `build-frontend` twice and confirm the second build leaves tracked
 
 ## JoltConsumer Runtime
 
-JoltConsumer is required for the intended collision/event runtime. It receives REBOUND trajectories, drives Jolt bodies, and must be extended/validated to emit collision or proximity events for the dashboard and future encounter/docking scene.
+JoltConsumer is required for the collision/event runtime. It receives REBOUND
+trajectories, drives Jolt bodies, and emits versioned
+`cde2.jolt.collision_begin.v1` packets from its native `ContactListener`.
+Dashboard event-stream routing and richer proximity/encounter behavior remain
+follow-up work; do not infer production collisions outside Jolt.
 
-The canonical Jolt executable is the Linux artifact produced in the WSL
-checkout:
+The canonical Jolt executable is the Linux artifact produced in the WSL shadow
+workspace:
 
 ```text
 temp/bin/linux/Release/JoltConsumer
@@ -95,7 +114,7 @@ temp/bin/linux/Release/JoltConsumer
 Then run a binary stream:
 
 ```bash
-python rebound_binary_stream.py \
+python scripts/dev.py exec -- python rebound_binary_stream.py \
   --input temp/inputs/many_body_100.bin \
   --mode tcp \
   --host 127.0.0.1 \
@@ -109,13 +128,14 @@ python rebound_binary_stream.py \
 Terminal 1:
 
 ```bash
-python dashboard.py --listen 127.0.0.1:7777 --port 8788
+python scripts/dev.py exec -- \
+  python dashboard.py --listen 127.0.0.1:7777 --port 8788
 ```
 
 Terminal 2:
 
 ```bash
-python rebound_to_jolt.py \
+python scripts/dev.py exec -- python rebound_to_jolt.py \
   --input temp/inputs/many_body_100.bin \
   --mode tcp \
   --host 127.0.0.1 \

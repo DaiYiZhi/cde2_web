@@ -1,15 +1,21 @@
 # CDE2 Web Runtime
 
 CDE2 combines a browser dashboard with local orbital, ephemeris, maneuver, and
-collision runtimes. The supported deployment is now deliberately split:
+collision runtimes. The supported deployment uses a deliberate hybrid boundary:
 
-- WSL2 is the primary source, build, test, and runtime environment. It owns the
-  Vue/Vite frontend, Operator, Dashboard, streamers, REBOUND/REBOUNDx, SPICE,
-  rail caches, and the Linux `JoltConsumer`.
-- Windows hosts only the browser and a dedicated NASA GMAT worker. WSL calls
-  that worker through an authenticated HTTP/JSON API on `127.0.0.1:8791`.
-- The two operating systems use independent Git checkouts and independent
-  native dependency trees. They exchange source only through Git commits.
+- Windows Codex opens and edits the only writable source/Git root at
+  `D:\Code\cde2_web`; all Git operations run there in Windows.
+- Debian WSL sees that source at `/mnt/d/Code/cde2_web` and exclusively runs
+  Linux builds, tests, package management, shell scripts, the Vue/Vite
+  frontend, Operator, Dashboard, streamers, REBOUND/REBOUNDx, SPICE, rail
+  caches, and Linux `JoltConsumer`.
+- `scripts/dev.py` synchronizes Linux work into an ext4 shadow at
+  `$CDE2_WSL_STATE_ROOT/workspace`. The variable defaults to
+  `/home/codexdev/.local/state/cde2_web`; Linux `node_modules`, Conda state,
+  build trees, caches, logs, and native binaries must never be mixed with
+  Windows-native equivalents.
+- Windows also hosts the browser and dedicated NASA GMAT worker. WSL calls that
+  worker through an authenticated HTTP/JSON API on `127.0.0.1:8791`.
 
 These instructions supersede pre-cutover notes that use a repository-local
 Windows `.conda`, `temp/operator/config-v1.json`, Windows
@@ -28,40 +34,105 @@ flowchart LR
 All listeners remain loopback-only. Do not change a listener to `0.0.0.0` to
 work around WSL networking; fix WSL mirrored networking instead.
 
-## Checkout and environment layout
+## Active Codex project
 
-Keep the WSL checkout on the Linux filesystem, for example:
+The hybrid source/runtime routing was implemented and tested on 2026-08-14.
+After selecting the new workspace in Codex Desktop, the active Windows project
+and the only writable Git checkout must be:
 
 ```text
-/home/<user>/projects/CDE2/cde2_web
+D:\Code\cde2_web
 ```
 
-Keep the worker checkout under the Windows user profile, not at the root of
-`C:\` and not in OneDrive, for example:
+A new task should confirm in Windows PowerShell that both the current directory
+and `git rev-parse --show-toplevel` resolve there. Debian WSL must use this view
+only as its launch point:
+
+```text
+/mnt/d/Code/cde2_web
+```
+
+The Linux executor copies the source to the native ext4 shadow under
+`/home/codexdev/.local/state/cde2_web/workspace`; that shadow is generated
+state, not an editable checkout or Git root. `cde2_wsl` is only a Codex project
+alias for this workflow, not a repository name, so do not create
+`D:\Code\cde2_wsl`.
+
+The runtime inherited the earlier WSL acceptance evidence: three cold starts,
+a full Windows restart, and an explicit `wsl --shutdown` recovery. The
+2026-08-14 hybrid routing was separately validated with the WSL doctor,
+`check`, the full test flow, browser smoke coverage, and native Jolt validation.
+The old
+`/home/codexdev/projects/CDE2/cde2_web` and OneDrive checkouts remain frozen as
+rollback-only during the observation window described in
+[`docs/current_progress.md`](docs/current_progress.md), and deleting or moving
+either still requires separate approval; neither is an alternate development
+tree.
+
+## Checkout and environment layout
+
+Keep exactly one writable source checkout:
+
+```text
+Windows source and Git: D:\Code\cde2_web
+WSL view of same files: /mnt/d/Code/cde2_web
+Linux native state:     /home/codexdev/.local/state/cde2_web
+Linux shadow executor:  /home/codexdev/.local/state/cde2_web/workspace
+```
+
+Keep the pinned worker runtime mirror under the Windows user profile, not at
+the root of `C:\` and not in OneDrive, for example:
 
 ```text
 %USERPROFILE%\Projects\CDE2\cde2_web-gmat-worker
 %USERPROFILE%\Projects\CDE2\runtime-config
 ```
 
-Never share or copy `.git`, `node_modules`, Conda environments, CMake trees, or
-native binaries between the checkouts. Do not run Linux builds from `/mnt/c`.
+Never use Linux `git` against the Windows source view or issue interactive Git
+commands from WSL, and never edit the shadow workspace. The driver may invoke
+Windows `git.exe` through WSL interop for read-only root, revision, and status
+verification; user-authored Git operations still belong in Windows PowerShell.
+Never place Linux `node_modules`, Conda environments, CMake trees, test output,
+or native binaries in the Windows source tree, and never reuse Windows-native
+dependency trees in WSL. The driver owns source synchronization into the ext4
+shadow.
 
 ## WSL quick start
+
+For routine work from Windows PowerShell, use the supported WSL dispatcher:
+
+```powershell
+Set-Location D:\Code\cde2_web
+.\tools\wsl-run.ps1 -DevArguments @("doctor", "--profile", "wsl")
+.\tools\wsl-run.ps1 -DevArguments @("check", "--config", "Release")
+.\tools\wsl-run.ps1 -DevArguments @("build-jolt", "--config", "Release")
+.\tools\wsl-run.ps1 -DevArguments @("test", "--config", "Release", "--full")
+.\tools\wsl-run.ps1 -DevArguments @("exec", "--", "python", "launcher.py")
+```
+
+The dispatcher pins Debian/codexdev, activates the Linux Conda environment,
+normalizes temporary/cache/proxy settings, and preserves arguments across
+`wsl.exe`. The Bash form below is useful when already inside the configured
+Debian terminal.
 
 Install the official Anaconda Distribution in the WSL user's home directory,
 then create the repository-owned named environment. The base interpreter is
 not the project interpreter; `environment-wsl.yml` pins Python 3.11:
 
 ```bash
+cd /mnt/d/Code/cde2_web
+export CDE2_WSL_STATE_ROOT="${CDE2_WSL_STATE_ROOT:-/home/codexdev/.local/state/cde2_web}"
 source "$HOME/.local/share/anaconda3/etc/profile.d/conda.sh"
 conda env create --file environment-wsl.yml
 conda activate cde2-wsl
 python scripts/dev.py bootstrap-python
-npm ci
-npx playwright install chromium
+python scripts/dev.py bootstrap-frontend
 python scripts/dev.py doctor --profile wsl
 ```
+
+`bootstrap-frontend` installs Linux `node_modules` inside the workspace shadow
+and Playwright Chromium under the native state root at
+`$CDE2_WSL_STATE_ROOT/playwright`.
 
 If an official Conda build asks for defaults-channel terms before honoring the
 YAML `nodefaults` entry, do not accept terms implicitly. The explicit
@@ -77,8 +148,12 @@ python scripts/dev.py test --config Release --full
 python scripts/dev.py build-frontend
 ```
 
-`check` writes its isolated Vite output under `temp/test-output/`.
-`build-frontend` is the only command that refreshes tracked `static/` assets.
+`check` writes its isolated Vite output under the shadow's
+`temp/test-output/`.
+`build-frontend` is the only exception to the Windows file-editing boundary: it
+builds in Linux, then deliberately exports generated tracked `static/` assets
+back to the Windows source tree. All other source-file edits remain Windows
+operations.
 The canonical Linux collision runtime is:
 
 ```text
@@ -89,17 +164,17 @@ Start the loopback Operator:
 
 ```bash
 conda activate cde2-wsl
-python launcher.py
+python scripts/dev.py exec -- python launcher.py
 ```
 
 Open `http://127.0.0.1:8787`. Its source-of-truth configuration is
-`temp/operator/config-v2.wsl.json`; browser storage contains UI preferences
-only. Closing the browser does not stop children—use the explicit shutdown
+`temp/operator/config-v2.wsl.json` inside the Linux shadow; browser storage
+contains UI preferences only. Closing the browser does not stop children—use the explicit shutdown
 action or Ctrl+C in the launching terminal.
 
 ## Windows GMAT worker
 
-The worker checkout must contain a copied or freshly downloaded
+The worker runtime mirror must contain a copied or freshly downloaded
 `third_party\gmat\R2026a` tree. Rebuild a minimal named Python 3.11 Conda
 environment; never reuse the old repository `.conda` directory:
 
@@ -129,7 +204,7 @@ sent to the browser, placed on a command line, or written to logs.
 
 GMAT GUI, generic Console scripts, batch execution, downloads, and arbitrary
 file paths are intentionally not remote bridge capabilities. Run those tools
-manually inside the Windows worker checkout when needed.
+manually inside the Windows worker runtime mirror when needed.
 
 ## Runtime responsibilities
 
@@ -162,20 +237,28 @@ interpolation continue to use relative seconds.
 | `environment-gmat-worker.yml` | Minimal Windows worker Conda environment |
 | `temp/inputs/` | Tracked reusable inputs |
 | `data/ephemeris/`, `temp/rails/` | Local SPICE kernels and rail caches |
+| `$CDE2_WSL_STATE_ROOT/workspace` | Generated ext4 shadow used by Linux commands |
 
 ## Git and rollback discipline
 
-The WSL checkout is the normal write authority. Keep the worker at an explicit
-commit/tag and compare its `/version.source_commit` with the WSL commit. Do not
-rsync worktrees or create a cross-OS Git worktree.
+`D:\Code\cde2_web` is the sole source-write and Git authority. Make edits and
+run user-authored Git commands only from Windows. Linux commands are launched
+from `/mnt/d/Code/cde2_web` through `scripts/dev.py`; they must not use Linux
+`git` against that view or the ext4 shadow. The driver may call Windows
+`git.exe` through WSL interop for read-only root, revision, and status checks.
+Keep the GMAT worker runtime mirror at an explicit commit/tag and compare its
+`/version.source_commit` with the Windows-source commit. Do not rsync worktrees
+or create a cross-OS Git worktree.
 
-The pre-migration Windows/OneDrive checkout is a rollback environment, not an
-active source mirror. Do not pull, clean, reset, move, or delete it during the
-observation period. A rollback first stops all WSL processes and the Windows
-worker, confirms shared ports are free, and then starts the untouched legacy
-Operator. Deleting that checkout always requires separate explicit approval.
+The old `/home` checkout and pre-migration OneDrive checkout are rollback
+environments, not active source mirrors. Do not pull, clean, reset, move, or
+delete either during the observation period. A rollback first stops all WSL
+processes and the Windows worker, confirms shared ports are free, and then
+starts an approved untouched legacy environment. Deleting either checkout
+always requires separate explicit approval.
 
-See [`docs/wsl_development.md`](docs/wsl_development.md),
-[`BUILD_GUIDE.md`](BUILD_GUIDE.md), and
-[`docs/current_progress.md`](docs/current_progress.md) for setup details and
-the current validation status.
+Use [`docs/wsl_development.md`](docs/wsl_development.md) for WSL setup and
+recovery, [`BUILD_GUIDE.md`](BUILD_GUIDE.md) for build/test/runtime validation,
+[`GUIDE.md`](GUIDE.md) for dashboard operation, and
+[`docs/current_progress.md`](docs/current_progress.md) for the dated acceptance
+and implementation status.
