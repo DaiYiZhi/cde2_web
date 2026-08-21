@@ -2,10 +2,6 @@
 
 This file records how cde2_web relates to source builds after the workspace split.
 
-It supersedes older source-build notes that assume a Windows full runtime,
-repository-local `.conda`, `config-v1.json`, or Windows Jolt executable. Those
-instructions are pre-cutover history only.
-
 ## Workspace Split
 
 The old combined CDE2 workspace has been split into:
@@ -36,90 +32,61 @@ build entry remains in this repository; CMake selects the installed generator.
 
 ## Minimal Local Build
 
-The sole writable source/Git root is `D:\Code\cde2_web`. Edit and run Git in
-Windows only. Start Linux work from its Debian WSL mapping
-`/mnt/d/Code/cde2_web`; `scripts/dev.py` synchronizes execution into the native
-shadow at `$CDE2_WSL_STATE_ROOT/workspace`, whose default state root is
-`/home/codexdev/.local/state/cde2_web`:
-
-```bash
-cd /mnt/d/Code/cde2_web
-export CDE2_WSL_STATE_ROOT="${CDE2_WSL_STATE_ROOT:-/home/codexdev/.local/state/cde2_web}"
-source "$HOME/.local/share/anaconda3/etc/profile.d/conda.sh"
-conda env create --file environment-wsl.yml
-conda activate cde2-wsl
-python scripts/dev.py bootstrap-python
-python scripts/dev.py bootstrap-frontend
-python scripts/dev.py doctor --profile wsl
-python scripts/dev.py check --config Release
-python scripts/dev.py build-jolt --config Release
-python scripts/dev.py test --config Release --full
+```powershell
+cd path\to\cde2_web
+npm ci
+.\.conda\python.exe -m pip install -r requirements.txt
+.\.conda\python.exe -m pip install -e rebound-main
 ```
 
-`bootstrap-frontend` installs Linux `node_modules` inside the workspace shadow
-and Playwright Chromium under the native state root at
-`$CDE2_WSL_STATE_ROOT/playwright`.
-
-Use `python scripts/dev.py build-frontend` only when intentionally refreshing
-the tracked deployable frontend under `static/`. See
-`docs/wsl_development.md` for the official Anaconda installation and update
-workflow.
-
-Windows owns source editing and Git but does not run Linux builds. The separate
-Windows GMAT worker runtime mirror keeps its minimal Conda environment under
-the explicit sibling `runtime-config` prefix and starts the authenticated
-loopback worker:
+Validate with the canonical development commands:
 
 ```powershell
-.\scripts\setup_gmat_worker.ps1
-.\scripts\start_gmat_bridge.ps1
+npm run check
+npm run test:frontend
+.\scripts\run_tests.ps1 -Config Debug
+.\scripts\build_jolt_consumer.ps1 -Config Debug
+npm run build
 ```
 
-Do not run npm, build Jolt, refresh `static/`, or copy a repository `.conda/`
-with Windows-native tools. All normal validation runs in Debian WSL through
-`scripts/dev.py`; `build-frontend` is the only exception to the Windows
-file-editing boundary, performing a controlled export of generated tracked
-`static/` output to the Windows source tree. All other source edits remain
-Windows operations.
+npm run check runs strict Vue/TypeScript checking and writes its isolated build
+only to temp/test-output/frontend-build/.
+npm run test:frontend writes Playwright reports and artifacts under
+temp/test-output/.
+npm run build refreshes the tracked deployable assets under static/.
+Python bytecode, native build trees, test outputs, caches, and logs remain
+under temp/.
 
-The `check` driver command runs strict Vue/TypeScript checking and writes its
-isolated build only to the shadow's `temp/test-output/frontend-build/`. The
-`test` driver command writes Playwright reports and artifacts under the
-shadow's `temp/test-output/`. `build-frontend` performs the sole controlled
-Linux export of generated tracked assets to the Windows source tree's
-`static/`.
-Python bytecode, `node_modules`, native build trees, test outputs, caches, and
-logs remain in the Linux-native state/shadow tree. Do not mix them with Windows
-dependencies or native binaries.
+For the complete setup, deploy build, native build, test, and package flow:
 
-For the complete WSL validation flow, run `check`, `build-jolt`, `test --full`,
-then `build-frontend` twice and confirm the second build leaves tracked
-`static/` unchanged.
+```powershell
+.\scripts\build_all.ps1 -Config Release -Package
+```
+
+The build report is `temp/logs/source_build_report.json`. Packaging stages
+under `temp/package-stage/`, writes `dist/CDE2_SourceBuild-<Version>.zip`, and
+excludes local dependency trees, third-party runtimes, scratch data, and native
+products.
 
 ## JoltConsumer Runtime
 
-JoltConsumer is required for the collision/event runtime. It receives REBOUND
-trajectories, drives Jolt bodies, and emits versioned
-`cde2.jolt.collision_begin.v1` packets from its native `ContactListener`.
-Dashboard event-stream routing and richer proximity/encounter behavior remain
-follow-up work; do not infer production collisions outside Jolt.
+JoltConsumer is required for the intended collision/event runtime. It receives REBOUND trajectories, drives Jolt bodies, and must be extended/validated to emit collision or proximity events for the dashboard and future encounter/docking scene.
 
-The canonical Jolt executable is the Linux artifact produced in the WSL shadow
-workspace:
+The canonical Debug executable produced above is:
 
 ```text
-temp/bin/linux/Release/JoltConsumer
+temp\build\jolt-consumer\Debug\JoltConsumer.exe
 ```
 
 Then run a binary stream:
 
-```bash
-python scripts/dev.py exec -- python rebound_binary_stream.py \
-  --input temp/inputs/many_body_100.bin \
-  --mode tcp \
-  --host 127.0.0.1 \
-  --port 7777 \
-  --include-static-source \
+```powershell
+.\.conda\python.exe rebound_binary_stream.py `
+  --input temp\inputs\many_body_100.bin `
+  --mode tcp `
+  --host 127.0.0.1 `
+  --port 7777 `
+  --include-static-source `
   --realtime
 ```
 
@@ -127,29 +94,28 @@ python scripts/dev.py exec -- python rebound_binary_stream.py \
 
 Terminal 1:
 
-```bash
-python scripts/dev.py exec -- \
-  python dashboard.py --listen 127.0.0.1:7777 --port 8788
+```powershell
+.\.conda\python.exe dashboard.py --listen 127.0.0.1:7777 --port 8766
 ```
 
 Terminal 2:
 
-```bash
-python scripts/dev.py exec -- python rebound_to_jolt.py \
-  --input temp/inputs/many_body_100.bin \
-  --mode tcp \
-  --host 127.0.0.1 \
-  --port 7777 \
-  --include-static-source \
-  --realtime \
-  --dt-out 0.1 \
+```powershell
+.\.conda\python.exe rebound_to_jolt.py `
+  --input temp\inputs\many_body_100.bin `
+  --mode tcp `
+  --host 127.0.0.1 `
+  --port 7777 `
+  --include-static-source `
+  --realtime `
+  --dt-out 0.1 `
   --t-end 60
 ```
 
 Open:
 
 ```text
-http://127.0.0.1:8788
+http://localhost:8766
 ```
 
 Expected:

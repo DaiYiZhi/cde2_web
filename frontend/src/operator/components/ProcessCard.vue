@@ -4,7 +4,6 @@
     <div class="op-process__text">
       <strong>{{ label }}</strong>
       <span>{{ stateLabel }}</span>
-      <small v-if="snapshot?.message" :title="snapshot.message">{{ snapshot.message }}</small>
     </div>
     <div class="op-process__meta">
       <span v-if="snapshot?.pid">PID {{ snapshot.pid }}</span>

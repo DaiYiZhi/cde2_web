@@ -140,31 +140,16 @@ class CommandFactory:
         if include_backend:
             argv += [
                 "--future-backend", f.backend,
+                "--future-gmat-dir", self.path(config.gmat.root_path),
                 "--future-gmat-central-body", f.gmat_central_body,
                 "--future-gmat-central-index", str(f.gmat_central_index),
                 "--future-gmat-units", f.gmat_units,
                 "--future-gmat-groups", ",".join(f.gmat_groups) or "ship,probe,debris",
             ]
-        self._gmat_bridge_args(argv, config)
-
-    def _gmat_bridge_args(self, argv: list[str], config: OperatorConfig) -> None:
-        gmat = config.gmat
-        argv += ["--gmat-mode", gmat.mode]
-        if gmat.mode != "bridge":
-            return
-        argv += [
-            "--gmat-bridge-url", gmat.bridge_url,
-            "--gmat-bridge-token-file", self.path(gmat.token_file),
-            "--gmat-health-timeout", _number(gmat.health_timeout_s),
-            "--gmat-future-timeout", _number(gmat.future_timeout_s),
-            "--gmat-finite-burn-timeout", _number(gmat.finite_burn_timeout_s),
-            "--gmat-future-fallback", gmat.future_fallback,
-            "--gmat-expected-version", gmat.expected_version,
-        ]
 
     def jolt(self, config: OperatorConfig) -> CommandSpec:
         c = config.jolt
-        argv = [self.path(c.binary)]
+        argv = [self.path(c.exe_path)]
         if c.mode == "rails":
             if c.rails_path:
                 argv += ["--rails", self.path(c.rails_path)]
@@ -191,10 +176,13 @@ class CommandFactory:
 
     def jolt_build(self, config: OperatorConfig) -> CommandSpec:
         return self._spec("joltBuild", [
-            str(self.python),
-            "scripts/dev.py",
-            "build-jolt",
-            "--config",
+            self.powershell,
+            "-NoProfile",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-File",
+            str(self.root / "scripts/build_jolt_consumer.ps1"),
+            "-Config",
             config.jolt.build_config,
         ])
 
@@ -233,6 +221,43 @@ class CommandFactory:
             argv.append("--move-to-com")
         return self._spec("ephemeris", argv)
 
+    def gmat_gui(self, config: OperatorConfig) -> CommandSpec:
+        exe = self.path(config.gmat.exe_path)
+        return self._spec("gmatGui", [exe], cwd=str(Path(exe).parent), visible=True)
+
+    def gmat_console(self, config: OperatorConfig) -> CommandSpec:
+        exe = self.path(config.gmat.console_path)
+        argv = [exe]
+        if config.gmat.script_path:
+            argv.append(self.path(config.gmat.script_path))
+        return self._spec("gmatConsole", argv, cwd=str(Path(exe).parent))
+
+    def gmat_download(self, config: OperatorConfig) -> CommandSpec:
+        install = Path(self.path(config.gmat.root_path))
+        return self._spec("gmatDownload", [
+            str(self.python),
+            "scripts/download_gmat.py",
+            "--version", config.gmat.version,
+            "--root", str(install.parent),
+            "--install-dir", str(install),
+        ])
+
+    def gmat_batch(self, config: OperatorConfig) -> CommandSpec:
+        c = config.gmat
+        argv = [
+            str(self.python),
+            "scripts/run_gmat_batch.py",
+            "--gmat-console", self.path(c.console_path),
+            "--jobs", str(c.batch_workers),
+            "--output-dir", self.path(c.batch_output_path),
+            "--timeout", _number(c.batch_timeout),
+        ]
+        for script in c.batch_scripts:
+            argv += ["--script", self.path(script)]
+        for path in c.batch_list_paths:
+            argv += ["--script-list", self.path(path)]
+        return self._spec("gmatBatch", argv)
+
     def all(self, config: OperatorConfig) -> dict[str, CommandSpec]:
         builders: tuple[tuple[str, Callable[[OperatorConfig], CommandSpec]], ...] = (
             ("dashboard", self.dashboard),
@@ -242,6 +267,10 @@ class CommandFactory:
             ("kernelsDownload", self.kernels_download),
             ("kernelsList", self.kernels_list),
             ("ephemeris", self.ephemeris),
+            ("gmatDownload", self.gmat_download),
+            ("gmatGui", self.gmat_gui),
+            ("gmatConsole", self.gmat_console),
+            ("gmatBatch", self.gmat_batch),
         )
         commands = {name: builder(config) for name, builder in builders}
         workflow_config = self.realtime_config(config)
@@ -260,15 +289,13 @@ class CommandFactory:
             targets.append(f"{streamer.control_host}:{streamer.control_port}")
         if config.jolt.control_port > 0:
             targets.append(f"127.0.0.1:{config.jolt.control_port}")
-        connect_host = dashboard.listen_host if dashboard.listen_host in ("127.0.0.1", "localhost", "::1") else "127.0.0.1"
+        connect_host = (
+            "127.0.0.1" if dashboard.listen_host in ("0.0.0.0", "::", "")
+            else dashboard.listen_host
+        )
         return dataclasses.replace(
             config,
-            dashboard=dataclasses.replace(
-                dashboard,
-                source="listen",
-                listen_host=connect_host,
-                control_targets=tuple(targets),
-            ),
+            dashboard=dataclasses.replace(dashboard, source="listen", control_targets=tuple(targets)),
             streamer=dataclasses.replace(
                 streamer,
                 mode="tcp",

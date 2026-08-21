@@ -15,19 +15,19 @@
         </template>
       </div>
       <template #footer>
-        <button v-if="runtime.actionAvailable('process.startJolt')" type="button" class="op-button op-button--primary" :disabled="!config.canRun || !runtime.canExecute('process.startJolt') || Boolean(runtime.acting)" :title="actionHint('process.startJolt')" @click="run('process.startJolt')">启动 JoltConsumer</button>
-        <button v-if="runtime.actionAvailable('process.stopJolt')" type="button" class="op-button op-button--danger" :disabled="Boolean(runtime.safetyActing) || !runtime.canStop('jolt')" @click="run('process.stopJolt')">停止</button>
+        <button type="button" class="op-button op-button--primary" :disabled="!config.canRun || Boolean(runtime.acting)" @click="run('process.startJolt')">启动 JoltConsumer</button>
+        <button type="button" class="op-button op-button--danger" :disabled="Boolean(runtime.safetyActing) || !runtime.canStop('jolt')" @click="run('process.stopJolt')">停止</button>
       </template>
     </SectionCard>
 
-    <SectionCard title="可执行文件与构建" description="使用 WSL checkout 内的 Linux JoltConsumer 产物，或在当前 checkout 构建。">
+    <SectionCard title="可执行文件与构建" description="选择已有产物，或从当前 checkout 构建。">
       <div class="op-form-grid">
-        <PathField v-model="draft.jolt.binary" label="JoltConsumer binary" path="jolt.binary" />
+        <PathField v-model="draft.jolt.exePath" label="JoltConsumer.exe" path="jolt.exePath" :filters="[{ name: 'Executable', patterns: ['*.exe'] }]" />
         <TextField v-model="draft.jolt.buildConfig" label="Build configuration" path="jolt.buildConfig" :options="['Debug', 'Release', 'Distribution']" />
       </div>
       <template #footer>
-        <button v-if="runtime.actionAvailable('process.buildJolt')" type="button" class="op-button" :disabled="!runtime.canExecute('process.buildJolt') || Boolean(runtime.acting)" :title="actionHint('process.buildJolt')" @click="run('process.buildJolt')">构建 JoltConsumer</button>
-        <button v-if="runtime.actionAvailable('process.stopJoltBuild')" type="button" class="op-button op-button--danger" :disabled="Boolean(runtime.safetyActing) || !runtime.canStop('jolt_build')" @click="run('process.stopJoltBuild')">停止构建</button>
+        <button type="button" class="op-button" :disabled="Boolean(runtime.acting)" @click="run('process.buildJolt')">构建 JoltConsumer</button>
+        <button type="button" class="op-button op-button--danger" :disabled="Boolean(runtime.safetyActing) || !runtime.canStop('jolt_build')" @click="run('process.stopJoltBuild')">停止构建</button>
       </template>
     </SectionCard>
 
@@ -66,5 +66,4 @@ import { useOperatorUiStore } from "../stores/ui";
 import type { OperatorAction } from "../types";
 const config = useOperatorConfigStore(); const runtime = useOperatorRuntimeStore(); const ui = useOperatorUiStore(); const { draft } = storeToRefs(config);
 const run = (action: OperatorAction) => runtime.execute(action);
-const actionHint = (action: OperatorAction) => runtime.canExecute(action) ? "" : runtime.actionReason(action);
 </script>

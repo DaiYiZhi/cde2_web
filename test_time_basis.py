@@ -102,6 +102,7 @@ def test_streamer_create_packets_carry_time_basis_only_on_init() -> None:
 
 def test_rebound_gmat_future_uses_derived_epoch() -> None:
     print("\n-- test_rebound_gmat_future_uses_derived_epoch --")
+    import gmat_future
 
     class Particle:
         def __init__(self, x, y, z, vx, vy, vz, m=1.0):
@@ -131,14 +132,13 @@ def test_rebound_gmat_future_uses_derived_epoch() -> None:
             self.t = t
 
     seen_epochs = []
-    previous = rebound_to_jolt.bridge_client_from_args
+    previous = gmat_future.predict_point_mass_relative
 
-    class FakeBridgeClient:
-        def predict_point_mass_relative(self, states, horizon, samples, **kwargs):
-            seen_epochs.append(kwargs.get("epoch"))
-            return {state.source_index: [(0.0, 0.0, 0.0) for _ in range(samples)] for state in states}
+    def fake_predict(states, horizon, samples, **kwargs):
+        seen_epochs.append(kwargs.get("epoch"))
+        return {state.source_index: [(0.0, 0.0, 0.0) for _ in range(samples)] for state in states}
 
-    rebound_to_jolt.bridge_client_from_args = lambda args: FakeBridgeClient()
+    gmat_future.predict_point_mass_relative = fake_predict
     try:
         args = argparse.Namespace(
             future_horizon=10.0,
@@ -165,7 +165,7 @@ def test_rebound_gmat_future_uses_derived_epoch() -> None:
         check(packet["source"] == "gmat", "GMAT future packet is produced")
         check(seen_epochs == ["21 May 2026 00:00:05.000"], "GMAT future uses time_basis plus current t")
     finally:
-        rebound_to_jolt.bridge_client_from_args = previous
+        gmat_future.predict_point_mass_relative = previous
 
 
 def main() -> None:
