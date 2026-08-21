@@ -412,6 +412,8 @@ GMAT release。本文对应版本默认使用 `third_party\gmat\R2026a`，以后
 
 - 不要在旧 checkout、同步盘副本、UNC checkout 或生成的 WSL shadow 中开发。
 - 不要创建第二个仓库来模拟 Linux 执行空间；shadow 由 runner 自动维护。
+- `.codex/` 和 `.vscode/` 是每位开发者自己的本地设置，默认被 Git 忽略；不要用
+  `git add -f` 强行提交，也不要假定全新 clone 中已经存在这些目录。
 - 不要编辑 `/home/codexdev/.local/state/cde2_web/workspace`。
 - 不要在 WSL 中对本项目运行 Linux `git`。
 - 不要在 Windows 中直接运行主 runtime 的 Python、npm 或 CMake 命令。

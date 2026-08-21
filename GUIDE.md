@@ -2,6 +2,15 @@
 
 This guide explains how to use the cde2_web dashboard, realtime REBOUND stream, JSONL replay mode, and test input generator.
 
+Open and edit the sole source/Git root at `D:\Code\cde2_web` in Windows, and
+run Git only there. Use Debian WSL at `/mnt/d/Code/cde2_web` for Linux builds,
+tests, package management, shell scripts, and runtime processes with the
+official Anaconda Distribution named environment `cde2-wsl`.
+`scripts/dev.py` synchronizes execution to
+`$CDE2_WSL_STATE_ROOT/workspace` (default state root
+`/home/codexdev/.local/state/cde2_web`). Never mix Windows and Linux
+`node_modules`, virtual/Conda environments, build trees, or native binaries.
+
 ## 1. Runtime Model
 
 cde2_web uses this realtime path:
@@ -32,7 +41,8 @@ In rail mode, large solar-system bodies stay authoritative rail samples. Dynamic
 objects created from the browser are separate overlay entities and default to
 `--dynamic-backend rebound`.
 
-For the intended encounter/docking architecture, JoltConsumer is required:
+For the intended encounter/docking architecture, the Linux JoltConsumer at
+`temp/bin/linux/<Config>/JoltConsumer` is required:
 
 ```text
 REBOUND trajectory stream
@@ -79,19 +89,28 @@ tables, not browser `Date.parse`.
 
 The recommended local entry point is the workflow-first Web Operator:
 
-```powershell
-cd path\to\cde2_web
-.\.conda\python.exe launcher.py
+```bash
+cd /mnt/d/Code/cde2_web
+export CDE2_WSL_STATE_ROOT="${CDE2_WSL_STATE_ROOT:-/home/codexdev/.local/state/cde2_web}"
+source "$HOME/.local/share/anaconda3/etc/profile.d/conda.sh"
+conda activate cde2-wsl
+python scripts/dev.py doctor --profile wsl
+python scripts/dev.py exec -- python launcher.py
 ```
 
-It binds only to `http://127.0.0.1:8787` and normally opens that address in the
-default browser. The Run page coordinates Dashboard and REBOUND/rail streamer
-workflows; Jolt, Ephemeris, GMAT, and Components pages expose the corresponding
-processes and tools with validated command previews, status, and logs. This
-control surface remains local and does not change the runtime protocols or
-Jolt's collision/event authority.
+It binds only to `http://127.0.0.1:8787`. The WSL launcher intentionally does
+not start the Windows browser; open that address manually. The Run page
+coordinates Dashboard and REBOUND/rail streamer workflows; Jolt, Ephemeris,
+and Components expose WSL processes, while the GMAT page reports the Windows
+worker bridge capability and health. GMAT GUI, arbitrary Console, batch, and
+download actions are unavailable in the WSL profile. This control surface
+remains local and does not change the runtime protocols or Jolt's
+collision/event authority.
 
-Normalized configuration is stored in `temp/operator/config-v1.json`.
+Normalized WSL configuration is stored in the native shadow at
+`temp/operator/config-v2.wsl.json`. A retained `config-v1.json`, if present,
+is legacy Windows input for one-way migration and is not the WSL source of
+truth.
 Closing the browser tab leaves the supervisor and managed processes running.
 Use the explicit shutdown action in the UI, or press Ctrl+C in the launching
 terminal, when the operator and all of its managed processes should stop.
@@ -100,28 +119,31 @@ The following sections show the equivalent direct CLI path.
 
 ### 2.2 Start Dashboard
 
-```powershell
-cd path\to\cde2_web
-.\.conda\python.exe dashboard.py --listen 127.0.0.1:7777 --port 8766
+```bash
+cd /mnt/d/Code/cde2_web
+conda activate cde2-wsl
+python scripts/dev.py exec -- \
+  python dashboard.py --listen 127.0.0.1:7777 --port 8788
 ```
 
 | Option | Meaning |
 |---|---|
 | `--listen 127.0.0.1:7777` | Dashboard listens for an incoming CDE2 JSONL TCP stream |
-| `--port 8766` | Browser HTTP/WebSocket port |
+| `--port 8788` | Browser HTTP/WebSocket port |
 
 ### 2.3 Start REBOUND Realtime Integration
 
-```powershell
-cd path\to\cde2_web
-.\.conda\python.exe rebound_to_jolt.py `
-  --input temp\inputs\many_body_100.bin `
-  --mode tcp `
-  --host 127.0.0.1 `
-  --port 7777 `
-  --include-static-source `
-  --realtime `
-  --dt-out 0.1 `
+```bash
+cd /mnt/d/Code/cde2_web
+conda activate cde2-wsl
+python scripts/dev.py exec -- python rebound_to_jolt.py \
+  --input temp/inputs/many_body_100.bin \
+  --mode tcp \
+  --host 127.0.0.1 \
+  --port 7777 \
+  --include-static-source \
+  --realtime \
+  --dt-out 0.1 \
   --t-end 3600
 ```
 
@@ -139,7 +161,7 @@ cd path\to\cde2_web
 ### 2.4 Open Browser
 
 ```text
-http://localhost:8766
+http://127.0.0.1:8788
 ```
 
 Expected state:
@@ -153,17 +175,17 @@ Expected state:
 
 For generated SPICE rail caches:
 
-```powershell
-.\.conda\python.exe rails_to_jolt.py `
-  --input temp\rails\solar_system_de440.trk `
-  --mode tcp `
-  --host 127.0.0.1 `
-  --port 7777 `
-  --realtime `
-  --dt-out 120 `
-  --future-horizon 15552000 `
-  --future-samples 720 `
-  --future-max-points 24000 `
+```bash
+python scripts/dev.py exec -- python rails_to_jolt.py \
+  --input temp/rails/solar_system_de440.trk \
+  --mode tcp \
+  --host 127.0.0.1 \
+  --port 7777 \
+  --realtime \
+  --dt-out 120 \
+  --future-horizon 15552000 \
+  --future-samples 720 \
+  --future-max-points 24000 \
   --dynamic-backend rebound
 ```
 
@@ -178,17 +200,17 @@ metadata; the streamer forwards it only on initialization packets.
 The repo includes this default 100-body input:
 
 ```text
-temp\inputs\many_body_100.bin
+temp/inputs/many_body_100.bin
 ```
 
 Regenerate it:
 
-```powershell
-.\.conda\python.exe scripts\create_many_body_input.py `
-  --output temp\inputs\many_body_100.bin `
-  --n-bodies 100 `
-  --seed 42 `
-  --disk-inner 0.55 `
+```bash
+python scripts/dev.py exec -- python scripts/create_many_body_input.py \
+  --output temp/inputs/many_body_100.bin \
+  --n-bodies 100 \
+  --seed 42 \
+  --disk-inner 0.55 \
   --disk-outer 4.2
 ```
 
@@ -207,31 +229,31 @@ Common options:
 
 Replay an existing dashboard-compatible JSONL file:
 
-```powershell
-.\.conda\python.exe dashboard.py `
-  --replay test_data.jsonl `
-  --speed 1 `
-  --port 8766
+```bash
+python scripts/dev.py exec -- python dashboard.py \
+  --replay test_data.jsonl \
+  --speed 1 \
+  --port 8788
 ```
 
 Generate a compatible collision test stream:
 
-```powershell
-.\.conda\python.exe test_collision.py `
-  --scenario two_groups `
-  --n 40 `
-  --t-end 10 `
-  --dt-out 0.1 `
-  --output-prefix temp\test-output\collision_40
+```bash
+python scripts/dev.py exec -- python test_collision.py \
+  --scenario two_groups \
+  --n 40 \
+  --t-end 10 \
+  --dt-out 0.1 \
+  --output-prefix temp/test-output/collision_40
 ```
 
 Replay it:
 
-```powershell
-.\.conda\python.exe dashboard.py `
-  --replay temp\test-output\collision_40_jolt.jsonl `
-  --speed 1 `
-  --port 8766
+```bash
+python scripts/dev.py exec -- python dashboard.py \
+  --replay temp/test-output/collision_40_jolt.jsonl \
+  --speed 1 \
+  --port 8788
 ```
 
 Use `*_jolt.jsonl` for the dashboard. `*_rebound.jsonl` is a lower-level REBOUND record and is not the dashboard protocol.
@@ -324,20 +346,33 @@ Axis dropdown to debug any geometry that appears rotated or reversed.
 
 ## 9. Development Build and Checks
 
-- npm run check runs strict Vue/TypeScript checking and an isolated Vite build
-  without changing static/.
-- npm run test:frontend runs Playwright browser tests; reports and artifacts stay
-  under temp/test-output/.
-- npm run build creates the deployable frontend and removes stale hashed assets.
-- .\scripts\run_tests.ps1 -Config Debug compiles root and scripts Python files
-  plus `cde2_operator/` recursively, runs the isolated frontend check, executes
-  lightweight runtime tests, and discovers root-level `test_operator_*.py`
-  checks when present.
-- .\scripts\build_jolt_consumer.ps1 -Config Debug writes native products under
-  temp/build/jolt-consumer/.
+From `/mnt/d/Code/cde2_web` in Debian WSL, activate `cde2-wsl`, then use the
+hybrid orchestrator. It synchronizes each Linux operation to the ext4 shadow:
 
-Use npm --prefix <repo> or the PowerShell scripts' -WorkspaceRoot parameter
-from another working directory. Repository paths are anchored to the checkout.
+```bash
+python scripts/dev.py doctor --profile wsl
+python scripts/dev.py check --config Release
+python scripts/dev.py test --config Release
+python scripts/dev.py build-jolt --config Release
+python scripts/dev.py test --config Release --full
+python scripts/dev.py build-frontend
+```
+
+- `check` compiles first-party Python, runs strict Vue/TypeScript checking and
+  an isolated Vite build without changing `static/`.
+- `test` adds Playwright, runtime, Operator, and bridge tests; reports and
+  artifacts stay under the shadow workspace's `temp/test-output/`.
+- `build-jolt` uses the Linux CMake/Ninja tree under
+  shadow path `temp/build/linux/jolt-consumer/<Config>/` and publishes
+  `temp/bin/linux/<Config>/JoltConsumer` there.
+- `build-frontend` is the only exception to the Windows file-editing boundary:
+  it builds in Linux and deliberately exports generated tracked assets to the
+  Windows source tree's `static/`. All other source edits remain Windows
+  operations.
+
+The PowerShell build/test wrappers are supported thin frontends to
+`tools/wsl-run.ps1`; they do not implement a Windows-native build. Windows
+`JoltConsumer.exe` paths remain legacy history and are not the WSL workflow.
 
 Frontend extension points are typed. Add a new panel component, extend the
 `PanelDefinition` id union in `frontend/src/types/dashboard.ts`, add one entry
@@ -358,38 +393,47 @@ it supervises normally remains on port 8788.
 
 Check that Dashboard is running:
 
-```powershell
-Get-NetTCPConnection -LocalPort 8766 -ErrorAction SilentlyContinue
+```bash
+ss -ltn | grep ':8788 '
 ```
 
 ### Browser Is Connected But Has No Data
 
 Check whether the REBOUND stream is connected to the dashboard data port:
 
-```powershell
-Get-NetTCPConnection -LocalPort 7777 -ErrorAction SilentlyContinue
+```bash
+ss -ltn | grep ':7777 '
 ```
 
 ### `import rebound` Fails
 
-Use the repo-local `.conda` interpreter first:
+Confirm the official Anaconda Distribution named environment and interpreter:
 
-```powershell
-.\.conda\python.exe -c "import rebound; print(rebound.__version__)"
+```bash
+conda activate cde2-wsl
+python scripts/dev.py exec -- \
+  python -c "import sys, rebound; print(sys.executable, rebound.__version__)"
 ```
 
 If that fails, reinstall local REBOUND:
 
-```powershell
-.\.conda\python.exe -m pip install -e rebound-main
+```bash
+conda env update --name cde2-wsl --file environment-wsl.yml --prune
+conda activate cde2-wsl
+python scripts/dev.py bootstrap-python
 ```
 
-### VS Code Workspace Uses Old Paths
+### Codex or VS Code Workspace Uses Old Paths
 
-Desktop `CDE2.code-workspace` should point to:
+Open the Windows source root directly in Codex:
 
-```json
-"path": "cde2_unreal"
-"path": "CDE2_SourceBuild"
-"path": "cde2_web"
+```text
+D:\Code\cde2_web
 ```
+
+The accepted Codex project must report `D:\Code\cde2_web` as both its Windows
+current directory and Git root. Debian WSL uses `/mnt/d/Code/cde2_web` only as
+the launch point; `$CDE2_WSL_STATE_ROOT/workspace` is generated state and must
+not be opened as a source project. The old `/home` and OneDrive checkouts remain
+frozen. `cde2_wsl` is a Codex project alias, not a second repository; do not
+create `D:\Code\cde2_wsl`.
