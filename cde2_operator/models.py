@@ -5,12 +5,29 @@ from __future__ import annotations
 import dataclasses
 import math
 import os
+from urllib.parse import urlsplit
 from dataclasses import dataclass, field
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from typing import Any, Iterable, Mapping
 
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
+
+
+def _default_jolt_executable(config: str = "Release") -> str:
+    platform = "windows" if os.name == "nt" else "linux"
+    suffix = ".exe" if os.name == "nt" else ""
+    return f"temp/bin/{platform}/{config}/JoltConsumer{suffix}"
+
+
+def _default_gmat_token_file() -> str:
+    configured = os.environ.get("XDG_CONFIG_HOME", "").strip()
+    base = Path(configured).expanduser() if configured else Path.home() / ".config"
+    # XDG_CONFIG_HOME is required to be absolute.  Ignore a relative value so
+    # an inherited shell setting cannot make the secret path checkout-relative.
+    if not base.is_absolute():
+        base = Path.home() / ".config"
+    return str(base / "cde2" / "gmat-bridge.token")
 
 
 @dataclass(frozen=True, slots=True)
@@ -87,7 +104,7 @@ class StreamerConfig:
 
 @dataclass(frozen=True, slots=True)
 class JoltConfig:
-    exe_path: str = "temp/build/jolt-consumer/Release/JoltConsumer.exe"
+    binary: str = field(default_factory=_default_jolt_executable)
     build_config: str = "Release"
     mode: str = "rails"
     rails_path: str = "temp/rails/solar_system_de440.trk"
@@ -130,20 +147,19 @@ class EphemerisConfig:
 
 @dataclass(frozen=True, slots=True)
 class GmatConfig:
-    root_path: str = "third_party/gmat/R2026a"
-    exe_path: str = "third_party/gmat/R2026a/bin/GMAT.exe"
-    console_path: str = "third_party/gmat/R2026a/bin/GmatConsole.exe"
-    script_path: str = ""
-    version: str = "R2026a"
-    batch_scripts: tuple[str, ...] = ()
-    batch_list_paths: tuple[str, ...] = ()
-    batch_workers: int = 1
-    batch_output_path: str = "temp/gmat-batch"
-    batch_timeout: float = 0.0
+    mode: str = "bridge"
+    bridge_url: str = "http://127.0.0.1:8791"
+    token_file: str = field(default_factory=_default_gmat_token_file)
+    health_timeout_s: float = 2.0
+    future_timeout_s: float = 120.0
+    finite_burn_timeout_s: float = 180.0
+    future_fallback: str = "native"
+    expected_version: str = "R2026a"
 
 
 @dataclass(frozen=True, slots=True)
 class OperatorConfig:
+    runtime_profile: str = "wsl"
     runtime: RuntimeConfig = field(default_factory=RuntimeConfig)
     dashboard: DashboardConfig = field(default_factory=DashboardConfig)
     streamer: StreamerConfig = field(default_factory=StreamerConfig)
@@ -153,6 +169,7 @@ class OperatorConfig:
 
     def to_dict(self) -> dict[str, Any]:
         return {
+            "runtimeProfile": self.runtime_profile,
             "runtime": {
                 "timeScale": _json_number(self.runtime.time_scale),
                 "outputFps": _json_number(self.runtime.output_fps),
@@ -207,7 +224,7 @@ class OperatorConfig:
                 "controlPort": str(self.streamer.control_port),
             },
             "jolt": {
-                "exePath": self.jolt.exe_path,
+                "binary": self.jolt.binary,
                 "buildConfig": self.jolt.build_config,
                 "mode": self.jolt.mode,
                 "railsPath": self.jolt.rails_path,
@@ -243,31 +260,23 @@ class OperatorConfig:
                 "moveToCom": self.ephemeris.move_to_com,
             },
             "gmat": {
-                "rootPath": self.gmat.root_path,
-                "exePath": self.gmat.exe_path,
-                "consolePath": self.gmat.console_path,
-                "scriptPath": self.gmat.script_path,
-                "version": self.gmat.version,
-                "batchScripts": list(self.gmat.batch_scripts),
-                "batchListPaths": list(self.gmat.batch_list_paths),
-                "batchWorkers": str(self.gmat.batch_workers),
-                "batchOutputPath": self.gmat.batch_output_path,
-                "batchTimeout": _json_number(self.gmat.batch_timeout),
+                "mode": self.gmat.mode,
+                "bridgeUrl": self.gmat.bridge_url,
+                "tokenFile": self.gmat.token_file,
+                "healthTimeoutS": _json_number(self.gmat.health_timeout_s),
+                "futureTimeoutS": _json_number(self.gmat.future_timeout_s),
+                "finiteBurnTimeoutS": _json_number(self.gmat.finite_burn_timeout_s),
+                "futureFallback": self.gmat.future_fallback,
+                "expectedVersion": self.gmat.expected_version,
             },
         }
 
 
 def default_config(root: Path) -> OperatorConfig:
-    """Return checkout-portable defaults while respecting an existing Debug Jolt build."""
+    """Return deterministic checkout-portable WSL defaults."""
     cpu_count = os.cpu_count() or 2
     workers = max(1, min(4, cpu_count))
-    batch_workers = max(1, min(4, cpu_count - 1))
-    release = root / "temp/build/jolt-consumer/Release/JoltConsumer.exe"
-    jolt_path = (
-        "temp/build/jolt-consumer/Release/JoltConsumer.exe"
-        if release.exists()
-        else "temp/build/jolt-consumer/Debug/JoltConsumer.exe"
-    )
+    jolt_path = _default_jolt_executable("Release")
     bsp_names = (
         "mar099s.bsp", "jup365.bsp", "sat441.bsp",
         "codes_300ast_20100725.bsp", "plu060.bsp", "de440.bsp",
@@ -276,12 +285,12 @@ def default_config(root: Path) -> OperatorConfig:
         streamer=dataclasses.replace(
             StreamerConfig(), future=dataclasses.replace(FutureConfig(), workers=workers)
         ),
-        jolt=dataclasses.replace(JoltConfig(), exe_path=jolt_path),
+        jolt=dataclasses.replace(JoltConfig(), binary=jolt_path),
         ephemeris=dataclasses.replace(
             EphemerisConfig(),
             bsp_paths=tuple(f"data/ephemeris/{name}" for name in bsp_names),
         ),
-        gmat=dataclasses.replace(GmatConfig(), batch_workers=batch_workers),
+        gmat=GmatConfig(),
     )
 
 
@@ -422,8 +431,16 @@ def parse_config(value: Any, root: Path) -> tuple[OperatorConfig, tuple[Validati
     jolt = r.section("jolt")
     ephemeris = r.section("ephemeris")
     gmat = r.section("gmat")
+    gmat_mode = r.choice(gmat, "mode", defaults.gmat.mode, "gmat.mode", ("bridge", "disabled"))
 
     cfg = OperatorConfig(
+        runtime_profile=r.choice(
+            r.data,
+            "runtimeProfile",
+            defaults.runtime_profile,
+            "runtimeProfile",
+            ("wsl",),
+        ),
         runtime=RuntimeConfig(
             time_scale=r.number(runtime, "timeScale", defaults.runtime.time_scale, "runtime.timeScale", positive=True),
             output_fps=r.number(runtime, "outputFps", defaults.runtime.output_fps, "runtime.outputFps", positive=True),
@@ -478,7 +495,7 @@ def parse_config(value: Any, root: Path) -> tuple[OperatorConfig, tuple[Validati
             control_port=r.integer(streamer, "controlPort", defaults.streamer.control_port, "streamer.controlPort", minimum=0, maximum=65535),
         ),
         jolt=JoltConfig(
-            exe_path=r.text(jolt, "exePath", defaults.jolt.exe_path, "jolt.exePath", required=True),
+            binary=r.text(jolt, "binary", defaults.jolt.binary, "jolt.binary", required=True),
             build_config=r.choice(jolt, "buildConfig", defaults.jolt.build_config, "jolt.buildConfig", ("Debug", "Release", "Distribution")),
             mode=r.choice(jolt, "mode", defaults.jolt.mode, "jolt.mode", ("rails", "stream")),
             rails_path=r.text(jolt, "railsPath", defaults.jolt.rails_path, "jolt.railsPath"),
@@ -514,28 +531,50 @@ def parse_config(value: Any, root: Path) -> tuple[OperatorConfig, tuple[Validati
             move_to_com=r.boolean(ephemeris, "moveToCom", defaults.ephemeris.move_to_com, "ephemeris.moveToCom"),
         ),
         gmat=GmatConfig(
-            root_path=r.text(gmat, "rootPath", defaults.gmat.root_path, "gmat.rootPath", required=True),
-            exe_path=r.text(gmat, "exePath", defaults.gmat.exe_path, "gmat.exePath", required=True),
-            console_path=r.text(gmat, "consolePath", defaults.gmat.console_path, "gmat.consolePath", required=True),
-            script_path=r.text(gmat, "scriptPath", defaults.gmat.script_path, "gmat.scriptPath"),
-            version=r.text(gmat, "version", defaults.gmat.version, "gmat.version", required=True),
-            batch_scripts=r.texts(gmat, "batchScripts", defaults.gmat.batch_scripts, "gmat.batchScripts"),
-            batch_list_paths=r.texts(gmat, "batchListPaths", defaults.gmat.batch_list_paths, "gmat.batchListPaths"),
-            batch_workers=r.integer(gmat, "batchWorkers", defaults.gmat.batch_workers, "gmat.batchWorkers", minimum=1),
-            batch_output_path=r.text(gmat, "batchOutputPath", defaults.gmat.batch_output_path, "gmat.batchOutputPath", required=True),
-            batch_timeout=r.number(gmat, "batchTimeout", defaults.gmat.batch_timeout, "gmat.batchTimeout", minimum=0),
+            mode=gmat_mode,
+            bridge_url=r.text(
+                gmat,
+                "bridgeUrl",
+                defaults.gmat.bridge_url,
+                "gmat.bridgeUrl",
+                required=gmat_mode == "bridge",
+            ),
+            token_file=r.text(
+                gmat,
+                "tokenFile",
+                defaults.gmat.token_file,
+                "gmat.tokenFile",
+                required=gmat_mode == "bridge",
+            ),
+            health_timeout_s=r.number(gmat, "healthTimeoutS", defaults.gmat.health_timeout_s, "gmat.healthTimeoutS", positive=True),
+            future_timeout_s=r.number(gmat, "futureTimeoutS", defaults.gmat.future_timeout_s, "gmat.futureTimeoutS", positive=True),
+            finite_burn_timeout_s=r.number(gmat, "finiteBurnTimeoutS", defaults.gmat.finite_burn_timeout_s, "gmat.finiteBurnTimeoutS", positive=True),
+            future_fallback=r.choice(gmat, "futureFallback", defaults.gmat.future_fallback, "gmat.futureFallback", ("native", "disabled")),
+            expected_version=r.text(
+                gmat,
+                "expectedVersion",
+                defaults.gmat.expected_version,
+                "gmat.expectedVersion",
+                required=gmat_mode == "bridge",
+            ),
         ),
     )
 
     if cfg.dashboard.source == "listen" and not cfg.dashboard.listen_host:
         r.issue("dashboard.listenHost", "required", "dashboard.listenHost is required in listen mode")
+    elif cfg.dashboard.source == "listen" and not _is_loopback_host(cfg.dashboard.listen_host):
+        r.issue("dashboard.listenHost", "loopback", "dashboard.listenHost must be loopback-only")
     if cfg.dashboard.source == "connect" and not _valid_endpoint(cfg.dashboard.connect_endpoint):
         r.issue("dashboard.connectEndpoint", "endpoint", "dashboard.connectEndpoint must be host:port")
+    elif cfg.dashboard.source == "connect" and not _is_loopback_endpoint(cfg.dashboard.connect_endpoint):
+        r.issue("dashboard.connectEndpoint", "loopback", "dashboard.connectEndpoint must be loopback-only")
     if cfg.dashboard.source == "replay" and not cfg.dashboard.replay_path:
         r.issue("dashboard.replayPath", "required", "dashboard.replayPath is required in replay mode")
     for index, target in enumerate(cfg.dashboard.control_targets):
         if not _valid_endpoint(target):
             r.issue(f"dashboard.controlTargets[{index}]", "endpoint", "control target must be host:port")
+        elif not _is_loopback_endpoint(target):
+            r.issue(f"dashboard.controlTargets[{index}]", "loopback", "control target must be loopback-only")
     if cfg.streamer.source == "rebound" and not cfg.streamer.input_path:
         r.issue("streamer.inputPath", "required", "streamer.inputPath is required for REBOUND")
     if cfg.streamer.source == "rails" and not cfg.streamer.rails_path:
@@ -544,12 +583,44 @@ def parse_config(value: Any, root: Path) -> tuple[OperatorConfig, tuple[Validati
         r.issue("streamer.outputPath", "required", "streamer.outputPath is required in file mode")
     if cfg.streamer.mode in ("tcp", "udp") and not cfg.streamer.host:
         r.issue("streamer.host", "required", "streamer.host is required in network mode")
+    elif cfg.streamer.mode in ("tcp", "udp") and not _is_loopback_host(cfg.streamer.host):
+        r.issue("streamer.host", "loopback", "streamer.host must be loopback-only")
+    if cfg.streamer.control_port and not _is_loopback_host(cfg.streamer.control_host):
+        r.issue("streamer.controlHost", "loopback", "streamer.controlHost must be loopback-only")
     if cfg.jolt.mode == "rails" and not cfg.jolt.rails_path:
         r.issue("jolt.railsPath", "required", "jolt.railsPath is required in rails mode")
+    if cfg.runtime_profile == "wsl":
+        wsl_paths = {
+            "dashboard.replayPath": cfg.dashboard.replay_path,
+            "streamer.inputPath": cfg.streamer.input_path,
+            "streamer.railsPath": cfg.streamer.rails_path,
+            "streamer.outputPath": cfg.streamer.output_path,
+            "jolt.binary": cfg.jolt.binary,
+            "jolt.railsPath": cfg.jolt.rails_path,
+            "ephemeris.tlsPath": cfg.ephemeris.tls_path,
+            "ephemeris.bodyConfigPath": cfg.ephemeris.body_config_path,
+            "ephemeris.snapshotJsonPath": cfg.ephemeris.snapshot_json_path,
+            "ephemeris.reboundOutputPath": cfg.ephemeris.rebound_output_path,
+            "ephemeris.railsOutputPath": cfg.ephemeris.rails_output_path,
+        }
+        if cfg.gmat.mode == "bridge":
+            wsl_paths["gmat.tokenFile"] = cfg.gmat.token_file
+        wsl_paths.update(
+            {f"ephemeris.bspPaths[{index}]": value for index, value in enumerate(cfg.ephemeris.bsp_paths)}
+        )
+        for path, value in wsl_paths.items():
+            if _is_windows_style_path(value):
+                r.issue(path, "path_style", f"{path} must use a POSIX path in the WSL profile")
     if cfg.ephemeris.write_rebound and not cfg.ephemeris.rebound_output_path:
         r.issue("ephemeris.reboundOutputPath", "required", "REBOUND output path is required")
     if cfg.ephemeris.write_rails and not cfg.ephemeris.rails_output_path:
         r.issue("ephemeris.railsOutputPath", "required", "rails output path is required")
+    if cfg.gmat.mode == "bridge" and not _valid_loopback_http_url(cfg.gmat.bridge_url):
+        r.issue(
+            "gmat.bridgeUrl",
+            "loopback_url",
+            "gmat.bridgeUrl must be an http:// loopback URL with an explicit port",
+        )
     return cfg, tuple(r.issues)
 
 
@@ -562,6 +633,44 @@ def _valid_endpoint(value: str) -> bool:
     except ValueError:
         return False
     return 0 < port < 65536
+
+
+def _is_loopback_host(value: str) -> bool:
+    return value.strip().strip("[]").lower() in {"127.0.0.1", "localhost", "::1"}
+
+
+def _is_loopback_endpoint(value: str) -> bool:
+    host, separator, _ = value.rpartition(":")
+    return bool(separator and _is_loopback_host(host))
+
+
+def _valid_loopback_http_url(value: str) -> bool:
+    try:
+        parsed = urlsplit(value)
+        port = parsed.port
+    except ValueError:
+        return False
+    return (
+        parsed.scheme == "http"
+        and (parsed.hostname or "").lower() in {"127.0.0.1", "localhost", "::1"}
+        and port is not None
+        and 0 < port < 65536
+        and parsed.username is None
+        and parsed.password is None
+        and parsed.path in ("", "/")
+        and not parsed.query
+        and not parsed.fragment
+    )
+
+
+def _is_windows_style_path(value: str) -> bool:
+    if not value:
+        return False
+    try:
+        candidate = PureWindowsPath(value)
+        return "\\" in value or bool(candidate.drive) or candidate.is_absolute()
+    except (TypeError, ValueError):
+        return False
 
 
 def portable_path(value: str, root: Path) -> str:
@@ -590,7 +699,7 @@ def portable_config(config: OperatorConfig, root: Path) -> OperatorConfig:
             output_path=portable_path(s.output_path, root),
         ),
         jolt=dataclasses.replace(
-            j, exe_path=portable_path(j.exe_path, root), rails_path=portable_path(j.rails_path, root)
+            j, binary=portable_path(j.binary, root), rails_path=portable_path(j.rails_path, root)
         ),
         ephemeris=dataclasses.replace(
             e,
@@ -603,13 +712,7 @@ def portable_config(config: OperatorConfig, root: Path) -> OperatorConfig:
         ),
         gmat=dataclasses.replace(
             g,
-            root_path=portable_path(g.root_path, root),
-            exe_path=portable_path(g.exe_path, root),
-            console_path=portable_path(g.console_path, root),
-            script_path=portable_path(g.script_path, root),
-            batch_scripts=tuple(portable_path(path, root) for path in g.batch_scripts),
-            batch_list_paths=tuple(portable_path(path, root) for path in g.batch_list_paths),
-            batch_output_path=portable_path(g.batch_output_path, root),
+            token_file=portable_path(g.token_file, root),
         ),
     )
 

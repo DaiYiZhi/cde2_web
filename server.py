@@ -159,7 +159,10 @@ class DashboardServer:
 
         self._runner = web.AppRunner(self._app)
         self._loop.run_until_complete(self._runner.setup())
-        site = web.TCPSite(self._runner, "0.0.0.0", self.port)
+        # The dashboard is a local control surface.  Keep the browser/API
+        # endpoint on loopback so WSL migration never widens the network
+        # exposure merely to make Windows localhost forwarding work.
+        site = web.TCPSite(self._runner, "127.0.0.1", self.port)
         self._loop.run_until_complete(site.start())
         print(f"[dashboard] http://localhost:{self.port}")
         self._loop.run_forever()

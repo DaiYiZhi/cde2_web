@@ -25,7 +25,7 @@
       <template #footer>
         <button type="button" class="op-button op-button--primary" :disabled="!config.canRun || Boolean(runtime.acting)" @click="run('process.startDashboard')">启动 Dashboard</button>
         <button type="button" class="op-button op-button--danger" :disabled="Boolean(runtime.safetyActing) || !runtime.canStop('dashboard')" @click="run('process.stopDashboard')">停止 Dashboard</button>
-        <button type="button" class="op-button" :disabled="Boolean(runtime.acting)" @click="run('system.openDashboard')">打开网页</button>
+        <button v-if="runtime.actionAvailable('system.openDashboard')" type="button" class="op-button" :disabled="!runtime.canExecute('system.openDashboard') || Boolean(runtime.acting)" :title="actionHint('system.openDashboard')" @click="runtime.openDashboard()">打开网页</button>
       </template>
     </SectionCard>
 
@@ -75,6 +75,9 @@
           <TextField v-model="draft.streamer.future.maxPoints" label="Future max points" path="streamer.future.maxPoints" numeric />
           <TextField v-model="draft.streamer.future.workers" label="Future workers" path="streamer.future.workers" numeric />
           <TextField v-if="draft.streamer.source === 'rebound'" v-model="draft.streamer.future.backend" label="Future backend" path="streamer.future.backend" :options="['native', 'gmat', 'auto']" />
+          <div v-if="draft.streamer.source === 'rebound' && draft.streamer.future.backend !== 'native' && runtime.servicesAdvertised && !runtime.gmatBridgeReady" class="op-notice op-notice--warning op-field--wide" data-testid="gmat-future-fallback" role="status">
+            <strong>GMAT bridge 当前不可用</strong><span>{{ runtime.services.gmatBridge.message || "Future trail 将按运行时策略降级到 native backend；恢复 bridge 后可再次选择 GMAT。" }}</span>
+          </div>
           <template v-if="draft.streamer.source === 'rebound' && draft.streamer.future.backend !== 'native'">
             <TextField v-model="draft.streamer.future.gmatCentralBody" label="GMAT central body" path="streamer.future.gmatCentralBody" />
             <TextField v-model="draft.streamer.future.gmatCentralIndex" label="Central body index" path="streamer.future.gmatCentralIndex" numeric />
@@ -97,4 +100,5 @@ import { storeToRefs } from "pinia";
 import PathField from "../components/PathField.vue"; import SectionCard from "../components/SectionCard.vue"; import TagListField from "../components/TagListField.vue"; import TextField from "../components/TextField.vue";
 import { useOperatorConfigStore } from "../stores/config"; import { useOperatorRuntimeStore } from "../stores/runtime"; import { useOperatorUiStore } from "../stores/ui"; import type { OperatorAction } from "../types";
 const config = useOperatorConfigStore(); const runtime = useOperatorRuntimeStore(); const ui = useOperatorUiStore(); const { draft } = storeToRefs(config); const run = (action: OperatorAction) => runtime.execute(action);
+const actionHint = (action: OperatorAction) => runtime.canExecute(action) ? "" : runtime.actionReason(action);
 </script>

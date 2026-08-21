@@ -1,5 +1,18 @@
 export type OperatorRoute = "run" | "jolt" | "ephemeris" | "gmat" | "components";
 export type ProcessState = "stopped" | "starting" | "ready" | "running" | "stopping" | "succeeded" | "failed";
+export type ServiceState = "unknown" | "checking" | "online" | "degraded" | "offline";
+
+export interface Availability {
+  available: boolean;
+  reason?: string;
+}
+
+export interface OperatorPlatform {
+  os: "linux" | "windows" | "macos";
+  environment: "wsl" | "native";
+  pathStyle: "posix" | "windows";
+  executableSuffix: "" | ".exe";
+}
 
 export interface RuntimeConfig {
   timeScale: string;
@@ -60,7 +73,7 @@ export interface StreamerConfig {
 }
 
 export interface JoltConfig {
-  exePath: string;
+  binary: string;
   buildConfig: "Debug" | "Release" | "Distribution";
   mode: "rails" | "stream";
   railsPath: string;
@@ -98,19 +111,18 @@ export interface EphemerisConfig {
 }
 
 export interface GmatConfig {
-  rootPath: string;
-  exePath: string;
-  consolePath: string;
-  scriptPath: string;
-  version: string;
-  batchScripts: string[];
-  batchListPaths: string[];
-  batchWorkers: string;
-  batchOutputPath: string;
-  batchTimeout: string;
+  mode: "bridge" | "disabled";
+  bridgeUrl: string;
+  tokenFile: string;
+  healthTimeoutS: string;
+  futureTimeoutS: string;
+  finiteBurnTimeoutS: string;
+  futureFallback: "native" | "disabled";
+  expectedVersion: string;
 }
 
 export interface OperatorConfig {
+  runtimeProfile: "wsl";
   runtime: RuntimeConfig;
   dashboard: DashboardConfig;
   streamer: StreamerConfig;
@@ -169,6 +181,9 @@ export interface BootstrapResponse {
   eventSeq: number;
   dashboardUrl?: string;
   authHeader?: string;
+  platform?: OperatorPlatform;
+  capabilities?: OperatorCapabilities;
+  services?: OperatorServices;
 }
 
 export interface PreviewResponse extends PreviewBundle {
@@ -199,6 +214,39 @@ export type OperatorAction =
   | "gmat.stop" | "gmat.openFolder" | "gmat.openBatchOutput"
   | "runtime.applyTiming" | "system.stopAll" | "system.shutdown" | "system.openDashboard";
 
+export interface OperatorCapabilities {
+  filePicker: Availability;
+  openExternal: Availability;
+  actions: Partial<Record<OperatorAction, Availability>>;
+}
+
+export interface GmatBridgeStatus {
+  state: ServiceState;
+  ready: boolean;
+  code?: string;
+  message?: string;
+  checkedAt?: string;
+  endpoint?: string;
+  bridgeVersion?: string;
+  runtimeVersion?: string;
+  sourceCommit?: string;
+  localSourceCommit?: string;
+  sourceDirty?: boolean;
+  localSourceDirty?: boolean;
+  capabilities?: string[];
+  queueDepth?: number;
+  generation?: number;
+}
+
+export interface OperatorServices {
+  gmatBridge: GmatBridgeStatus;
+}
+
+export interface ServiceRefreshResponse {
+  capabilities?: OperatorCapabilities;
+  services: Partial<OperatorServices>;
+}
+
 export interface ActionRequest {
   action: OperatorAction;
   configRevision: number;
@@ -216,6 +264,7 @@ export interface ActionResponse {
   config?: OperatorConfig;
   revision?: number;
   previews?: PreviewBundle;
+  services?: Partial<OperatorServices>;
   [key: string]: unknown;
 }
 
@@ -225,7 +274,25 @@ export interface EventEnvelope {
   payload: unknown;
 }
 
+export const DEFAULT_OPERATOR_PLATFORM: OperatorPlatform = {
+  os: "linux",
+  environment: "wsl",
+  pathStyle: "posix",
+  executableSuffix: "",
+};
+
+export const DEFAULT_OPERATOR_CAPABILITIES: OperatorCapabilities = {
+  filePicker: { available: false, reason: "WSL Operator 使用手工输入的 POSIX 路径。" },
+  openExternal: { available: false, reason: "网页由当前浏览器打开。" },
+  actions: {},
+};
+
+export const UNKNOWN_OPERATOR_SERVICES: OperatorServices = {
+  gmatBridge: { state: "unknown", ready: false },
+};
+
 export const EMPTY_CONFIG: OperatorConfig = {
+  runtimeProfile: "wsl",
   runtime: { timeScale: "1.0", outputFps: "30", paused: false },
   dashboard: {
     source: "listen", listenHost: "127.0.0.1", listenPort: "7777", connectEndpoint: "127.0.0.1:7777",
@@ -233,16 +300,16 @@ export const EMPTY_CONFIG: OperatorConfig = {
     controlTargets: ["127.0.0.1:7778", "127.0.0.1:7779"],
   },
   streamer: {
-    source: "rebound", inputPath: "temp/inputs/many_body_100.bin", railsPath: "temp/inputs/solar_system.trk",
+    source: "rebound", inputPath: "temp/inputs/many_body_100.bin", railsPath: "temp/rails/solar_system_de440.trk",
     snapshot: "-1", integrator: "", dt: "", epochUtcGregorian: "", tEnd: "3600", dtOut: "0.1",
     future: { horizon: "3600", samples: "720", every: "60", maxPoints: "24000", workers: "1", backend: "native", gmatCentralBody: "Earth", gmatCentralIndex: "-1", gmatUnits: "auto", gmatGroups: ["ship", "probe", "debris"] },
     dynamicBackend: "rebound", positionScale: "1.0", radiusScale: "1.0", defaultRadius: "0.02",
     objectLayer: "MOVING", includeStatic: true, realtime: true, timeScale: "1.0", mode: "tcp",
-    outputPath: "temp/streams/rebound.jsonl", host: "127.0.0.1", port: "7777", controlHost: "127.0.0.1", controlPort: "7778",
+    outputPath: "temp/streams/rebound_jolt.jsonl", host: "127.0.0.1", port: "7777", controlHost: "127.0.0.1", controlPort: "7778",
   },
   jolt: {
-    exePath: "temp/build/jolt-consumer/Release/JoltConsumer.exe", buildConfig: "Release", mode: "rails",
-    railsPath: "temp/inputs/solar_system.trk", streamPort: "7777", streamTimeScale: "1.0", controlPort: "7779",
+    binary: "temp/bin/linux/Release/JoltConsumer", buildConfig: "Release", mode: "rails",
+    railsPath: "temp/rails/solar_system_de440.trk", streamPort: "7777", streamTimeScale: "1.0", controlPort: "7779",
     duration: "3600", physicsDt: "0.0166667", timeScale: "1.0", positionScale: "1e-11", radiusScale: "1e-11",
     originBody: "earth", threads: "", collisionSteps: "1", realtime: true,
   },
@@ -253,8 +320,8 @@ export const EMPTY_CONFIG: OperatorConfig = {
     writeRails: true, durationDays: "365", sampleDtHours: "1", railsUnits: "cm", moveToCom: false,
   },
   gmat: {
-    rootPath: "third_party/gmat/R2026a", exePath: "", consolePath: "", scriptPath: "", version: "R2026a",
-    batchScripts: [], batchListPaths: [], batchWorkers: "1", batchOutputPath: "temp/gmat-maneuver", batchTimeout: "0",
+    mode: "bridge", bridgeUrl: "http://127.0.0.1:8791", tokenFile: "",
+    healthTimeoutS: "2.0", futureTimeoutS: "120.0", finiteBurnTimeoutS: "180.0", futureFallback: "native", expectedVersion: "R2026a",
   },
 };
 

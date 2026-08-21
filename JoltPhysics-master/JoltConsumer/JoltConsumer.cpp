@@ -11,7 +11,9 @@
 #include <Jolt/Core/JobSystemThreadPool.h>
 #include <Jolt/Core/TempAllocator.h>
 #include <Jolt/Physics/Body/BodyActivationListener.h>
+#include <Jolt/Physics/Body/Body.h>
 #include <Jolt/Physics/Body/BodyCreationSettings.h>
+#include <Jolt/Physics/Collision/ContactListener.h>
 #include <Jolt/Physics/Collision/Shape/SphereShape.h>
 #include <Jolt/Physics/PhysicsSettings.h>
 #include <Jolt/Physics/PhysicsSystem.h>
@@ -44,12 +46,16 @@ using socklen_t = int;
 #include <cstdint>
 #include <cstring>
 #include <fstream>
+#include <iomanip>
 #include <iostream>
 #include <limits>
 #include <memory>
+#include <mutex>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 JPH_SUPPRESS_WARNINGS
@@ -153,6 +159,63 @@ public:
         }
     }
 };
+
+class CollisionEventListener final : public ContactListener
+{
+public:
+    void OnContactAdded(
+        const Body &inBody1,
+        const Body &inBody2,
+        const ContactManifold &,
+        ContactSettings &) override
+    {
+        uint64_t source_a = static_cast<uint64_t>(inBody1.GetUserData());
+        uint64_t source_b = static_cast<uint64_t>(inBody2.GetUserData());
+        if (source_b < source_a)
+            swap(source_a, source_b);
+
+        // Jolt invokes contact callbacks from worker threads.  Keep stdout on
+        // the main thread and only enqueue the immutable source-index pair
+        // here; PhysicsSystem::Update joins all jobs before Drain returns.
+        lock_guard<mutex> lock(mMutex);
+        mPendingBegins.emplace_back(source_a, source_b);
+    }
+
+    vector<pair<uint64_t, uint64_t>> DrainBegins()
+    {
+        vector<pair<uint64_t, uint64_t>> events;
+        {
+            lock_guard<mutex> lock(mMutex);
+            events.swap(mPendingBegins);
+        }
+        sort(events.begin(), events.end());
+        events.erase(unique(events.begin(), events.end()), events.end());
+        return events;
+    }
+
+private:
+    mutex mMutex;
+    vector<pair<uint64_t, uint64_t>> mPendingBegins;
+};
+
+static void EmitCollisionBeginEvents(CollisionEventListener &listener, double simulation_time_s, uint64_t step)
+{
+    for (const auto &[source_a, source_b] : listener.DrainBegins())
+    {
+        ostringstream event;
+        event << "{\"schema\":\"cde2.jolt.collision_begin.v1\","
+              << "\"type\":\"collision_begin\","
+              << "\"body_a\":{\"user_data\":" << source_a << ",\"source_index\":" << source_a << "},"
+              << "\"body_b\":{\"user_data\":" << source_b << ",\"source_index\":" << source_b << "},"
+              << "\"simulation_time_s\":";
+        if (std::isfinite(simulation_time_s))
+            event << setprecision(17) << simulation_time_s;
+        else
+            event << "null";
+        event << ",\"step\":" << step << '}';
+        cout << event.str() << endl;
+    }
+}
 
 static void TraceImpl(const char *inFMT, ...)
 {
@@ -628,6 +691,7 @@ struct PhysicsRuntime
           job_system(cMaxPhysicsJobs, cMaxPhysicsBarriers, max(1u, threads))
     {
         physics.Init(65536, 0, 65536, 10240, bp_layer, obj_vs_bp, obj_vs_obj);
+        physics.SetContactListener(&contact_listener);
     }
 
     TempAllocatorImpl temp_allocator;
@@ -635,6 +699,7 @@ struct PhysicsRuntime
     BPLayerInterfaceImpl bp_layer;
     ObjectVsBroadPhaseLayerFilterImpl obj_vs_bp;
     ObjectLayerPairFilterImpl obj_vs_obj;
+    CollisionEventListener contact_listener;
     PhysicsSystem physics;
 };
 
@@ -649,6 +714,7 @@ static vector<BodyID> CreateKinematicBodies(PhysicsRuntime &runtime, const vecto
         float radius = max(0.001f, bodies[i].radius * radius_scale);
         BodyCreationSettings settings(new SphereShape(radius), RVec3::sZero(), Quat::sIdentity(), EMotionType::Kinematic, Layers::MOVING);
         settings.mUserData = (uint64_t)i;
+        settings.mCollideKinematicVsNonDynamic = true;
         ids.push_back(body_interface.CreateAndAddBody(settings, EActivation::Activate));
         cout << "[JoltConsumer] body " << i << ": " << bodies[i].display_name << " radius=" << radius << " source_mass=" << bodies[i].mass << endl;
     }
@@ -740,12 +806,17 @@ static int RunRailMode(const Options &options)
         const RailState *origin = origin_index >= 0 ? &states[(size_t)origin_index] : nullptr;
         for (size_t i = 0; i < states.size() && i < ids.size(); ++i)
         {
-            body_interface.MoveKinematic(ids[i], ToJoltPosition(states[i], origin, options.position_scale), Quat::sIdentity(), (float)options.physics_dt);
+            RVec3 position = ToJoltPosition(states[i], origin, options.position_scale);
+            if (step_count == 0)
+                body_interface.SetPositionAndRotation(ids[i], position, Quat::sIdentity(), EActivation::Activate);
+            else
+                body_interface.MoveKinematic(ids[i], position, Quat::sIdentity(), (float)options.physics_dt);
         }
 
         runtime.physics.Update((float)options.physics_dt, options.collision_steps, &runtime.temp_allocator, &runtime.job_system);
 
         ++step_count;
+        EmitCollisionBeginEvents(runtime.contact_listener, sim_time, step_count);
         if (step_count % 600 == 0)
             cout << "[JoltConsumer] sim_time=" << sim_time << " steps=" << step_count << endl;
 
@@ -782,7 +853,10 @@ static SOCKET AcceptClient(uint16_t port)
 
     sockaddr_in addr = {};
     addr.sin_family = AF_INET;
-    addr.sin_addr.s_addr = INADDR_ANY;
+    // Trajectory input is a same-host runtime channel.  Binding loopback is
+    // deliberate on both Windows and Linux/WSL; remote exposure requires a
+    // separately authenticated bridge rather than this binary protocol.
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
     addr.sin_port = htons(port);
 
     if (::bind(server_sock, (sockaddr *)&addr, sizeof(addr)) == SOCKET_ERROR)
@@ -796,7 +870,7 @@ static SOCKET AcceptClient(uint16_t port)
         throw runtime_error("Listen failed");
     }
 
-    cout << "[JoltConsumer] Waiting for stream on port " << port << " ..." << endl;
+    cout << "[JoltConsumer] Waiting for stream on 127.0.0.1:" << port << " ..." << endl;
     sockaddr_in client_addr = {};
     socklen_t client_len = sizeof(client_addr);
     SOCKET client_sock = accept(server_sock, (sockaddr *)&client_addr, &client_len);
@@ -866,6 +940,7 @@ static int RunStreamMode(const Options &options)
 
                 BodyCreationSettings settings(new SphereShape(max(0.001f, radius)), RVec3::sZero(), Quat::sIdentity(), EMotionType::Kinematic, Layers::MOVING);
                 settings.mUserData = (uint64_t)i;
+                settings.mCollideKinematicVsNonDynamic = true;
                 body_ids.push_back(body_interface.CreateAndAddBody(settings, EActivation::Activate));
                 cout << "[JoltConsumer] body " << i << ": " << name << endl;
             }
@@ -886,7 +961,8 @@ static int RunStreamMode(const Options &options)
             while (timing.paused.load())
                 this_thread::sleep_for(chrono::milliseconds(50));
             double bridge_scale = timing.time_scale.load();
-            double dt = first_snapshot ? options.physics_dt : max(options.physics_dt, (snap_time - prev_time) * bridge_scale);
+            bool is_first_snapshot = first_snapshot;
+            double dt = is_first_snapshot ? options.physics_dt : max(options.physics_dt, (snap_time - prev_time) * bridge_scale);
             prev_time = snap_time;
             first_snapshot = false;
 
@@ -899,11 +975,21 @@ static int RunStreamMode(const Options &options)
                     break;
                 }
                 if (ps.body_index < (uint32_t)body_ids.size())
-                    body_interface.MoveKinematic(body_ids[ps.body_index], RVec3(ps.x, ps.y, ps.z), Quat::sIdentity(), (float)dt);
+                {
+                    RVec3 position(ps.x, ps.y, ps.z);
+                    // Stream snapshots are authoritative external states.  A
+                    // kinematic sweep reaches its target only after Update,
+                    // which attributes a newly overlapping pair to the next
+                    // snapshot.  Teleport before Update so ContactListener
+                    // events carry the timestamp/sequence of the snapshot
+                    // that actually introduced the overlap.
+                    body_interface.SetPositionAndRotation(body_ids[ps.body_index], position, Quat::sIdentity(), EActivation::Activate);
+                }
             }
 
             runtime.physics.Update((float)dt, options.collision_steps, &runtime.temp_allocator, &runtime.job_system);
             ++snapshot_count;
+            EmitCollisionBeginEvents(runtime.contact_listener, snap_time, snapshot_count);
             if (snapshot_count % 60 == 0)
                 cout << "[JoltConsumer] t=" << snap_time << " (" << snapshot_count << " snapshots)" << endl;
             break;

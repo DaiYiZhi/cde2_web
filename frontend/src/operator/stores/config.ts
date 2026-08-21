@@ -91,7 +91,7 @@ export const useOperatorConfigStore = defineStore("operatorConfig", {
       }, 300);
     },
     async save() {
-      if (!this.hydrated || this.saving) return false;
+      if (!this.hydrated || this.saving) return null;
       this.saving = true;
       this.error = "";
       try {
@@ -103,13 +103,13 @@ export const useOperatorConfigStore = defineStore("operatorConfig", {
         this.dashboardUrl = data.dashboardUrl || this.dashboardUrl;
         this.lastPreviewInput = JSON.stringify(this.draft);
         this.dirty = false;
-        return true;
+        return data;
       } catch (error) {
         if (error instanceof OperatorApiError) {
           this.preview.issues = error.issues;
           this.error = error.status === 409 ? "配置已在另一个窗口中更新，请重新载入。" : error.message;
         } else this.error = error instanceof Error ? error.message : String(error);
-        return false;
+        return null;
       } finally {
         this.saving = false;
       }

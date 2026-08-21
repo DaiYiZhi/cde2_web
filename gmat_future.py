@@ -47,7 +47,7 @@ def predict_point_mass_relative(
     gmat_dir: str | Path = DEFAULT_GMAT_DIR,
     central_body: str = "Earth",
     coordinate_system: str = "",
-    epoch: str = "01 Jan 2026 00:00:00.000",
+    epoch: str,
     initial_step: float = 60.0,
     accuracy: float = 1.0e-10,
 ) -> dict[int, list[tuple[float, float, float]]]:
@@ -160,18 +160,11 @@ def _predict_with_loaded_gmat(
 def _load_gmat(gmat_dir: str | Path) -> Any:
     global _GMAT_MODULE, _GMAT_SETUP_DIR
     gmat_dir = Path(gmat_dir).resolve()
-    bin_dir = gmat_dir / "bin"
-    startup = bin_dir / "api_startup_file.txt"
-    if not startup.exists():
-        builder = gmat_dir / "api" / "BuildApiStartupFile.py"
-        if not builder.exists():
-            raise GMATFutureError(f"GMAT API startup builder not found: {builder}")
-        subprocess.run([sys.executable, str(builder)], cwd=builder.parent, check=True)
-    if not startup.exists():
-        raise GMATFutureError(f"GMAT API startup file was not created: {startup}")
-
     if _GMAT_MODULE is not None and _GMAT_SETUP_DIR == gmat_dir:
         return _GMAT_MODULE
+
+    startup = prepare_gmat_runtime(gmat_dir)
+    bin_dir = gmat_dir / "bin"
 
     sys.path.insert(0, str(bin_dir))
     import gmatpy as gmat  # type: ignore
@@ -180,6 +173,53 @@ def _load_gmat(gmat_dir: str | Path) -> Any:
     _GMAT_MODULE = gmat
     _GMAT_SETUP_DIR = gmat_dir
     return gmat
+
+
+def prepare_gmat_runtime(gmat_dir: str | Path) -> Path:
+    """Validate a Windows GMAT R2026a tree and regenerate its API startup file.
+
+    ``api_startup_file.txt`` embeds absolute paths, so existence alone is not
+    sufficient after moving a checkout. The worker rebuilds it before the
+    engine imports ``gmatpy`` and then verifies it names the current GMAT root.
+    """
+
+    root = Path(gmat_dir).resolve()
+    bin_dir = root / "bin"
+    required = (
+        bin_dir / "GMAT.exe",
+        bin_dir / "GmatConsole.exe",
+        bin_dir / "gmat_startup_file.txt",
+        bin_dir / "gmatpy" / "_py311" / "_gmat_py.pyd",
+        bin_dir / "libGmatBase.dll",
+        bin_dir / "libGmatUtil.dll",
+    )
+    missing = [path for path in required if not path.is_file()]
+    if missing:
+        joined = ", ".join(str(path) for path in missing)
+        raise GMATFutureError(f"GMAT runtime is incomplete; missing: {joined}")
+
+    builder = root / "api" / "BuildApiStartupFile.py"
+    if not builder.is_file():
+        raise GMATFutureError(f"GMAT API startup builder not found: {builder}")
+    try:
+        subprocess.run([sys.executable, str(builder)], cwd=builder.parent, check=True)
+    except (OSError, subprocess.CalledProcessError) as exc:
+        raise GMATFutureError(f"could not regenerate GMAT API startup file with {builder}") from exc
+
+    startup = bin_dir / "api_startup_file.txt"
+    if not startup.is_file():
+        raise GMATFutureError(f"GMAT API startup file was not created: {startup}")
+    try:
+        startup_text = startup.read_text(encoding="utf-8", errors="replace")
+    except OSError as exc:
+        raise GMATFutureError(f"could not read GMAT API startup file: {startup}") from exc
+    normalized_text = startup_text.replace("\\", "/").casefold()
+    normalized_root = str(root).replace("\\", "/").rstrip("/").casefold() + "/"
+    if normalized_root not in normalized_text:
+        raise GMATFutureError(
+            f"GMAT API startup file does not reference the current runtime root: {root}"
+        )
+    return startup
 
 
 def _clear_gmat(gmat: Any) -> None:
