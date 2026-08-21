@@ -1,25 +1,18 @@
 {
     "cmake.ignoreCMakeListsMissing": true,
-    "files.eol": "\n",
-    "[powershell]": {
-        "files.eol": "\r\n"
-    },
+    "python.defaultInterpreterPath": "${workspaceFolder}\\.conda\\python.exe",
     "python.terminal.activateEnvironment": false,
+    "python-envs.terminal.autoActivationType": "off",
     "terminal.integrated.profiles.windows": {
-        "CDE2 Debian WSL": {
-            "path": "C:\\Windows\\System32\\wsl.exe",
+        "PowerShell (cde2 .conda)": {
+            "source": "PowerShell",
             "args": [
-                "-d",
-                "Debian",
-                "-u",
-                "codexdev",
-                "--cd",
-                "/mnt/d/Code/cde2_web",
-                "--",
-                "bash",
-                "/mnt/d/Code/cde2_web/tools/wsl-shell.sh"
+                "-NoLogo",
+                "-NoProfile"
             ]
         }
     },
-    "terminal.integrated.defaultProfile.windows": "CDE2 Debian WSL"
+    "terminal.integrated.defaultProfile.windows": "PowerShell (cde2 .conda)",
+    "python-envs.defaultEnvManager": "ms-python.python:conda",
+    "python-envs.defaultPackageManager": "ms-python.python:conda"
 }

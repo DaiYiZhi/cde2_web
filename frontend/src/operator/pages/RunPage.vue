@@ -25,7 +25,7 @@
       </div>
       <template #footer>
         <button type="button" class="op-button op-button--primary" :disabled="!config.canRun || Boolean(runtime.acting)" @click="run('workflow.startRealtime')">{{ runtime.acting === "workflow.startRealtime" ? "启动中…" : "启动实时可视化" }}</button>
-        <button v-if="runtime.actionAvailable('system.openDashboard')" type="button" class="op-button" :disabled="!runtime.canExecute('system.openDashboard') || Boolean(runtime.acting)" :title="actionHint('system.openDashboard')" @click="runtime.openDashboard()">打开 Dashboard</button>
+        <button type="button" class="op-button" :disabled="Boolean(runtime.acting)" @click="run('system.openDashboard')">打开 Dashboard</button>
         <button type="button" class="op-button op-button--danger" :disabled="Boolean(runtime.safetyActing)" @click="run('system.stopAll')">停止全部</button>
       </template>
     </SectionCard>
@@ -70,5 +70,4 @@ const runtime = useOperatorRuntimeStore();
 const ui = useOperatorUiStore();
 const { draft } = storeToRefs(config);
 const run = (action: OperatorAction) => runtime.execute(action);
-const actionHint = (action: OperatorAction) => runtime.canExecute(action) ? "" : runtime.actionReason(action);
 </script>

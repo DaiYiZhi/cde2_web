@@ -25,8 +25,7 @@ def load_rebound_module() -> Any:
                 import rebound as rebound_module
             except Exception as second_exc:
                 raise SystemExit(
-                    "Could not import rebound. Activate cde2-wsl or run "
-                    "python scripts/dev.py bootstrap-python through Debian WSL."
+                    "Could not import rebound. Use the CDE2 .conda python or install/build rebound first."
                 ) from second_exc
         else:
             raise SystemExit("Could not import rebound.") from first_exc

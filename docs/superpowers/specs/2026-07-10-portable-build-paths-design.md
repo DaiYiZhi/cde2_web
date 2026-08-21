@@ -1,13 +1,6 @@
 # Portable Build Paths and Temporary Artifact Layout
 
-> [!WARNING]
-> Archived pre-cutover record. Do not use its Windows `.conda`, PowerShell, or
-> `JoltConsumer.exe` instructions for a new task. Current operational authority
-> is `AGENTS.md`, `README.md`, `BUILD_GUIDE.md`, and
-> `docs/wsl_development.md`; the primary runtime is WSL/Linux and Windows is
-> GMAT-worker-only.
-
-Status: Archived / superseded
+Status: Approved
 
 Date: 2026-07-10
 

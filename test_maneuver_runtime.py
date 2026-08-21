@@ -4,13 +4,8 @@
 from __future__ import annotations
 
 import argparse
-import copy
-import sys
-import threading
-import time
 
 import rails_to_jolt
-import rebound_to_jolt
 from gmat_maneuver import (
     GmatFiniteBurnRequest,
     GmatFiniteBurnResult,
@@ -27,126 +22,6 @@ def check(condition: bool, message: str) -> None:
     if not condition:
         raise AssertionError(message)
     print(f"  [PASS] {message}")
-
-
-class _ManeuverWorkerTable:
-    body_count = 1
-    bodies = [{"body_id": "earth"}]
-
-    def sample(self, _t):
-        return [(0.0, 0.0, 0.0, 0.0, 0.0, 0.0)]
-
-
-def _maneuver_worker_body() -> dict:
-    return {
-        "source_index": 1,
-        "body_id": "async_probe",
-        "state": (700000000.0, 0.0, 0.0, 0.0, 750000.0, 0.0),
-        "t0": 5.0,
-        "mass_kg": 950.0,
-        "fuel_kg": 100.0,
-        "tags": {
-            "group": "probe",
-            "dynamic": True,
-            "rail_overlay": True,
-            "maneuver_dry_mass_kg": 850.0,
-            "maneuver_fuel_mass_kg": 100.0,
-            "maneuver_generation": 7,
-            "unrelated_runtime_tag": {"preserve": [1, 2, 3]},
-        },
-    }
-
-
-def _maneuver_worker_command() -> dict:
-    return {
-        "type": "command",
-        "command": "commit_finite_burn",
-        "source_index": 1,
-        "body_id": "async_probe",
-        "duration_s": 10.0,
-        "samples": 2,
-        "dry_mass_kg": 850.0,
-        "fuel_mass_kg": 100.0,
-        "burn_id": "async_burn",
-    }
-
-
-def _successful_worker_result(request: GmatFiniteBurnRequest) -> GmatFiniteBurnResult:
-    initial_mass = request.dry_mass_kg + request.fuel_mass_kg
-    fuel_used = 1.25
-    return GmatFiniteBurnResult(
-        body_id=request.body_id,
-        central_body=request.central_body,
-        coordinate_system=request.coordinate_system or "EarthMJ2000Eq",
-        axes=request.axes,
-        duration_s=request.duration_s,
-        thrust_n=request.thrust_n,
-        isp_s=request.isp_s,
-        fuel_used_kg=fuel_used,
-        samples=[
-            GmatFiniteBurnSample(
-                0.0,
-                request.x_km,
-                request.y_km,
-                request.z_km,
-                request.vx_km_s,
-                request.vy_km_s,
-                request.vz_km_s,
-                initial_mass,
-            ),
-            GmatFiniteBurnSample(
-                request.duration_s,
-                request.x_km + 1.0,
-                request.y_km + 0.5,
-                request.z_km,
-                request.vx_km_s + 0.01,
-                request.vy_km_s,
-                request.vz_km_s,
-                initial_mass - fuel_used,
-            ),
-        ],
-    )
-
-
-class _BlockingManeuverBackend:
-    def __init__(self, error: Exception | None = None) -> None:
-        self.error = error
-        self.started = threading.Event()
-        self.release = threading.Event()
-        self.state_tokens: list[str] = []
-
-    def plan_finite_burn(self, request, *, state_token=""):
-        self.state_tokens.append(state_token)
-        self.started.set()
-        if not self.release.wait(timeout=5.0):
-            raise TimeoutError("test backend was not released")
-        if self.error is not None:
-            raise self.error
-        return _successful_worker_result(request)
-
-
-def _maneuver_worker_args(backend: _BlockingManeuverBackend) -> argparse.Namespace:
-    return argparse.Namespace(
-        position_scale=1.0,
-        _time_basis=time_basis_from_epoch("21 May 2026 00:00:00.000"),
-        _gmat_backend=backend,
-    )
-
-
-def _wait_for_worker_packet(
-    worker: rails_to_jolt.ManeuverWorker,
-    table: _ManeuverWorkerTable,
-    args: argparse.Namespace,
-    bodies: list[dict],
-    current_t: float,
-) -> dict:
-    deadline = time.monotonic() + 5.0
-    while time.monotonic() < deadline:
-        packet = worker.pop_ready(table, args, bodies, current_t)
-        if packet is not None:
-            return packet
-        time.sleep(0.005)
-    raise AssertionError("timed out waiting for ManeuverWorker result")
 
 
 def test_active_burn_interpolates_and_completes() -> None:
@@ -379,14 +254,7 @@ def test_second_burn_uses_saved_remaining_fuel() -> None:
         "t0": 0.0,
         "tags": {"group": "probe", "dynamic": True, "rail_overlay": True, "maneuver_fuel_mass_kg": 1.0},
     }
-    args = type(
-        "Args",
-        (),
-        {
-            "position_scale": 1.0,
-            "_time_basis": time_basis_from_epoch("21 May 2026 00:00:00.000"),
-        },
-    )()
+    args = type("Args", (), {"position_scale": 1.0})()
     seen_fuel = []
 
     def fake_plan(request, **_kwargs):
@@ -429,164 +297,6 @@ def test_second_burn_uses_saved_remaining_fuel() -> None:
         check(packet["remaining_fuel_kg"] == 0.75, "second burn reports updated remaining fuel")
     finally:
         rails_to_jolt.plan_finite_burn_subprocess = previous
-
-
-def test_maneuver_worker_rejects_mismatched_bridge_state_token() -> None:
-    print("\n-- test_maneuver_worker_rejects_mismatched_bridge_state_token --")
-    table = _ManeuverWorkerTable()
-    body = _maneuver_worker_body()
-    bodies = [body]
-    command = _maneuver_worker_command()
-    backend = _BlockingManeuverBackend(
-        rails_to_jolt.BridgeClientError(
-            "state_token_mismatch",
-            "response state_token does not match request",
-            status=409,
-            retryable=False,
-        )
-    )
-    args = _maneuver_worker_args(backend)
-    expected_token = rails_to_jolt.maneuver_state_token(table, args, command, bodies, 5.0)
-    before = copy.deepcopy(body)
-    worker = rails_to_jolt.ManeuverWorker()
-    try:
-        check(worker.request(table, args, command, bodies, 5.0), "mismatched-token burn is queued")
-        check(backend.started.wait(timeout=2.0), "bridge receives the finite-burn request")
-        check(backend.state_tokens == [expected_token], "worker sends the WSL-owned state token")
-        backend.release.set()
-        packet = _wait_for_worker_packet(worker, table, args, bodies, 5.25)
-    finally:
-        backend.release.set()
-        worker.close()
-
-    check(packet["ok"] is False and packet["code"] == "stale_result", "bridge token mismatch is normalized to stale_result")
-    check(packet.get("details", {}).get("bridge_code") == "state_token_mismatch", "failure retains the bridge machine code")
-    check(body == before, "token mismatch leaves body, tags, mass, fuel, and generation exactly unchanged")
-
-
-def test_maneuver_worker_rejects_generation_change_while_pending() -> None:
-    print("\n-- test_maneuver_worker_rejects_generation_change_while_pending --")
-    table = _ManeuverWorkerTable()
-    body = _maneuver_worker_body()
-    bodies = [body]
-    command = _maneuver_worker_command()
-    backend = _BlockingManeuverBackend()
-    args = _maneuver_worker_args(backend)
-    worker = rails_to_jolt.ManeuverWorker()
-    try:
-        check(worker.request(table, args, command, bodies, 5.0), "generation-race burn is queued")
-        check(backend.started.wait(timeout=2.0), "finite-burn request is hanging in the backend")
-        body["tags"]["maneuver_generation"] = 8
-        externally_changed = copy.deepcopy(body)
-        backend.release.set()
-        packet = _wait_for_worker_packet(worker, table, args, bodies, 5.5)
-    finally:
-        backend.release.set()
-        worker.close()
-
-    check(packet["ok"] is False and packet["code"] == "stale_result", "generation change rejects the delayed result")
-    check(body == externally_changed, "stale worker does not overwrite the externally advanced generation or any body state")
-    check("active_burn" not in body, "generation race does not install an active burn")
-
-
-def test_maneuver_worker_rejects_body_state_change_while_pending() -> None:
-    print("\n-- test_maneuver_worker_rejects_body_state_change_while_pending --")
-    table = _ManeuverWorkerTable()
-    body = _maneuver_worker_body()
-    bodies = [body]
-    command = _maneuver_worker_command()
-    backend = _BlockingManeuverBackend()
-    args = _maneuver_worker_args(backend)
-    worker = rails_to_jolt.ManeuverWorker()
-    try:
-        check(worker.request(table, args, command, bodies, 5.0), "state-race burn is queued")
-        check(backend.started.wait(timeout=2.0), "finite-burn request is hanging in the backend")
-        body["state"] = (700100000.0, 0.0, 0.0, 0.0, 750000.0, 0.0)
-        body["t0"] = 5.25
-        externally_changed = copy.deepcopy(body)
-        backend.release.set()
-        packet = _wait_for_worker_packet(worker, table, args, bodies, 5.25)
-    finally:
-        backend.release.set()
-        worker.close()
-
-    check(packet["ok"] is False and packet["code"] == "stale_result", "body state change rejects the delayed result")
-    check(body == externally_changed, "stale worker preserves the externally advanced body bit-for-bit")
-    check(body["tags"]["maneuver_generation"] == 7, "state-token rejection does not mutate generation")
-    check("active_burn" not in body, "state race does not install an active burn")
-
-
-def test_maneuver_worker_bridge_failures_preserve_runtime_state() -> None:
-    print("\n-- test_maneuver_worker_bridge_failures_preserve_runtime_state --")
-    failures = (
-        ("bridge_unreachable", 503, "GMAT bridge is offline"),
-        ("bridge_timeout", 504, "GMAT bridge calculation timed out"),
-    )
-    for code, status, message in failures:
-        table = _ManeuverWorkerTable()
-        body = _maneuver_worker_body()
-        bodies = [body]
-        command = _maneuver_worker_command()
-        backend = _BlockingManeuverBackend(
-            rails_to_jolt.BridgeClientError(
-                code,
-                message,
-                status=status,
-                retryable=True,
-                details={"operation": "finite_burn"},
-            )
-        )
-        args = _maneuver_worker_args(backend)
-        before = copy.deepcopy(body)
-        worker = rails_to_jolt.ManeuverWorker()
-        try:
-            check(worker.request(table, args, command, bodies, 5.0), f"{code} burn is queued")
-            check(backend.started.wait(timeout=2.0), f"{code} reaches the backend")
-            backend.release.set()
-            packet = _wait_for_worker_packet(worker, table, args, bodies, 5.25)
-        finally:
-            backend.release.set()
-            worker.close()
-
-        check(packet["ok"] is False and packet["type"] == "maneuver_commit", f"{code} returns a structured commit failure")
-        check(packet["code"] == code and packet["http_status"] == status, f"{code} preserves code and HTTP status")
-        check(packet["retryable"] is True, f"{code} preserves retryable metadata")
-        check(body == before, f"{code} leaves all runtime state exactly unchanged")
-
-
-def test_maneuver_worker_commits_only_matching_token_and_generation() -> None:
-    print("\n-- test_maneuver_worker_commits_only_matching_token_and_generation --")
-    table = _ManeuverWorkerTable()
-    body = _maneuver_worker_body()
-    bodies = [body]
-    command = _maneuver_worker_command()
-    backend = _BlockingManeuverBackend()
-    args = _maneuver_worker_args(backend)
-    expected_token = rails_to_jolt.maneuver_state_token(table, args, command, bodies, 5.0)
-    worker = rails_to_jolt.ManeuverWorker()
-    try:
-        check(worker.request(table, args, command, bodies, 5.0), "matching burn is queued")
-        check(backend.started.wait(timeout=2.0), "matching request reaches the backend")
-        check(worker._thread is not None and worker._thread.daemon, "finite-burn transport thread cannot hold process shutdown open")
-        check(backend.state_tokens == [expected_token], "successful bridge call uses the exact expected state token")
-        check(body["tags"]["maneuver_generation"] == 7, "generation remains stable while result is pending")
-        backend.release.set()
-        deadline = time.monotonic() + 2.0
-        while worker._pending is not None and not worker._pending.done() and time.monotonic() < deadline:
-            time.sleep(0.005)
-        check(worker._pending is not None and worker._pending.done(), "completed result is ready before the main-thread pop")
-        check(not worker.request(table, args, command, bodies, 5.25), "completed unpopped result retains the single worker slot")
-        packet = _wait_for_worker_packet(worker, table, args, bodies, 5.25)
-    finally:
-        backend.release.set()
-        worker.close()
-
-    check(packet["ok"] is True and packet["type"] == "maneuver_commit", "matching result publishes the existing maneuver_commit packet")
-    check(packet["schema"] == "cde2.maneuver_commit.v1", "successful async commit keeps the public maneuver schema")
-    check(body["active_burn"]["burn_id"] == "async_burn", "matching result installs the calculated active burn")
-    check(body["tags"]["maneuver_generation"] == 8, "successful commit advances maneuver generation once")
-    check(body["tags"]["maneuver_fuel_mass_kg"] == 98.75, "successful commit stores calculated remaining fuel")
-    check(body["mass_kg"] == 950.0 and body["fuel_kg"] == 100.0, "unowned top-level mass and fuel fields are not overwritten")
 
 
 def test_dynamic_future_samples_survive_large_rail_scene() -> None:
@@ -633,27 +343,6 @@ def test_dynamic_future_samples_survive_large_rail_scene() -> None:
     check(0 not in trails, "background rail future trails are dropped when the point budget is exhausted")
 
 
-def test_runtime_parsers_keep_bridge_timeout_and_fallback_defaults() -> None:
-    print("\n-- test_runtime_parsers_keep_bridge_timeout_and_fallback_defaults --")
-    previous_argv = sys.argv
-    try:
-        sys.argv = ["rebound_to_jolt.py"]
-        rebound_args = rebound_to_jolt.parse_args()
-        check(rebound_args.gmat_future_fallback == "native", "REBOUND defaults to native GMAT future fallback")
-        check(rebound_args.gmat_finite_burn_timeout == 180.0, "REBOUND finite-burn timeout has a numeric default")
-
-        sys.argv = ["rails_to_jolt.py"]
-        rails_args = rails_to_jolt.parse_args()
-        check(rails_args.gmat_future_fallback == "native", "rails defaults to native GMAT future fallback")
-        check(rails_args.gmat_finite_burn_timeout == 180.0, "rails finite-burn timeout has a numeric default")
-
-        sys.argv = ["rebound_to_jolt.py", "--no-future-gmat-fallback"]
-        disabled = rebound_to_jolt.parse_args()
-        check(disabled.gmat_future_fallback == "disabled", "legacy no-fallback flag remains deterministic")
-    finally:
-        sys.argv = previous_argv
-
-
 def main() -> None:
     print("=" * 60)
     print("Maneuver runtime tests")
@@ -665,13 +354,7 @@ def main() -> None:
     test_active_burn_clone_is_independent()
     test_gmat_maneuver_json_round_trip()
     test_second_burn_uses_saved_remaining_fuel()
-    test_maneuver_worker_rejects_mismatched_bridge_state_token()
-    test_maneuver_worker_rejects_generation_change_while_pending()
-    test_maneuver_worker_rejects_body_state_change_while_pending()
-    test_maneuver_worker_bridge_failures_preserve_runtime_state()
-    test_maneuver_worker_commits_only_matching_token_and_generation()
     test_dynamic_future_samples_survive_large_rail_scene()
-    test_runtime_parsers_keep_bridge_timeout_and_fallback_defaults()
     print("\nAll maneuver runtime tests passed.")
 
 

@@ -28,11 +28,6 @@ execution:
 
 ## CDE2 Policy
 
-WSL is the source/build/runtime authority. NASA GMAT remains installed only in
-the dedicated Windows worker checkout. Runtime future prediction and finite
-burns cross the authenticated loopback bridge at `127.0.0.1:8791`; WSL does
-not import `gmatpy`, execute `GMAT.exe`, or launch `GmatConsole.exe`.
-
 Use GMAT where its mature mission-analysis model is the better wheel:
 
 - maneuver design and validation
@@ -53,21 +48,19 @@ SPICE rail sampling into GMAT:
 
 ### Runtime Future Trails
 
-`gmat_future.py` defines the existing prediction behavior, while the WSL
-runtime reaches the Windows native engine through the authenticated GMAT
-bridge. Selected dynamic entities are sent as central-body-relative numerical
-states; `rebound_to_jolt.py` maps returned points into the streamed global
-frame and preserves the existing `future_trails` packet.
+`gmat_future.py` provides the first GMAT-backed runtime component. It propagates
+selected dynamic entities as central-body-relative GMAT spacecraft states, then
+`rebound_to_jolt.py` maps those predicted points back into the streamed global
+frame and emits the existing `future_trails` JSONL packet.
 
 Enable it on REBOUND streams with:
 
-```bash
-conda activate cde2-wsl
-python rebound_to_jolt.py \
-  --input path/to/dynamic_scene.bin \
-  --future-backend gmat \
-  --future-gmat-central-body Earth \
-  --future-gmat-units auto \
+```powershell
+.\.conda\python.exe rebound_to_jolt.py `
+  --input path\to\dynamic_scene.bin `
+  --future-backend gmat `
+  --future-gmat-central-body Earth `
+  --future-gmat-units auto `
   --future-gmat-groups ship,probe,debris
 ```
 
@@ -91,21 +84,10 @@ epoch.
 independent GMAT scripts concurrently, which matches the embarrassingly parallel
 classes listed above and gives the project an immediate multicore path.
 
-This batch runner, `GMAT.exe` GUI use, arbitrary Console execution, downloads,
-and general mission scripts are **manual Windows-worker operations only**. They
-are not exposed by the WSL Operator, are not part of the WSL runtime, and must
-not be added to the loopback calculation bridge. Start them explicitly from
-the dedicated Windows worker checkout using its separate Conda environment
-under `runtime-config\conda-envs\cde2-gmat-worker`. The environment may be
-managed by the official Anaconda Distribution; it must never be copied from the
-legacy checkout-local `.conda` directory or resolved through a machine-level
-`envs_dirs` entry.
-
 Example:
 
 ```powershell
-$WorkerEnv = Join-Path $env:USERPROFILE "Projects\CDE2\runtime-config\conda-envs\cde2-gmat-worker"
-conda run --prefix $WorkerEnv python scripts\run_gmat_batch.py `
+.\.conda\python.exe scripts\run_gmat_batch.py `
   --script mission_a.script `
   --script mission_b.script `
   --jobs 4 `
@@ -115,8 +97,7 @@ conda run --prefix $WorkerEnv python scripts\run_gmat_batch.py `
 Or use a text file containing one script path per line:
 
 ```powershell
-$WorkerEnv = Join-Path $env:USERPROFILE "Projects\CDE2\runtime-config\conda-envs\cde2-gmat-worker"
-conda run --prefix $WorkerEnv python scripts\run_gmat_batch.py `
+.\.conda\python.exe scripts\run_gmat_batch.py `
   --script-list temp\gmat_studies\cases.txt `
   --jobs 8
 ```
@@ -127,6 +108,4 @@ Outputs are written under `temp/gmat-batch/` by default:
 - per-job GMAT log files
 - `summary.json` with command, elapsed time, and return code for each job
 
-Any documentation or old Operator configuration that launches these commands
-from the main checkout is legacy Windows behavior, not the current WSL/worker
-architecture.
+The launcher GMAT tab exposes the same batch runner with a worker-count field.

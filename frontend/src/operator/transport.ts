@@ -1,6 +1,6 @@
 import type {
   ActionRequest, ActionResponse, BootstrapResponse, EventEnvelope, FilePickRequest, FilePickResponse,
-  LogEntry, OperatorConfig, PreviewResponse, ProcessSnapshot, ServiceRefreshResponse, ValidationIssue,
+  LogEntry, OperatorConfig, PreviewResponse, ProcessSnapshot, ValidationIssue,
 } from "./types";
 
 const API_ROOT = "/api/operator/v1";
@@ -75,10 +75,6 @@ export function saveConfig(revision: number, config: OperatorConfig): Promise<Bo
 
 export function sendAction(body: ActionRequest): Promise<ActionResponse> {
   return request<ActionResponse>("/actions", { method: "POST", body: JSON.stringify(body) });
-}
-
-export function getGmatBridgeService(): Promise<ServiceRefreshResponse> {
-  return request<ServiceRefreshResponse>("/services/gmat-bridge");
 }
 
 export function pickFiles(body: FilePickRequest): Promise<FilePickResponse> {

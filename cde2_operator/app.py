@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import json
-import os
 import secrets
 import signal
 import sys
@@ -24,7 +23,7 @@ API_ROOT = "/api/operator/v1"
 CONTROLLER_KEY: web.AppKey[OperatorController] = web.AppKey("operator_controller", OperatorController)
 TOKEN_KEY: web.AppKey[str] = web.AppKey("operator_token", str)
 SHUTDOWN_KEY: web.AppKey[asyncio.Event] = web.AppKey("operator_shutdown", asyncio.Event)
-PICKER_KEY: web.AppKey[Any] = web.AppKey("operator_file_picker", object)
+PICKER_KEY: web.AppKey[NativeFilePicker] = web.AppKey("operator_file_picker", NativeFilePicker)
 
 
 def create_operator_app(
@@ -50,11 +49,7 @@ def create_operator_app(
     app[CONTROLLER_KEY] = controller
     app[TOKEN_KEY] = auth_token
     app[SHUTDOWN_KEY] = shutdown_event
-    app[PICKER_KEY] = (
-        NativeFilePicker(root)
-        if controller.platform_info()["environment"] != "wsl"
-        else None
-    )
+    app[PICKER_KEY] = NativeFilePicker(root)
 
     app.router.add_get("/", _operator_page)
     app.router.add_get("/operator.html", _operator_page)
@@ -62,7 +57,6 @@ def create_operator_app(
     app.router.add_post(f"{API_ROOT}/preview", _preview)
     app.router.add_put(f"{API_ROOT}/config", _update_config)
     app.router.add_post(f"{API_ROOT}/actions", _actions)
-    app.router.add_get(f"{API_ROOT}/services/gmat-bridge", _gmat_bridge_service)
     app.router.add_post(f"{API_ROOT}/files/pick", _pick_files)
     app.router.add_get(f"{API_ROOT}/logs", _logs)
     app.router.add_get(f"{API_ROOT}/events", _events)
@@ -148,22 +142,10 @@ async def _actions(request: web.Request) -> web.Response:
     return _json(await request.app[CONTROLLER_KEY].action(body))
 
 
-async def _gmat_bridge_service(request: web.Request) -> web.Response:
-    return _json(await request.app[CONTROLLER_KEY].gmat_service_status())
-
-
 async def _pick_files(request: web.Request) -> web.Response:
     body = await _json_body(request)
-    picker = request.app[PICKER_KEY]
-    if picker is None:
-        raise OperatorError(
-            501,
-            "capability_unavailable",
-            "file picker is unavailable in WSL; enter a POSIX path manually",
-            details={"capability": "filePicker"},
-        )
     try:
-        payload = await picker.pick(body)
+        payload = await request.app[PICKER_KEY].pick(body)
     except ValueError as exc:
         raise OperatorError(422, "file_picker_request", str(exc)) from exc
     return _json(payload)
@@ -335,7 +317,7 @@ async def _serve_operator(
         actual_port = int(sockets[0].getsockname()[1]) if sockets else port
         url = f"http://127.0.0.1:{actual_port}/#token={token}"
         print(f"[operator] {url}")
-        if open_browser and os.name == "nt":
+        if open_browser:
             await asyncio.to_thread(webbrowser.open, url)
         shutdown_event = app[SHUTDOWN_KEY]
         loop = asyncio.get_running_loop()

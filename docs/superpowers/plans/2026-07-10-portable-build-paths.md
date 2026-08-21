@@ -1,13 +1,5 @@
 # Portable Build Paths Implementation Plan
 
-> [!WARNING]
-> Archived pre-cutover record. Do not execute this plan for a new task. It
-> describes the former Windows full-runtime workflow, including obsolete
-> repository `.conda` and `JoltConsumer.exe` paths. Current operational
-> authority is `AGENTS.md`, `README.md`, `BUILD_GUIDE.md`, and
-> `docs/wsl_development.md`; the primary runtime is WSL/Linux and Windows is
-> GMAT-worker-only.
-
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (- [ ]) syntax for tracking.
 
 **Goal:** Make every supported build reference portable, centralize scratch outputs under temp/, and make native build failures propagate reliably.

@@ -4,24 +4,20 @@ from __future__ import annotations
 
 import asyncio
 import dataclasses
-from datetime import datetime, timezone
 import os
-import platform
 import socket
-import sys
+import time
 import urllib.error
 import urllib.request
+import webbrowser
 from pathlib import Path
 from typing import Any, Awaitable, Callable, Mapping
 
 from runtime_timing import send_control_command
-from source_revision import git_source_revision, source_revision_state
-from cde2_gmat_bridge.client import BridgeClientError, GmatBridgeClient
 
 from .commands import CommandFactory, CommandPreview, CommandSpec
 from .events import EventHub
 from .models import (
-    GmatConfig,
     SCHEMA_VERSION,
     OperatorConfig,
     ValidationIssue,
@@ -45,13 +41,8 @@ from .supervisor import (
 
 SAFE_ACTIONS = frozenset((
     "process.stopDashboard", "process.stopStreamer", "process.stopJolt", "process.stopJoltBuild",
-    "ephemeris.stop", "gmat.validate",
+    "ephemeris.stop", "gmat.stop", "gmat.openFolder", "gmat.openBatchOutput",
     "system.stopAll", "system.shutdown", "system.openDashboard",
-))
-
-UNAVAILABLE_GMAT_ACTIONS = frozenset((
-    "gmat.stop", "gmat.openFolder", "gmat.openBatchOutput", "gmat.download",
-    "gmat.startGui", "gmat.startConsole", "gmat.startBatch",
 ))
 
 ALL_ACTIONS = SAFE_ACTIONS | frozenset((
@@ -121,24 +112,10 @@ class OperatorController:
         self._workflow_lock = asyncio.Lock()
         self._workflow_cancel = asyncio.Event()
         self._last_positive_scale = max(1e-12, self.config.runtime.time_scale)
-        self._service_task: asyncio.Task[None] | None = None
-        self._gmat_service_refresh_lock = asyncio.Lock()
-        self._gmat_service_cache_ttl = 2.0
-        self._gmat_service_cache_key: GmatConfig | None = None
-        self._gmat_service_refreshed_at = float("-inf")
-        self._gmat_service: dict[str, Any] = {
-            "state": "unknown",
-            "ready": False,
-            "endpoint": self.config.gmat.bridge_url,
-        }
 
     async def initialize(self) -> None:
         if self.load_diagnostic:
             await self.supervisor.log("operator", None, f"config recovery: {self.load_diagnostic}")
-        await self._refresh_gmat_service(publish=False)
-        self._service_task = asyncio.create_task(
-            self._service_poll_loop(), name="operator-gmat-health"
-        )
 
     def current_preview(self) -> CommandPreview:
         return self.factory.preview(self.config)
@@ -159,219 +136,6 @@ class OperatorController:
             "eventSeq": self.events.sequence,
             "dashboardUrl": self.dashboard_url(),
             "authHeader": "X-CDE2-Operator-Token",
-            "platform": self.platform_info(),
-            "capabilities": self.capabilities(),
-            "services": {"gmatBridge": dict(self._gmat_service)},
-        }
-
-    def platform_info(self) -> dict[str, str]:
-        if os.name == "nt":
-            os_name = "windows"
-        elif sys.platform == "darwin":
-            os_name = "macos"
-        else:
-            os_name = "linux"
-        is_wsl = os_name == "linux" and (
-            bool(os.environ.get("WSL_DISTRO_NAME"))
-            or "microsoft" in platform.release().lower()
-        )
-        return {
-            "os": os_name,
-            "environment": "wsl" if is_wsl else "native",
-            "pathStyle": "windows" if os_name == "windows" else "posix",
-            "executableSuffix": ".exe" if os_name == "windows" else "",
-        }
-
-    def capabilities(self) -> dict[str, Any]:
-        platform_info = self.platform_info()
-        is_wsl = platform_info["environment"] == "wsl"
-        actions: dict[str, dict[str, Any]] = {
-            action: {"available": True} for action in sorted(ALL_ACTIONS)
-        }
-        reason = "Windows GMAT GUI, Console, batch, download, and folders are not exposed by bridge v1."
-        for action in UNAVAILABLE_GMAT_ACTIONS:
-            actions[action] = {"available": False, "reason": reason}
-        if self.config.gmat.mode == "disabled":
-            actions["gmat.validate"] = {
-                "available": False,
-                "reason": "GMAT bridge is disabled in the WSL runtime profile.",
-            }
-        return {
-            "filePicker": {
-                "available": not is_wsl,
-                **({"reason": "WSL Operator uses manually entered POSIX paths; no Tk picker is started."} if is_wsl else {}),
-            },
-            "openExternal": {
-                "available": not is_wsl,
-                **({"reason": "Open URLs in the Windows browser and copy WSL paths when needed."} if is_wsl else {}),
-            },
-            "actions": actions,
-        }
-
-    async def _service_poll_loop(self) -> None:
-        try:
-            while True:
-                await asyncio.sleep(30.0)
-                await self._refresh_gmat_service(publish=True, only_if_changed=True)
-        except asyncio.CancelledError:
-            raise
-
-    async def _refresh_gmat_service(
-        self,
-        *,
-        publish: bool,
-        only_if_changed: bool = False,
-        force: bool = False,
-    ) -> dict[str, Any]:
-        loop = asyncio.get_running_loop()
-        requested_at = loop.time()
-        async with self._gmat_service_refresh_lock:
-            while True:
-                gmat = self.config.gmat
-                now = loop.time()
-                same_config = self._gmat_service_cache_key == gmat
-                refreshed_for_request = self._gmat_service_refreshed_at >= requested_at
-                cache_fresh = now - self._gmat_service_refreshed_at < self._gmat_service_cache_ttl
-                if same_config and ((force and refreshed_for_request) or (not force and cache_fresh)):
-                    status = dict(self._gmat_service)
-                    if publish and not only_if_changed:
-                        await self.events.publish(
-                            "service", {"key": "gmatBridge", "status": dict(status)}
-                        )
-                    return status
-
-                previous = dict(self._gmat_service)
-                status = await self._probe_gmat_service(gmat)
-                # A config save can complete while a slow bridge request is in
-                # flight. Never cache or publish a result for the old endpoint;
-                # loop once more with the newly committed bridge settings.
-                if gmat != self.config.gmat:
-                    force = True
-                    continue
-                self._gmat_service = status
-                self._gmat_service_cache_key = gmat
-                self._gmat_service_refreshed_at = loop.time()
-                changed = _service_signature(previous) != _service_signature(status)
-                if publish and (changed or not only_if_changed):
-                    await self.events.publish(
-                        "service", {"key": "gmatBridge", "status": dict(status)}
-                    )
-                return dict(status)
-
-    async def _probe_gmat_service(self, gmat: GmatConfig) -> dict[str, Any]:
-        checked_at = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
-        endpoint = gmat.bridge_url
-        if gmat.mode == "disabled":
-            status: dict[str, Any] = {
-                "state": "offline",
-                "ready": False,
-                "code": "disabled",
-                "message": "GMAT bridge is disabled in this profile.",
-                "checkedAt": checked_at,
-                "endpoint": endpoint,
-            }
-        else:
-            try:
-                client = await asyncio.to_thread(self._gmat_client, gmat)
-                health = await asyncio.to_thread(client.health)
-                version = await asyncio.to_thread(client.version)
-                local_revision = await asyncio.to_thread(_git_revision, self.root)
-                worker_commit, worker_source_state = source_revision_state(version.source_revision)
-                local_commit, local_source_state = source_revision_state(local_revision)
-                code: str | None = None
-                message = "Windows GMAT bridge is ready."
-                if not health.ready:
-                    code = "engine_not_ready"
-                    message = "Windows GMAT engine is not ready."
-                elif version.protocol_version.split(".", 1)[0] != "1":
-                    code = "protocol_incompatible"
-                    message = f"GMAT bridge protocol {version.protocol_version!r} is incompatible with v1."
-                elif gmat.expected_version and version.gmat_release != gmat.expected_version:
-                    code = "runtime_version_mismatch"
-                    message = (
-                        f"GMAT runtime {version.gmat_release!r} does not match "
-                        f"{gmat.expected_version!r}."
-                    )
-                elif local_source_state != "clean":
-                    code = f"local_source_{local_source_state}"
-                    message = "WSL source checkout is not a verified clean commit."
-                elif worker_source_state != "clean":
-                    code = f"worker_source_{worker_source_state}"
-                    message = "Windows GMAT worker source checkout is not a verified clean commit."
-                elif worker_commit != local_commit:
-                    code = "source_revision_mismatch"
-                    message = "WSL runtime and Windows GMAT worker are on different source commits."
-                elif not {"future_prediction", "finite_burn"}.issubset(version.capabilities):
-                    code = "capability_incomplete"
-                    message = "GMAT bridge does not advertise all required calculation capabilities."
-                ready = bool(health.ready and code is None)
-                status = {
-                    "state": "online" if ready else "degraded",
-                    "ready": ready,
-                    "message": message,
-                    "checkedAt": checked_at,
-                    "endpoint": endpoint,
-                    "bridgeVersion": version.worker_version,
-                    "runtimeVersion": version.gmat_release,
-                    "sourceCommit": version.source_revision,
-                    "localSourceCommit": local_revision,
-                    "sourceDirty": worker_source_state == "dirty",
-                    "localSourceDirty": local_source_state == "dirty",
-                    "capabilities": list(version.capabilities),
-                    "queueDepth": health.queue_depth,
-                    "generation": health.generation,
-                }
-                if code:
-                    status["code"] = code
-            except BridgeClientError as exc:
-                status = {
-                    "state": "offline",
-                    "ready": False,
-                    "code": exc.code,
-                    "message": exc.message,
-                    "checkedAt": checked_at,
-                    "endpoint": endpoint,
-                }
-            except Exception as exc:
-                status = {
-                    "state": "offline",
-                    "ready": False,
-                    "code": "bridge_configuration_error",
-                    "message": str(exc),
-                    "checkedAt": checked_at,
-                    "endpoint": endpoint,
-                }
-        return status
-
-    def _gmat_client(self, gmat: GmatConfig | None = None) -> GmatBridgeClient:
-        gmat = gmat or self.config.gmat
-        token_path = Path(gmat.token_file).expanduser()
-        if not token_path.is_absolute():
-            token_path = self.root / token_path
-        try:
-            token = token_path.read_text(encoding="utf-8").strip()
-        except OSError as exc:
-            raise RuntimeError("GMAT bridge token file is unavailable") from exc
-        if not token:
-            raise RuntimeError("GMAT bridge token file is empty")
-        if os.name != "nt" and token_path.stat().st_mode & 0o077:
-            raise RuntimeError("GMAT bridge token file permissions must be 0600")
-        return GmatBridgeClient(
-            base_url=gmat.bridge_url,
-            token=token,
-            connect_timeout_s=max(0.1, min(gmat.health_timeout_s, 5.0)),
-            health_timeout_s=gmat.health_timeout_s,
-            future_timeout_s=gmat.future_timeout_s,
-            finite_burn_timeout_s=gmat.finite_burn_timeout_s,
-        )
-
-    async def gmat_service_status(self) -> dict[str, Any]:
-        status = await self._refresh_gmat_service(
-            publish=True, only_if_changed=True
-        )
-        return {
-            "services": {"gmatBridge": status},
-            "capabilities": self.capabilities(),
         }
 
     def preview(self, raw_config: Any) -> dict[str, Any]:
@@ -397,23 +161,12 @@ class OperatorController:
                 if issues:
                     raise OperatorError(422, "validation_failed", "configuration is invalid", issues=issues)
                 await self._commit_locked(portable_config(config, self.root))
-            await self._refresh_gmat_service(
-                publish=True, only_if_changed=True, force=True
-            )
-            return self.bootstrap()
+                return self.bootstrap()
 
     async def action(self, request: Mapping[str, Any]) -> dict[str, Any]:
         action = request.get("action")
         if not isinstance(action, str) or action not in ALL_ACTIONS:
             raise OperatorError(422, "unknown_action", "action is not supported")
-        availability = self.capabilities()["actions"].get(action, {"available": False})
-        if not availability.get("available"):
-            raise OperatorError(
-                501,
-                "capability_unavailable",
-                str(availability.get("reason") or "action is unavailable in this runtime profile"),
-                details={"capability": action},
-            )
         params = request.get("params")
         if not isinstance(params, Mapping):
             params = {}
@@ -443,7 +196,6 @@ class OperatorController:
             "action": action,
             "processes": self.supervisor.snapshots(),
             "dashboardUrl": self.dashboard_url(),
-            "services": {"gmatBridge": dict(self._gmat_service)},
         }
         if result:
             payload.update(result)
@@ -459,13 +211,6 @@ class OperatorController:
 
     async def shutdown(self) -> None:
         self._workflow_cancel.set()
-        if self._service_task is not None:
-            self._service_task.cancel()
-            try:
-                await self._service_task
-            except asyncio.CancelledError:
-                pass
-            self._service_task = None
         await self.supervisor.shutdown()
 
     def _assert_preview(self, revision: Any, preview_hash: Any) -> None:
@@ -560,21 +305,59 @@ class OperatorController:
             await self._use_ephemeris_output(rails=True)
             return self._config_fields()
         if action == "gmat.validate":
-            status = await self._refresh_gmat_service(publish=True, force=True)
-            return {
-                "message": "GMAT bridge is ready" if status.get("state") == "online" else "GMAT bridge is not ready",
-                "services": {"gmatBridge": status},
-            }
-        if action in UNAVAILABLE_GMAT_ACTIONS:
-            # Defense in depth: normal requests are rejected by the capability
-            # gate before dispatch. Keep dispatch itself free of legacy Windows
-            # paths so internal callers cannot accidentally start local GMAT.
-            raise OperatorError(
-                501,
-                "capability_unavailable",
-                "This GMAT action is not exposed by the WSL bridge profile.",
-                details={"capability": action},
+            missing = [
+                str(path) for path in (
+                    Path(self.factory.path(self.config.gmat.exe_path)),
+                    Path(self.factory.path(self.config.gmat.console_path)),
+                ) if not path.exists()
+            ]
+            if missing:
+                raise OperatorError(422, "gmat_missing", "required GMAT files are missing", details={"missing": missing})
+            return {"message": "GMAT runtime is ready"}
+        if action == "gmat.download":
+            record, created = await self._start(
+                "gmat_download", self.factory.gmat_download(self.config), self.config, params
             )
+            return {"runId": record.run_id, "created": created}
+        if action == "gmat.startGui":
+            spec = self.factory.gmat_gui(self.config)
+            if self._should_preflight("gmat_gui", spec, params):
+                self._require_file(self.config.gmat.exe_path, "gmat.exePath")
+            record, created = await self._start("gmat_gui", spec, self.config, params)
+            return {"runId": record.run_id, "created": created}
+        if action == "gmat.startConsole":
+            spec = self.factory.gmat_console(self.config)
+            if self._should_preflight("gmat_console", spec, params):
+                self._require_file(self.config.gmat.console_path, "gmat.consolePath")
+            record, created = await self._start(
+                "gmat_console", spec, self.config, params
+            )
+            return {"runId": record.run_id, "created": created}
+        if action == "gmat.startBatch":
+            spec = self.factory.gmat_batch(self.config)
+            if self._should_preflight("gmat_batch", spec, params):
+                self._require_file(self.config.gmat.console_path, "gmat.consolePath")
+                if not self.config.gmat.batch_scripts and not self.config.gmat.batch_list_paths:
+                    raise OperatorError(422, "gmat_batch_input", "choose at least one GMAT script or script-list file")
+            record, created = await self._start(
+                "gmat_batch", spec, self.config, params
+            )
+            return {"runId": record.run_id, "created": created}
+        if action == "gmat.stop":
+            return await self._stop_group(
+                ("gmat_batch", "gmat_console", "gmat_gui", "gmat_download"), run_id
+            )
+        if action == "gmat.openFolder":
+            path = Path(self.factory.path(self.config.gmat.root_path))
+            if not path.exists():
+                raise OperatorError(422, "path_missing", f"GMAT folder does not exist: {path}")
+            await asyncio.to_thread(_open_path, path)
+            return {"message": str(path)}
+        if action == "gmat.openBatchOutput":
+            path = Path(self.factory.path(self.config.gmat.batch_output_path))
+            await asyncio.to_thread(path.mkdir, parents=True, exist_ok=True)
+            await asyncio.to_thread(_open_path, path)
+            return {"message": str(path)}
         if action == "runtime.applyTiming":
             return await self._apply_runtime_timing()
         if action == "system.openDashboard":
@@ -692,6 +475,7 @@ class OperatorController:
                 if self._workflow_cancel.is_set():
                     raise asyncio.CancelledError
                 url = self.dashboard_url()
+                await asyncio.to_thread(webbrowser.open, f"{url}/?v=vue-three-1-{int(time.time())}")
                 dashboard_current = self.supervisor.record("dashboard")
                 streamer_current = self.supervisor.record("streamer")
                 if (
@@ -833,6 +617,7 @@ class OperatorController:
                     await self.supervisor.stop("dashboard", record.run_id)
                 raise
         url = f"http://127.0.0.1:{record.active_config.dashboard.web_port}"
+        await asyncio.to_thread(webbrowser.open, f"{url}/?v=vue-three-1-{int(time.time())}")
         current = self.supervisor.record("dashboard")
         if current is None or current.run_id != record.run_id or current.state != "ready":
             raise OperatorError(409, "dashboard_stopped", "dashboard stopped before its page was opened")
@@ -884,13 +669,11 @@ class OperatorController:
             return {"responses": responses}
 
     async def _select_jolt_build_output(self) -> OperatorConfig:
-        platform_name = "windows" if os.name == "nt" else "linux"
-        suffix = ".exe" if os.name == "nt" else ""
-        relative = f"temp/bin/{platform_name}/{self.config.jolt.build_config}/JoltConsumer{suffix}"
-        if Path(self.factory.path(self.config.jolt.binary)) == Path(self.factory.path(relative)):
+        relative = f"temp/build/jolt-consumer/{self.config.jolt.build_config}/JoltConsumer.exe"
+        if Path(self.factory.path(self.config.jolt.exe_path)) == Path(self.factory.path(relative)):
             return self.config
         config = dataclasses.replace(
-            self.config, jolt=dataclasses.replace(self.config.jolt, binary=relative)
+            self.config, jolt=dataclasses.replace(self.config.jolt, exe_path=relative)
         )
         async with self._config_lock:
             await self._commit_locked(config)
@@ -1020,7 +803,7 @@ class OperatorController:
         current = self.supervisor.record("dashboard")
         active = current.active_config.dashboard if current and current.state in ACTIVE_STATES else None
         if active is None or active.web_port != config.dashboard.web_port:
-            self._require_available_port("127.0.0.1", config.dashboard.web_port, "dashboard.webPort")
+            self._require_available_port("0.0.0.0", config.dashboard.web_port, "dashboard.webPort")
         same_listen = bool(
             active
             and active.source == "listen"
@@ -1054,7 +837,7 @@ class OperatorController:
 
     def _preflight_jolt(self, config: OperatorConfig) -> None:
         c = config.jolt
-        self._require_file(c.binary, "jolt.binary")
+        self._require_file(c.exe_path, "jolt.exePath")
         if c.mode == "rails":
             self._require_file(c.rails_path, "jolt.railsPath")
         current = self.supervisor.record("jolt")
@@ -1070,7 +853,7 @@ class OperatorController:
                 active and active.mode == "stream" and active.stream_port == c.stream_port
             )
             if not same_stream:
-                self._require_available_port("127.0.0.1", c.stream_port, "jolt.streamPort")
+                self._require_available_port("0.0.0.0", c.stream_port, "jolt.streamPort")
 
     def _require_file(self, value: str, field: str) -> None:
         path = Path(self.factory.path(value))
@@ -1140,31 +923,7 @@ def _open_path(path: Path) -> None:
     if os.name == "nt":
         os.startfile(path)  # type: ignore[attr-defined]
     else:
-        raise RuntimeError("opening host folders is unavailable outside native Windows")
-
-
-def _git_revision(root: Path) -> str:
-    return git_source_revision(root, allow_personal_codex_config=True)
-
-
-def _service_signature(status: Mapping[str, Any]) -> tuple[Any, ...]:
-    return (
-        status.get("state"),
-        status.get("ready"),
-        status.get("code"),
-        status.get("message"),
-        status.get("checkedAt"),
-        status.get("endpoint"),
-        status.get("bridgeVersion"),
-        status.get("runtimeVersion"),
-        status.get("sourceCommit"),
-        status.get("localSourceCommit"),
-        status.get("sourceDirty"),
-        status.get("localSourceDirty"),
-        tuple(status.get("capabilities") or ()),
-        status.get("queueDepth"),
-        status.get("generation"),
-    )
+        webbrowser.open(path.as_uri())
 
 
 def _bsp_load_sort_key(value: str) -> tuple[int, str]:
