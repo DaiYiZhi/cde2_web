@@ -72,7 +72,7 @@ def load_spice_module() -> Any:
     except Exception as exc:
         raise SystemExit(
             "Could not import spiceypy. Install dependencies with "
-            "`./.conda/python.exe -m pip install -r requirements.txt`."
+            "`conda run --name cde2-wsl python scripts/dev.py bootstrap-python`."
         ) from exc
     return spice
 

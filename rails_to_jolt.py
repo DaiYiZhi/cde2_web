@@ -5,6 +5,8 @@ from __future__ import annotations
 
 import argparse
 from array import array
+import copy
+import hashlib
 import json
 import queue
 import socket
@@ -18,11 +20,12 @@ from pathlib import Path
 from typing import Any
 
 from future_wire import binary_envelope, encode_future_trails_arrays, maybe_encode_future_packet, should_write_binary_future
+from cde2_gmat_bridge.client import BridgeClientError
+from gmat_bridge_runtime import add_gmat_bridge_arguments, bridge_client_from_args
 from gmat_maneuver import (
-    GMATManeuverError,
     GmatFiniteBurnRequest,
     finite_burn_required_fuel_kg,
-    plan_finite_burn_subprocess,
+    plan_finite_burn_subprocess as _legacy_plan_finite_burn_subprocess,
 )
 from runtime_timing import (
     RealtimePacer,
@@ -52,6 +55,10 @@ G_BY_DISTANCE_UNIT = {
 }
 rebound = None
 _BURN_COUNTER = 0
+
+# Compatibility injection point for existing pure-Python runtime tests. Production
+# parsers always set ``gmat_mode`` and therefore never use the local subprocess.
+plan_finite_burn_subprocess = _legacy_plan_finite_burn_subprocess
 
 
 def next_burn_id() -> str:
@@ -1467,6 +1474,7 @@ def active_burn_packets(dynamic_bodies: list[dict[str, Any]], t: float) -> list[
                 tags["maneuver_dry_mass_kg"] = active_burn.get("dry_mass_kg")
             if active_burn.get("remaining_fuel_kg") is not None:
                 tags["maneuver_fuel_mass_kg"] = active_burn.get("remaining_fuel_kg")
+            tags["maneuver_generation"] = _maneuver_generation(body) + 1
         body.pop("active_burn", None)
         packet = {
             "type": "maneuver_complete",
@@ -1563,6 +1571,7 @@ def apply_add_body_command(
                 "frame_body_id": command.get("frame_body_id"),
                 "maneuver_dry_mass_kg": max(1.0, _command_float(command, "dry_mass_kg", 850.0)),
                 "maneuver_fuel_mass_kg": max(0.0, _command_float(command, "fuel_mass_kg", 100.0)),
+                "maneuver_generation": 0,
             },
         }
     )
@@ -1608,6 +1617,8 @@ def maneuver_plan_packet(
     command: dict[str, Any],
     dynamic_bodies: list[dict[str, Any]],
     t: float,
+    *,
+    state_token: str = "",
 ) -> dict[str, Any] | None:
     if command.get("type") != "command" or command.get("command") not in {"plan_finite_burn", "commit_finite_burn"}:
         return None
@@ -1645,6 +1656,13 @@ def maneuver_plan_packet(
         requested_fuel_mass = min(requested_fuel_mass, max(0.0, saved_fuel_mass))
     duration_s = max(1.0e-9, _command_float(command, "duration_s", 60.0))
     start_utc = utcgregorian_at(getattr(args, "_time_basis", None), t)
+    if not start_utc:
+        return _maneuver_failure_packet(
+            command,
+            t,
+            "missing_epoch",
+            "finite-burn planning requires an explicit UTCGregorian time basis",
+        )
     request = GmatFiniteBurnRequest(
         body_id=str(body.get("body_id", f"dynamic_{idx}")),
         x_km=x * position_scale / 100000.0,
@@ -1662,22 +1680,28 @@ def maneuver_plan_packet(
         axes=str(command.get("axes") or "VNB").strip() or "VNB",
         central_body=central_body,
         coordinate_system=str(command.get("coordinate_system") or "").strip(),
-        epoch=start_utc or "01 Jan 2026 00:00:00.000",
+        epoch=start_utc,
         samples=max(2, min(4096, _command_int(command, "samples", 64))),
     )
     try:
-        result = plan_finite_burn_subprocess(request, timeout=getattr(args, "gmat_maneuver_timeout", 180.0))
-    except (GMATManeuverError, RuntimeError) as exc:
-        return {
-            "type": "maneuver_plan" if command_name == "plan_finite_burn" else "maneuver_commit",
-            "schema": "cde2.maneuver_plan.v1" if command_name == "plan_finite_burn" else "cde2.maneuver_commit.v1",
-            "ok": False,
-            "command": command_name,
-            "body_id": request.body_id,
-            "source_index": idx,
-            "time": t,
-            "error": str(exc),
-        }
+        backend = getattr(args, "_gmat_backend", None)
+        if backend is not None:
+            result = backend.plan_finite_burn(request, state_token=state_token)
+        elif not hasattr(args, "gmat_mode") and plan_finite_burn_subprocess is not _legacy_plan_finite_burn_subprocess:
+            result = plan_finite_burn_subprocess(
+                request,
+                timeout=getattr(args, "gmat_maneuver_timeout", 180.0),
+            )
+        else:
+            result = bridge_client_from_args(args).plan_finite_burn(
+                request,
+                state_token=state_token,
+            )
+    except Exception as exc:
+        failure = _maneuver_failure_from_exception(command, t, exc)
+        failure["body_id"] = request.body_id
+        failure["source_index"] = idx
+        return failure
 
     raw_samples = [
         {
@@ -1763,6 +1787,7 @@ def maneuver_plan_packet(
         tags["maneuver_active"] = True
         tags["maneuver_dry_mass_kg"] = request.dry_mass_kg
         tags["maneuver_fuel_mass_kg"] = remaining_fuel_kg
+        tags["maneuver_generation"] = _maneuver_generation(body) + 1
     packet.update(
         {
             "type": "maneuver_commit",
@@ -1776,6 +1801,275 @@ def maneuver_plan_packet(
         }
     )
     return packet
+
+
+def maneuver_state_token(
+    table: RailTable,
+    args: argparse.Namespace,
+    command: dict[str, Any],
+    dynamic_bodies: list[dict[str, Any]],
+    t: float,
+) -> str:
+    """Hash the WSL-owned state that a finite-burn result is allowed to update."""
+    idx = resolve_command_body_idx(table, dynamic_bodies, command)
+    body = next(
+        (item for item in dynamic_bodies if int(item.get("source_index", -1)) == idx),
+        None,
+    )
+    tags = body.get("tags") if isinstance(body, dict) and isinstance(body.get("tags"), dict) else {}
+    payload = {
+        "source_index": idx,
+        "body_id": body.get("body_id") if body is not None else None,
+        "time": float(t),
+        "state": dynamic_state_at(body, t) if body is not None else None,
+        "body_t0": body.get("t0") if body is not None else None,
+        "active_burn": body.get("active_burn") if body is not None else None,
+        "maneuver_generation": _maneuver_generation(body),
+        "dry_mass_kg": tags.get("maneuver_dry_mass_kg"),
+        "fuel_mass_kg": tags.get("maneuver_fuel_mass_kg"),
+        "command": {
+            key: command.get(key)
+            for key in (
+                "command", "body_id", "idx", "source_index", "duration_s",
+                "thrust_n", "isp_s", "dry_mass_kg", "fuel_mass_kg",
+                "direction", "axes", "central_body", "coordinate_system",
+                "samples", "burn_id",
+            )
+        },
+    }
+    encoded = json.dumps(
+        payload,
+        ensure_ascii=False,
+        allow_nan=False,
+        sort_keys=True,
+        separators=(",", ":"),
+    ).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()
+
+
+def _maneuver_generation(body: dict[str, Any] | None) -> int:
+    if not isinstance(body, dict):
+        return -1
+    tags = body.get("tags")
+    if not isinstance(tags, dict):
+        return 0
+    value = tags.get("maneuver_generation", 0)
+    if isinstance(value, bool):
+        return 0
+    try:
+        generation = int(value)
+    except (TypeError, ValueError, OverflowError):
+        return 0
+    return max(0, generation)
+
+
+def _bump_maneuver_generation(body: dict[str, Any]) -> int:
+    tags = body.setdefault("tags", {})
+    if not isinstance(tags, dict):
+        tags = {}
+        body["tags"] = tags
+    generation = _maneuver_generation(body) + 1
+    tags["maneuver_generation"] = generation
+    return generation
+
+
+class ManeuverWorker:
+    """Single-slot GMAT worker that never mutates live runtime state off-thread."""
+
+    def __init__(self) -> None:
+        self._pending: Future[tuple[dict[str, Any] | None, dict[str, Any] | None]] | None = None
+        self._thread: threading.Thread | None = None
+        self._closed = False
+        self._token = ""
+        self._command: dict[str, Any] | None = None
+        self._request_time = 0.0
+        self._source_index = -1
+        self._generation = -1
+
+    def request(
+        self,
+        table: RailTable,
+        args: argparse.Namespace,
+        command: dict[str, Any],
+        dynamic_bodies: list[dict[str, Any]],
+        t: float,
+    ) -> bool:
+        # A completed result still owns the slot until the main thread pops it.
+        # Otherwise a second request could replace an uncommitted result and
+        # overwrite the token/generation metadata used for its stale check.
+        if self._closed or self._pending is not None:
+            return False
+        command_copy = copy.deepcopy(command)
+        bodies_copy = copy.deepcopy(dynamic_bodies)
+        request_token = maneuver_state_token(table, args, command_copy, dynamic_bodies, t)
+        self._token = request_token
+        self._command = command_copy
+        self._request_time = float(t)
+        self._source_index = resolve_command_body_idx(table, dynamic_bodies, command_copy)
+        live = next(
+            (
+                item
+                for item in dynamic_bodies
+                if int(item.get("source_index", -1)) == self._source_index
+            ),
+            None,
+        )
+        self._generation = _maneuver_generation(live)
+
+        def calculate() -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
+            packet = maneuver_plan_packet(
+                table,
+                args,
+                command_copy,
+                bodies_copy,
+                t,
+                state_token=request_token,
+            )
+            idx = resolve_command_body_idx(table, bodies_copy, command_copy)
+            calculated = next(
+                (item for item in bodies_copy if int(item.get("source_index", -1)) == idx),
+                None,
+            )
+            return packet, calculated
+
+        pending: Future[tuple[dict[str, Any] | None, dict[str, Any] | None]] = Future()
+
+        def run() -> None:
+            if not pending.set_running_or_notify_cancel():
+                return
+            try:
+                result = calculate()
+            except BaseException as exc:
+                pending.set_exception(exc)
+            else:
+                pending.set_result(result)
+
+        self._pending = pending
+        self._thread = threading.Thread(
+            target=run,
+            name="gmat-maneuver",
+            daemon=True,
+        )
+        self._thread.start()
+        return True
+
+    def pop_ready(
+        self,
+        table: RailTable,
+        args: argparse.Namespace,
+        dynamic_bodies: list[dict[str, Any]],
+        current_t: float,
+    ) -> dict[str, Any] | None:
+        pending = self._pending
+        command = self._command
+        if pending is None or command is None or not pending.done():
+            return None
+        try:
+            try:
+                packet, calculated = pending.result()
+            except Exception as exc:
+                failure = _maneuver_failure_from_exception(command, self._request_time, exc)
+                failure["source_index"] = self._source_index
+                return failure
+            if packet is None or not packet.get("ok") or packet.get("type") != "maneuver_commit":
+                return packet
+            idx = self._source_index
+            live = next(
+                (item for item in dynamic_bodies if int(item.get("source_index", -1)) == idx),
+                None,
+            )
+            current_token = (
+                maneuver_state_token(
+                    table,
+                    args,
+                    command,
+                    dynamic_bodies,
+                    self._request_time,
+                )
+                if live is not None
+                else ""
+            )
+            if (
+                live is None
+                or calculated is None
+                or live.get("body_id") != calculated.get("body_id")
+                or _maneuver_generation(live) != self._generation
+                or current_token != self._token
+            ):
+                return _maneuver_failure_packet(
+                    command,
+                    current_t,
+                    "stale_result",
+                    "runtime body state or maneuver generation changed while GMAT was calculating",
+                )
+            for key in ("active_burn", "state", "t0"):
+                if key in calculated:
+                    live[key] = copy.deepcopy(calculated[key])
+            live_tags = live.get("tags")
+            calculated_tags = calculated.get("tags")
+            if isinstance(live_tags, dict) and isinstance(calculated_tags, dict):
+                for key in (
+                    "active_burn_id", "maneuver_active", "maneuver_dry_mass_kg",
+                    "maneuver_fuel_mass_kg", "maneuver_generation",
+                ):
+                    if key in calculated_tags:
+                        live_tags[key] = copy.deepcopy(calculated_tags[key])
+            return packet
+        finally:
+            self._pending = None
+            self._thread = None
+            self._command = None
+            self._token = ""
+            self._source_index = -1
+            self._generation = -1
+
+    def close(self) -> None:
+        self._closed = True
+        pending = self._pending
+        if pending is not None and not pending.done():
+            pending.cancel()
+
+
+def _maneuver_failure_packet(
+    command: dict[str, Any],
+    t: float,
+    code: str,
+    message: str,
+) -> dict[str, Any]:
+    commit = command.get("command") == "commit_finite_burn"
+    return {
+        "type": "maneuver_commit" if commit else "maneuver_plan",
+        "schema": "cde2.maneuver_commit.v1" if commit else "cde2.maneuver_plan.v1",
+        "ok": False,
+        "command": command.get("command"),
+        "body_id": command.get("body_id"),
+        "source_index": command.get("source_index", command.get("idx")),
+        "time": float(t),
+        "code": code,
+        "error": message,
+    }
+
+
+def _maneuver_failure_from_exception(
+    command: dict[str, Any],
+    t: float,
+    exc: Exception,
+) -> dict[str, Any]:
+    """Normalize bridge/worker failures without ever touching runtime state."""
+    if not isinstance(exc, BridgeClientError):
+        return _maneuver_failure_packet(command, t, "bridge_failure", str(exc))
+
+    bridge_code = exc.code
+    code = "stale_result" if bridge_code == "state_token_mismatch" else bridge_code
+    failure = _maneuver_failure_packet(command, t, code, str(exc))
+    failure["retryable"] = exc.retryable
+    failure["http_status"] = exc.status
+    details = dict(exc.details)
+    if bridge_code == "state_token_mismatch":
+        details.setdefault("bridge_code", bridge_code)
+    if details:
+        failure["details"] = details
+    return failure
 
 
 def apply_future_settings(args: argparse.Namespace, command: dict[str, Any]) -> bool:
@@ -1896,6 +2190,8 @@ def run(args: argparse.Namespace) -> None:
                     seek.target_time,
                     dynamic_runtime,
                 )
+                for dynamic_body in dynamic_bodies:
+                    _bump_maneuver_generation(dynamic_body)
                 last_dynamic_t = seek.target_time
                 timing_snapshot = timing.set_paused(True) if seek.pause_after else timing.snapshot()
                 packet = runtime_seek_packet(
@@ -1910,6 +2206,8 @@ def run(args: argparse.Namespace) -> None:
                 pacer.reset(seek.target_time, timing_snapshot)
                 return packet, seek.target_time
 
+            maneuver_worker = ManeuverWorker()
+
             def process_commands(t: float, states: list[tuple[float, float, float, float, float, float]]) -> tuple[bool, bool, bool, bool, bool, float | None]:
                 settings_changed = False
                 topology_changed = False
@@ -1917,6 +2215,12 @@ def run(args: argparse.Namespace) -> None:
                 maneuver_changed = False
                 timing_changed = False
                 seek_target: float | None = None
+                completed = maneuver_worker.pop_ready(table, args, dynamic_bodies, t)
+                if completed is not None:
+                    sink.write(completed)
+                    maneuver_changed = bool(
+                        completed.get("ok") and completed.get("type") == "maneuver_commit"
+                    )
                 pending: list[tuple[dict[str, Any], RuntimeCommandRequest | None]] = [
                     (command, None) for command in sink.pop_commands()
                 ]
@@ -1940,12 +2244,28 @@ def run(args: argparse.Namespace) -> None:
                         elif apply_set_visual_command(table, args, command, dynamic_bodies):
                             visual_changed = True
                         else:
-                            plan_packet = maneuver_plan_packet(table, args, command, dynamic_bodies, t)
-                            if plan_packet is not None:
-                                sink.write(plan_packet)
-                                response = plan_packet
-                                if plan_packet.get("ok") and plan_packet.get("type") == "maneuver_commit":
-                                    maneuver_changed = True
+                            command_name = command.get("command")
+                            if command_name in {"plan_finite_burn", "commit_finite_burn"}:
+                                if maneuver_worker.request(table, args, command, dynamic_bodies, t):
+                                    response = {
+                                        "type": "maneuver_status",
+                                        "schema": "cde2.maneuver_status.v1",
+                                        "ok": True,
+                                        "queued": True,
+                                        "command": command_name,
+                                        "body_id": command.get("body_id"),
+                                        "source_index": command.get("source_index", command.get("idx")),
+                                        "time": float(t),
+                                    }
+                                    sink.write(response)
+                                else:
+                                    response = _maneuver_failure_packet(
+                                        command,
+                                        t,
+                                        "queue_full",
+                                        "another finite-burn calculation is already pending",
+                                    )
+                                    sink.write(response)
                     if responder is not None:
                         if response is None:
                             response = runtime_seek_packet(ok=False, error="unsupported runtime command")
@@ -2087,6 +2407,7 @@ def run(args: argparse.Namespace) -> None:
                     t = min(t + timing.snapshot().dt_out, t_end)
             finally:
                 drain_control_statuses()
+                maneuver_worker.close()
                 if future_worker is not None:
                     packet = future_worker.pop_ready(wait=True)
                     if packet is not None:
@@ -2123,7 +2444,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--dynamic-max-step", type=float, default=60.0, help="Maximum integration step for web-created dynamic bodies, in seconds.")
     parser.add_argument("--dynamic-softening", type=float, default=0.0, help="Gravity softening length for dynamic bodies, in rail distance units.")
     parser.add_argument("--no-dynamic-gravity", dest="dynamic_gravity", action="store_false", help="Use constant-velocity overlays for web-created bodies.")
-    parser.add_argument("--gmat-maneuver-timeout", type=float, default=180.0, help="GMAT finite-burn subprocess timeout in seconds.")
+    add_gmat_bridge_arguments(parser)
     parser.set_defaults(dynamic_gravity=True)
     parser.add_argument("--mode", choices=("stdout", "file", "tcp", "udp"), default="stdout")
     parser.add_argument("--output", default=str(DEFAULT_OUTPUT), help="File output path.")

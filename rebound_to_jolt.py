@@ -22,6 +22,8 @@ from pathlib import Path
 from typing import Any, Iterable
 
 from future_wire import binary_envelope, encode_future_trails_arrays, maybe_encode_future_packet, should_write_binary_future
+from gmat_bridge_runtime import add_gmat_bridge_arguments, bridge_client_from_args
+from cde2_gmat_bridge.client import BridgeClientError
 from runtime_timing import (
     RealtimePacer,
     RuntimeCommandRequest,
@@ -828,19 +830,18 @@ def gmat_future_trails_packet(sim: Any, args: argparse.Namespace, copy_sim: bool
     if not initial_states:
         raise RuntimeError("GMAT future backend found no eligible dynamic bodies")
 
-    from gmat_future import predict_point_mass_relative
+    gmat_epoch = utcgregorian_at(getattr(args, "_time_basis", None), t0) or str(
+        getattr(args, "future_gmat_epoch", "") or ""
+    ).strip()
+    if not gmat_epoch:
+        raise RuntimeError(
+            "GMAT bridge future prediction requires stream time_basis or --future-gmat-epoch"
+        )
 
-    gmat_epoch = utcgregorian_at(getattr(args, "_time_basis", None), t0) or getattr(
-        args,
-        "future_gmat_epoch",
-        "01 Jan 2026 00:00:00.000",
-    )
-
-    relative_points = predict_point_mass_relative(
+    relative_points = bridge_client_from_args(args).predict_point_mass_relative(
         initial_states,
         horizon,
         samples,
-        gmat_dir=getattr(args, "future_gmat_dir", DEFAULT_GMAT_DIR),
         central_body=getattr(args, "future_gmat_central_body", "Earth"),
         coordinate_system=getattr(args, "future_gmat_coordinate_system", ""),
         epoch=gmat_epoch,
@@ -894,13 +895,32 @@ def gmat_future_trails_packet(sim: Any, args: argparse.Namespace, copy_sim: bool
 def future_trails_packet(sim: Any, args: argparse.Namespace, copy_sim: bool = True) -> dict[str, Any] | None:
     backend = str(getattr(args, "future_backend", "native") or "native").lower()
     if backend in ("gmat", "auto"):
-        try:
-            return gmat_future_trails_packet(sim, args, copy_sim=copy_sim)
-        except Exception as exc:
-            if backend == "gmat":
-                print(f"[rebound_to_jolt] GMAT future backend unavailable: {exc}", file=sys.stderr)
-            if backend == "gmat" and not getattr(args, "future_gmat_fallback", True):
-                return None
+        suppressed = getattr(args, "_gmat_future_suppressed", None)
+        if suppressed is None:
+            try:
+                result = gmat_future_trails_packet(sim, args, copy_sim=copy_sim)
+                setattr(args, "_gmat_future_degraded", None)
+                return result
+            except Exception as exc:
+                if isinstance(exc, BridgeClientError):
+                    setattr(
+                        args,
+                        "_gmat_future_degraded",
+                        {
+                            "code": exc.code,
+                            "status": exc.status,
+                            "retryable": exc.retryable,
+                            "message": exc.message,
+                        },
+                    )
+                    if exc.status in (401, 409):
+                        setattr(args, "_gmat_future_suppressed", exc.code)
+                if backend == "gmat":
+                    print(f"[rebound_to_jolt] GMAT future backend unavailable: {exc}", file=sys.stderr)
+                if backend == "gmat" and getattr(args, "gmat_future_fallback", "native") != "native":
+                    return None
+        elif backend == "gmat" and getattr(args, "gmat_future_fallback", "native") != "native":
+            return None
     return native_future_trails_packet(sim, args, copy_sim=copy_sim)
 
 
@@ -1449,16 +1469,23 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--future-workers", type=int, default=1, help="Accepted for launcher parity; native REBOUND future prediction uses one simulation copy.")
     parser.add_argument("--future-wire-format", choices=("auto", "json", "binary"), default="json", help="Wire format for future_trails on TCP.")
     parser.add_argument("--future-backend", choices=("native", "gmat", "auto"), default="native", help="Future trail backend for REBOUND streams.")
-    parser.add_argument("--future-gmat-dir", default=str(DEFAULT_GMAT_DIR), help="GMAT install directory used by --future-backend gmat.")
+    parser.add_argument("--future-gmat-dir", default=str(DEFAULT_GMAT_DIR), help=argparse.SUPPRESS)
     parser.add_argument("--future-gmat-central-body", default="Earth", help="GMAT central body for dynamic future prediction.")
     parser.add_argument("--future-gmat-central-index", type=int, default=-1, help="REBOUND particle index of the GMAT central body; -1 auto-detects by name.")
     parser.add_argument("--future-gmat-coordinate-system", default="", help="GMAT coordinate system for initial relative states; default follows central body.")
-    parser.add_argument("--future-gmat-epoch", default="01 Jan 2026 00:00:00.000", help="GMAT UTCGregorian epoch used by future prediction.")
+    parser.add_argument("--future-gmat-epoch", default="", help="Explicit GMAT UTCGregorian epoch when stream time_basis is unavailable.")
     parser.add_argument("--future-gmat-units", choices=("auto", "cm", "m", "km"), default="auto", help="REBOUND position/velocity units for GMAT conversion.")
     parser.add_argument("--future-gmat-groups", default="ship,probe,debris", help="Comma-separated body groups predicted by GMAT, or 'all'.")
     parser.add_argument("--future-gmat-accuracy", type=float, default=1.0e-10, help="GMAT PrinceDormand78 accuracy.")
-    parser.add_argument("--no-future-gmat-fallback", dest="future_gmat_fallback", action="store_false", help="Do not fall back to native prediction if GMAT prediction fails.")
-    parser.set_defaults(future_gmat_fallback=True)
+    add_gmat_bridge_arguments(parser)
+    parser.add_argument(
+        "--no-future-gmat-fallback",
+        dest="gmat_future_fallback",
+        action="store_const",
+        const="disabled",
+        default=argparse.SUPPRESS,
+        help=argparse.SUPPRESS,
+    )
     # --- 输出模式 ---
     parser.add_argument("--mode", choices=("stdout", "file", "tcp", "udp"), default="stdout",
                         help="输出模式：stdout（默认）、file、tcp、udp。")
