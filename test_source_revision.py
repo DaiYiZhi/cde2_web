@@ -94,11 +94,6 @@ def _fake_run_git(root: Path, *args: str) -> str:
             if current != snapshot.get(name):
                 lines.append(f" M {name}" if current is not None else f" D {name}")
         return "\n".join(lines) + ("\n" if lines else "")
-    if len(args) == 2 and args[0] == "show" and args[1].startswith("HEAD:"):
-        name = args[1][len("HEAD:") :]
-        content = snapshot[name]
-        assert isinstance(content, bytes)
-        return content.decode("utf-8")
     raise AssertionError(f"unexpected fake Git command: {args!r}")
 
 
@@ -113,34 +108,15 @@ def _use_disposable_fixture_git(monkeypatch: pytest.MonkeyPatch) -> None:
 def _repository(tmp_path: Path) -> tuple[Path, str]:
     root = tmp_path / "repo"
     root.mkdir()
-    (root / ".codex").mkdir()
-    (root / ".codex" / "config.toml").write_text(
-        'approval_policy = "on-request"\n', encoding="utf-8"
-    )
     (root / "runtime.py").write_text("VALUE = 1\n", encoding="utf-8")
-    revision = _fake_commit(root, ".codex/config.toml", "runtime.py")
+    revision = _fake_commit(root, "runtime.py")
     return root, revision
 
 
-def test_git_source_revision_only_ignores_the_two_personal_codex_lines(tmp_path: Path) -> None:
+def test_git_source_revision_marks_tracked_changes_dirty(tmp_path: Path) -> None:
     root, commit = _repository(tmp_path)
-    config = root / ".codex" / "config.toml"
-    config.write_text(
-        'approval_policy = "on-request"\n'
-        'model_verbosity = "high"\n'
-        'model_reasoning_summary = "auto"\n',
-        encoding="utf-8",
-    )
-    assert git_source_revision(root) == f"{commit}-dirty"
-    assert git_source_revision(root, allow_personal_codex_config=True) == commit
-
-    config.write_text(config.read_text(encoding="utf-8") + 'unrelated = "change"\n', encoding="utf-8")
-    assert git_source_revision(root, allow_personal_codex_config=True) == f"{commit}-dirty"
-
-    repository = _FAKE_REPOSITORIES[root.resolve()]
-    _fake_checkout(root, str(repository["head"]), ".codex/config.toml")
     (root / "runtime.py").write_text("VALUE = 2\n", encoding="utf-8")
-    assert git_source_revision(root, allow_personal_codex_config=True) == f"{commit}-dirty"
+    assert git_source_revision(root) == f"{commit}-dirty"
     assert source_revision_state(f"{commit}-dirty") == (commit, "dirty")
 
 

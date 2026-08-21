@@ -17,6 +17,7 @@ ROOT_EXCLUDED_NAMES = {
     ".git",
     ".conda",
     ".claude",
+    ".codex",
     ".mypy_cache",
     ".pytest_cache",
     ".ruff_cache",

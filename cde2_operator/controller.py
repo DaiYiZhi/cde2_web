@@ -1144,7 +1144,7 @@ def _open_path(path: Path) -> None:
 
 
 def _git_revision(root: Path) -> str:
-    return git_source_revision(root, allow_personal_codex_config=True)
+    return git_source_revision(root)
 
 
 def _service_signature(status: Mapping[str, Any]) -> tuple[Any, ...]:

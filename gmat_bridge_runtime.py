@@ -55,10 +55,7 @@ class RuntimeGmatBridgeClient(GmatBridgeClient):
                 f"GMAT runtime {version.gmat_release!r} does not match {self.expected_gmat_version!r}",
                 status=409,
             )
-        local_revision = git_source_revision(
-            self.source_root,
-            allow_personal_codex_config=os.name != "nt",
-        )
+        local_revision = git_source_revision(self.source_root)
         local_commit, local_state = source_revision_state(local_revision)
         worker_commit, worker_state = source_revision_state(version.source_revision)
         if local_state != "clean":

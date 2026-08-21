@@ -2,16 +2,11 @@
 
 The Windows worker and WSL runtime must execute the same committed source for
 state-changing GMAT operations.  A revision therefore includes a ``-dirty``
-marker whenever tracked or untracked source differs from ``HEAD``.  The WSL
-checkout has one deliberately local exception: the two Codex UI preferences
-in ``.codex/config.toml``.  They are ignored only when they are the *only*
-insertions in that file; staging the file or changing any other line keeps the
-checkout dirty.
+marker whenever tracked or untracked source differs from ``HEAD``.
 """
 
 from __future__ import annotations
 
-import difflib
 import hashlib
 import json
 import os
@@ -20,20 +15,12 @@ import subprocess
 from pathlib import Path
 
 
-_PERSONAL_CODEX_CONFIG_LINES = frozenset((
-    'model_verbosity = "high"',
-    'model_reasoning_summary = "auto"',
-))
 SOURCE_ROOT_ENV = "CDE2_SOURCE_ROOT"
 RUNTIME_ROOT_ENV = "CDE2_RUNTIME_ROOT"
 SOURCE_REVISION_ENV = "CDE2_SOURCE_REVISION_SNAPSHOT"
 
 
-def git_source_revision(
-    root: Path,
-    *,
-    allow_personal_codex_config: bool = False,
-) -> str:
+def git_source_revision(root: Path) -> str:
     """Return ``HEAD``, ``HEAD-dirty``, or ``HEAD-unknown-status``.
 
     An empty string means that ``HEAD`` itself could not be resolved.  Unknown
@@ -43,36 +30,24 @@ def git_source_revision(
 
     requested_root = root.resolve()
     root, runtime_shadow = _authoritative_source_context(requested_root)
-    revision = _live_git_source_revision(
-        root,
-        allow_personal_codex_config=allow_personal_codex_config,
-    )
+    revision = _live_git_source_revision(root)
     if not runtime_shadow:
         return revision
 
-    verification_revision = (
-        revision
-        if allow_personal_codex_config
-        else _live_git_source_revision(root, allow_personal_codex_config=True)
-    )
     manifest_valid, manifest_revision = _shadow_matches_manifest(requested_root, root)
     snapshot = os.environ.get(SOURCE_REVISION_ENV, "").strip() or manifest_revision
     if (
         not snapshot
-        or verification_revision != snapshot
+        or revision != snapshot
         or manifest_revision != snapshot
         or not manifest_valid
     ):
-        commit, _state = source_revision_state(snapshot or verification_revision or revision)
+        commit, _state = source_revision_state(snapshot or revision)
         return f"{commit}-unknown-status" if commit else ""
     return revision
 
 
-def _live_git_source_revision(
-    root: Path,
-    *,
-    allow_personal_codex_config: bool,
-) -> str:
+def _live_git_source_revision(root: Path) -> str:
     try:
         revision = _run_git(root, "rev-parse", "HEAD").strip()
     except (OSError, subprocess.SubprocessError):
@@ -87,17 +62,7 @@ def _live_git_source_revision(
     except (OSError, subprocess.SubprocessError):
         return f"{revision}-unknown-status" if revision else ""
 
-    dirty = list(status)
-    if allow_personal_codex_config and dirty:
-        dirty = [
-            line
-            for line in dirty
-            if not (
-                line == " M .codex/config.toml"
-                and _only_personal_codex_config_insertions(root)
-            )
-        ]
-    return f"{revision}-dirty" if revision and dirty else revision
+    return f"{revision}-dirty" if revision and status else revision
 
 
 def source_revision_state(revision: str) -> tuple[str, str]:
@@ -111,36 +76,6 @@ def source_revision_state(revision: str) -> tuple[str, str]:
     if value.endswith("-dirty"):
         return value[: -len("-dirty")], "dirty"
     return value, "clean"
-
-
-def _only_personal_codex_config_insertions(root: Path) -> bool:
-    path = root / ".codex" / "config.toml"
-    try:
-        committed = _run_git(root, "show", "HEAD:.codex/config.toml")
-        working = path.read_text(encoding="utf-8")
-    except (OSError, UnicodeError, subprocess.SubprocessError):
-        return False
-
-    committed_lines = committed.splitlines()
-    working_lines = working.splitlines()
-    inserted: list[str] = []
-    matcher = difflib.SequenceMatcher(
-        None,
-        committed_lines,
-        working_lines,
-        autojunk=False,
-    )
-    for opcode, _a0, _a1, b0, b1 in matcher.get_opcodes():
-        if opcode == "equal":
-            continue
-        if opcode != "insert":
-            return False
-        inserted.extend(working_lines[b0:b1])
-    return (
-        bool(inserted)
-        and len(inserted) == len(set(inserted))
-        and set(inserted).issubset(_PERSONAL_CODEX_CONFIG_LINES)
-    )
 
 
 def _run_git(root: Path, *args: str) -> str:

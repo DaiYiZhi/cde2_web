@@ -38,9 +38,12 @@ DEFAULT_WSL_STATE_ROOT = Path.home() / ".local" / "state" / "cde2_web"
 EXPECTED_WSL_SOURCE_ROOT = Path("/mnt/d/Code/cde2_web")
 SHARED_WINDOWS_FILESYSTEMS = frozenset(("9p", "drvfs", "fuseblk"))
 SOURCE_EXCLUDED_DIRECTORIES = frozenset((
+    ".claude",
+    ".codex",
     ".git",
     ".conda",
     ".venv",
+    ".vscode",
     ".worktrees",
     "node_modules",
     "third_party",
@@ -926,7 +929,7 @@ def prepare_wsl_workspace(source_root: Path) -> Path:
     from source_revision import git_source_revision
 
     with _wsl_sync_lock(state_root):
-        revision_before = git_source_revision(source_root, allow_personal_codex_config=True)
+        revision_before = git_source_revision(source_root)
         if not revision_before:
             raise DevError("Windows git.exe could not resolve the authoritative source revision")
         workspace = sync_wsl_workspace(
@@ -935,7 +938,7 @@ def prepare_wsl_workspace(source_root: Path) -> Path:
             source_revision=revision_before,
             _lock_held=True,
         )
-        revision_after = git_source_revision(source_root, allow_personal_codex_config=True)
+        revision_after = git_source_revision(source_root)
         if revision_after != revision_before:
             raise DevError(
                 "the Windows source changed while it was being synchronized; rerun the command "

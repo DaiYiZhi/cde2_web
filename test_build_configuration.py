@@ -46,6 +46,20 @@ def _read(path: Path) -> str:
     return path.read_text(encoding="utf-8-sig")
 
 
+def test_local_agent_and_editor_state_is_excluded() -> None:
+    ignore_rules = {
+        line.strip()
+        for line in _read(ROOT / ".gitignore").splitlines()
+        if line.strip() and not line.lstrip().startswith("#")
+    }
+    for name in (".codex", ".vscode"):
+        check(f"/{name}/" in ignore_rules, f"Git ignores root-local {name} state")
+
+    for name in (".claude", ".codex", ".vscode"):
+        check(name in dev.SOURCE_EXCLUDED_DIRECTORIES, f"shadow sync excludes {name} state")
+        check(name in package_source.ROOT_EXCLUDED_NAMES, f"source package excludes {name} state")
+
+
 def test_build_entries_have_no_machine_absolute_paths() -> None:
     violations = []
     for path in BUILD_ENTRY_FILES:
@@ -142,6 +156,9 @@ def test_hybrid_workspace_policy_is_enforced() -> None:
     check(dev._source_file_allowed(Path("frontend/src/App.vue")), "portable frontend source enters the shadow")
     check(dev._source_file_allowed(Path("temp/inputs/many_body.bin")), "tracked input fixtures enter the shadow")
     for blocked in (
+        ".claude/settings.local.json",
+        ".codex/config.toml",
+        ".vscode/settings.json",
         "node_modules/pkg/index.js",
         ".venv/bin/python",
         "temp/build/linux/native.o",
@@ -164,14 +181,6 @@ def test_hybrid_workspace_policy_is_enforced() -> None:
     check((ROOT / "tools" / "wsl-bin" / "git").is_file(), "tracked WSL Git guard exists")
     check("[AllowEmptyString()]" in wrapper, "PowerShell accepts empty forwarded argv values")
     check("value_with_sentinel" in shell, "Bash preserves trailing newlines in forwarded argv values")
-
-    vscode = json.loads(_read(ROOT / ".vscode" / "settings.json"))
-    profile = vscode["terminal.integrated.profiles.windows"]["CDE2 Debian WSL"]
-    check(
-        profile["args"][-2:] == ["bash", "/mnt/d/Code/cde2_web/tools/wsl-shell.sh"],
-        "VS Code launches the tracked WSL shell without nested quoting",
-    )
-
 
 def test_nested_driver_command_maps_shadow_back_to_source() -> None:
     source_root = ROOT / "source-authority-fixture"
@@ -210,8 +219,17 @@ def test_shadow_sync_is_authoritative_and_fail_closed() -> None:
 
         source_file = source_root / "runtime.py"
         source_file.write_text("trusted-code\n", encoding="utf-8")
+        local_state_names = (".claude", ".codex", ".vscode")
+        for name in local_state_names:
+            local_state = source_root / name
+            local_state.mkdir()
+            (local_state / "local-state.json").write_text("{}\n", encoding="utf-8")
         runtime_root = dev.sync_wsl_workspace(source_root, state_root, source_revision="abc-dirty")
         destination = runtime_root / "runtime.py"
+        check(
+            all(not (runtime_root / name).exists() for name in local_state_names),
+            "shadow sync omits local agent and editor state",
+        )
 
         source_stat = source_file.stat()
         source_file.write_text("changed-code\n", encoding="utf-8")
@@ -299,7 +317,8 @@ def test_source_package_excludes_downloaded_ephemeris() -> None:
         nested.mkdir()
         for suffix in (".tm", ".tf", ".ti"):
             (nested / f"local{suffix}").write_bytes(b"kernel")
-        for local_state in (".claude", ".worktrees", ".pytest_cache"):
+        local_state_names = (".claude", ".codex", ".vscode", ".worktrees", ".pytest_cache")
+        for local_state in local_state_names:
             path = source_root / local_state
             path.mkdir()
             (path / "local-state.txt").write_text("ignored\n", encoding="utf-8")
@@ -312,8 +331,8 @@ def test_source_package_excludes_downloaded_ephemeris() -> None:
             "source package excludes nested SPICE text kernels",
         )
         check(
-            all(not (stage / name).exists() for name in (".claude", ".worktrees", ".pytest_cache")),
-            "source package excludes local agent, worktree, and test-cache state",
+            all(not (stage / name).exists() for name in local_state_names),
+            "source package excludes local agent, editor, worktree, and test-cache state",
         )
 
 
@@ -371,21 +390,6 @@ def test_windows_gmat_worker_launcher_is_loopback_and_user_scoped() -> None:
     check(probe_match is not None and not re.search(r"\s", probe_match.group(1)), "PowerShell bridge Python -c probe survives PowerShell 5.1 argument joining")
     probe = probe_match.group(1)
     check("sys.version_info[:2]!=(3,11)" in probe and "__import__('aiohttp')" in probe and "__import__('numpy')" in probe, "PowerShell bridge wrapper verifies Python 3.11 with aiohttp and numpy")
-    vscode = json.loads(_read(ROOT / ".vscode" / "settings.json"))
-    check("python.defaultInterpreterPath" not in vscode, "Windows VS Code does not select a Linux interpreter as a local executable")
-    check(vscode["python.terminal.activateEnvironment"] is False, "Windows VS Code does not auto-activate a native Python environment")
-    check(vscode["terminal.integrated.defaultProfile.windows"] == "CDE2 Debian WSL", "VS Code defaults project terminals to Debian WSL")
-    terminal = vscode["terminal.integrated.profiles.windows"]["CDE2 Debian WSL"]
-    joined_arguments = " ".join(terminal["args"])
-    shell = _read(ROOT / "tools" / "wsl-shell.sh")
-    check(
-        "wsl.exe" in terminal["path"].lower()
-        and "/mnt/d/Code/cde2_web/tools/wsl-shell.sh" in joined_arguments
-        and "conda_env=cde2-wsl" in shell,
-        "VS Code terminal activates the Linux Conda environment through the tracked shell",
-    )
-
-
 def test_jolt_driver_uses_linux_shadow_artifacts_and_cmake_discovery() -> None:
     linux = dev.canonical_jolt_path(ROOT, "Release")
     check(linux == ROOT / "temp/bin/linux/Release/JoltConsumer", "Linux canonical Jolt path is stable")
@@ -547,6 +551,7 @@ def main() -> None:
     print("=" * 60)
     print("Build configuration tests")
     print("=" * 60)
+    test_local_agent_and_editor_state_is_excluded()
     test_build_entries_have_no_machine_absolute_paths()
     test_build_all_references_existing_scripts()
     test_build_all_has_no_unreal_parameters()
