@@ -1,0 +1,375 @@
+# CDE2 Runtime and Protocol Guide
+
+This document defines runtime ownership, component orchestration, persistent
+configuration, and wire-data behavior. The supported daily entry is the root
+Windows runner; component commands in this page are diagnostic interfaces, not
+an alternative startup workflow.
+
+For installation, use [windows-wsl-install.md](windows-wsl-install.md). For
+build/test policy, use [build-test.md](build-test.md).
+
+## Running the complete demo
+
+Build first, then start from the Windows source root:
+
+```powershell
+.\cde2.ps1 build
+.\cde2.ps1 start
+```
+
+`start` verifies the selected immutable installation and its matching GMAT
+worker. It stays in the foreground so `Ctrl+C` can stop components created by
+this run. To suppress browser launch:
+
+```powershell
+.\cde2.ps1 start -NoBrowser
+```
+
+From another PowerShell, an idempotent owned-process shutdown is:
+
+```powershell
+.\cde2.ps1 stop
+```
+
+Closing a browser tab does not stop the runtime. Runtime-input, toolchain, or
+configuration changes require a new `build`; changes limited to documentation
+or tests update source provenance but may reuse the same immutable payload.
+`start` never runs mutable source or silently rebuilds a stale payload.
+
+## Installed runtime model
+
+A build produces three deliberately separate locations:
+
+```text
+Windows source checkout
+  editable source + Windows Git authority only
+
+WSL XDG data
+  immutable Python/frontend/Jolt runtime payload, keyed by runtime digest
+
+Windows sibling cde2_runtime
+  current selection, launcher records, persistent user data, mutable cache,
+  and local source packages
+```
+
+On the current workstation, the default Windows root is
+`D:\Code\cde2_runtime`. The installed dispatcher is
+`D:\Code\cde2_runtime\cde2-runtime.ps1`; root `cde2.ps1` validates source/build
+freshness before delegating to it. Mutable Operator state remains in native WSL
+per-checkout state, not inside the immutable payload. Installed-runtime
+ephemeris cache is also outside the payload, physically under
+`<InstallRoot>\temp\ephemeris` by default or `<TempRoot>\ephemeris` when
+explicitly overridden; `DataRoot` remains reserved for user-owned persistent
+data.
+
+## Startup sequence and readiness
+
+The Windows launcher first starts or reuses a compatible authenticated GMAT
+bridge. Compatibility requires GMAT R2026a and the exact runtime digest. A
+reused bridge remains externally owned and is not stopped by CDE2.
+
+The installed WSL runtime then starts the loopback Operator and invokes
+`workflow.startDemo`. The Operator performs fixed-port admission before
+starting anything, then starts and verifies components in this order:
+
+1. `JoltConsumer` binary listener on `127.0.0.1:7780`;
+2. `cde2.streams.binary`, using the installed `examples/inputs/many_body_100.bin`
+   and control port `127.0.0.1:7779`;
+3. Dashboard JSONL listener and HTTP/WebSocket server;
+4. `cde2.streams.rebound`, using the same example input, Dashboard data port
+   `127.0.0.1:7777`, and control port `127.0.0.1:7778`.
+
+The workflow is ready only after the Dashboard HTTP server, both control
+listeners, both stream connections, the Jolt client connection, and the GMAT
+bridge have been verified. The Windows launcher then opens the Dashboard and
+prints both URLs.
+
+If any step fails, only processes created by that workflow are rolled back, in
+reverse order. An unknown fixed-port owner is reported and left untouched. Do
+not change listeners to `0.0.0.0` or force-kill a process to bypass ownership
+checks.
+
+## Default endpoints
+
+| Address | Role | Protocol |
+|---|---|---|
+| `127.0.0.1:7777` | Dashboard stream listener | TCP JSONL |
+| `127.0.0.1:7778` | JSONL REBOUND runtime control | request/response JSON |
+| `127.0.0.1:7779` | binary REBOUND runtime control | request/response JSON |
+| `127.0.0.1:7780` | JoltConsumer stream listener | CDE2 binary frames |
+| `http://127.0.0.1:8787` | Operator UI/API | HTTP/WebSocket |
+| `http://127.0.0.1:8788` | Dashboard UI/stream | HTTP/WebSocket |
+| `http://127.0.0.1:8791/api/gmat/v1` | GMAT bridge | authenticated HTTP/JSON |
+
+Every endpoint is loopback-only.
+
+## Two independent demo chains
+
+The visualization chain is JSONL:
+
+```text
+cde2.streams.rebound
+  -> TCP JSONL :7777
+  -> cde2.dashboard
+  -> browser WebSocket :8788/ws
+```
+
+The collision chain is binary and independent:
+
+```text
+cde2.streams.binary
+  -> CDE2 binary frames :7780
+  -> JoltConsumer
+  -> authoritative contact/collision logs
+```
+
+REBOUND owns orbital integration and trajectory generation. Jolt owns physical
+contact/collision detection. Production events must not be inferred in Python
+or the Dashboard from distance thresholds, orbit crossings, table state, or a
+REBOUND-only callback.
+
+The current demo proves binary producer/Jolt readiness and logs versioned Jolt
+collision events in Jolt/Operator logs. Those events are not yet forwarded to
+the Dashboard event feed. This is a documented limitation, not a readiness
+failure.
+
+## Operator configuration and path semantics
+
+The active schema is v3. Its mutable default is:
+
+```text
+<per-checkout WSL state>/installed-runtime/operator/config-v3.wsl.json
+```
+
+The Operator persists configuration atomically. Existing v1/v2 files may be
+read once as migration sources; they are retained and never modified or
+deleted. Browser local storage contains UI preferences, not process commands or
+runtime authority.
+
+Portable relative paths resolve by prefix:
+
+- `examples/...` resolves inside the immutable payload's tracked examples;
+- `resources/...` resolves inside the immutable payload's tracked first-party
+  resources;
+- `third_party/ephemeris/kernels/...` resolves to the manifest-verified,
+  machine-local upstream kernel store under the selected EphemerisRoot
+  (default `<SourceRoot>\third_party\ephemeris`) and is exposed read-only to
+  ephemeris tooling;
+- `temp/ephemeris/...` resolves to disposable ephemeris cache: direct
+  source-maintainer commands use `<SourceRoot>\temp\ephemeris`, while the
+  installed runtime defaults to `<InstallRoot>\temp\ephemeris` and honors an
+  explicit `<TempRoot>\ephemeris` mapping;
+- `data/...` resolves inside the configured external persistent-data root and
+  must not be used as the automatic ephemeris cache;
+- `bin/...` resolves inside the immutable artifact root;
+- other relative component paths resolve inside the immutable app root.
+
+Do not edit files inside the payload to change a command. Use Operator config
+or rebuild the source that defines a default. Do not point a runtime component
+at an unverified kernel, a download `.part`, or an arbitrary file outside these
+roots.
+
+## Runtime controls and maneuvers
+
+The Dashboard sends typed commands through the stream store. Timing controls
+are forwarded to the configured JSONL and binary control listeners and include:
+
+- time scale;
+- output FPS;
+- pause/resume;
+- seek where the selected stream supports it;
+- create-body and maneuver commands;
+- future-trail parameters.
+
+Vue components must use `useStreamStore().sendCommand()` rather than write raw
+WebSocket payloads. A committed maneuver must reach the runtime that owns the
+dynamic entity, update authoritative state/velocity, and return in subsequent
+streamed state. Frontend-only offsets are previews.
+
+Maneuver frames are introduced in this order: inertial, selected-body-relative,
+then RTN (radial/tangential/normal). Kinematic SPICE rail bodies do not accept
+maneuvers.
+
+## JSONL stream protocol
+
+The visualization protocol contains one JSON object per line.
+
+### `init`
+
+An `init` packet defines the gravity constant, body metadata, and optional
+absolute-time basis:
+
+```json
+{
+  "type": "init",
+  "G": 6.6743e-11,
+  "bodies": [
+    {
+      "idx": 0,
+      "id": "Earth",
+      "m": 5.97219e24,
+      "r": 6378137.0,
+      "tags": {"group": "planet"}
+    }
+  ],
+  "time_basis": {
+    "type": "seconds_since_epoch",
+    "unit": "s",
+    "epoch_utcgregorian": "21 May 2026 00:00:00.000",
+    "epoch_et_seconds_tdb": 832723269.183,
+    "source": "spice"
+  }
+}
+```
+
+### `state`
+
+High-rate frames retain relative time:
+
+```json
+{
+  "type": "state",
+  "t": 12.5,
+  "bodies": [
+    {"idx": 0, "x": 0, "y": 0, "z": 0, "vx": 0, "vy": 0, "vz": 0}
+  ]
+}
+```
+
+Do not replace `t`/`time` with Unix timestamps or ISO 8601 strings. Absolute
+time is optional, low-frequency stream metadata in `time_basis`; CDE2-owned
+GMAT epochs use `UTCGregorian` in `epoch_utcgregorian`.
+
+### Future trails
+
+`future_trails` retains one browser packet shape whether generated from a
+copied REBOUND simulation or the GMAT bridge. GMAT prediction is appropriate
+only for eligible dynamic entities with known physical units and a clear
+central body. Large planetary and satellite bodies should remain on SPICE
+ephemeris rails. Future calculations remain asynchronous and bounded by
+`future_max_points`.
+
+### Replay fixtures
+
+Synthetic collision packets are allowed in explicitly documented
+`examples/replays/` or tests. They are fixtures, never production collision
+authority.
+
+## Binary Jolt protocol
+
+`cde2.streams.binary` emits compact trajectory frames consumed by
+`JoltConsumer`. It is not JSONL and must not be sent to port `7777`.
+`JoltConsumer` creates native bodies and emits versioned
+`cde2.jolt.collision_begin.v1` records from its contact listener. Binary
+framing and TCP behavior are release-gated by `tests/native/`; a missing or
+skipped native test is failure.
+
+## SPICE rails and dynamic overlays
+
+Large solar-system bodies should be converted to `CDE2TRK1` caches and sampled
+as kinematic bodies or trigger volumes. Dynamically created spacecraft, probes,
+debris, and player entities remain runtime-propagated.
+
+Upstream BSP/TLS inputs are not caches: their local authority is the ignored,
+read-only `third_party/ephemeris/kernels/` directory and every accepted file
+must match the tracked kernel manifest. CDE2-authored body constants remain in
+`resources/ephemeris/body_constants.json`. Conversion snapshots, REBOUND
+outputs, rail files, partial downloads, and tests use logical
+`temp/ephemeris/{outputs,rails,downloads,tests}` and may be deleted and rebuilt.
+They never enter the immutable payload, Git, or a source ZIP.
+
+For rail streams, `--dynamic-backend rebound` is the normal overlay backend.
+Rail bodies provide external gravity but remain kinematic. `rk4` and `constant`
+are fallback/debug modes. See
+[resources/ephemeris/README.md](../resources/ephemeris/README.md) for data
+preparation.
+
+## GMAT bridge boundary
+
+Only the dedicated Windows worker imports `gmatpy` or executes GMAT. The WSL
+runtime calls the authenticated loopback bridge for health/version, future
+prediction, and finite burns. The required runtime is fixed to R2026a.
+
+The Windows token is readable only by the current user. It is copied through
+stdin to the selected WSL user's `~/.config/cde2/gmat-bridge.token` with mode
+`0600`. Never put it in argv, a URL, logs, configuration payloads, manifests,
+packages, screenshots, or test fixtures.
+
+For manual batch studies, see [gmat_parallel.md](gmat_parallel.md). Batch
+`GmatConsole.exe` execution is not an Operator/bridge action.
+
+## Maintainer diagnostics
+
+The root commands remain preferred. When isolating a stream module, run it in
+the managed WSL shadow with an explicit source import path. For example, this
+prints JSONL to the terminal without starting the Dashboard:
+
+```powershell
+.\tools\wsl\run.ps1 -WorkspaceRoot $PWD.Path -DevArguments @(
+  "exec", "--", "bash", "-lc",
+  'export PYTHONPATH="$PWD/src"; exec python -m cde2.streams.rebound --input examples/inputs/many_body_100.bin --include-static-source --t-end 1 --dt-out 0.2 --mode stdout'
+)
+```
+
+To isolate the verified Jolt listener after a build:
+
+```powershell
+.\tools\wsl\run.ps1 -WorkspaceRoot $PWD.Path -DevArguments @(
+  "run-jolt", "--config", "Release", "--", "--port", "7780"
+)
+```
+
+These commands operate in the development shadow and do not represent the
+installed full-demo lifecycle. Do not use Linux Git or modify their working
+directory.
+
+## Frontend state boundaries
+
+- `stream` owns WebSocket/worker/reconnect/snapshot transport.
+- `workspace` owns persisted layout, viewer, trajectory, and popout state.
+- `runtime` owns timing, seek, maneuver, and create-body actions.
+- `events` owns the bounded event feed.
+- Panels are registered through typed `PANEL_MANIFEST` and the component map.
+- Popouts synchronize same-origin snapshots through `BroadcastChannel`.
+- Viewer geometry/appearance is independent of collision shape.
+
+Production frontend assets are served only from the selected immutable
+payload. There is no tracked root `static/`.
+
+## Troubleshooting
+
+### `start` says the build is stale
+
+Run the exact command it prints, normally:
+
+```powershell
+.\cde2.ps1 build -Config Release
+```
+
+Do not edit manifests or switch `current.json` manually.
+
+### A fixed port is occupied
+
+Run `cde2.ps1 stop`. If `doctor` still reports an owner, inspect that PID; CDE2
+will not stop it without ownership evidence.
+
+### Dashboard opens but shows no stream
+
+Inspect Operator state/logs for both `dashboard` and `streamer`. Complete
+`start` does not report ready until the JSONL producer connection is observed.
+
+### Jolt is ready but the Dashboard has no collision event
+
+This is the current documented limitation. Inspect Jolt/Operator logs for the
+authoritative event; Dashboard event routing is future work.
+
+### `import rebound` fails
+
+Follow the two sequential vendored installation steps in
+[windows-wsl-install.md](windows-wsl-install.md). Do not install PyPI
+`rebound`.
+
+### GMAT requests fail
+
+Run root `doctor` and check R2026a, worker/runtime digest, authenticated health,
+Windows token ACL, and WSL mode `0600`. Never print the token while diagnosing.

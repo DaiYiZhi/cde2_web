@@ -1,0 +1,102 @@
+{
+  "schema": "cde2.ephemeris-kernels.v1",
+  "authority": "NASA NAIF / JPL SPICE generic kernels",
+  "policy": {
+    "kernelFilesTrackedByGit": false,
+    "kernelFilesIncludedInSourceRelease": false,
+    "partialDownloadsRoot": "temp/ephemeris/downloads",
+    "verifiedKernelRoot": "third_party/ephemeris/kernels"
+  },
+  "kernels": [
+    {
+      "key": "asteroids_300",
+      "filename": "codes_300ast_20100725.bsp",
+      "kind": "SPK",
+      "role": "recommended",
+      "url": "https://naif.jpl.nasa.gov/pub/naif/generic_kernels/spk/asteroids/codes_300ast_20100725.bsp",
+      "bytes": 61864960,
+      "sha256": "7bb92faaadac29ec0b62aa96041a37c92ae24b9a5460de03d3fcaa2f63fe51f0"
+    },
+    {
+      "key": "de440",
+      "filename": "de440.bsp",
+      "kind": "SPK",
+      "role": "recommended",
+      "url": "https://naif.jpl.nasa.gov/pub/naif/generic_kernels/spk/planets/de440.bsp",
+      "bytes": 119799808,
+      "sha256": "a4ce9bf9b3282becc9f4b2ac3cebe03a2ae7599981aabd7265fd8482fff7c4b5"
+    },
+    {
+      "key": "de440s",
+      "filename": "de440s.bsp",
+      "kind": "SPK",
+      "role": "optional",
+      "url": "https://naif.jpl.nasa.gov/pub/naif/generic_kernels/spk/planets/de440s.bsp",
+      "bytes": 32726016,
+      "sha256": "c1c7feeab882263fc493a9d5a5b2ddd71b54826cdf65d8d17a76126b260a49f2"
+    },
+    {
+      "key": "jupiter_moons",
+      "filename": "jup365.bsp",
+      "kind": "SPK",
+      "role": "recommended",
+      "url": "https://naif.jpl.nasa.gov/pub/naif/generic_kernels/spk/satellites/jup365.bsp",
+      "bytes": 1136581632,
+      "sha256": "dbf016c01ba4d022154838000cf3f06962cf958ddc503a366f7fe8f81495c5cb"
+    },
+    {
+      "key": "mars_moons",
+      "filename": "mar099s.bsp",
+      "kind": "SPK",
+      "role": "recommended",
+      "url": "https://naif.jpl.nasa.gov/pub/naif/generic_kernels/spk/satellites/mar099s.bsp",
+      "bytes": 67594240,
+      "sha256": "997dc93ba640e476da7a494d2237dcdeb145e528db37be8ccee588c615e4e1ff"
+    },
+    {
+      "key": "naif0012",
+      "filename": "naif0012.tls",
+      "kind": "LSK",
+      "role": "recommended",
+      "url": "https://naif.jpl.nasa.gov/pub/naif/generic_kernels/lsk/naif0012.tls",
+      "bytes": 5257,
+      "sha256": "678e32bdb5a744117a467cd9601cd6b373f0e9bc9bbde1371d5eee39600a039b"
+    },
+    {
+      "key": "pluto_moons",
+      "filename": "plu060.bsp",
+      "kind": "SPK",
+      "role": "recommended",
+      "url": "https://naif.jpl.nasa.gov/pub/naif/generic_kernels/spk/satellites/plu060.bsp",
+      "bytes": 134239853,
+      "sha256": "4c1efe40911b24002ca60351afa3b04832190cbdd8cbd113f438091754421c5d"
+    },
+    {
+      "key": "saturn_moons",
+      "filename": "sat441.bsp",
+      "kind": "SPK",
+      "role": "recommended",
+      "url": "https://naif.jpl.nasa.gov/pub/naif/generic_kernels/spk/satellites/sat441.bsp",
+      "bytes": 661592064,
+      "sha256": "d7e444a9ba7a52b8f448ff0747030789524d2f0c1212e4e2bd7f5fc3c96444d5"
+    },
+    {
+      "key": "legacy_jup349",
+      "filename": "legacy/jup349.bsp",
+      "kind": "SPK",
+      "role": "legacy-unselected",
+      "url": null,
+      "bytes": 75799854,
+      "sha256": "0d20afd1e6a148baeea5daec91147bcc6d58922fec8c03962197dfd4e77a81cd"
+    },
+    {
+      "key": "legacy_sat459",
+      "filename": "legacy/sat459.bsp",
+      "kind": "SPK",
+      "role": "legacy-unselected",
+      "url": null,
+      "bytes": 399854,
+      "sha256": "cbfcfb7801f519e9dbf557263b4496360dfb2844a2f725f729b0e7f78ceef603"
+    }
+  ]
+}

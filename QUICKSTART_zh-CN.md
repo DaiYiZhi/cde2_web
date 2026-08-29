@@ -1,462 +1,256 @@
-# CDE2 Windows + Debian WSL 快速上手
+# CDE2 日常开发与运行指南
 
-> 这是一份面向 CDE2 使用者和贡献者的本地运行手册，主要回答：
-> **怎样启动、验证、停止和排查当前的 Windows + Debian WSL 版本？**
->
-> 本文不要求使用特定编辑器。Codex、VS Code 或普通 Windows PowerShell 都可以；
-> 但源码与 Git 必须在 Windows，Linux 命令必须由 Debian WSL 执行。
-
-## 使用前先看：当前受支持配置
-
-当前 runner 和环境检查会验证下面这套配置。它们是项目的受支持运行约定，
-不是某位用户的私有目录：
-
-| 项目 | 受支持配置 |
-|---|---|
-| Windows 源码与 Git 根目录 | `D:\Code\cde2_web` |
-| WSL 发行版 | `Debian` |
-| WSL 用户 | `codexdev` |
-| WSL 中的源码映射 | `/mnt/d/Code/cde2_web` |
-| Conda 环境 | `cde2-wsl` |
-| Anaconda 安装位置 | `/home/codexdev/.local/share/anaconda3` |
-| Linux 原生状态目录 | `/home/codexdev/.local/state/cde2_web` |
-
-主机还需要启用 WSL2，并把 Git for Windows 安装在默认位置
-`C:\Program Files\Git\cmd\git.exe`。Windows/WSL interop 必须可用，Windows 浏览器
-需要能够访问 WSL 的 loopback 服务。不要混用 Windows 与 Linux 的 Python 环境、
-`node_modules`、CMake build tree 或原生二进制。
-
-可以先在 Windows PowerShell 检查 WSL 配置：
+本文是 CDE2 协作者进行日常诊断、构建、测试、启动、停止和源码发布的唯一操作入口。所有公共命令都从 Windows 源码根目录执行，并统一通过：
 
 ```powershell
-wsl.exe --list --verbose
-wsl.exe -d Debian -u codexdev -- id -un
+.\cde2.ps1 <command>
 ```
 
-第二条应输出 `codexdev`。当前包装器尚未参数化发行版名和 WSL 用户。
+本文假定机器环境已经安装完成。首次配置 Windows、WSL2、两个 Conda 环境、前端依赖和 GMAT R2026a 时，只使用 [Windows + WSL2 手工安装](docs/windows-wsl-install.md)；项目不提供顶层 `setup` 或 `install` 命令。
 
-如果你的机器使用不同盘符、发行版、WSL 用户或 Conda 位置，当前脚本不会自动适配。
-不要只在命令中替换一个路径后继续运行；先按
-[`docs/wsl_development.md`](docs/wsl_development.md) 完成环境迁移，或让维护者一起修改并
-验证 runner、doctor 和相关测试。
+## 1. 先确认执行边界
 
-如果尚未克隆仓库，请在 Windows PowerShell 中执行：
+CDE2 将源码、上游原始数据、可重建缓存、构建状态、可运行安装和用户持久数据分开管理。不要在这些边界之间手工复制文件。
 
-```powershell
-$RepoRoot = "D:\Code\cde2_web"
-New-Item -ItemType Directory -Force -Path (Split-Path -Parent $RepoRoot) | Out-Null
-git clone https://github.com/DaiYiZhi/cde2_web.git $RepoRoot
-Set-Location -LiteralPath $RepoRoot
-```
-
-已经有仓库时不要再次克隆，直接从下面的日常启动步骤开始。
-
-## 最短版本：现在就启动
-
-### 1. 打开正确的项目目录
-
-在你使用的 Windows 编辑器中打开：
-
-```text
-D:\Code\cde2_web
-```
-
-不要从 UNC 路径、WSL 原生副本、OneDrive 或其他云同步目录启动。
-
-### 2. 在 Windows PowerShell 中运行
-
-先检查环境：
-
-```powershell
-$RepoRoot = "D:\Code\cde2_web"
-Set-Location -LiteralPath $RepoRoot
-.\tools\wsl-run.ps1 -DevArguments @("doctor", "--profile", "wsl")
-```
-
-只要最后显示 `0 failures`，就可以启动 Operator：
-
-```powershell
-.\tools\wsl-run.ps1 -DevArguments @("exec", "--", "python", "launcher.py")
-```
-
-这条命令会一直占用当前终端。终端保持运行是正常的，不要关闭它。
-
-### 3. 打开网页
-
-在 Windows 浏览器打开：
-
-```text
-http://127.0.0.1:8787
-```
-
-WSL 默认不会替你自动打开 Windows 浏览器，所以手工打开网址即可。
-
-### 4. 在 Operator 页面里这样点
-
-第一次体验可以保持默认配置：
-
-1. 进入左侧的“运行”页。
-2. 保持默认的 `REBOUND 动态积分`。
-3. 保持默认输入 `temp/inputs/many_body_100.bin`。
-4. 点击“启动实时可视化”。
-5. 等顶部的 `DB` 和 `STREAM` 显示“就绪”或“运行”。
-6. 点击“打开 Dashboard”。
-
-Dashboard 通常会打开在：
-
-```text
-http://127.0.0.1:8788
-```
-
-只看基础轨道可视化时，不需要启动 Jolt，也不需要启动 GMAT。
-
-## 怎样正确停止
-
-不要只关浏览器标签。关闭标签不会停止后台进程。
-
-- 只停止 Dashboard、Streamer、Jolt 等受管进程：点击 Operator 顶部的“停止全部”。
-- 停止所有受管进程并关闭 Operator：点击顶部的“关闭”。
-- 如果页面无法操作：回到启动 Operator 的 PowerShell 终端，按 `Ctrl+C`。
-- 如果单独启动过 Windows GMAT worker：还要在 GMAT worker 自己的 PowerShell
-  窗口按 `Ctrl+C`；Operator 不负责关闭这个独立 Windows 进程。
-
-## 平时到底在哪个终端做什么
-
-| 事情 | 在哪里做 |
-|---|---|
-| 打开项目、编辑文件 | Windows 编辑器，源码根为 `D:\Code\cde2_web` |
-| `git status`、提交、拉取、推送 | Windows PowerShell，源码根为 `D:\Code\cde2_web` |
-| 启动、检查、构建、测试 | Windows PowerShell 调用 `tools\wsl-run.ps1` |
-| Python、npm、CMake、Jolt 实际执行 | Debian WSL，由包装器自动处理 |
-| 查看 Operator 和 Dashboard | Windows 浏览器 |
-| 高精度 GMAT 功能 | 独立 Windows GMAT worker，可选 |
-
-你不需要每天手工进入 WSL。`tools\wsl-run.ps1` 会按当前受支持配置自动完成：
-
-```text
-D:\Code\cde2_web
-  -> /mnt/d/Code/cde2_web
-  -> Debian WSL 的 ext4 shadow
-  -> 在 Linux 环境中运行命令
-```
-
-默认 Linux shadow 位于：
-
-```text
-/home/codexdev/.local/state/cde2_web/workspace
-```
-
-它是自动生成的执行空间，不是第二个源码仓库，不要直接编辑。
-
-## 常用命令
-
-下面的命令都在 Windows PowerShell 中执行，并假定当前目录已经是
-`D:\Code\cde2_web`。每次打开新终端时，可以先运行：
-
-```powershell
-$RepoRoot = "D:\Code\cde2_web"
-Set-Location -LiteralPath $RepoRoot
-```
-
-### 环境体检
-
-```powershell
-.\tools\wsl-run.ps1 -DevArguments @("doctor", "--profile", "wsl")
-```
-
-如果 doctor 有 `FAIL`，先修复环境，不要继续启动。
-
-### 启动 Operator
-
-```powershell
-.\tools\wsl-run.ps1 -DevArguments @("exec", "--", "python", "launcher.py")
-```
-
-### 检查 Python 和前端源码
-
-```powershell
-.\tools\wsl-run.ps1 -DevArguments @("check", "--config", "Release")
-```
-
-它会检查 Python、Vue/TypeScript 和构建配置，测试产物只写入 Linux shadow。
-
-### 构建 Linux JoltConsumer
-
-```powershell
-.\tools\wsl-run.ps1 -DevArguments @("build-jolt", "--config", "Release")
-```
-
-只有要运行碰撞/接触事件，或者要做真正完整测试时才必须构建 Jolt。
-
-### 完整测试
-
-```powershell
-.\tools\wsl-run.ps1 -DevArguments @("build-jolt", "--config", "Release")
-.\tools\wsl-run.ps1 -DevArguments @("test", "--config", "Release", "--full")
-```
-
-顺序很重要。如果没有先构建 Jolt，`test --full` 可能跳过 native Jolt TCP e2e，
-但命令本身仍返回成功。验收时应检查输出，确认该 e2e 实际执行而不是 `SKIP`。
-
-### 安装或修复 Python 原生依赖
-
-```powershell
-.\tools\wsl-run.ps1 -DevArguments @("bootstrap-python")
-```
-
-这会在 Linux shadow 中安装 vendored REBOUND 和 REBOUNDx，不会在 Windows
-源码目录中创建 Python 环境。
-
-### 安装或修复前端依赖和测试浏览器
-
-```powershell
-.\tools\wsl-run.ps1 -DevArguments @("bootstrap-frontend")
-```
-
-这会在 Linux shadow 安装 `node_modules`，并在 Linux state root 下安装
-Playwright Chromium。不要在 Windows 中运行 `npm install`。
-
-### 更新正式前端静态文件
-
-只有修改了 `frontend/`，并且确实要更新 Git 跟踪的 `static/` 时才运行：
-
-```powershell
-.\tools\wsl-run.ps1 -DevArguments @("build-frontend")
-git diff -- static
-```
-
-`build-frontend` 是唯一会有意把 Linux 构建结果写回 Windows 源码树的命令。
-普通启动、`check` 和 `test` 都不应该修改 `static/`。
-
-## 首次创建或更新项目运行环境
-
-> 本节假定 WSL2、名为 `Debian` 的发行版、`codexdev` 用户和指定位置的 Anaconda
-> 已按前文准备完成；这里只创建或更新项目 Conda 环境与依赖。已有通过 doctor
-> 检查的环境通常不需要执行这一节。
-
-先确认机器符合前文的受支持配置：Debian 用户必须是 `codexdev`，Anaconda 必须
-安装在：
-
-```text
-/home/codexdev/.local/share/anaconda3
-```
-
-在 Windows PowerShell 中进入 Debian：
-
-```powershell
-wsl.exe -d Debian -u codexdev
-```
-
-然后在 Debian 中执行：
-
-```bash
-cd /mnt/d/Code/cde2_web
-export CDE2_WSL_STATE_ROOT="$HOME/.local/state/cde2_web"
-source "$HOME/.local/share/anaconda3/etc/profile.d/conda.sh"
-conda env create --file environment-wsl.yml
-conda activate cde2-wsl
-python scripts/dev.py bootstrap-python
-python scripts/dev.py bootstrap-frontend
-python scripts/dev.py doctor --profile wsl
-```
-
-由于包装器当前以 `codexdev` 运行，这里的 `$HOME` 实际是 `/home/codexdev`。
-
-如果 `cde2-wsl` 已经存在，只是 `environment-wsl.yml` 更新了，使用：
-
-```bash
-conda env update --name cde2-wsl --file environment-wsl.yml --prune
-conda activate cde2-wsl
-python scripts/dev.py bootstrap-python
-python scripts/dev.py bootstrap-frontend
-python scripts/dev.py doctor --profile wsl
-```
-
-完成后输入 `exit` 回到 Windows PowerShell。Anaconda 下载、校验和 Conda channel
-问题见 [`docs/wsl_development.md`](docs/wsl_development.md)。
-
-## Jolt 是什么时候用的
-
-JoltConsumer 负责碰撞和接触事件。只想看 Dashboard 和 REBOUND 轨道时可以不启动。
-
-需要特别注意：在本文对应版本中，默认“运行”页的 REBOUND + Dashboard JSONL
-数据链和 Jolt 是两条不同的运行路径。**单独启动 Jolt 不会自动让当前 Dashboard
-出现碰撞事件。** 当前集成状态以
-[`docs/current_progress.md`](docs/current_progress.md) 为准。
-
-明确要测试 Jolt、rails 或 binary stream 数据链时：
-
-1. 先运行一次 `build-jolt`。
-2. 启动 Operator。
-3. 打开 Operator 的“Jolt”页。
-4. 检查 Jolt 页的模式和输入是否与要测试的数据源匹配；默认 rails 模式引用
-   `temp/rails/solar_system_de440.trk`，stream 模式需要配套的 binary streamer。
-   `temp/rails/` 是本地生成目录，全新 clone 默认不包含该文件；缺失时应先使用
-   Operator 的 Ephemeris 工作流，或按
-   [`data/ephemeris/README.md`](data/ephemeris/README.md) 准备 SPICE 数据并生成 rail cache。
-5. 点击“启动 JoltConsumer”。
-6. 停止时使用 Jolt 页的“停止”，或者顶部“停止全部”。
-
-如果修改了 `JoltPhysics-master/` 或 `JoltConsumer.cpp`，应重新构建。
-如果只是想确认 native JoltConsumer 和碰撞监听器是否正常，最简单、可重复的方式是
-先 `build-jolt`，再运行前文的 `test --full`。
-
-## GMAT 是什么时候用的
-
-第一次运行 Dashboard 时可以完全跳过本节。
-
-GMAT 只用于高精度 future prediction 和 finite burn。以下功能不依赖 GMAT：
-
-- Operator 基础页面
-- Dashboard
-- REBOUND 实时轨道
-- rails
-- Jolt 碰撞
-
-GMAT 使用独立 Windows worker，不在主源码仓库中运行。每个 Windows 用户都使用
-自己用户目录下的 worker，推荐位置是：
-
-```text
-%USERPROFILE%\Projects\CDE2\cde2_web-gmat-worker
-```
-
-启动前先确认 worker 与主仓库使用相同的 Git 提交，而且两个工作树都干净：
-
-```powershell
-$RepoRoot = "D:\Code\cde2_web"
-$GmatWorkerRoot = Join-Path $env:USERPROFILE "Projects\CDE2\cde2_web-gmat-worker"
-if (-not (Test-Path -LiteralPath (Join-Path $GmatWorkerRoot ".git"))) {
-    throw "GMAT worker checkout 不存在，请先按维护流程准备独立 worker。"
-}
-$SourceStatus = @(git -C $RepoRoot status --porcelain)
-$WorkerStatus = @(git -C $GmatWorkerRoot status --porcelain)
-if ($SourceStatus.Count -or $WorkerStatus.Count) {
-    $SourceStatus
-    $WorkerStatus
-    throw "主源码或 GMAT worker 工作树不干净。"
-}
-$SourceCommit = (git -C $RepoRoot rev-parse HEAD).Trim()
-$WorkerCommit = (git -C $GmatWorkerRoot rev-parse HEAD).Trim()
-if ($SourceCommit -ne $WorkerCommit) {
-    throw "GMAT worker 与当前源码不是同一个提交。"
-}
-```
-
-检查没有报错才继续。如果任一工作树不干净，或者两个提交不同，不要用
-`reset --hard` 或复制源码强行对齐；按维护流程把 worker 更新到相同提交。
-
-worker 已经配置好时，日常启动：
-
-```powershell
-$GmatWorkerRoot = Join-Path $env:USERPROFILE "Projects\CDE2\cde2_web-gmat-worker"
-Set-Location -LiteralPath $GmatWorkerRoot
-.\scripts\start_gmat_bridge.ps1
-```
-
-首次配置或重建 worker 运行环境：
-
-```powershell
-$GmatWorkerRoot = Join-Path $env:USERPROFILE "Projects\CDE2\cde2_web-gmat-worker"
-Set-Location -LiteralPath $GmatWorkerRoot
-.\scripts\setup_gmat_worker.ps1
-.\scripts\start_gmat_bridge.ps1
-```
-
-`setup_gmat_worker.ps1` 不会替你下载 GMAT；worker 中必须已经存在仓库当前指定的
-GMAT release。本文对应版本默认使用 `third_party\gmat\R2026a`，以后应以脚本参数和
-专项文档为准。Token 文件和 WSL 权限的详细配置见
-[`README_zh-CN.md`](README_zh-CN.md) 与
-[`docs/gmat_parallel.md`](docs/gmat_parallel.md)。
-
-本节假定独立 worker checkout 已由维护者准备好；上述脚本不会创建 checkout。
-
-启动后回到 Operator 的“GMAT”页重新检测。GMAT bridge 离线时，基础可视化仍然
-可以正常使用。
-
-## 常见问题
-
-| 症状 | 可能原因 | 怎么处理 |
+| 类别 | 默认位置 | 规则 |
 |---|---|---|
-| `WorkspaceRoot must be a local Windows drive` | 从 UNC 或 WSL 路径启动 | 关闭当前项目，重新打开受支持的 Windows 源码根 `D:\Code\cde2_web` |
-| `Conda activation script does not exist` | WSL Anaconda 没装在约定路径 | 按 `docs/wsl_development.md` 安装或修复 |
-| 找不到 `cde2-wsl` 或 Python 版本不对 | Conda 环境不存在或未更新 | 按上面的“第一次安装”创建或更新环境 |
-| `import rebound` 失败 | REBOUND/REBOUNDx 尚未安装 | 运行 `bootstrap-python` |
-| doctor 提示前端依赖缺失 | Linux `node_modules` 尚未安装 | 运行 `bootstrap-frontend` |
-| Playwright 找不到 Chromium | 测试浏览器未安装 | 运行 `bootstrap-frontend` |
-| `Git commands are disabled in WSL` | 尝试从 WSL 使用 Git | 回到 Windows PowerShell，在 Windows 源码根运行 Git |
-| `8787` 已被占用 | 已有 Operator 正在运行 | 先打开现有 8787；或在旧终端正确停止后再试 |
-| Operator 页面打不开 | 启动终端已经退出，或服务仍在启动 | 确认启动终端仍运行，稍等后手工打开 127.0.0.1:8787 |
-| Dashboard 显示 disconnected | Dashboard 未就绪 | 回 Operator 查看 `DB` 状态和日志 |
-| Dashboard 已连接但没有数据 | Streamer 未运行 | 回 Operator 查看 `STREAM` 状态和日志 |
-| GMAT bridge 离线 | 独立 Windows worker 没启动 | 不需要 GMAT时可忽略；需要时启动 worker |
-| `test --full` 跳过 native e2e | JoltConsumer 尚未构建 | 先运行 `build-jolt`，再运行完整测试 |
+| Windows 源码 | 当前 Git checkout，例如 `D:\Code\cde2_web` | 唯一可编辑源码和 Git 权威；支持其他本地盘符、空格和 Unicode 路径 |
+| Windows 可运行安装 | 源码同级的 `cde2_runtime`；当前工作站为 `D:\Code\cde2_runtime` | `build` 发布不可变、按摘要寻址的运行版本；可用 `-InstallRoot` 覆盖 |
+| 上游星历原始数据 | `<SourceRoot>\third_party\ephemeris\kernels` | 只允许 manifest 校验通过的本机只读 BSP/TLS 等；ignored，不进入 Git、build payload 或源码包；高级场景可用 `-EphemerisRoot` 选择同结构的本地根 |
+| 星历逻辑缓存 | `temp/ephemeris/{downloads,outputs,rails,tests}` | 可删除并重建；源码维护工具物理写入 `<SourceRoot>\temp\ephemeris`，installed runtime 默认写入 `<InstallRoot>\temp\ephemeris`；可用 `-TempRoot` 改变 installed cache 根 |
+| 用户持久数据 | `<InstallRoot>\data` | 用户主动保存的输入、项目数据和研究结果；可用 `-DataRoot` 覆盖，不用于自动生成的星历缓存 |
+| GMAT 与 Windows worker | `%LOCALAPPDATA%\CDE2` | GMAT R2026a、worker Conda 环境、只读 worker、token、构建记录和运行日志 |
+| WSL checkout state | `${XDG_STATE_HOME:-$HOME/.local/state}/cde2_web/<source-path-hash>` | Linux 原生文件系统中的同步 workspace、缓存、测试状态和 Operator 配置 |
+| WSL 可运行 payload | `${XDG_DATA_HOME:-$HOME/.local/share}/cde2/installations/...` | `build` 生成的不可变 Linux runtime；不要直接编辑 |
 
-如果 WSL 刚执行过 `wsl --shutdown` 或 Windows 刚重启，Windows 到 WSL 的 loopback
-转发可能需要短暂恢复。稍后再重试，不要把监听地址改成 `0.0.0.0`，也不要同时
-启动第二套 Operator。
+必须遵守：
 
-## 默认端口速查
+- 只在 Windows checkout 中编辑文件并使用 Git for Windows。
+- 不要编辑 WSL 同步 workspace，也不要对它运行 Linux Git。
+- `-StateRoot` 必须是 WSL 原生路径，例如 `/home/alice/.local/state/cde2`，不能是 `/mnt/c/...`。
+- 上游 kernel 只能由 ephemeris 受控下载/校验流程写入 `third_party/ephemeris/kernels/`，并须与 tracked manifest 匹配；不得手工改名、覆盖或提交。
+- `.part`、snapshot、REBOUND 派生输入、rail 和测试数据只能写入对应的 `temp/ephemeris/` cache；需要长期保存时，显式复制到用户持久数据根或审阅后晋升为小型 `examples/` fixture。
+- 构建产物、日志、token 和 release 文件不得写回 tracked source；raw kernel 与 cache 虽位于约定目录，也始终 ignored。
+- `static/` 不再属于源码或 release 合同；`build` 不读取、创建或更新 tracked `static/`。
+
+## 2. 首次验收与最短启动路径
+
+在 Windows PowerShell 中进入实际源码根目录：
+
+```powershell
+Set-Location -LiteralPath "D:\Code\cde2_web"
+.\cde2.ps1 version
+.\cde2.ps1 doctor
+```
+
+如果源码位于其他目录，只替换 `Set-Location` 的路径。`version` 应显示当前 Git commit、tag/untagged、clean/dirty 状态以及当前已安装 runtime；解压后的无 Git 源码包则显示内置 release 身份和 pristine/modified 状态。
+
+`doctor` 无需预先激活 Conda 环境。它检查 Windows、Git、WSL 发行版与用户、Linux/Windows Conda、项目依赖、GMAT、worker、token、当前构建、端口和关键路径；检查失败时先执行其给出的修复建议。机器依赖尚未安装时，回到[手工安装文档](docs/windows-wsl-install.md)，不要寻找或编写顶层安装脚本。
+
+环境验收通过后，完整构建、测试并启动：
+
+```powershell
+.\cde2.ps1 build
+.\cde2.ps1 test
+.\cde2.ps1 start
+```
+
+成功启动后会看到类似输出：
+
+```text
+[start] Dashboard: http://127.0.0.1:8788
+[start] Operator:  http://127.0.0.1:8787/#token=...
+```
+
+浏览器只会在完整演示全部就绪后打开 Dashboard。Operator 地址中的 fragment 是本地会话凭据，应使用启动器实际输出的完整地址，不要对外分享。
+
+## 3. 日常开发流程
+
+### 编辑循环
+
+修改源码后先构建，再执行快速测试：
+
+```powershell
+.\cde2.ps1 build
+.\cde2.ps1 test -Quick
+```
+
+`build` 只做构建，不隐式运行测试。它在一次 WSL 进入和一次源码同步中完成 Python 编译检查、Vue/TypeScript 检查与 production build、对应配置的 JoltConsumer 构建、不可变 runtime payload 发布、当前运行输入对应的 GMAT worker 生成，以及跨 Windows/WSL 的构建清单写入。正常完成后 Git 工作树不应因构建而变化。
+
+`test -Quick` 用于短反馈循环，覆盖 Python、协议和类型等快速检查，但不替代完整门禁。
+
+### 合并前门禁
+
+准备合并、交付或打 tag 前执行：
+
+```powershell
+.\cde2.ps1 build -Config Release
+.\cde2.ps1 test -Config Release
+```
+
+完整 `test` 必须实际运行 Python、前端/Playwright、真实 Jolt TCP e2e，以及 GMAT 鉴权、版本、future-prediction 和 finite-burn smoke。Jolt 或 GMAT 缺失、版本/摘要不匹配，或强制测试被跳过，均为失败。
+
+`test` 不会隐式重建。运行输入、依赖锁、构建工具、toolchain 或配置发生变化后，旧 runnable manifest 会被拒绝；仅修改文档或测试会更新 source provenance，但不会无意义地使相同 runtime payload 失效。需要刷新可运行安装时，唯一常规修复方式是使用相同 `-Config` 和 `-InstallRoot` 重新运行 `build`。
+
+### 运行演示
+
+```powershell
+.\cde2.ps1 start
+```
+
+`start` 只运行与当前可运行输入摘要完全匹配的已安装版本，并依次建立完整本地演示：
+
+1. 启动或复用通过鉴权、版本和摘要验证的 Windows GMAT R2026a bridge；
+2. 启动 WSL Operator；
+3. 启动 JoltConsumer listener 和独立 REBOUND binary producer；
+4. 启动 Dashboard listener 和默认 REBOUND JSONL stream；
+5. 所有组件通过 ready 检查后打印 URL 并打开 Dashboard。
+
+默认端口如下，全部只绑定 `127.0.0.1`：
 
 | 端口 | 用途 |
-|---:|---|
-| `8787` | Operator 网页 |
-| `8788` | Operator 默认启动的 Dashboard 网页 |
-| `7777` | Dashboard 与 Streamer 的数据连接 |
-| `7778` / `7779` | Runtime/Jolt 控制连接 |
-| `8791` | 可选的 Windows GMAT bridge |
+|---|---|
+| `7777` | Dashboard JSONL 数据 listener |
+| `7778` | JSONL streamer 运行时控制 |
+| `7779` | binary streamer 运行时控制 |
+| `7780` | JoltConsumer binary listener |
+| `8787` | Operator HTTP |
+| `8788` | Dashboard HTTP/WebSocket |
+| `8791` | GMAT bridge HTTP |
 
-端口可能被 Operator 配置或命令参数调整；排查时以当前配置和命令预览为准。
-所有 listener 都应保持在 `127.0.0.1` loopback，不要公开到局域网或互联网。
-
-## 不要做这些事
-
-- 不要在旧 checkout、同步盘副本、UNC checkout 或生成的 WSL shadow 中开发。
-- 不要创建第二个仓库来模拟 Linux 执行空间；shadow 由 runner 自动维护。
-- `.codex/` 和 `.vscode/` 是每位开发者自己的本地设置，默认被 Git 忽略；不要用
-  `git add -f` 强行提交，也不要假定全新 clone 中已经存在这些目录。
-- 不要编辑 `/home/codexdev/.local/state/cde2_web/workspace`。
-- 不要在 WSL 中对本项目运行 Linux `git`。
-- 不要在 Windows 中直接运行主 runtime 的 Python、npm 或 CMake 命令。
-- 不要把 Windows 和 Linux 的 `.conda`、`node_modules`、虚拟环境、CMake
-  build tree 或原生二进制互相复制。
-- 不要手工编辑 `static/`；改 `frontend/` 后用 `build-frontend` 生成。
-- 不要因为关闭了浏览器标签就认为后台进程已经停止。
-- 历史 checkout 的保留或删除由该机器的维护者决定；确认数据已备份前不要清理。
-
-## Git 的日常方式
-
-所有 Git 命令都在 Windows PowerShell 的主仓库中执行。下面的 `origin` 和 `main`
-是本仓库默认值；如果维护者另有协作约定，以仓库实际配置为准：
+不自动打开浏览器时使用：
 
 ```powershell
-$RepoRoot = "D:\Code\cde2_web"
-Set-Location -LiteralPath $RepoRoot
-git status --short
-git switch main
-git pull --ff-only origin main
-$TopicBranch = "feature/my-task"
-git switch -c $TopicBranch
+.\cde2.ps1 start -NoBrowser
 ```
 
-分支名按团队约定选择；由 Codex 创建的分支使用 `codex/` 前缀，具体 agent 规则见
-[`AGENTS.md`](AGENTS.md)。切分支或拉取前，先用 `git status --short` 确认工作树干净。
-
-修改文件后，仍在 Windows 中查看：
+`start` 保持在前台，以便在该终端按 `Ctrl+C` 逆序清理本次拥有的组件。若检测到已经 ready 的同一安装并以只读方式附着，命令仍保持前台，但 `Ctrl+C` 只解除本次附着，不会夺取或停止原 run。关闭浏览器标签页不会停止运行时。也可以在另一个 PowerShell 中执行：
 
 ```powershell
-git status --short
-git diff --check
+.\cde2.ps1 stop
 ```
 
-不要用文件同步工具在主仓库、其他 checkout 和 WSL shadow 之间做双向源码同步。
-GitHub 只负责已提交代码的版本协作；Linux 执行空间由 `wsl-run.ps1` 自动同步。
+`stop` 是幂等操作，只停止 ownership 记录能够证明属于当前安装的进程；它不会强杀占用相同端口的未知进程。启动过程中任一步失败时，本次新建的组件会自动逆序回滚；被验证并复用的外部 GMAT bridge 不会被夺取生命周期。
 
-## 需要深入了解时
+> 当前功能边界：Jolt 是碰撞/接触事件的权威来源，但 Jolt 事件目前只进入 Jolt/Operator 日志，尚未回流 Dashboard 事件面板。Dashboard 上看不到 Jolt 事件不代表 binary 演示链未启动。
 
-- [`README.md`](README.md)：agent 与开发者使用的当前架构说明
-- [`README_zh-CN.md`](README_zh-CN.md)：中文技术入口
-- [`BUILD_GUIDE.md`](BUILD_GUIDE.md)：构建、测试和发布细节
-- [`docs/wsl_development.md`](docs/wsl_development.md)：WSL 安装、修复和恢复
-- [`GUIDE.md`](GUIDE.md)：Dashboard 与运行参数说明
-- [`docs/gmat_parallel.md`](docs/gmat_parallel.md)：GMAT worker 与并行策略
-- [`docs/current_progress.md`](docs/current_progress.md)：当前实现和验收记录
+## 4. 公共命令合同
+
+| 命令 | 用途与成功条件 |
+|---|---|
+| `doctor` | 完成环境、路径、安装、manifest 和端口检查；失败时输出修复方向 |
+| `build` | 构建并发布当前源码对应的不可变可运行版本；不测试、不修改源码 |
+| `test -Quick` | 对当前 build 执行快速开发验证；不作为 release gate |
+| `test` | 对当前 build 执行完整门禁；Jolt/GMAT/Playwright 不允许缺失或跳过 |
+| `start` | 验证当前安装并以前台方式启动完整演示；全部 ready 后才打开浏览器 |
+| `stop` | 幂等停止当前安装拥有的组件，不处理归属不明的进程 |
+| `version` | 显示 Git 或源码 release 身份，以及当前 installed runtime |
+| `package` | 从干净、单一 SemVer tag 生成并验证本地确定性源码包 |
+
+默认构建配置为 `Release`。所有失败均返回非零退出码；命令失败时不要继续执行后续步骤。
+
+## 5. 路径与环境覆盖
+
+最常用的覆盖参数如下：
+
+| 参数 | 说明 |
+|---|---|
+| `-Distro <name>` | 选择 WSL 发行版 |
+| `-WslUser <name>` | 选择该发行版中的 Linux 用户 |
+| `-StateRoot <linux-path>` | 指定该 clone 的 WSL 原生 state root |
+| `-InstallRoot <windows-path>` | 指定仓库外的 Windows 安装根；默认是源码同级 `cde2_runtime`；不得与源码目录互相包含 |
+| `-DataRoot <windows-path>` | 指定用户持久数据根；默认 `<InstallRoot>\data`；不改变 `third_party/ephemeris` 或 `temp/ephemeris`，且不得与源码目录互相包含 |
+| `-TempRoot <windows-path>` | 指定 installed runtime 的 disposable cache 根；默认 `<InstallRoot>\temp`，星历缓存位于其 `ephemeris/` 子目录；不得位于源码目录内 |
+| `-EphemerisRoot <windows-path>` | 指定上游星历 authority 根；默认 `<SourceRoot>\third_party\ephemeris`，必须包含 tracked-compatible `kernels.manifest.json` 与 ignored `kernels/` |
+| `-Config <name>` | `Debug`、`Release` 或 `Distribution`；默认 `Release` |
+| `-GmatSource <path>` | 仅 `build/package`；导入本地 GMAT ZIP 或已解压目录 |
+| `-Quick` | 仅 `test`；执行快速测试 |
+| `-NoBrowser` | 仅 `start`；完整启动但不打开浏览器 |
+
+例如，将安装与用户持久数据放到另一个本地目录：
+
+```powershell
+.\cde2.ps1 build -InstallRoot "E:\CDE2 Runtime" -DataRoot "E:\CDE2 Data"
+.\cde2.ps1 test  -InstallRoot "E:\CDE2 Runtime" -DataRoot "E:\CDE2 Data"
+.\cde2.ps1 start -InstallRoot "E:\CDE2 Runtime" -DataRoot "E:\CDE2 Data"
+```
+
+同一运行工作流中的 `build/test/start/stop` 应保持相同的 `-InstallRoot`、`-DataRoot`、`-TempRoot`、`-EphemerisRoot` 和 `-Config`；`version` 也要使用相同路径参数才能显示对应安装。`package` 固定使用 `Release`，并将结果发布到所选 `InstallRoot`。常用环境变量为：
+
+```text
+CDE2_WSL_DISTRO
+CDE2_WSL_USER
+CDE2_WSL_CONDA_BASE
+CDE2_WSL_STATE_ROOT
+CDE2_INSTALL_ROOT
+CDE2_DATA_ROOT
+CDE2_TEMP_ROOT
+CDE2_EPHEMERIS_ROOT
+CDE2_BUILD_CONFIG
+```
+
+解析优先级为：命令行参数 > 环境变量 > 自动发现或默认值。不要把本机路径、Conda prefix 或 secret 写入 Git。
+
+## 6. 故障处理
+
+| 现象 | 处理 |
+|---|---|
+| `doctor` 报告 Conda、REBOUND/REBOUNDx、Node、Playwright 或 GMAT 缺失 | 按[手工安装文档](docs/windows-wsl-install.md)修复对应项目，然后重新运行 `doctor`；不要用 PyPI `rebound` 替代 vendored 安装 |
+| 报告 build manifest 缺失、stale、mixed 或配置不一致 | 使用相同 `-Config` 与 `-InstallRoot` 重新执行 `build`，再运行 `test/start` |
+| `build` 后 Git 工作树出现生成文件 | 不要提交这些文件；确认命令从 Windows 源码根执行并运行 `git status` 定位非标准写入 |
+| ephemeris kernel 缺失或 manifest 校验失败 | 重新执行受控 ephemeris 下载/校验；最终 raw 文件只能位于 `third_party/ephemeris/kernels/`，不要把 `.part` 或未校验文件当作输入 |
+| 星历转换输出写到 `data/` 或源码其他目录 | 改用逻辑 `temp/ephemeris/...`；installed runtime 会映射到 `<InstallRoot>\temp\ephemeris`，`DataRoot` 只保存用户明确要求持久化的结果 |
+| `-StateRoot` 被拒绝，或 state 位于 `/mnt/<drive>` | 改用 WSL 原生绝对路径；不同 clone 应使用不同 state root |
+| GMAT health、R2026a 或 worker digest 验证失败 | 先 `stop`，运行 `doctor`，按安装文档验证 GMAT/worker；源码变化后重新 `build` |
+| `start` 报告 `7777`–`8791` 端口冲突 | 先运行 `stop`，再运行 `doctor` 查看具体 PID；无法证明归属时不要强制结束进程 |
+| `start` 在 ready 前失败 | 新建组件会自动回滚；查看终端输出和 `%LOCALAPPDATA%\CDE2\logs\runtime`，修复后重新启动 |
+| 浏览器没有自动打开，但 `start` 已 ready | 手工打开 `http://127.0.0.1:8788`；Operator 使用启动输出中的完整 token fragment URL |
+| Dashboard 没有显示 Jolt collision event | 这是当前已知边界；在 Operator/Jolt 日志确认事件，不要用 Dashboard 距离阈值代替 Jolt 权威 |
+
+如需查看更底层的运行参数、协议或测试合同，分别查阅 [运行时与协议](docs/runtime-protocol.md) 和 [构建与测试](docs/build-test.md)。历史进度文档不作为启动说明。
+
+## 7. 协作开发与本地 release
+
+协作开发采用以下最小规则：
+
+1. 只修改 `src/`、`tests/`、`tools/`、`config/`、`examples/`、`resources/`、`docs/` 和明确受版本控制的第三方源码或 metadata。
+2. `third_party/ephemeris/kernels/` 是 ignored 的本机上游 raw store，不是可编辑或可提交源码；`resources/ephemeris/` 只保存第一方 metadata。
+3. 不提交 `temp/`、`D:\Code\cde2_runtime`、WSL state、`%LOCALAPPDATA%\CDE2`、raw kernel、下载缓存、Conda 环境、日志、token 或 native 构建树。
+4. 编辑循环执行 `build` 与 `test -Quick`；合并前执行 Release `build` 与完整 `test`。
+5. 交接时附上 `cde2.ps1 version`、测试结果和必要的故障日志，不把某台机器的绝对路径写入配置。
+
+`package` 只供源码 release 使用。运行前必须同时满足：
+
+- 标准 Git checkout，且 Git 可见的 tracked/untracked 工作树均为空；按规范 ignored 的 raw kernel 与 `temp/ephemeris/` cache 可以保留；
+- HEAD 恰好位于一个 `vMAJOR.MINOR.PATCH` tag；
+- 使用 `Release` 配置；
+- GMAT、Jolt、前端和完整测试门禁均可通过。
+
+执行：
+
+```powershell
+.\cde2.ps1 version
+.\cde2.ps1 package
+```
+
+输出写入：
+
+```text
+<InstallRoot>\packages\CDE2-Source-vX.Y.Z.zip
+<InstallRoot>\packages\CDE2-Source-vX.Y.Z.manifest.json
+<InstallRoot>\packages\CDE2-Source-vX.Y.Z.sha256
+```
+
+在当前默认路径下即为 `D:\Code\cde2_runtime\packages`。`package` 会复用同一套 Release build 与完整 test、生成确定性源码 ZIP，并在带空格的新临时路径和全新 state 中完成解包验证；它不会上传远端、创建 GitHub Release、生成 Docker/OCI 镜像或 Windows 安装器。无 Git 的解压源码可以执行 `doctor/build/test/start/version`，但不能再次 `package`。完整规则见 [本地源码发布](docs/source-release.md)。
+
+## 8. 进一步阅读
+
+| 主题 | 权威文档 |
+|---|---|
+| 首次机器与依赖安装 | [docs/windows-wsl-install.md](docs/windows-wsl-install.md) |
+| 构建、manifest 与测试门禁 | [docs/build-test.md](docs/build-test.md) |
+| 完整演示、端口与数据协议 | [docs/runtime-protocol.md](docs/runtime-protocol.md) |
+| 星历 raw、manifest 与 cache 边界 | [third_party/ephemeris/README.md](third_party/ephemeris/README.md) |
+| 第一方星历 metadata | [resources/ephemeris/README.md](resources/ephemeris/README.md) |
+| 本地确定性源码 release | [docs/source-release.md](docs/source-release.md) |
+| Windows source / WSL state 边界 | [docs/wsl_development.md](docs/wsl_development.md) |

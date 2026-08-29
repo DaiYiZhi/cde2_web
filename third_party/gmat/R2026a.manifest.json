@@ -1,0 +1,21 @@
+{
+  "schemaVersion": 1,
+  "product": "NASA General Mission Analysis Tool",
+  "version": "R2026a",
+  "platform": "windows-x86_64",
+  "archiveName": "gmat-win-R2026a.zip",
+  "url": "https://downloads.sourceforge.net/project/gmat/GMAT/GMAT-R2026a/gmat-win-R2026a.zip",
+  "expectedBytes": 403517137,
+  "sha256": "f7b00bdeb51e75f5f0a93380a97109f0505e75396f69a43cd5583c21f5fed9fc",
+  "requiredFiles": [
+    "bin/GMAT.exe",
+    "bin/GmatConsole.exe",
+    "bin/gmat_startup_file.txt",
+    "bin/libGmatBase.dll",
+    "bin/libGmatUtil.dll",
+    "bin/gmatpy/_py311/_gmat_py.pyd",
+    "api/BuildApiStartupFile.py"
+  ],
+  "integrityStatus": "verified-download",
+  "integrityNote": "Content-Length 403517137 was confirmed from the official SourceForge R2026a mirror on 2026-08-25. SHA-256 was computed from that complete archive; its MD5 e6248b1a776c952c3dda0bedda7f1f19 independently matched SourceForge release metadata."
+}

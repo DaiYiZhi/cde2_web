@@ -1,0 +1,29 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "cde2"
+version = "0.0.0"
+description = "CDE2 local orbital simulation dashboard and runtime"
+requires-python = ">=3.11"
+
+[project.scripts]
+cde2-dashboard = "cde2.dashboard.__main__:main"
+cde2-operator = "cde2.operator.__main__:main"
+cde2-gmat-bridge = "cde2.gmat_bridge.__main__:main"
+cde2-rebound-stream = "cde2.streams.rebound:main"
+cde2-binary-stream = "cde2.streams.binary:main"
+cde2-rails-stream = "cde2.streams.rails:main"
+
+[tool.setuptools]
+package-dir = {"" = "src"}
+
+[tool.setuptools.packages.find]
+where = ["src"]
+include = ["cde2*"]
+
+[tool.pytest.ini_options]
+addopts = "-p no:cacheprovider"
+testpaths = ["tests"]
+pythonpath = ["src"]

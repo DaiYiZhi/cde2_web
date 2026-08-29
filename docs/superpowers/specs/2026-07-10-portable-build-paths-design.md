@@ -3,7 +3,7 @@
 > [!WARNING]
 > Archived pre-cutover record. Do not use its Windows `.conda`, PowerShell, or
 > `JoltConsumer.exe` instructions for a new task. Current operational authority
-> is `AGENTS.md`, `README.md`, `BUILD_GUIDE.md`, and
+> is `AGENTS.md`, `QUICKSTART_zh-CN.md`, `docs/build-test.md`, and
 > `docs/wsl_development.md`; the primary runtime is WSL/Linux and Windows is
 > GMAT-worker-only.
 

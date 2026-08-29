@@ -8,12 +8,8 @@ node_modules/
 .claude/
 .worktrees/
 
-# Centralized local scratch space. Keep docs and reusable input fixtures tracked.
+# Centralized local scratch space. Reusable input fixtures live under examples/.
 temp/*
-!temp/.gitignore
-!temp/README.md
-!temp/inputs/
-!temp/inputs/**
 
 # Common generated outputs that should be written under temp/.
 # These patterns catch files written to CWD when scripts are run without --output.
@@ -27,11 +23,25 @@ trajectory.bin
 *.bsp.part
 *.tls.part
 
-# Package staging residual from package_source.ps1 interruption.
+# Legacy pre-cutover package staging guard; retain for one migration cycle.
 CDE2_SourceBuild/
 
-# Local third-party binary tools.
-third_party/
+# Vendored source under third_party/ is tracked. Ignore only local GMAT
+# downloads/runtime mirrors; the pinned distribution manifest stays tracked.
+/third_party/gmat/downloads/
+/third_party/gmat/runtime/
+/third_party/gmat/R2026a/
+/third_party/gmat/*.zip
+/third_party/gmat/*.part
+
+# Machine-local, manifest-verified upstream ephemeris inputs. The manifest and
+# documentation are tracked; multi-gigabyte kernels are deliberately not.
+/third_party/ephemeris/kernels/**
+!/third_party/ephemeris/kernels/.gitignore
+
+# Legacy pre-migration guard. A recreated data/ephemeris directory is invalid
+# and should be removed after the current migration cycle.
+/data/ephemeris/
 
 # Native scratch artifacts from ad hoc Windows builds.
 *.obj
@@ -43,8 +53,10 @@ third_party/
 .conda/
 dist/
 build/
-!JoltPhysics-master/Build/
-!JoltPhysics-master/Build/**
+!tools/build/
+!tools/build/**
+!third_party/jolt/Build/
+!third_party/jolt/Build/**
 out/
 *.pyd
 *.dll

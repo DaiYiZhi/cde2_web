@@ -1,250 +1,248 @@
-# Windows Codex And Debian WSL Development Environment
+# Windows Source 与 WSL Native Runtime
 
-`cde2_web` uses one Windows source tree and a Linux-native execution shadow.
-The only writable source/Git root is `D:\Code\cde2_web`; Codex file editing
-and every Git operation happen in Windows. Debian WSL sees those source files at
-`/mnt/d/Code/cde2_web` and exclusively runs Linux builds, tests, package
-management, shell scripts, and backend processes.
+本文解释 CDE2 hybrid workspace 的职责边界、路径模型、managed sync 和恢复
+原则。机器安装步骤只在 [windows-wsl-install.md](windows-wsl-install.md)，
+日常命令只在 [QUICKSTART_zh-CN.md](../QUICKSTART_zh-CN.md)。
 
-Linux-only dependencies and untracked generated state never live in the
-Windows source tree.
-`scripts/dev.py` synchronizes source into `$CDE2_WSL_STATE_ROOT/workspace` on
-ext4. `CDE2_WSL_STATE_ROOT` defaults to
-`/home/codexdev/.local/state/cde2_web`. Do not mix Windows and Linux
-`node_modules`, virtual/Conda environments, CMake trees, caches, or native
-binaries.
-
-The supported local environment uses the official Anaconda Distribution Linux installer
-and the repository-owned `environment-wsl.yml`. Docker is not the primary
-runtime. A container may be added later as an optional no-GMAT CI profile, but
-it must not replace this host WSL environment.
-
-## Active Codex Project And Source Boundary
-
-Open this Windows directory in Codex:
+## 一个 source authority，两个 native execution domains
 
 ```text
-D:\Code\cde2_web
+任意本地 Windows Git clone
+  唯一可编辑源码 + 唯一 Git authority
+  ignored upstream ephemeris raw + source-tool cache（不属于 Git source）
+                    |
+                    | managed one-way sync
+                    | lock + manifest + race/tamper/symlink checks
+                    v
+WSL native per-checkout shadow
+  Linux Python / Node / CMake / Ninja / tests / scratch builds
+                    |
+                    | verified immutable assembly
+                    v
+WSL XDG data installation
+  content-addressed runnable Python/frontend/Jolt payload
 ```
 
-At the beginning of a new task, verify the Windows workspace before editing:
+Windows 还负责浏览器和独立的 GMAT worker。WSL 从不加载 `gmatpy` 或运行
+Windows GMAT executable；它通过 authenticated loopback bridge 调用 GMAT。
 
-```powershell
-Set-Location D:\Code\cde2_web
-(Get-Location).Path
-git rev-parse --show-toplevel
-```
+公共工具支持任意本地 Windows 盘符，以及包含空格或 Unicode 的路径。当前
+维护工作站使用 `D:\Code\cde2_web`，这不是 runner 的硬编码要求。
 
-Both paths must resolve to `D:\Code\cde2_web`. Do not use Linux `git` or issue
-interactive Git commands from WSL. The driver may invoke Windows `git.exe`
-through WSL interop for read-only root, revision, and status verification. For
-normal Windows Codex work, dispatch Linux commands without manually recreating
-the environment contract:
+## 禁止的共享方式
 
-```powershell
-.\tools\wsl-run.ps1 -DevArguments @("doctor", "--profile", "wsl")
-.\tools\wsl-run.ps1 -DevArguments @("bootstrap-python")
-.\tools\wsl-run.ps1 -DevArguments @("bootstrap-frontend")
-.\tools\wsl-run.ps1 -DevArguments @("check", "--config", "Release")
-.\tools\wsl-run.ps1 -DevArguments @("test", "--config", "Release", "--full")
-```
+不要：
 
-The maintained PowerShell wrappers under `scripts/` call this same dispatcher;
-they are supported WSL frontends, not Windows-native build implementations.
-For Linux work, open Debian WSL and use the same source through:
+- 编辑 WSL shadow 或 immutable payload；
+- 用 Linux Git 操作 Windows mount、shadow 或旧 `/home/...` checkout；
+- 把 shadow 当作第二个 Git checkout；
+- 复用旧 OneDrive checkout 或仓库内 `.conda`；
+- 在 Windows/WSL 间共享 Conda env、`node_modules`、Playwright browser、
+  CMake tree 或 native binary；
+- 把 generated frontend、logs、普通 test output 或 runtime state 复制回
+  tracked source；ephemeris 工具唯一允许的 source-local 派生位置是 ignored
+  `temp/ephemeris/`；
+- 在 source 中创建 `static/`、`dist/` 或 runtime installation。
 
-```bash
-cd /mnt/d/Code/cde2_web
-pwd -P
-findmnt -T . -no SOURCE,FSTYPE,TARGET
-export CDE2_WSL_STATE_ROOT="${CDE2_WSL_STATE_ROOT:-/home/codexdev/.local/state/cde2_web}"
-mkdir -p "$CDE2_WSL_STATE_ROOT"
-findmnt -T "$CDE2_WSL_STATE_ROOT" -no SOURCE,FSTYPE,TARGET
-```
+managed sync 是严格单向的。所有 source changes 都在 Windows 编辑后由下一条
+高层命令同步。
 
-The source path should be `/mnt/d/Code/cde2_web` on a Windows-shared filesystem
-such as `9p`, `drvfs`, or `fuseblk`; that is expected because it is the same
-Windows source tree. The state root must resolve to the native Linux filesystem
-(`ext4` on the accepted workstation). Never edit the generated executor shadow
-or use Linux `git` in `$CDE2_WSL_STATE_ROOT/workspace`.
-The old `/home/codexdev/projects/CDE2/cde2_web` and OneDrive checkouts are
-frozen rollback-only trees. `cde2_wsl` is a Codex project alias, not another
-repository; do not create `D:\Code\cde2_wsl`.
+## Per-checkout WSL state
 
-## Install Anaconda Without sudo
-
-Download the Linux x86-64 installer from Anaconda's official archive (using the
-Windows browser is fine), verify the published SHA-256, and install it under the
-current WSL user's home directory. The command does not call `sudo` or modify a
-system directory:
-
-```bash
-sha256sum /mnt/c/Users/<windows-user>/Downloads/Anaconda3-<version>-Linux-x86_64.sh
-bash /mnt/c/Users/<windows-user>/Downloads/Anaconda3-<version>-Linux-x86_64.sh \
-  -b -p "$HOME/.local/share/anaconda3"
-source "$HOME/.local/share/anaconda3/etc/profile.d/conda.sh"
-```
-
-Use an installer published under `repo.anaconda.com/archive`; do not substitute
-a Miniforge installer for this workflow. The large installer may be retained as
-an offline recovery artifact. It is never copied into the repository.
-
-## Create the Project Environment
-
-Run environment creation from the WSL view of the source root. The bootstrap
-commands synchronize into the native shadow before installing Linux
-dependencies:
-
-```bash
-cd /mnt/d/Code/cde2_web
-export CDE2_WSL_STATE_ROOT="${CDE2_WSL_STATE_ROOT:-/home/codexdev/.local/state/cde2_web}"
-source "$HOME/.local/share/anaconda3/etc/profile.d/conda.sh"
-conda env create --file environment-wsl.yml
-conda activate cde2-wsl
-python scripts/dev.py bootstrap-python
-python scripts/dev.py bootstrap-frontend
-```
-
-The named `cde2-wsl` environment provides Python 3.11, Node.js 24, npm,
-CMake, Ninja, a C++ compiler toolchain, pip, and the Python runtime/test
-dependencies. It is independent of the old Windows `.conda/` directory; never
-copy that environment or a Windows `node_modules/` tree into WSL. The Linux
-`node_modules` tree belongs in the shadow/state root, not beside the Windows
-source files.
-
-Some official Conda builds perform a defaults-channel terms check before they
-honor the YAML `nodefaults` entry. Do not accept repository terms implicitly on
-another person's behalf. If that preflight appears, point `CONDARC` at a small
-temporary config containing only `channels: [conda-forge]`,
-`channel_priority: strict`, and `default_channels: []`, then run the same
-`conda env create --file environment-wsl.yml` command. Finish with the ordered
-bootstrap command; do not install REBOUND and REBOUNDx in one pip transaction:
-
-```bash
-CONDARC=/tmp/cde2-condarc-wsl.yml conda env create --file environment-wsl.yml
-conda activate cde2-wsl
-python scripts/dev.py bootstrap-python
-```
-
-To reconcile an existing environment after the YAML changes:
-
-```bash
-conda env update --name cde2-wsl --file environment-wsl.yml --prune
-conda activate cde2-wsl
-python scripts/dev.py bootstrap-python
-```
-
-Install Linux frontend dependencies and the Playwright Chromium binary after
-activating the environment by using the shadow-aware bootstrap:
-
-```bash
-python scripts/dev.py bootstrap-frontend
-```
-
-The project setup itself does not depend on `sudo`. If Playwright reports a
-missing host shared library, treat that as WSL image provisioning rather than
-silently running `install-deps` from a project script.
-
-## Validate and Build
-
-`scripts/dev.py` is the canonical Debian WSL command driver. Invoke it from
-`/mnt/d/Code/cde2_web`; it owns synchronization to the native shadow:
-
-```bash
-python scripts/dev.py doctor --profile wsl
-python scripts/dev.py check --config Release
-python scripts/dev.py test --config Release
-python scripts/dev.py build-jolt --config Release
-python scripts/dev.py test --config Release --full
-python scripts/dev.py build-frontend
-```
-
-Command responsibilities:
-
-- `doctor` validates WSL2, the Windows source mapping, the native ext4 state
-  root/shadow, the active named Conda environment, Python 3.11, Node 24, CMake,
-  Ninja, the C++ compiler, and required Python imports. Git remains a Windows
-  responsibility; its read-only source probe uses Windows `git.exe` through
-  WSL interop, never Linux `git`.
-- `bootstrap-python` installs the vendored Linux REBOUND packages in order;
-  `bootstrap-frontend` installs Linux `node_modules` in the workspace shadow
-  and Playwright Chromium at `$CDE2_WSL_STATE_ROOT/playwright` under the native
-  state root.
-- `check` compiles first-party Python, runs the isolated frontend check, and
-  executes portable build-configuration regressions.
-- `test` runs `check`, Playwright frontend tests, protocol/runtime tests,
-  Operator tests, and GMAT bridge tests discovered in the repository.
-- `build-jolt` configures Jolt with Ninja on a fresh Linux build tree and
-  normalizes the runtime artifact under
-  `temp/bin/linux/<Config>/JoltConsumer`.
-- `build-frontend` is the only exception to the Windows file-editing boundary:
-  it builds in Linux and deliberately exports generated tracked files to the
-  Windows source tree's `static/`; do not use it as a routine type check. All
-  other source-file edits remain Windows operations.
-- `exec -- <command>` runs an approved direct Linux runtime or script in the
-  synchronized shadow. It does not export arbitrary generated files back to
-  `D:\Code\cde2_web`; promote intentional source changes with a Windows file
-  operation. `build-frontend` is the sole deliberate Linux-to-Windows export
-  for generated tracked `static/` assets.
-
-Run the canonical Jolt artifact and forward its normal CLI arguments after
-`--`:
-
-```bash
-python scripts/dev.py run-jolt --config Release -- \
-  --rails temp/rails/solar_system_de440.trk \
-  --physics-dt 0.0166667 \
-  --time-scale 3600
-```
-
-The normalized WSL artifact uses this canonical layout beneath
-`$CDE2_WSL_STATE_ROOT/workspace`:
+默认根为：
 
 ```text
-Linux build tree: temp/build/linux/jolt-consumer/Release/
-Linux runtime:    temp/bin/linux/Release/JoltConsumer
+${XDG_STATE_HOME:-$HOME/.local/state}/cde2_web/<source-path-hash>
 ```
 
-NASA GMAT remains in the pinned, non-authoritative Windows worker runtime
-mirror. The WSL runtime must reach it through the loopback bridge; it must not
-copy or execute the Windows GMAT installation inside the Linux shadow.
-Conversely, the Windows worker does not install frontend dependencies or
-build/run JoltConsumer.
+hash 根据规范化 Windows source path 计算，使不同 clone 不会争用 shadow，
+同一个 clone 则保留缓存与用户配置。可用 `-StateRoot` 或
+`CDE2_WSL_STATE_ROOT` 覆盖；目标必须是绝对 native WSL path，不能位于
+`/mnt/<drive>`，也不能与 source 互为父子目录。
 
-## Daily Start, Shutdown, and Recovery
+主要内容：
 
-The environment and dependencies already exist on the accepted workstation.
-For a normal development session, start Debian WSL, activate them, and validate
-the Windows source plus native shadow instead of recreating the environment:
-
-```bash
-cd /mnt/d/Code/cde2_web
-export CDE2_WSL_STATE_ROOT="${CDE2_WSL_STATE_ROOT:-/home/codexdev/.local/state/cde2_web}"
-source "$HOME/.local/share/anaconda3/etc/profile.d/conda.sh"
-conda activate cde2-wsl
-python scripts/dev.py doctor --profile wsl
-python scripts/dev.py exec -- python launcher.py
+```text
+<state-root>/
+  workspace/                         managed source shadow
+    src/ third_party/ tests/ ...
+    temp/artifacts/<Config>/<id>/    scratch frontend/Jolt + WSL build manifest
+    temp/build/                      CMake/Ninja cache
+  source-manifest.json               source identity and per-file metadata
+  sync.lock                          cross-process synchronization lock
+  playwright/                        pinned Chromium cache
+  installed-runtime/
+    operator/config-v3.wsl.json      mutable Operator configuration
+    runs/ logs/                      process ownership and bounded logs
 ```
 
-The Operator binds to `http://127.0.0.1:8787`. The WSL launcher intentionally
-does not start the Windows browser, so open that URL manually. Closing the tab
-does not stop the Operator or its children; use the explicit shutdown action
-or Ctrl+C in the terminal that launched it.
+旧 v1/v2 Operator config 是只读 migration input。首次采用新 per-checkout state
+时，若旧 state 的 source identity 匹配，runner 最多复制一次用户配置种子；不
+移动、不覆写、不删除旧 shadow/state。v3 persistence 完成后，legacy 文件仍
+保留。
 
-The Windows GMAT worker is an independent, explicitly started process:
+## Immutable WSL installation
 
-- A running worker is expected to survive `wsl --shutdown`; after WSL starts
-  again, return to `/mnt/d/Code/cde2_web`, reactivate `cde2-wsl`, run the
-  doctor, start the Operator through `dev.py exec`, and verify bridge health in
-  the GMAT page.
-- A full Windows restart does not auto-start the worker. Run
-  `.\scripts\start_gmat_bridge.ps1` from the dedicated Windows worker runtime
-  mirror, then verify health from WSL.
-- The worker and every WSL listener stay on `127.0.0.1`. Never expose them on
-  `0.0.0.0` as a networking workaround.
+成功 build 把可运行 payload 安装到：
 
-With WSL mirrored networking, a port that the Windows browser recently used
-can remain reserved briefly after a clean WSL shutdown even when `ss` shows no
-listener. Port `8787` took about 28 seconds to become bindable in acceptance
-testing. Wait and retry for a short bounded period; do not start a duplicate
-Operator or change its bind address.
+```text
+${XDG_DATA_HOME:-$HOME/.local/share}/cde2/installations/
+  <Config>/<runtime-digest>/
+```
+
+`CDE2_WSL_INSTALL_ROOT` 只用于显式隔离（例如 unpacked release verification）。
+每个目录由 `runtime-manifest.json` 覆盖完整文件集合及 SHA-256。目标已存在时
+只验证并复用；不会就地修改。payload 包含：
+
+- first-party `cde2` Python package；
+- 独立安装的 vendored REBOUND 和 REBOUNDx Python layer；
+- production frontend；
+- native `bin/JoltConsumer`；
+- tracked examples/resources 与 runtime launcher；
+- third-party licenses。
+
+它不包含 mutable Operator state、`third_party/ephemeris/kernels/` 中的本机
+SPICE raw、`temp/ephemeris/` cache、GMAT、token 或 Git metadata。
+
+## Windows installation and data
+
+根 `build` 同时发布一个轻量 Windows selection/launcher 层。默认是 source
+clone 的 sibling `cde2_runtime`；当前工作站为：
+
+```text
+D:\Code\cde2_runtime\
+  cde2-runtime.ps1
+  current.json
+  installations\<Config>\<runtime-digest>\<host-binding-digest>\
+  temp\ephemeris\
+    downloads\ outputs\ rails\ tests\
+  data\
+  packages\
+```
+
+Windows installation record 引用 immutable WSL payload 和 Windows GMAT
+worker，并记录完整文件 hash。host-binding digest 隔离 distro、用户、Conda、
+state root 和 source provenance，避免同 runtime digest 错接旧环境。
+`-InstallRoot`/`CDE2_INSTALL_ROOT`、`-DataRoot`/`CDE2_DATA_ROOT` 与
+`-TempRoot`/`CDE2_TEMP_ROOT` 可覆盖 Windows install、持久数据和 disposable
+cache roots。不要把它们设到 source checkout 内部，也不要使用包含 source
+checkout 的父目录。`-EphemerisRoot`/`CDE2_EPHEMERIS_ROOT` 可选择另一个包含
+同结构 manifest/kernels 的本地 Windows raw root；默认仍是 source 内的
+`third_party/ephemeris/`。`DataRoot` 只表示用户持久数据，不改变另外两类根。
+
+## Ephemeris raw、metadata 与 cache
+
+星历数据按来源和生命周期分为三类：
+
+| 类别 | 逻辑/物理位置 | 所有权与生命周期 |
+|---|---|---|
+| 上游 raw kernels | `<SourceRoot>\third_party\ephemeris\kernels\` | BSP/TLS 等机器本地只读输入；必须匹配 tracked kernel manifest；ignored，不进入 Git、shadow、payload 或 source ZIP |
+| 第一方 metadata | `resources/ephemeris/body_constants.json` | CDE2 维护并受版本控制；随 managed source、payload 和 source ZIP 发布 |
+| 派生 cache | 逻辑 `temp/ephemeris/{downloads,outputs,rails,tests}` | `.part`、snapshot、REBOUND output、CDE2TRK1 rail 与测试数据；可删除并重建，永不提交 |
+
+在 Windows source 上直接执行维护工具时，cache 的物理根是
+`<SourceRoot>\temp\ephemeris`。从 installed runtime 执行同一逻辑动作时，默认
+物理根是 `<InstallRoot>\temp\ephemeris`；显式 `TempRoot` 时则是
+`<TempRoot>\ephemeris`。路径映射不能回退到 `DataRoot`；需要长期保存的研究
+结果必须由用户显式复制到持久数据目录，小型稳定 fixture 则经审阅后加入
+`examples/` 或 `tests/`。
+
+tracked-only managed sync 不复制 ignored raw kernels 或 cache。WSL ephemeris
+工具只能通过 runner 提供的已验证、只读 raw 映射和显式 cache 映射访问它们；
+不得把 2 GB 级 kernel 混入 source digest 或 immutable payload。派生 cache 的
+生成记录应绑定输入 kernel、body constants、转换参数和输出的 SHA-256。
+
+## Source discovery and sync safety
+
+Windows `git.exe` 是受控 source 文件发现与 revision 的唯一 authority。WSL
+runner 可以通过 interop 做 read-only `rev-parse`、`status` 和 tracked-file
+discovery；`tools/wsl/bin/git` 拒绝 Linux Git。
+
+每个 build/test WSL stage 只准备一次 workspace：
+
+1. 读取 Windows source/release identity 与 content digests；
+2. 获取 per-checkout sync lock；
+3. 验证 Windows mount、native state 及互不包含关系；
+4. 拒绝 shadow root、parent 或 leaf symlink；
+5. 比较 source manifest，向临时文件复制并 atomic replace；
+6. 删除只属于上一个 manifest 的 stale managed files；
+7. 保留 WSL-owned mutable state；
+8. 写入新 source manifest；
+9. 再取 source identity；执行期间 source 改变则整条命令失败。
+
+后续 build/test 还会验证 shadow 未被篡改。不要手工修复 shadow 或 manifest；
+重新运行 root build 让同步器从 Windows source 恢复。
+
+## Runner selection and environment guard
+
+根 `cde2.ps1` 调用 `tools/wsl/run.ps1`。选择优先级是：
+
+```text
+命令行参数
+  > CDE2_WSL_DISTRO / CDE2_WSL_USER / CDE2_WSL_CONDA_BASE /
+    CDE2_WSL_CONDA_PREFIX / CDE2_WSL_STATE_ROOT
+  > 自动发现的 WSL 默认发行版、默认用户、Conda 和 XDG state root
+```
+
+`run.ps1` 使用所选发行版自己的 `wslpath` 转换 Windows source，并以 UTF-8
+Base64 数组转发每个参数，保留空格、Unicode 和空字符串。
+`tools/wsl/dev.sh` 激活 exact-lock 环境后，将 PATH 限制为 active Linux Conda
+和 Linux system tools，仅恢复 read-only Windows `git.exe` interop。这样
+Python、Node、CMake 和 Ninja 不会意外回退到 Windows 版本。
+
+同一层统一 `TMPDIR`、`PYTHONNOUSERSITE`、pycache、Playwright cache 和
+loopback proxy bypass。`doctor` 与 source-digest 基础探测可使用发行版 system
+Python，因此即使 `cde2-wsl` 尚不存在也能输出完整诊断；其他动作必须激活
+exact-lock project environment。
+
+## Loopback and process ownership
+
+Operator、Dashboard、JSONL/binary control、Jolt 和 GMAT bridge 都只能绑定
+`127.0.0.1`：
+
+| Port | Owner |
+|---:|---|
+| 7777 | Dashboard JSONL listener |
+| 7778 | JSONL REBOUND control |
+| 7779 | binary REBOUND control |
+| 7780 | JoltConsumer binary listener |
+| 8787 | Operator HTTP/API |
+| 8788 | Dashboard HTTP/WebSocket |
+| 8791 | authenticated Windows GMAT bridge |
+
+未知进程占用端口时，runner 报告具体 owner 并失败；不会切换到 `0.0.0.0`、
+自动换端口或强杀进程。`stop` 依据 runtime digest、run ID、PID/start time 和
+state records 只停止 owned components。兼容的外部 GMAT bridge 可以复用，
+但 CDE2 不取得其生命周期所有权。
+
+## GMAT token boundary
+
+Windows token 位于 `%LOCALAPPDATA%\CDE2\config\gmat-bridge.token`，ACL 只允许
+当前用户。worker driver 通过 stdin 同步到所选 WSL 用户的
+`~/.config/cde2/gmat-bridge.token` 并设置 `0600`。
+
+token 绝不进入 argv、URL、logs、build/release manifest、source package 或
+test fixture。不要为排错打印 token。
+
+GMAT runtime、Conda prefix 和 workers 保持在 `%LOCALAPPDATA%\CDE2`；worker
+按 runtime digest 内容寻址。runtime inputs 改变后必须重新 build，旧 worker
+不会被 mutable source 直接执行。
+
+## Recovery principles
+
+- 先运行 root `doctor`，使用它打印的精确修复命令。
+- stale build 只通过 root `build` 修复，不从其他 clone 复制 artifact。
+- Operator 卡住先运行 root `stop`；它不会伤害 unknown port owner。
+- source race 后等待编辑完成再重试，不关闭 race/tamper checks。
+- 旧 state、旧 immutable payload、旧 GMAT runtime/worker 和旧 checkout
+  保留一个迁移周期，不自动删除。
+- 如确需清理，先 stop，并精确解析该 clone 的绝对 state path；绝不对
+  `$HOME`、WSL root、Windows drive root 或未解析变量执行 recursive delete。
+
+## Invariant product boundaries
+
+- Jolt 是 physical contact/collision event authority；Dashboard 不推断生产碰撞。
+- 当前 Jolt binary chain 与 Dashboard JSONL chain 并行；Jolt events 只进日志，尚未回流 Dashboard。
+- 大型 SPICE/rail bodies 保持 kinematic；dynamic overlays 由 REBOUND/Jolt/flight dynamics 驱动。
+- 高频 `time`/`t` 保持相对秒；绝对时间只使用 `time_basis`。
+- Unreal source、plugins 和 bridge 始终留在 `cde2_unreal`。

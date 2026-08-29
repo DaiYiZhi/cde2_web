@@ -1,0 +1,275 @@
+#!/usr/bin/env python3
+"""Compute the cross-boundary CDE2 source identity and content digest.
+
+Windows Git owns file discovery in a checkout. A source release without
+``.git`` uses ``CDE2_RELEASE.json`` as its baseline and includes local source
+changes in the resulting digest. The digest algorithm is intentionally simple
+and shared by the WSL build manifest and the Windows GMAT worker.
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+from pathlib import Path, PurePosixPath
+import shutil
+import subprocess
+from typing import Iterable
+
+
+BUFFER_SIZE = 1024 * 1024
+RELEASE_MANIFEST = "CDE2_RELEASE.json"
+GITLESS_EXCLUDED_ROOTS = {
+    ".git", ".codex", ".vscode", ".vs", ".venv", ".conda", "dist",
+    "node_modules", "out", "build", "static", "temp", "data",
+}
+GITLESS_EXCLUDED_PREFIXES = (
+    "third_party/ephemeris/kernels/",
+)
+
+RUNTIME_INCLUDED_PREFIXES = (
+    "src/cde2/",
+    "src/frontend/",
+    "src/native/jolt_consumer/",
+    "third_party/jolt/",
+    "third_party/rebound/",
+    "third_party/reboundx/",
+    "resources/",
+    "examples/",
+    "config/environments/",
+    "tools/build/",
+    "tools/ephemeris/",
+    "tools/gmat/",
+    "tools/runtime/",
+    "tools/wsl/token-sync.sh",
+    "third_party/gmat/",
+)
+RUNTIME_INCLUDED_FILES = {
+    "pyproject.toml",
+    "third_party/ephemeris/kernels.manifest.json",
+}
+
+
+def _windows_git_context(root: Path) -> tuple[str, str]:
+    resolved = root.resolve(strict=True)
+    if os.name == "nt":
+        program = shutil.which("git.exe") or shutil.which("git")
+        git_root = str(resolved)
+    else:
+        program = shutil.which("git.exe")
+        wslpath = shutil.which("wslpath")
+        if program is None or wslpath is None:
+            raise RuntimeError("Windows git.exe and wslpath are required for checkout identity")
+        git_root = subprocess.run(
+            [wslpath, "-w", str(resolved)], check=True, capture_output=True,
+            text=True, encoding="utf-8", errors="strict", timeout=15,
+        ).stdout.strip()
+    if not program:
+        raise RuntimeError("Git for Windows was not found")
+    return program, git_root
+
+
+def _git(root: Path, *arguments: str, binary: bool = False) -> bytes | str:
+    program, git_root = _windows_git_context(root)
+    result = subprocess.run(
+        [program, "-C", git_root, *arguments], check=True, capture_output=True,
+        text=not binary, encoding=None if binary else "utf-8",
+        errors=None if binary else "strict", timeout=120,
+    )
+    return result.stdout
+
+
+def _sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        for chunk in iter(lambda: handle.read(BUFFER_SIZE), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _checkout_files(root: Path) -> list[str]:
+    raw = _git(
+        root, "-c", "core.quotepath=false", "ls-files", "-z", "--cached",
+        "--others", "--exclude-standard", binary=True,
+    )
+    assert isinstance(raw, bytes)
+    names = [part.decode("utf-8", errors="strict") for part in raw.split(b"\0") if part]
+    return sorted(set(names), key=lambda value: value.encode("utf-8"))
+
+
+def _release_files(root: Path, manifest: dict[str, object]) -> list[str]:
+    entries = manifest.get("files")
+    if not isinstance(entries, list):
+        raise RuntimeError(f"{RELEASE_MANIFEST} has no files array")
+    names: set[str] = set()
+    for entry in entries:
+        if not isinstance(entry, dict) or not isinstance(entry.get("path"), str):
+            raise RuntimeError(f"{RELEASE_MANIFEST} contains an invalid file entry")
+        name = str(entry["path"])
+        relative = PurePosixPath(name)
+        if relative.is_absolute() or ".." in relative.parts:
+            raise RuntimeError(f"{RELEASE_MANIFEST} contains an unsafe path: {name!r}")
+        names.add(relative.as_posix())
+
+    # Include newly added source files as local release modifications. Runtime
+    # and dependency roots are external or explicitly excluded.
+    for path in root.rglob("*"):
+        if not path.is_file() or path.is_symlink():
+            continue
+        relative = path.relative_to(root)
+        if relative.as_posix() == RELEASE_MANIFEST:
+            continue
+        if relative.parts and relative.parts[0] in GITLESS_EXCLUDED_ROOTS:
+            continue
+        name = relative.as_posix()
+        if any(name.startswith(prefix) for prefix in GITLESS_EXCLUDED_PREFIXES):
+            continue
+        names.add(name)
+    return sorted(names, key=lambda value: value.encode("utf-8"))
+
+
+def _digest_files(root: Path, names: Iterable[str]) -> tuple[str, list[dict[str, object]]]:
+    digest = hashlib.sha256()
+    records: list[dict[str, object]] = []
+    for name in names:
+        relative = PurePosixPath(name)
+        if relative.is_absolute() or ".." in relative.parts:
+            raise RuntimeError(f"unsafe source path: {name!r}")
+        path = root.joinpath(*relative.parts)
+        if path.is_symlink():
+            raise RuntimeError(f"source symlinks are not supported: {name}")
+        if not path.is_file():
+            file_hash = hashlib.sha256(b"<missing>").hexdigest()
+            size = -1
+        else:
+            file_hash = _sha256_file(path)
+            size = path.stat().st_size
+        digest.update(name.encode("utf-8"))
+        digest.update(b"\0")
+        # Keep this byte contract identical in Windows and WSL: path UTF-8,
+        # NUL, lowercase SHA-256 hex ASCII, NUL.
+        digest.update(file_hash.encode("ascii"))
+        digest.update(b"\0")
+        records.append({"path": name, "size": size, "sha256": file_hash})
+    return digest.hexdigest(), records
+
+
+def source_identity(root: Path, include_files: bool = False) -> dict[str, object]:
+    root = root.resolve(strict=True)
+    git_dir = root / ".git"
+    release_path = root / RELEASE_MANIFEST
+    if git_dir.exists():
+        names = _checkout_files(root)
+        digest, records = _digest_files(root, names)
+        commit = str(_git(root, "rev-parse", "HEAD")).strip()
+        status = str(
+            _git(root, "status", "--porcelain=v1", "--untracked-files=normal")
+        )
+        tags = sorted(
+            value for value in str(_git(root, "tag", "--points-at", "HEAD")).splitlines()
+            if value
+        )
+        payload: dict[str, object] = {
+            "schema": "cde2.source-identity.v1",
+            "kind": "git",
+            "root": str(root),
+            "rootHash": hashlib.sha256(str(root).casefold().encode("utf-8")).hexdigest()[:16],
+            "contentDigest": digest,
+            "commit": commit,
+            "dirty": bool(status),
+            "tags": tags,
+            "fileCount": len(records),
+        }
+    elif release_path.is_file():
+        release = json.loads(release_path.read_text(encoding="utf-8"))
+        if release.get("schema") != "cde2.source-release.v1":
+            raise RuntimeError(f"unsupported {RELEASE_MANIFEST} schema")
+        names = _release_files(root, release)
+        digest, records = _digest_files(root, names)
+        payload = {
+            "schema": "cde2.source-identity.v1",
+            "kind": "release",
+            "root": str(root),
+            "rootHash": hashlib.sha256(str(root).casefold().encode("utf-8")).hexdigest()[:16],
+            "contentDigest": digest,
+            "releaseContentDigest": release.get("contentDigest"),
+            "commit": release.get("commit"),
+            "tag": release.get("tag"),
+            "version": release.get("version"),
+            "modified": digest != release.get("contentDigest"),
+            "fileCount": len(records),
+        }
+    else:
+        raise RuntimeError(
+            f"source root contains neither .git nor {RELEASE_MANIFEST}: {root}"
+        )
+    if include_files:
+        payload["files"] = records
+    return payload
+
+
+def runtime_identity(root: Path, include_files: bool = False) -> dict[str, object]:
+    """Return the content identity for inputs that can change a runtime build.
+
+    Documentation and tests remain part of ``source_identity`` provenance but
+    deliberately do not invalidate an already installed runnable payload.
+    """
+
+    source = source_identity(root, include_files=True)
+    source_files = source.get("files")
+    if not isinstance(source_files, list):
+        raise RuntimeError("source identity did not provide its files list")
+    names: list[str] = []
+    for record in source_files:
+        if not isinstance(record, dict) or not isinstance(record.get("path"), str):
+            raise RuntimeError("source identity contains an invalid file record")
+        name = PurePosixPath(str(record["path"])).as_posix()
+        if name in RUNTIME_INCLUDED_FILES or any(name.startswith(prefix) for prefix in RUNTIME_INCLUDED_PREFIXES):
+            names.append(name)
+    names = sorted(set(names), key=lambda value: value.encode("utf-8"))
+    digest, records = _digest_files(root.resolve(strict=True), names)
+    payload: dict[str, object] = {
+        "schema": "cde2.runtime-input-identity.v1",
+        "kind": source["kind"],
+        "root": source["root"],
+        "rootHash": source["rootHash"],
+        "contentDigest": digest,
+        "sourceContentDigest": source["contentDigest"],
+        "commit": source.get("commit"),
+        "fileCount": len(records),
+    }
+    if source["kind"] == "git":
+        payload["dirty"] = source.get("dirty")
+        payload["tags"] = source.get("tags", [])
+    else:
+        payload["tag"] = source.get("tag")
+        payload["version"] = source.get("version")
+        payload["modified"] = source.get("modified")
+    if include_files:
+        payload["files"] = records
+    return payload
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--root", type=Path, default=Path(__file__).resolve().parents[2])
+    parser.add_argument("--digest-only", action="store_true")
+    parser.add_argument("--include-files", action="store_true")
+    parser.add_argument("--kind", choices=("source", "runtime"), default="source")
+    args = parser.parse_args()
+    try:
+        identity_function = source_identity if args.kind == "source" else runtime_identity
+        identity = identity_function(args.root, include_files=args.include_files)
+    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError, json.JSONDecodeError) as exc:
+        raise SystemExit(f"[source-identity] ERROR: {exc}") from exc
+    if args.digest_only:
+        print(identity["contentDigest"])
+    else:
+        print(json.dumps(identity, ensure_ascii=False, sort_keys=True, indent=2))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -1,0 +1,978 @@
+"""Loopback-only aiohttp application and blocking launcher entry point."""
+
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import json
+import os
+import secrets
+import signal
+import sys
+import time
+import urllib.error
+import urllib.request
+import webbrowser
+from pathlib import Path
+from typing import Any, Awaitable, Callable
+
+from aiohttp import WSMsgType, web
+
+from cde2.runtime.paths import runtime_paths
+
+from cde2.operator.controller import OperatorController, OperatorError
+from cde2.operator.events import EventHub
+from cde2.operator.file_picker import NativeFilePicker
+from cde2.operator.persistence import ConfigStore
+
+
+AUTH_HEADER = "X-CDE2-Operator-Token"
+API_ROOT = "/api/operator/v1"
+CONTROLLER_KEY: web.AppKey[OperatorController] = web.AppKey("operator_controller", OperatorController)
+TOKEN_KEY: web.AppKey[str] = web.AppKey("operator_token", str)
+SHUTDOWN_KEY: web.AppKey[asyncio.Event] = web.AppKey("operator_shutdown", asyncio.Event)
+PICKER_KEY: web.AppKey[Any] = web.AppKey("operator_file_picker", object)
+INSTANCE_KEY: web.AppKey[dict[str, str]] = web.AppKey("operator_instance", dict)
+STATIC_ROOT_KEY: web.AppKey[Path] = web.AppKey("operator_static_root", Path)
+
+INSTANCE_STATE_NAME = "operator-instance-v1.json"
+STATIC_ROOT_ENV = "CDE2_STATIC_ROOT"
+
+
+def create_operator_app(
+    root: Path,
+    *,
+    config_path: Path | None = None,
+    token: str | None = None,
+    workflow_timeout: float = 10.0,
+) -> web.Application:
+    """Create the testable aiohttp app without binding a network interface."""
+    root = root.resolve()
+    static_root = _resolve_static_root(root)
+    shutdown_event = asyncio.Event()
+    auth_token = token or secrets.token_urlsafe(32)
+    events = EventHub()
+    app = web.Application(client_max_size=1024 * 1024, middlewares=[_security_middleware])
+    controller = OperatorController(
+        root,
+        config_path=config_path,
+        events=events,
+        shutdown_callback=shutdown_event.set,
+        workflow_timeout=workflow_timeout,
+    )
+    app[CONTROLLER_KEY] = controller
+    app[TOKEN_KEY] = auth_token
+    app[SHUTDOWN_KEY] = shutdown_event
+    app[STATIC_ROOT_KEY] = static_root
+    app[INSTANCE_KEY] = {
+        "id": secrets.token_urlsafe(24),
+        "rootFingerprint": _root_fingerprint(root),
+    }
+    app[PICKER_KEY] = (
+        NativeFilePicker(root)
+        if controller.platform_info()["environment"] != "wsl"
+        else None
+    )
+
+    app.router.add_get("/", _operator_page)
+    app.router.add_get("/operator.html", _operator_page)
+    app.router.add_get(f"{API_ROOT}/bootstrap", _bootstrap)
+    app.router.add_post(f"{API_ROOT}/preview", _preview)
+    app.router.add_put(f"{API_ROOT}/config", _update_config)
+    app.router.add_post(f"{API_ROOT}/actions", _actions)
+    app.router.add_get(f"{API_ROOT}/services/gmat-bridge", _gmat_bridge_service)
+    app.router.add_post(f"{API_ROOT}/files/pick", _pick_files)
+    app.router.add_get(f"{API_ROOT}/logs", _logs)
+    app.router.add_get(f"{API_ROOT}/events", _events)
+    assets = static_root / "assets"
+    if assets.is_dir():
+        app.router.add_static("/assets/", assets, show_index=False, append_version=False)
+        app.router.add_static("/static/assets/", assets, show_index=False, append_version=False)
+    app.on_startup.append(_on_startup)
+    app.on_cleanup.append(_on_cleanup)
+    return app
+
+
+@web.middleware
+async def _security_middleware(request: web.Request, handler: Callable[[web.Request], Awaitable[web.StreamResponse]]) -> web.StreamResponse:
+    if not _local_request(request):
+        return _json_error(403, "forbidden_host", "operator only accepts local same-origin requests")
+    if request.path.startswith(API_ROOT) and request.path != f"{API_ROOT}/events":
+        supplied = request.headers.get(AUTH_HEADER, "")
+        expected = request.app[TOKEN_KEY]
+        if not supplied or not secrets.compare_digest(supplied, expected):
+            return _json_error(401, "unauthorized", "operator token is missing or invalid")
+    try:
+        response = await handler(request)
+    except OperatorError as exc:
+        return web.json_response(exc.to_dict(), status=exc.status, headers=_no_store_headers())
+    except web.HTTPException:
+        raise
+    except json.JSONDecodeError:
+        return _json_error(400, "invalid_json", "request body must be valid JSON")
+    response.headers.setdefault("Cache-Control", "no-store")
+    response.headers.setdefault("X-Content-Type-Options", "nosniff")
+    response.headers.setdefault("Referrer-Policy", "no-referrer")
+    response.headers.setdefault("X-Frame-Options", "DENY")
+    response.headers.setdefault("Content-Security-Policy", "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; connect-src 'self'; img-src 'self' data:; font-src 'self'; frame-ancestors 'none'")
+    return response
+
+
+async def _on_startup(app: web.Application) -> None:
+    await app[CONTROLLER_KEY].initialize()
+
+
+async def _on_cleanup(app: web.Application) -> None:
+    await app[CONTROLLER_KEY].shutdown()
+
+
+async def _operator_page(request: web.Request) -> web.Response:
+    static_html = request.app[STATIC_ROOT_KEY] / "operator.html"
+    if static_html.is_file():
+        content = await asyncio.to_thread(static_html.read_text, encoding="utf-8")
+    else:
+        content = """<!doctype html><html><head><meta charset=\"UTF-8\"><title>CDE2 Operator</title></head><body><main><h1>CDE2 Operator</h1><p>Operator frontend has not been built. Run npm run build.</p></main></body></html>"""
+    token_json = json.dumps(request.app[TOKEN_KEY])
+    injection = (
+        "<script>(function(){try{var t=" + token_json + ";"
+        "sessionStorage.setItem('cde2.operator.authToken.v1',t);"
+        "if(!location.hash){history.replaceState(null,'',location.pathname+location.search+'#run');}"
+        "}catch(e){}})();</script>"
+    )
+    if "</head>" in content:
+        content = content.replace("</head>", injection + "</head>", 1)
+    else:
+        content = injection + content
+    return web.Response(text=content, content_type="text/html", headers=_no_store_headers())
+
+
+async def _bootstrap(request: web.Request) -> web.Response:
+    payload = request.app[CONTROLLER_KEY].bootstrap()
+    payload["operatorInstance"] = dict(request.app[INSTANCE_KEY])
+    return _json(payload)
+
+
+async def _preview(request: web.Request) -> web.Response:
+    body = await _json_body(request)
+    return _json(request.app[CONTROLLER_KEY].preview(body.get("config")))
+
+
+async def _update_config(request: web.Request) -> web.Response:
+    body = await _json_body(request)
+    payload = await request.app[CONTROLLER_KEY].update_config(body.get("revision"), body.get("config"))
+    return _json(payload)
+
+
+async def _actions(request: web.Request) -> web.Response:
+    body = await _json_body(request)
+    return _json(await request.app[CONTROLLER_KEY].action(body))
+
+
+async def _gmat_bridge_service(request: web.Request) -> web.Response:
+    return _json(await request.app[CONTROLLER_KEY].gmat_service_status(force=True))
+
+
+async def _pick_files(request: web.Request) -> web.Response:
+    body = await _json_body(request)
+    picker = request.app[PICKER_KEY]
+    if picker is None:
+        raise OperatorError(
+            501,
+            "capability_unavailable",
+            "file picker is unavailable in WSL; enter a POSIX path manually",
+            details={"capability": "filePicker"},
+        )
+    try:
+        payload = await picker.pick(body)
+    except ValueError as exc:
+        raise OperatorError(422, "file_picker_request", str(exc)) from exc
+    return _json(payload)
+
+
+async def _logs(request: web.Request) -> web.Response:
+    after = _query_int(request, "after", 0, minimum=0)
+    limit = _query_int(request, "limit", 5000, minimum=1)
+    run_id = request.query.get("runId") or None
+    slot = request.query.get("slot") or request.query.get("process") or None
+    return _json(request.app[CONTROLLER_KEY].logs(
+        after=after, limit=limit, run_id=run_id, slot=slot
+    ))
+
+
+async def _events(request: web.Request) -> web.StreamResponse:
+    socket = web.WebSocketResponse(heartbeat=30, max_msg_size=64 * 1024)
+    await socket.prepare(request)
+    try:
+        message = await asyncio.wait_for(socket.receive(), timeout=5.0)
+    except asyncio.TimeoutError:
+        await socket.close(code=4001, message=b"authentication timeout")
+        return socket
+    if message.type != WSMsgType.TEXT:
+        await socket.close(code=4001, message=b"authentication required")
+        return socket
+    try:
+        auth = json.loads(message.data)
+    except json.JSONDecodeError:
+        await socket.close(code=4001, message=b"invalid authentication frame")
+        return socket
+    supplied = auth.get("token") if isinstance(auth, dict) else None
+    if not isinstance(supplied, str) or not secrets.compare_digest(supplied, request.app[TOKEN_KEY]):
+        await socket.close(code=4001, message=b"invalid operator token")
+        return socket
+
+    subscription_id, subscription = await request.app[CONTROLLER_KEY].events.subscribe()
+    receive_task: asyncio.Task[web.WSMessage] | None = None
+    event_task: asyncio.Task[dict[str, Any]] | None = None
+    try:
+        await socket.send_json({
+            "type": "snapshot",
+            "seq": request.app[CONTROLLER_KEY].events.sequence,
+            "payload": {"processes": request.app[CONTROLLER_KEY].supervisor.snapshots()},
+        })
+        receive_task = asyncio.create_task(socket.receive())
+        while not socket.closed:
+            event_task = asyncio.create_task(subscription.queue.get())
+            done, _ = await asyncio.wait(
+                (receive_task, event_task), return_when=asyncio.FIRST_COMPLETED
+            )
+            if receive_task in done:
+                incoming = receive_task.result()
+                if incoming.type in (WSMsgType.CLOSE, WSMsgType.CLOSED, WSMsgType.CLOSING, WSMsgType.ERROR):
+                    if event_task not in done:
+                        event_task.cancel()
+                    break
+                receive_task = asyncio.create_task(socket.receive())
+            if event_task in done:
+                event = event_task.result()
+                if subscription.dropped:
+                    event = dict(event)
+                    payload = dict(event.get("payload") or {})
+                    payload["dropped"] = subscription.dropped
+                    event["payload"] = payload
+                    subscription.dropped = 0
+                await socket.send_json(event)
+            else:
+                event_task.cancel()
+                try:
+                    await event_task
+                except asyncio.CancelledError:
+                    pass
+    except (ConnectionResetError, asyncio.CancelledError):
+        pass
+    finally:
+        for task in (receive_task, event_task):
+            if task is not None and not task.done():
+                task.cancel()
+        await request.app[CONTROLLER_KEY].events.unsubscribe(subscription_id)
+        await socket.close()
+    return socket
+
+
+async def _json_body(request: web.Request) -> dict[str, Any]:
+    try:
+        value = await request.json()
+    except (json.JSONDecodeError, UnicodeDecodeError) as exc:
+        raise OperatorError(400, "invalid_json", "request body must be valid JSON") from exc
+    if not isinstance(value, dict):
+        raise OperatorError(422, "invalid_body", "request body must be an object")
+    return value
+
+
+def _query_int(request: web.Request, name: str, default: int, *, minimum: int) -> int:
+    raw = request.query.get(name)
+    if raw is None:
+        return default
+    try:
+        value = int(raw)
+    except ValueError as exc:
+        raise OperatorError(422, "invalid_query", f"{name} must be an integer") from exc
+    if value < minimum:
+        raise OperatorError(422, "invalid_query", f"{name} must be at least {minimum}")
+    return value
+
+
+def _json(payload: Any, *, status: int = 200) -> web.Response:
+    return web.json_response(payload, status=status, headers=_no_store_headers())
+
+
+def _json_error(status: int, code: str, message: str) -> web.Response:
+    return _json({"error": message, "code": code, "message": message}, status=status)
+
+
+def _no_store_headers() -> dict[str, str]:
+    return {"Cache-Control": "no-store", "Pragma": "no-cache"}
+
+
+def _local_request(request: web.Request) -> bool:
+    raw_host = request.host.lower()
+    if raw_host.startswith("["):
+        host = raw_host.split("]", 1)[0] + "]"
+    else:
+        host = raw_host.split(":", 1)[0]
+    if host not in ("127.0.0.1", "localhost", "[::1]"):
+        return False
+    origin = request.headers.get("Origin")
+    if not origin:
+        return True
+    try:
+        from urllib.parse import urlsplit
+        parsed = urlsplit(origin)
+    except ValueError:
+        return False
+    return (parsed.hostname or "").lower() in ("127.0.0.1", "localhost", "::1") and parsed.netloc.lower() == raw_host
+
+
+def run_operator(
+    root: Path,
+    port: int = 8787,
+    open_browser: bool = True,
+    config_path: Path | None = None,
+    *,
+    start_demo: bool = False,
+    run_id: str = "",
+    source_digest: str = "",
+    build_config: str = "Release",
+) -> int:
+    """Run the local operator until Ctrl+C or the shutdown API is invoked."""
+    if start_demo:
+        try:
+            existing = _existing_operator_status(
+                root,
+                expected_port=port,
+                config_path=config_path,
+                expected_source_digest=source_digest,
+                expected_build_config=build_config,
+            )
+        except (OSError, ValueError, json.JSONDecodeError, urllib.error.URLError) as exc:
+            print(f"[operator] refusing to reuse an unverified Operator: {exc}", file=sys.stderr)
+            return 1
+        if existing is not None:
+            if not existing["completeReady"]:
+                print(
+                    "[operator] an authenticated Operator already exists but its complete demo is not ready",
+                    file=sys.stderr,
+                )
+                return 1
+            print(f"[operator] {existing['url']}")
+            print(
+                "[operator] attached read-only to an existing complete demo; "
+                "complete demo is ready"
+            )
+            print(
+                "[operator] attachment remains in the foreground; Ctrl+C detaches "
+                "without stopping the existing run"
+            )
+            try:
+                _wait_for_existing_operator(
+                    root,
+                    config_path=config_path,
+                    existing=existing,
+                )
+            except KeyboardInterrupt:
+                print(
+                    "[operator] detached from the existing complete demo; "
+                    "the existing run was not stopped"
+                )
+            return 0
+    try:
+        return asyncio.run(
+            _serve_operator(
+                root,
+                port,
+                open_browser,
+                config_path,
+                start_demo=start_demo,
+                run_id=run_id,
+                source_digest=source_digest,
+                build_config=build_config,
+            )
+        )
+    except KeyboardInterrupt:
+        return 0
+    except OSError as exc:
+        print(f"[operator] failed to bind 127.0.0.1:{port}: {exc}", file=sys.stderr)
+        return 1
+
+
+async def _serve_operator(
+    root: Path,
+    port: int,
+    open_browser: bool,
+    config_path: Path | None,
+    *,
+    start_demo: bool = False,
+    run_id: str = "",
+    source_digest: str = "",
+    build_config: str = "Release",
+) -> int:
+    if not isinstance(port, int) or isinstance(port, bool) or not 0 <= port < 65536:
+        print(f"[operator] invalid port: {port!r}", file=sys.stderr)
+        return 2
+    token = secrets.token_urlsafe(32)
+    try:
+        app = create_operator_app(root, config_path=config_path, token=token)
+    except ValueError as exc:
+        print(f"[operator] startup configuration error: {exc}", file=sys.stderr)
+        return 2
+    runner = web.AppRunner(app, access_log=None)
+    await runner.setup()
+    site = web.TCPSite(runner, "127.0.0.1", port)
+    state_path: Path | None = None
+    installed: list[signal.Signals] = []
+    try:
+        await site.start()
+        sockets = list(site._server.sockets) if site._server is not None else []  # type: ignore[union-attr]
+        actual_port = int(sockets[0].getsockname()[1]) if sockets else port
+        state_path = _instance_state_path(app[CONTROLLER_KEY].store)
+        _write_instance_state(
+            state_path,
+            {
+                "schemaVersion": 1,
+                "instanceId": app[INSTANCE_KEY]["id"],
+                "rootFingerprint": app[INSTANCE_KEY]["rootFingerprint"],
+                "port": actual_port,
+                "pid": os.getpid(),
+                "processStartTicks": _process_start_ticks(os.getpid()),
+                "token": token,
+                "runId": run_id,
+                "sourceDigest": source_digest,
+                "buildConfig": build_config,
+            },
+        )
+        url = f"http://127.0.0.1:{actual_port}/#token={token}"
+        print(f"[operator] {url}")
+        shutdown_event = app[SHUTDOWN_KEY]
+        loop = asyncio.get_running_loop()
+        for signum in (signal.SIGINT, signal.SIGTERM):
+            try:
+                loop.add_signal_handler(signum, shutdown_event.set)
+                installed.append(signum)
+            except (NotImplementedError, RuntimeError):
+                pass
+        if start_demo:
+            controller = app[CONTROLLER_KEY]
+            preview = controller.current_preview()
+            demo_task = asyncio.create_task(
+                controller.action({
+                    "action": "workflow.startDemo",
+                    "configRevision": controller.revision,
+                    "previewHash": preview.preview_hash,
+                }),
+                name="operator-start-demo",
+            )
+            shutdown_wait = asyncio.create_task(
+                shutdown_event.wait(), name="operator-start-demo-shutdown"
+            )
+            try:
+                done, _ = await asyncio.wait(
+                    (demo_task, shutdown_wait), return_when=asyncio.FIRST_COMPLETED
+                )
+                if shutdown_wait in done and demo_task not in done:
+                    await controller.shutdown()
+                    try:
+                        await demo_task
+                    except (OperatorError, asyncio.CancelledError):
+                        pass
+                    return 0
+                shutdown_wait.cancel()
+                try:
+                    await shutdown_wait
+                except asyncio.CancelledError:
+                    pass
+                result = await demo_task
+            except OperatorError as exc:
+                print(
+                    f"[operator] complete demo failed ({exc.code}): {exc.message}",
+                    file=sys.stderr,
+                )
+                return 1
+            gmat_status = await controller._refresh_gmat_service(
+                publish=True, force=True
+            )
+            if not gmat_status.get("ready"):
+                print(
+                    "[operator] complete demo failed (gmat_not_ready): "
+                    + str(gmat_status.get("message") or "GMAT bridge is not ready"),
+                    file=sys.stderr,
+                )
+                return 1
+            print(f"[operator] {result.get('message', 'complete demo is ready')}")
+        if open_browser and os.name == "nt":
+            await asyncio.to_thread(webbrowser.open, url)
+        await shutdown_event.wait()
+        return 0
+    finally:
+        loop = asyncio.get_running_loop()
+        for signum in installed:
+            loop.remove_signal_handler(signum)
+        if state_path is not None:
+            _remove_instance_state(state_path, app[INSTANCE_KEY]["id"])
+        await runner.cleanup()
+
+
+def stop_operator(
+    root: Path,
+    *,
+    expected_port: int | None = None,
+    config_path: Path | None = None,
+    timeout: float = 15.0,
+    expected_run_id: str = "",
+) -> int:
+    """Authenticate and stop only the Operator instance owned by this root."""
+    root = root.resolve()
+    store = ConfigStore(root, config_path)
+    state_path = _instance_state_path(store)
+    state_identity_validated = False
+    try:
+        state = _read_instance_state(state_path)
+        port = state.get("port")
+        token = state.get("token")
+        instance_id = state.get("instanceId")
+        fingerprint = state.get("rootFingerprint")
+        run_id = state.get("runId")
+        if not isinstance(port, int) or isinstance(port, bool) or not 1 <= port <= 65535:
+            raise ValueError("instance state has an invalid port")
+        if expected_port is not None and port != expected_port:
+            raise ValueError(
+                f"running Operator state uses port {port}, not requested port {expected_port}"
+            )
+        if not isinstance(token, str) or not token:
+            raise ValueError("instance state has no authentication token")
+        if not isinstance(instance_id, str) or not instance_id:
+            raise ValueError("instance state has no instance id")
+        expected_fingerprint = _root_fingerprint(root)
+        if fingerprint != expected_fingerprint:
+            raise ValueError("instance state belongs to a different project root")
+        if expected_run_id and run_id != expected_run_id:
+            raise ValueError("instance state belongs to a different start run")
+        state_identity_validated = True
+
+        base_url = f"http://127.0.0.1:{port}{API_ROOT}"
+        bootstrap = _operator_request(
+            f"{base_url}/bootstrap", token=token, timeout=timeout
+        )
+        identity = bootstrap.get("operatorInstance")
+        if not isinstance(identity, dict):
+            raise ValueError("listening service did not return an Operator identity")
+        if (
+            identity.get("id") != instance_id
+            or identity.get("rootFingerprint") != expected_fingerprint
+        ):
+            raise ValueError("listening service is not this project's Operator instance")
+        response = _operator_request(
+            f"{base_url}/actions",
+            token=token,
+            timeout=timeout,
+            payload={"action": "system.shutdown"},
+        )
+        if response.get("ok") is not True or response.get("action") != "system.shutdown":
+            raise ValueError("Operator did not acknowledge shutdown")
+        print(f"[operator] shutdown requested for verified instance on 127.0.0.1:{port}")
+        if not _wait_for_verified_operator_exit(
+            state_path,
+            state,
+            timeout=timeout,
+        ):
+            print(
+                "[operator] verified Operator acknowledged shutdown but did not exit "
+                f"within {timeout:.1f} seconds",
+                file=sys.stderr,
+            )
+            return 1
+        print(f"[operator] verified instance on 127.0.0.1:{port} has stopped")
+        return 0
+    except FileNotFoundError:
+        # A clean Operator exit removes its own sidecar.  Absence therefore
+        # proves that there is no project-owned instance we are authorized to
+        # address and makes repeated ``stop`` calls a safe no-op.  In contrast,
+        # an existing but stale/unverifiable sidecar remains a hard failure.
+        print("[operator] no persisted Operator instance; already stopped")
+        return 0
+    except urllib.error.URLError as exc:
+        if "state" in locals() and _state_process_definitely_dead(state):
+            stale_id = state.get("instanceId")
+            if isinstance(stale_id, str) and stale_id:
+                _remove_instance_state(state_path, stale_id)
+                print("[operator] removed stale instance state; already stopped")
+                return 0
+        if (
+            expected_run_id
+            and state_identity_validated
+            and "state" in locals()
+            and state.get("runId") == expected_run_id
+            and _state_process_matches(state)
+        ):
+            pid = int(state["pid"])
+            try:
+                os.kill(pid, signal.SIGTERM)
+            except ProcessLookupError:
+                pass
+            deadline = time.monotonic() + min(max(timeout, 1.0), 20.0)
+            while time.monotonic() < deadline and _state_process_matches(state):
+                time.sleep(0.1)
+            if not _state_process_matches(state):
+                stale_id = state.get("instanceId")
+                if isinstance(stale_id, str) and stale_id:
+                    _remove_instance_state(state_path, stale_id)
+                print(f"[operator] stopped verified run {expected_run_id} by PID fallback")
+                return 0
+        print(f"[operator] refusing to stop an unverified Operator: {exc}", file=sys.stderr)
+        return 1
+    except (OSError, ValueError, json.JSONDecodeError) as exc:
+        print(f"[operator] refusing to stop an unverified Operator: {exc}", file=sys.stderr)
+        return 1
+
+
+def _existing_operator_status(
+    root: Path,
+    *,
+    expected_port: int,
+    config_path: Path | None,
+    expected_source_digest: str,
+    expected_build_config: str,
+    timeout: float = 5.0,
+) -> dict[str, Any] | None:
+    """Return an authenticated compatible demo, or ``None`` after safe stale cleanup."""
+
+    root = root.resolve()
+    state_path = _instance_state_path(ConfigStore(root, config_path))
+    try:
+        state = _read_instance_state(state_path)
+    except FileNotFoundError:
+        return None
+    try:
+        port = state.get("port")
+        token = state.get("token")
+        instance_id = state.get("instanceId")
+        fingerprint = state.get("rootFingerprint")
+        if port != expected_port:
+            raise ValueError(f"existing Operator uses port {port}, not {expected_port}")
+        if not isinstance(token, str) or not token:
+            raise ValueError("instance state has no authentication token")
+        if not isinstance(instance_id, str) or not instance_id:
+            raise ValueError("instance state has no instance id")
+        expected_fingerprint = _root_fingerprint(root)
+        if fingerprint != expected_fingerprint:
+            raise ValueError("instance state belongs to a different project root")
+        if state.get("sourceDigest") != expected_source_digest:
+            raise ValueError("existing Operator source digest does not match the current build")
+        if state.get("buildConfig") != expected_build_config:
+            raise ValueError("existing Operator build configuration does not match")
+        base_url = f"http://127.0.0.1:{port}{API_ROOT}"
+        bootstrap = _operator_request(f"{base_url}/bootstrap", token=token, timeout=timeout)
+        identity = bootstrap.get("operatorInstance")
+        if not isinstance(identity, dict) or identity.get("id") != instance_id:
+            raise ValueError("listening service is not the persisted Operator instance")
+        if identity.get("rootFingerprint") != expected_fingerprint:
+            raise ValueError("listening Operator belongs to a different project root")
+        processes = bootstrap.get("processes")
+        service_payload = _operator_request(
+            f"{base_url}/services/gmat-bridge", token=token, timeout=timeout
+        )
+        services = service_payload.get("services")
+        ready_slots = ("jolt", "jolt_streamer", "dashboard", "streamer")
+        process_ready = isinstance(processes, dict) and all(
+            isinstance(processes.get(slot), dict)
+            and processes[slot].get("state") == "ready"
+            for slot in ready_slots
+        )
+        gmat = services.get("gmatBridge") if isinstance(services, dict) else None
+        complete_ready = bool(process_ready and isinstance(gmat, dict) and gmat.get("ready"))
+        return {
+            "completeReady": complete_ready,
+            "url": f"http://127.0.0.1:{port}/#token={token}",
+            "runId": state.get("runId"),
+            "instanceId": instance_id,
+            "rootFingerprint": expected_fingerprint,
+            "port": port,
+            "token": token,
+        }
+    except (OSError, ValueError, json.JSONDecodeError, urllib.error.URLError):
+        if _state_process_definitely_dead(state):
+            instance_id = state.get("instanceId")
+            if isinstance(instance_id, str) and instance_id:
+                _remove_instance_state(state_path, instance_id)
+                return None
+        raise
+
+
+def _wait_for_existing_operator(
+    root: Path,
+    *,
+    config_path: Path | None,
+    existing: dict[str, Any],
+    poll_interval: float = 0.25,
+) -> None:
+    """Keep a read-only attachment alive until its exact Operator exits.
+
+    The attachment never calls the shutdown API and never removes ownership
+    state.  Its only purpose is to preserve the public foreground ``start``
+    contract when a compatible complete demo was already running.  A caller's
+    ``KeyboardInterrupt`` therefore detaches only this process.
+    """
+
+    root = root.resolve()
+    instance_id = existing.get("instanceId")
+    fingerprint = existing.get("rootFingerprint")
+    port = existing.get("port")
+    token = existing.get("token")
+    if not isinstance(instance_id, str) or not instance_id:
+        raise ValueError("attached Operator identity is missing its instance id")
+    if fingerprint != _root_fingerprint(root):
+        raise ValueError("attached Operator identity belongs to a different project root")
+    if not isinstance(port, int) or isinstance(port, bool) or not 1 <= port <= 65535:
+        raise ValueError("attached Operator identity has an invalid port")
+    if not isinstance(token, str) or not token:
+        raise ValueError("attached Operator identity has no authentication token")
+    if poll_interval <= 0:
+        raise ValueError("attachment poll interval must be positive")
+
+    state_path = _instance_state_path(ConfigStore(root, config_path))
+    while True:
+        try:
+            state = _read_instance_state(state_path)
+        except FileNotFoundError:
+            # Clean shutdown removes the sidecar immediately before aiohttp
+            # closes.  Authenticate once more so the attachment does not exit
+            # during that small cleanup window while the original instance is
+            # still reachable.
+            if _attached_operator_reachable(
+                port=port,
+                token=token,
+                instance_id=instance_id,
+                fingerprint=fingerprint,
+            ):
+                time.sleep(poll_interval)
+                continue
+            print("[operator] existing complete demo stopped; attachment closed")
+            return
+        except (OSError, ValueError, json.JSONDecodeError) as exc:
+            print(
+                f"[operator] existing complete demo is no longer verifiable; "
+                f"attachment closed ({exc})"
+            )
+            return
+
+        if (
+            state.get("instanceId") != instance_id
+            or state.get("rootFingerprint") != fingerprint
+            or state.get("port") != port
+            or state.get("token") != token
+        ):
+            print(
+                "[operator] the attached complete demo was replaced; "
+                "attachment closed without stopping either run"
+            )
+            return
+        if _state_process_definitely_dead(state):
+            print("[operator] existing complete demo stopped; attachment closed")
+            return
+        time.sleep(poll_interval)
+
+
+def _attached_operator_reachable(
+    *,
+    port: int,
+    token: str,
+    instance_id: str,
+    fingerprint: str,
+) -> bool:
+    """Return whether the exact authenticated instance still answers."""
+
+    try:
+        bootstrap = _operator_request(
+            f"http://127.0.0.1:{port}{API_ROOT}/bootstrap",
+            token=token,
+            timeout=0.75,
+        )
+    except (OSError, ValueError, json.JSONDecodeError, urllib.error.URLError):
+        return False
+    identity = bootstrap.get("operatorInstance")
+    return bool(
+        isinstance(identity, dict)
+        and identity.get("id") == instance_id
+        and identity.get("rootFingerprint") == fingerprint
+    )
+
+
+def _process_start_ticks(pid: int) -> int | None:
+    """Read Linux /proc start ticks so a stale PID cannot be mistaken for its old process."""
+
+    if os.name == "nt":
+        return None
+    try:
+        value = Path(f"/proc/{pid}/stat").read_text(encoding="ascii")
+        suffix = value[value.rfind(")") + 2 :].split()
+        return int(suffix[19])
+    except (OSError, ValueError, IndexError):
+        return None
+
+
+def _state_process_definitely_dead(state: dict[str, Any]) -> bool:
+    pid = state.get("pid")
+    if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0:
+        return True
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return True
+    except (OSError, PermissionError):
+        return False
+    recorded_ticks = state.get("processStartTicks")
+    if isinstance(recorded_ticks, int) and not isinstance(recorded_ticks, bool):
+        current_ticks = _process_start_ticks(pid)
+        return current_ticks is not None and current_ticks != recorded_ticks
+    return False
+
+
+def _state_process_matches(state: dict[str, Any]) -> bool:
+    """Return true only while the sidecar still identifies the same live process."""
+
+    pid = state.get("pid")
+    if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+    except (OSError, ProcessLookupError, PermissionError):
+        return False
+    recorded_ticks = state.get("processStartTicks")
+    if isinstance(recorded_ticks, int) and not isinstance(recorded_ticks, bool):
+        return _process_start_ticks(pid) == recorded_ticks
+    # Old sidecars without start ticks are never eligible for force-stop.
+    return False
+
+
+def _root_fingerprint(root: Path) -> str:
+    normalized = os.path.normcase(str(root.resolve()))
+    return hashlib.sha256(normalized.encode("utf-8")).hexdigest()
+
+
+def _resolve_static_root(root: Path) -> Path:
+    configured = os.environ.get(STATIC_ROOT_ENV, "").strip()
+    if not configured:
+        return (runtime_paths().artifact_root / "frontend").resolve()
+    candidate = Path(configured).expanduser()
+    if not candidate.is_absolute():
+        candidate = root / candidate
+    candidate = candidate.resolve()
+    missing = [
+        name for name in ("index.html", "operator.html")
+        if not (candidate / name).is_file()
+    ]
+    if missing:
+        names = ", ".join(missing)
+        raise ValueError(
+            f"{STATIC_ROOT_ENV} must name a built frontend directory containing "
+            f"index.html and operator.html; missing {names} under {candidate}"
+        )
+    return candidate
+
+
+def _instance_state_path(store: ConfigStore) -> Path:
+    return store.path.with_name(INSTANCE_STATE_NAME)
+
+
+def _write_instance_state(path: Path, payload: dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    try:
+        temporary.write_text(
+            json.dumps(payload, sort_keys=True, separators=(",", ":")),
+            encoding="utf-8",
+        )
+        if os.name != "nt":
+            os.chmod(temporary, 0o600)
+        os.replace(temporary, path)
+        if os.name != "nt":
+            os.chmod(path, 0o600)
+    finally:
+        try:
+            temporary.unlink()
+        except FileNotFoundError:
+            pass
+
+
+def _read_instance_state(path: Path) -> dict[str, Any]:
+    if path.is_symlink():
+        raise ValueError("instance state must not be a symbolic link")
+    if os.name != "nt" and path.stat().st_mode & 0o077:
+        raise ValueError("instance state permissions must be 0600")
+    payload = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(payload, dict) or payload.get("schemaVersion") != 1:
+        raise ValueError("instance state schema is invalid")
+    return payload
+
+
+def _remove_instance_state(path: Path, instance_id: str) -> None:
+    try:
+        current = _read_instance_state(path)
+    except (OSError, ValueError, json.JSONDecodeError):
+        return
+    if current.get("instanceId") != instance_id:
+        return
+    try:
+        path.unlink()
+    except FileNotFoundError:
+        pass
+
+
+def _wait_for_verified_operator_exit(
+    state_path: Path,
+    state: dict[str, Any],
+    *,
+    timeout: float,
+) -> bool:
+    """Wait for an authenticated Operator to release its exact sidecar.
+
+    This wait never signals or kills a process.  It may remove a stale sidecar
+    only after the already authenticated process identity is definitely dead;
+    a missing sidecar or a replacement instance means the original verified
+    Operator no longer owns the persisted endpoint.
+    """
+
+    instance_id = state.get("instanceId")
+    if not isinstance(instance_id, str) or not instance_id:
+        return False
+    deadline = time.monotonic() + min(max(timeout, 0.1), 30.0)
+    while True:
+        try:
+            current = _read_instance_state(state_path)
+        except FileNotFoundError:
+            return True
+        except (OSError, ValueError, json.JSONDecodeError):
+            return False
+        if current.get("instanceId") != instance_id:
+            return True
+        if _state_process_definitely_dead(current):
+            _remove_instance_state(state_path, instance_id)
+            return not state_path.exists()
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(0.05)
+
+
+def _operator_request(
+    url: str,
+    *,
+    token: str,
+    timeout: float,
+    payload: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    body = None if payload is None else json.dumps(payload).encode("utf-8")
+    request = urllib.request.Request(
+        url,
+        data=body,
+        method="GET" if payload is None else "POST",
+        headers={
+            AUTH_HEADER: token,
+            "Accept": "application/json",
+            **({"Content-Type": "application/json"} if body is not None else {}),
+        },
+    )
+    with urllib.request.urlopen(request, timeout=max(0.1, timeout)) as response:
+        if int(response.status) != 200:
+            raise ValueError(f"Operator request returned HTTP {response.status}")
+        value = json.loads(response.read().decode("utf-8"))
+    if not isinstance(value, dict):
+        raise ValueError("Operator response must be a JSON object")
+    return value

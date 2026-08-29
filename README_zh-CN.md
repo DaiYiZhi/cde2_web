@@ -1,238 +1,88 @@
-# CDE2 Web Runtime
+# CDE2 Web
 
-CDE2 由浏览器 Dashboard、本地轨道/星历运行时、任务分析与碰撞运行时组成。
-当前唯一支持的是以下 Windows/WSL 混合边界：
+CDE2 Web 是 CDE2 浏览器 Dashboard 与本地轨道/物理运行时的 Windows +
+WSL2 开发工作区。项目包含 Vue 3/Three.js 可视化界面、REBOUND 轨道传播、
+Jolt 原生碰撞链，以及经过鉴权的 NASA GMAT R2026a Windows worker。
 
-- Windows Codex 在 `D:\Code\cde2_web` 打开并编辑唯一可写源码/Git 根；所有
-  Git 操作都在 Windows 中从该目录执行。
-- Debian WSL 通过 `/mnt/d/Code/cde2_web` 读取同一份源码，并且只由 WSL 执行
-  Linux 构建、测试、包管理、Shell 脚本、Vue/Vite、Operator、Dashboard、
-  streamer、REBOUND/REBOUNDx、SPICE、rails 与 Linux `JoltConsumer`。
-- `scripts/dev.py` 把 Linux 工作同步到
-  `$CDE2_WSL_STATE_ROOT/workspace` 的 ext4 shadow；该变量默认是
-  `/home/codexdev/.local/state/cde2_web`。Linux 的 `node_modules`、Conda 状态、
-  build tree、cache、log 与 native binary 绝不能和 Windows 版本混用。
-- Windows 还承载浏览器与独立 NASA GMAT worker。WSL 通过
-  `127.0.0.1:8791` 上经过 token 认证的 HTTP/JSON API 调用它。
+## 运行模型
 
-本文档覆盖迁移前的旧说明。凡是要求使用仓库内 Windows `.conda`、
-`temp/operator/config-v1.json`、Windows `JoltConsumer.exe` 或活动 OneDrive
-checkout 的内容，都只能视为 legacy 回滚/历史记录，不能作为当前安装步骤。
+- Windows checkout 和 Git for Windows 是源码权威；WSL 负责 Linux 依赖、
+  原生构建、测试和可变 Linux 状态。
+- 根级 [`cde2.ps1`](cde2.ps1) 是唯一面向协作者的 Windows 入口。机器环境
+  仍按文档手工安装，不提供顶层 `setup` 或 `install` 命令。
+- 构建成功后，会把内容寻址的不可变可运行版本发布到 checkout 之外。默认
+  安装根是同级 `cde2_runtime`；对当前 checkout 即
+  `D:\Code\cde2_runtime`。
+- `start` 运行已安装的不可变版本，不直接运行可变源码。构建产物、缓存、
+  日志、下载的 runtime 和 secret 都不属于源码树。
+- 前端 production assets 随不可变安装发布；项目不再维护 tracked
+  `static/` 构建输出，也不存在 `build -UpdateStatic` 流程。
 
-```mermaid
-flowchart LR
-    Browser["Windows 浏览器"] -->|"HTTP / WebSocket"| Operator["WSL Operator :8787"]
-    Operator --> Dashboard["WSL Dashboard :8788"]
-    Operator --> Runtime["WSL REBOUND / SPICE / rails"]
-    Runtime -->|"二进制 TCP"| Jolt["Linux JoltConsumer"]
-    Runtime -->|"认证 HTTP/JSON"| GMAT["Windows GMAT worker :8791"]
-```
+## 公共工作流
 
-所有服务都必须保持 loopback-only。不要为了绕过 WSL 网络问题把地址改成
-`0.0.0.0`；应修复 WSL mirrored networking。
-
-## 当前 Codex 项目
-
-混合源码/运行路由已于 2026-08-14 完成实现和测试。请先在 Codex Desktop
-选择新工作区；之后 Windows 项目与唯一可写 Git checkout 都必须指向：
-
-```text
-D:\Code\cde2_web
-```
-
-新任务应在 Windows PowerShell 中确认当前目录和
-`git rev-parse --show-toplevel` 都解析到上述路径。Debian WSL 只能把以下映射
-作为 Linux 命令的启动点：
-
-```text
-/mnt/d/Code/cde2_web
-```
-
-Linux executor 会把源码复制到
-`/home/codexdev/.local/state/cde2_web/workspace` 的 ext4 shadow；shadow 是生成
-状态，不是可编辑 checkout 或 Git 根。`cde2_wsl` 只是这套混合工作流的 Codex
-项目别名，不是仓库名；不要创建 `D:\Code\cde2_wsl`。
-
-运行时继承此前 WSL 验收的三次冷启动、完整 Windows Restart 与显式
-`wsl --shutdown` 恢复证据；2026-08-14 的混合路由另行通过 WSL doctor、
-`check`、完整测试流、浏览器 smoke 与原生 Jolt 验证。
-旧 `/home/codexdev/projects/CDE2/cde2_web` 与 OneDrive checkout 在
-[`docs/current_progress.md`](docs/current_progress.md) 记录的观察期内只作为冻结
-回滚环境；之后若要删除或移动，仍须另行明确批准。它们都不是第二个开发目录。
-
-## 目录与环境
-
-只保留一个可写源码 checkout：
-
-```text
-Windows 源码与 Git： D:\Code\cde2_web
-同一源码的 WSL 映射：/mnt/d/Code/cde2_web
-Linux 原生状态根：   /home/codexdev/.local/state/cde2_web
-Linux shadow executor：/home/codexdev/.local/state/cde2_web/workspace
-```
-
-固定的 Windows worker runtime mirror 必须位于当前用户目录下，不能放在
-`C:\` 根目录，也不能放在 OneDrive 中，例如：
-
-```text
-%USERPROFILE%\Projects\CDE2\cde2_web-gmat-worker
-%USERPROFILE%\Projects\CDE2\runtime-config
-```
-
-禁止用 Linux `git` 操作 Windows 源码映射，也不要在 WSL 中手工执行 Git 命令或
-编辑 shadow workspace。driver 可以通过 WSL interop 调用 Windows `git.exe`，
-但仅用于只读的根目录、revision 与 status 校验；用户发起的 Git 操作仍只在
-Windows PowerShell 中执行。Linux `node_modules`、Conda 环境、CMake build
-tree、测试输出与 native binary 不得进入 Windows 源码树，更不能复用 Windows
-原生依赖；到 ext4 shadow 的源码同步由 driver 管理。
-
-## WSL 快速开始
-
-从 Windows PowerShell 日常操作时，使用受支持的 WSL 调度器：
+在仓库根目录使用 Windows PowerShell 执行：
 
 ```powershell
-Set-Location D:\Code\cde2_web
-.\tools\wsl-run.ps1 -DevArguments @("doctor", "--profile", "wsl")
-.\tools\wsl-run.ps1 -DevArguments @("check", "--config", "Release")
-.\tools\wsl-run.ps1 -DevArguments @("build-jolt", "--config", "Release")
-.\tools\wsl-run.ps1 -DevArguments @("test", "--config", "Release", "--full")
-.\tools\wsl-run.ps1 -DevArguments @("exec", "--", "python", "launcher.py")
+.\cde2.ps1 doctor
+.\cde2.ps1 build
+.\cde2.ps1 test
+.\cde2.ps1 start
+.\cde2.ps1 stop
+.\cde2.ps1 package
 ```
 
-调度器会固定 Debian/codexdev、激活 Linux Conda，并统一临时目录、缓存、代理
-与参数传递。以下 Bash 形式用于已经进入配置好的 Debian 终端时。
-
-在 WSL 用户目录安装官方 Anaconda Distribution，然后创建仓库声明的 named
-environment。Anaconda base 不是项目解释器；`environment-wsl.yml` 会把项目
-Python 固定为 3.11：
-
-```bash
-cd /mnt/d/Code/cde2_web
-export CDE2_WSL_STATE_ROOT="${CDE2_WSL_STATE_ROOT:-/home/codexdev/.local/state/cde2_web}"
-source "$HOME/.local/share/anaconda3/etc/profile.d/conda.sh"
-conda env create --file environment-wsl.yml
-conda activate cde2-wsl
-python scripts/dev.py bootstrap-python
-python scripts/dev.py bootstrap-frontend
-python scripts/dev.py doctor --profile wsl
-```
-
-`bootstrap-frontend` 会把 Linux `node_modules` 安装到 workspace shadow，
-并把 Playwright Chromium 安装到 native state root 下的
-`$CDE2_WSL_STATE_ROOT/playwright`。
-
-如果某个官方 Conda 版本在处理 YAML 的 `nodefaults` 前仍要求接受 defaults
-channel 条款，不要替用户静默接受。只使用 conda-forge 的显式 fallback 命令
-记录在 [`docs/wsl_development.md`](docs/wsl_development.md)。
-
-统一构建/测试入口：
-
-```bash
-python scripts/dev.py check --config Release
-python scripts/dev.py build-jolt --config Release
-python scripts/dev.py test --config Release --full
-python scripts/dev.py build-frontend
-```
-
-`check` 的隔离构建写入 shadow 的 `temp/test-output/`。`build-frontend` 是
-Windows 文件编辑边界的唯一例外：它在 Linux 中构建，再把生成的 tracked
-`static/` 受控回写到 Windows 源码树；其他源码文件仍只由 Windows 编辑。
-Linux Jolt 标准产物是：
-
-```text
-temp/bin/linux/Release/JoltConsumer
-```
-
-启动 Web Operator：
-
-```bash
-conda activate cde2-wsl
-python scripts/dev.py exec -- python launcher.py
-```
-
-打开 `http://127.0.0.1:8787`。配置权威文件是 Linux shadow 内的
-`temp/operator/config-v2.wsl.json`；浏览器 localStorage 只保存 UI 偏好。
-关闭浏览器不会结束子进程，必须使用显式 shutdown 或启动终端中的 Ctrl+C。
-
-## Windows GMAT worker
-
-固定且不具源码权威性的 Windows worker runtime mirror 内必须有复制或重新下载的
-`third_party\gmat\R2026a`。从零创建最小 Python 3.11 Conda 环境，禁止复用旧
-工程的 `.conda`：
-
-```powershell
-.\scripts\setup_gmat_worker.ps1
-.\scripts\start_gmat_bridge.ps1
-```
-
-worker 会校验 `GMAT.exe`、`GmatConsole.exe`、Python 3.11 `gmatpy` binding
-与核心 DLL，并根据新目录重新生成包含绝对路径的
-`api_startup_file.txt`。Windows worker 不安装前端依赖、不构建 Jolt、也不刷新
-`static/`。
-
-Bridge v1 只暴露四个 API：
-
-| 方法 | 路径 | 用途 |
-|---|---|---|
-| `GET` | `/api/gmat/v1/health` | supervisor/engine readiness |
-| `GET` | `/api/gmat/v1/version` | 协议、GMAT release 与 source commit |
-| `POST` | `/api/gmat/v1/future-prediction` | future trajectory 纯计算 |
-| `POST` | `/api/gmat/v1/finite-burn` | finite burn 纯计算 |
-
-所有 endpoint 都必须提供 `X-CDE2-GMAT-Token`。Windows token 放在用户目录的
-`runtime-config` 并限制为当前用户 ACL；WSL 副本放在
-`~/.config/cde2/gmat-bridge.token`，权限必须是 `0600`。token 不进入浏览器、
-命令行或日志。
-
-GMAT GUI、任意 Console script、batch、download 和任意文件路径都不是 bridge
-能力；确有需要时只能在 Windows worker runtime mirror 手工执行。
-
-## 运行时职责
-
-- REBOUND 负责动态轨道积分，也是 future prediction 的 native fallback。
-- SPICE 与 `CDE2TRK1` rails 负责大型 kinematic ephemeris body。
-- GMAT 只返回 future/finite-burn 计算结果，不持有、更不提交 WSL runtime state。
-- Jolt 是 contact/collision event 的唯一权威；Dashboard 不得用距离阈值伪造生产
-  collision。
-- finite-burn 响应只有在 WSL 生成的 opaque state token 仍有效时才能提交；
-  bridge 错误或 stale result 必须保证位置、速度、质量、燃料和 generation 不变。
-
-绝对时间只作为低频 `time_basis` 元数据，并使用 GMAT `UTCGregorian`；高频
-trajectory、rails、Jolt 和前端插值继续使用相对秒。
-
-## 关键目录
-
-| 路径 | 用途 |
+| 命令 | 合同 |
 |---|---|
-| `launcher.py`、`cde2_operator/` | loopback Web Operator 与进程监管 |
-| `dashboard.py`、`server.py`、`data_feed.py` | Dashboard HTTP/WebSocket 与 stream adapter |
-| `rebound_to_jolt.py`、`rails_to_jolt.py` | WSL trajectory runtime |
-| `cde2_gmat_bridge/` | bridge 协议、client、server 与 crash-isolated supervisor |
-| `gmat_future.py`、`gmat_maneuver.py` | 只在 Windows engine child 中运行的 direct GMAT 逻辑 |
-| `frontend/`、`static/` | typed Vue 源码与 tracked production asset |
-| `JoltPhysics-master/JoltConsumer/` | Jolt 权威碰撞运行时 |
-| `environment-wsl.yml` | WSL named Conda 环境 |
-| `environment-gmat-worker.yml` | Windows worker 最小 Conda 环境 |
-| `temp/inputs/` | tracked reusable input |
-| `data/ephemeris/`、`temp/rails/` | 本地 SPICE kernel 与 rail cache |
-| `$CDE2_WSL_STATE_ROOT/workspace` | Linux 命令使用的生成式 ext4 shadow |
+| `doctor` | 检查并报告 Windows、WSL、Conda、依赖、GMAT、安装记录和端口状态；即使项目环境尚未创建也能运行。 |
+| `build` | 检查并编译第一方代码，构建 Release JoltConsumer 和匹配的 GMAT worker，再安装不可变可运行版本；不运行测试，也不修改 tracked source。 |
+| `test` | 要求存在与当前源码匹配的 build，并执行完整 release gate；`test -Quick` 仅用于编辑循环中的快速检查。 |
+| `start` | 启动已安装的 GMAT、Operator、Dashboard、REBOUND JSONL 链和独立 Jolt binary 演示链，等待全部就绪，并保持前台以清理本次拥有的进程。 |
+| `stop` | 幂等停止能够证明属于当前 checkout/run 的进程；不会强杀未知端口占用者。 |
+| `package` | 仅在干净且精确位于一个 SemVer tag 的 checkout 上重新构建、测试，并生成确定性的本地源码 release；不会上传远端。 |
 
-## Git 与回滚
+日常操作请阅读[快速开始](QUICKSTART_zh-CN.md)，机器和依赖准备请阅读
+[Windows + WSL2 手工安装](docs/windows-wsl-install.md)。
 
-`D:\Code\cde2_web` 是唯一源码写入与 Git 权威。编辑与用户发起的 Git 命令只在
-Windows 执行；Linux 命令从 `/mnt/d/Code/cde2_web` 通过 `scripts/dev.py`
-启动，不得用 Linux `git` 操作该映射或 ext4 shadow。driver 可以经 WSL
-interop 调 Windows `git.exe`，但只用于只读 root/revision/status 校验。Windows
-worker runtime mirror 固定在明确的 commit/tag，并用
-`/version.source_commit` 与 Windows 源码 commit 对比。禁止 rsync worktree、
-OneDrive 双向同步或跨系统 Git worktree。
+## 目录导航
 
-旧 `/home` checkout 与迁移前的 OneDrive checkout 都是回滚环境，不是活动源码
-镜像。观察期内不得 pull、clean、reset、移动或删除。回滚时先停止 WSL 全部
-进程与 Windows worker，确认共享端口释放，再启动经批准的未修改旧环境。删除
-任一旧 checkout 必须再次取得明确批准。
+| 路径 | 归属 |
+|---|---|
+| `src/cde2/` | 第一方 Python Dashboard、Operator、数据流、运行时辅助代码和 GMAT bridge |
+| `src/frontend/` | 第一方 Vue 3、TypeScript、Pinia 和 Three.js 前端 |
+| `src/native/` | 第一方原生集成代码，包括 JoltConsumer |
+| `third_party/` | vendored REBOUND、REBOUNDx 和 Jolt 源码，GMAT release 元数据及上游星历 authority |
+| `tests/` | 单元、集成、合同、原生、Windows 和前端测试 |
+| `examples/` | 受版本控制、可复用的输入与回放 fixture |
+| `resources/` | 受版本控制的第一方参考数据和元数据 |
+| `config/` | 可复现的环境规格与精确平台 lock |
+| `tools/` | 构建、WSL、运行时、GMAT、发布、星历和场景工具 |
+| `temp/` | ignored、可丢弃的下载、生成数据、日志和缓存 |
+| `docs/` | 详细安装、构建测试、运行、发布和架构文档 |
 
-WSL 安装与恢复见 [`docs/wsl_development.md`](docs/wsl_development.md)，构建、
-测试与运行时验收见 [`BUILD_GUIDE.md`](BUILD_GUIDE.md)，Dashboard 使用方法见
-[`GUIDE.md`](GUIDE.md)，带日期的验收与实现状态见
-[`docs/current_progress.md`](docs/current_progress.md)。
+第一方实现统一放在 `src/`，外部组件放在 `third_party/`，验证代码放在
+`tests/`。不得在仓库根目录重新引入第一方模块、测试、生成的前端资源或
+原生构建树。
+
+## 星历数据合同
+
+| 类别 | 位置 | 源码与发布状态 |
+|---|---|---|
+| 上游原始 kernel | `third_party/ephemeris/kernels/` | 本机文件、ignored、只读，并按 tracked kernel manifest 校验；不得提交或打包 |
+| Kernel manifest 与上游归属信息 | `third_party/ephemeris/` | 受版本控制的源码元数据 |
+| 第一方天体常量与参考元数据 | `resources/ephemeris/` | 受版本控制的源码数据 |
+| 下载缓存、转换结果、rails 与测试缓存 | `temp/ephemeris/` | ignored 且可重建 |
+
+在已安装版本中，逻辑 `temp/ephemeris/` 默认映射到
+`<InstallRoot>\temp\ephemeris\`；用户持久数据继续独立保存在
+`<InstallRoot>\data\`。
+
+## 文档
+
+- [日常快速开始](QUICKSTART_zh-CN.md)
+- [Windows + WSL2 手工安装](docs/windows-wsl-install.md)
+- [构建与测试合同](docs/build-test.md)
+- [运行时与协议](docs/runtime-protocol.md)
+- [星历 raw、metadata 与 cache 合同](third_party/ephemeris/README.md)
+- [本地源码发布](docs/source-release.md)
+- [Windows/WSL 开发边界](docs/wsl_development.md)
+- [English README](README.md)

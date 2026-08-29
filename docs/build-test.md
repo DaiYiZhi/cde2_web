@@ -1,0 +1,309 @@
+# CDE2 构建与测试合同
+
+本文定义 `build`、`test`、产物安装和 manifest 的严格合同。机器依赖安装见
+[windows-wsl-install.md](windows-wsl-install.md)，日常使用见
+[QUICKSTART_zh-CN.md](../QUICKSTART_zh-CN.md)，源码发布见
+[source-release.md](source-release.md)。
+
+## 公共入口
+
+在 Windows checkout 根目录执行：
+
+```powershell
+.\cde2.ps1 doctor
+.\cde2.ps1 build
+.\cde2.ps1 test
+```
+
+默认配置是 `Release`。可选配置为 `Debug`、`Release` 和 `Distribution`：
+
+```powershell
+.\cde2.ps1 build -Config Release
+.\cde2.ps1 test -Config Release
+```
+
+`cde2.ps1` 是协作者唯一公共入口。`tools/build/dev.py` 和
+`tools/wsl/run.ps1` 是安装、诊断和维护所需的内部执行层，不应包装成另一套
+公共流程。
+
+## Build 合同
+
+一次 `build` 只进行一次 source identity 读取和一次 Windows source → WSL
+native shadow 同步；随后在同一个已准备的 shadow 中完成：
+
+1. 编译检查 `src/cde2/` 以及 `tools/build`、`tools/runtime`、`tools/gmat`、
+   `tools/release` 中的 first-party Python；
+2. 在 `src/frontend/` 执行 strict Vue/TypeScript 检查；
+3. 构建隔离的 production frontend；
+4. 以选定配置构建 `src/native/jolt_consumer/` 与 vendored Jolt；
+5. 对 frontend、Jolt、toolchain 与 runtime inputs 计算 SHA-256；
+6. 把 first-party runtime、frontend、Jolt、examples、resources 以及按顺序
+   安装的 vendored REBOUND/REBOUNDx 组装为只读 WSL payload；
+7. 从同一 runtime digest 生成只读 Windows GMAT worker；
+8. 安装 Windows launcher/selection records，并写 WSL 与 Windows manifests。
+
+`build` 不执行测试、不 bootstrap 缺失依赖、不修改 tracked source，也不生成
+或读取 tracked `static/`。仓库没有 `build -UpdateStatic`；production frontend
+是 immutable runtime 的组成部分。
+
+tracked ephemeris kernel manifest、上游 attribution 和第一方 body metadata
+属于 source/runtime provenance；机器本地
+`third_party/ephemeris/kernels/` raw 与任何 `temp/ephemeris/` cache 不进入
+source sync、runtime digest 或 immutable payload。它们也不会因为一次普通
+`build` 被下载、复制或改写。
+
+缺少 Conda、vendored Python package、frontend dependency、Chromium 或 GMAT
+时，回到 [windows-wsl-install.md](windows-wsl-install.md) 修复安装，而不是在
+build 中临时安装替代版本。
+
+## 身份与摘要
+
+CDE2 区分三个摘要：
+
+| 名称 | 用途 |
+|---|---|
+| source content digest | 完整 source/release provenance；涵盖当前 checkout 的受控 source 内容 |
+| runtime input digest | 只涵盖会改变 runnable payload 的源码、配置、vendored runtime 与构建工具 |
+| runtime digest | runtime input digest + build configuration + toolchain fingerprint；作为 immutable payload/worker 的内容地址 |
+
+因此，仅修改不参与运行的说明文档会改变 source provenance，但不应迫使完全
+相同的 runtime payload 获得新地址；任何 runtime input、lock、配置、构建工具
+或 toolchain 变化都会生成新的 runtime digest。
+
+本机 raw kernel 不以绝对路径或 mtime 进入上述摘要。需要消费 kernel 的
+ephemeris 动作必须先按 tracked manifest 验证文件，并为派生 cache 记录实际
+kernel SHA-256、`body_constants.json` SHA-256、转换参数、tool version 与输出
+SHA-256；因此同名但不同内容的 kernel 不能静默复用旧 rail。
+
+摘要算法按 repo-relative POSIX path 的 UTF-8 字节顺序排列文件，并依次输入：
+
+```text
+path UTF-8 + NUL + lowercase file SHA-256 ASCII + NUL
+```
+
+mtime、clone 盘符和绝对路径不进入内容摘要。Git checkout 由 Windows
+`git.exe` 发现受控文件；无 Git 的 source release 由 `CDE2_RELEASE.json`
+提供只读 release identity，并额外计算当前内容状态。
+
+## 产物与状态位置
+
+### WSL per-checkout state
+
+默认 state root：
+
+```text
+${XDG_STATE_HOME:-$HOME/.local/state}/cde2_web/<source-path-hash>/
+  workspace/                         managed ext4 shadow
+    temp/artifacts/
+      <Config>/<runtime-prefix>/
+        frontend/                    isolated production frontend
+        jolt/JoltConsumer            verified native executable
+        build-manifest.json          WSL artifact manifest
+  source-manifest.json               sync identity and file metadata
+  sync.lock                          synchronization lock
+  playwright/                        Chromium cache
+  installed-runtime/
+    operator/config-v3.wsl.json      mutable Operator configuration
+    runs/ and logs/                  owned runtime state
+```
+
+可用 `-StateRoot` 或 `CDE2_WSL_STATE_ROOT` 覆盖，但目标必须是绝对的 WSL
+native 路径，并与 Windows source 互不包含。
+
+### WSL immutable installation
+
+默认 payload root：
+
+```text
+${XDG_DATA_HOME:-$HOME/.local/share}/cde2/installations/
+  <Config>/<runtime-digest>/
+    python/                           first-party + vendored Python layer
+    frontend/                         production web assets
+    bin/JoltConsumer
+    examples/
+    resources/
+    tools/runtime.sh
+    runtime-manifest.json
+```
+
+`CDE2_WSL_INSTALL_ROOT` 可供隔离验证覆盖此根。已存在的同 digest payload 只会
+在完整 manifest/hash 验证后复用，绝不会就地覆盖。
+
+### Windows installation 与 GMAT sidecar
+
+默认 Windows install root 是 clone 的 sibling `cde2_runtime`；当前工作站为：
+
+```text
+D:\Code\cde2_runtime\
+  cde2-runtime.ps1
+  current.json
+  installations\<Config>\<runtime-digest>\<host-binding-digest>\
+  temp\ephemeris\
+    downloads\ outputs\ rails\ tests\
+  data\
+  packages\
+```
+
+可使用 `-InstallRoot`/`CDE2_INSTALL_ROOT`、`-DataRoot`/`CDE2_DATA_ROOT`、
+`-TempRoot`/`CDE2_TEMP_ROOT` 与
+`-EphemerisRoot`/`CDE2_EPHEMERIS_ROOT` 覆盖。install/data/temp root 与 source
+checkout 不得互相包含；ephemeris root 默认是 source 内受控的
+`third_party/ephemeris/`，也可选择包含同结构 manifest/kernels 的其他本地
+Windows 目录。Windows install record 引用 verified WSL payload，不复制 Linux
+native binary 回 source checkout。同一 runtime digest 在不同 distro、用户、
+Conda prefix、state root、外部 roots 或 source provenance 下使用独立
+host-binding digest，不会静默复用另一套主机绑定。
+
+`data\` 是用户持久数据根；`-DataRoot` 只覆盖这一位置。逻辑
+`temp/ephemeris/...` 在 installed runtime 中默认映射到
+`<InstallRoot>\temp\ephemeris\...`；显式 `TempRoot` 时映射到
+`<TempRoot>\ephemeris\...`，始终不随 `DataRoot` 改变。Windows source 维护工具
+则把相同逻辑 cache 写到 ignored `<SourceRoot>\temp\ephemeris\...`。
+
+GMAT sidecar 保持在：
+
+```text
+%LOCALAPPDATA%\CDE2\workers\<runtime-digest>\worker-manifest.json
+%LOCALAPPDATA%\CDE2\builds\<runtime-digest>\<host-binding-digest>\build-manifest.json
+%LOCALAPPDATA%\CDE2\gmat\R2026a
+%LOCALAPPDATA%\CDE2\envs\gmat-worker
+```
+
+WSL/Windows manifests 记录 runtime/source identity、配置、工具版本、artifact
+路径及 SHA-256、immutable installation 和 GMAT worker manifest。任何缺失、
+额外或被修改的 payload 文件都会使验证失败。
+
+ephemeris raw/cache 不属于 immutable installation 文件集合。raw kernel 的
+校验结果与 cache provenance 属于对应 ephemeris 操作记录，不能伪装成 build
+artifact，也不能通过手工编辑 build manifest 绕过。
+
+## Test 合同
+
+### 完整 gate
+
+```powershell
+.\cde2.ps1 test -Config Release
+```
+
+`test` 不隐式重建。它先计算当前 runtime inputs，检查 `current.json`、Windows
+orchestrator manifest、WSL build manifest、immutable installation、GMAT
+worker 和各 artifact hash。stale、mixed、不同配置或被篡改的产物都会失败，
+统一修复命令是：
+
+```powershell
+.\cde2.ps1 build -Config Release
+```
+
+完整 gate 包括：
+
+- Python unit/integration/contract/protocol tests；
+- Vue/TypeScript strict check；
+- Playwright Operator/Dashboard tests；
+- 真实 Release `JoltConsumer` TCP e2e；
+- authenticated GMAT bridge health/version；
+- GMAT minimal future prediction 与 finite-burn smoke；
+- Operator 完整 demo、stop 与 partial-failure rollback 行为。
+
+Jolt executable 缺失、native e2e 被 skip、GMAT 不可用、版本不是 R2026a、
+worker/runtime digest 不匹配、authentication 失败或 Playwright 缺失均是 gate
+失败。
+
+### Quick edit-loop check
+
+```powershell
+.\cde2.ps1 test -Quick
+```
+
+Quick 仍要求当前 matching build，但只执行 Python compile、协议、选定的
+portable tests 和 frontend typecheck。它不启动 Windows GMAT gate，也不替代
+Jolt TCP e2e、完整 Playwright 或 release gate。
+
+## Build manifest freshness
+
+`test` 与 `start` 通过 Windows `current.json` 选择当前配置/runtime digest，
+然后验证：
+
+- runtime input digest 与当前 checkout 一致；
+- configuration 与命令一致；
+- Windows dispatcher、installation `SHA256SUMS`、record 和 worker manifest 未变化；
+- WSL artifact/payload manifest 文件清单与哈希完全一致；
+- active toolchain fingerprint 与 build 时一致。
+
+不要手工编辑 `current.json`、manifest、shadow 或 installation。不要从另一
+clone 复制 artifact。源码或环境发生有效变化后重新 build 即可，新版本会以
+新 digest 并存安装，旧版本保留供诊断/回滚。
+
+## Runner、同步与并发安全
+
+`tools/wsl/run.ps1` 负责选择发行版/用户、用该发行版自己的 `wslpath` 转换
+任意 Windows source path、Base64 无损传参，以及启动统一 Bash 环境。
+`tools/wsl/dev.sh` 负责 Conda 激活、PATH guard、proxy bypass、temp、pycache、
+Playwright 和 Git guard。`tools/build/dev.py` 才负责 source identity、同步与
+构建动作。
+
+同步保留以下 fail-closed 保护：
+
+- per-checkout lock；
+- source revision/content digest 前后检查；
+- 逐文件 source manifest；
+- 临时文件 + atomic replacement；
+- symlink parent/leaf 防护；
+- shadow tamper detection；
+- Operator v3 用户配置的独立持久状态；
+- Windows source、WSL shadow/state 互不包含检查。
+
+Linux Git 始终被拒绝；runner 只允许 read-only Windows `git.exe` interop。
+
+## 公共覆盖参数
+
+```powershell
+.\cde2.ps1 build -Distro Debian -WslUser alice `
+  -StateRoot /home/alice/.local/state/cde2-lab `
+  -InstallRoot "D:\Code\CDE2 Runtime" `
+  -DataRoot "D:\CDE2 Data" `
+  -Config Release
+```
+
+命令行参数高于对应环境变量；未提供时自动发现。常用变量为：
+
+```text
+CDE2_WSL_DISTRO
+CDE2_WSL_USER
+CDE2_WSL_CONDA_BASE
+CDE2_WSL_CONDA_PREFIX
+CDE2_WSL_STATE_ROOT
+CDE2_INSTALL_ROOT
+CDE2_DATA_ROOT
+CDE2_TEMP_ROOT
+CDE2_EPHEMERIS_ROOT
+CDE2_BUILD_CONFIG
+```
+
+## 故障定位
+
+### `doctor` 报 Conda 环境不存在
+
+按 [windows-wsl-install.md](windows-wsl-install.md) 从 exact linux lock 创建
+环境。不要创建仓库内 `.conda`，也不要让 runner 回退到 Windows Python、
+Node 或 CMake。
+
+### `import rebound` / `import reboundx` 失败
+
+重新执行安装文档中的 `bootstrap-python`。确认日志显示 REBOUND 与 REBOUNDx
+是两个顺序步骤；不要用 PyPI package 替代。
+
+### Shadow/manifest tamper 或 source race
+
+停止本次运行并重新 build。同步器会从 Windows authority 原子恢复 managed
+文件。不要手工修补 manifest，也不要删除宽泛的 `$HOME`/WSL 根目录。
+
+### Native e2e 失败
+
+确认 manifest 中的 Linux `JoltConsumer` 存在且 hash 匹配，检查
+`127.0.0.1:7780` 是否被未知进程占用，并查看 per-checkout runtime logs。
+不能用 Dashboard 距离推断替代 Jolt test。
+
+### Frontend 缺失或旧页面
+
+重新 build，确认 runtime digest 更新并由 `current.json` 选中。不要寻找或
+创建 root `static/`，也不要从 shadow 手工复制 frontend files。

@@ -1,0 +1,3 @@
+# Raw upstream kernels are machine-local and may be multi-gigabyte files.
+*
+!.gitignore

@@ -1,0 +1,694 @@
+{
+  "schema": "cde2.solar_system.snapshot.v1",
+  "type": "post_jolt_state",
+  "source": {
+    "bsp": [
+      "third_party/ephemeris/kernels/mar099s.bsp",
+      "third_party/ephemeris/kernels/jup365.bsp",
+      "third_party/ephemeris/kernels/sat441.bsp",
+      "third_party/ephemeris/kernels/codes_300ast_20100725.bsp",
+      "third_party/ephemeris/kernels/plu060.bsp",
+      "third_party/ephemeris/kernels/de440.bsp"
+    ],
+    "tls": "third_party/ephemeris/kernels/naif0012.tls",
+    "body_config": "resources/ephemeris/body_constants.json",
+    "bsp_load_order": [
+      "third_party/ephemeris/kernels/codes_300ast_20100725.bsp",
+      "third_party/ephemeris/kernels/jup365.bsp",
+      "third_party/ephemeris/kernels/mar099s.bsp",
+      "third_party/ephemeris/kernels/plu060.bsp",
+      "third_party/ephemeris/kernels/sat441.bsp",
+      "third_party/ephemeris/kernels/de440.bsp"
+    ]
+  },
+  "epoch": "2026-05-21 00:00:00 UTC",
+  "et_seconds_tdb": 832593669.1851524,
+  "frame": "ECLIPJ2000",
+  "observer": "SSB",
+  "abcorr": "NONE",
+  "units": {
+    "position": "cm",
+    "velocity": "cm/s",
+    "mass": "kg",
+    "radius": "cm"
+  },
+  "bodies": [
+    {
+      "body_id": "sun",
+      "display_name": "Sun",
+      "spice_target": "10",
+      "mass_kg": 1.98847e+30,
+      "radius_cm": 69570000000.0,
+      "position_cm": [
+        -31258937864.6165,
+        -80975510459.01451,
+        1678084887.7709882
+      ],
+      "velocity_cm_s": [
+        1161.3999535379573,
+        269.3557925271009,
+        -23.97419262713937
+      ],
+      "tags": {
+        "group": "star",
+        "source": "spice",
+        "barycenter": false
+      }
+    },
+    {
+      "body_id": "mercury",
+      "display_name": "Mercury",
+      "spice_target": "199",
+      "mass_kg": 3.3011e+23,
+      "radius_cm": 243969999.99999997,
+      "position_cm": [
+        -322214099466.2087,
+        4524248664853.465,
+        404717810209.8702
+      ],
+      "velocity_cm_s": [
+        -5837751.096759224,
+        -130095.1313111556,
+        524852.1220899976
+      ],
+      "tags": {
+        "group": "planet",
+        "source": "spice",
+        "barycenter": false
+      }
+    },
+    {
+      "body_id": "venus",
+      "display_name": "Venus",
+      "spice_target": "299",
+      "mass_kg": 4.8675e+24,
+      "radius_cm": 605180000.0,
+      "position_cm": [
+        -8372467086791.601,
+        6673503787377.792,
+        575757835166.2397
+      ],
+      "velocity_cm_s": [
+        -2216147.443592359,
+        -2739306.239342449,
+        90274.80235287033
+      ],
+      "tags": {
+        "group": "planet",
+        "source": "spice",
+        "barycenter": false
+      }
+    },
+    {
+      "body_id": "earth",
+      "display_name": "Earth",
+      "spice_target": "399",
+      "mass_kg": 5.972168e+24,
+      "radius_cm": 637100000.0,
+      "position_cm": [
+        -7689750433436.476,
+        -13140146364727.822,
+        2481708579.678088
+      ],
+      "velocity_cm_s": [
+        2523559.6109235636,
+        -1517328.2941816158,
+        140.57239972418145
+      ],
+      "tags": {
+        "group": "planet",
+        "source": "spice",
+        "barycenter": false
+      }
+    },
+    {
+      "body_id": "moon",
+      "display_name": "Moon",
+      "spice_target": "301",
+      "mass_kg": 7.346e+22,
+      "radius_cm": 173740000.0,
+      "position_cm": [
+        -7706968562399.207,
+        -13107715022100.77,
+        4396683659.840375
+      ],
+      "velocity_cm_s": [
+        2426836.2852782793,
+        -1561790.230549,
+        -7059.909899886918
+      ],
+      "tags": {
+        "group": "moon",
+        "source": "spice",
+        "barycenter": false,
+        "parent_body_id": "earth"
+      }
+    },
+    {
+      "body_id": "mars",
+      "display_name": "Mars Barycenter",
+      "spice_target": "4",
+      "mass_kg": 6.4171e+23,
+      "radius_cm": 338950000.0,
+      "position_cm": [
+        20558862926237.97,
+        3962718596202.7827,
+        -418464633595.54486
+      ],
+      "velocity_cm_s": [
+        -372743.28576749156,
+        2584913.894477407,
+        63309.99669677375
+      ],
+      "tags": {
+        "group": "planet",
+        "source": "spice",
+        "barycenter": true
+      }
+    },
+    {
+      "body_id": "jupiter_barycenter",
+      "display_name": "Jupiter Barycenter",
+      "spice_target": "5",
+      "mass_kg": 1.8982e+27,
+      "radius_cm": 6991100000.0,
+      "position_cm": [
+        -39902279038546.164,
+        67789909839802.375,
+        611800168522.4832
+      ],
+      "velocity_cm_s": [
+        -1141590.2592525033,
+        -601056.8382088399,
+        28041.84929087865
+      ],
+      "tags": {
+        "group": "planet",
+        "source": "spice",
+        "barycenter": true
+      }
+    },
+    {
+      "body_id": "saturn_barycenter",
+      "display_name": "Saturn Barycenter",
+      "spice_target": "6",
+      "mass_kg": 5.6834e+26,
+      "radius_cm": 5823200000.0,
+      "position_cm": [
+        140747766440776.8,
+        15401795685798.309,
+        -5871799958164.686
+      ],
+      "velocity_cm_s": [
+        -158237.63278548748,
+        958122.3961928469,
+        -10362.711913409983
+      ],
+      "tags": {
+        "group": "planet",
+        "source": "spice",
+        "barycenter": true
+      }
+    },
+    {
+      "body_id": "uranus_barycenter",
+      "display_name": "Uranus Barycenter",
+      "spice_target": "7",
+      "mass_kg": 8.681e+25,
+      "radius_cm": 2536200000.0,
+      "position_cm": [
+        140543275635941.36,
+        254934659411936.84,
+        -873961350454.5331
+      ],
+      "velocity_cm_s": [
+        -601397.0869996244,
+        297035.6860260387,
+        8893.84544016052
+      ],
+      "tags": {
+        "group": "planet",
+        "source": "spice",
+        "barycenter": true
+      }
+    },
+    {
+      "body_id": "neptune_barycenter",
+      "display_name": "Neptune Barycenter",
+      "spice_target": "8",
+      "mass_kg": 1.02413e+26,
+      "radius_cm": 2462200000.0,
+      "position_cm": [
+        446629757826123.3,
+        14291931837803.436,
+        -10587356233568.95
+      ],
+      "velocity_cm_s": [
+        -20960.004060947704,
+        546472.4963416759,
+        -10770.656532672485
+      ],
+      "tags": {
+        "group": "planet",
+        "source": "spice",
+        "barycenter": true
+      }
+    },
+    {
+      "body_id": "pluto_barycenter",
+      "display_name": "Pluto Barycenter",
+      "spice_target": "9",
+      "mass_kg": 1.303e+22,
+      "radius_cm": 118830000.0,
+      "position_cm": [
+        293280460645333.75,
+        -441533792249058.44,
+        -37587351196165.66
+      ],
+      "velocity_cm_s": [
+        468073.1946403314,
+        179480.46591239053,
+        -154599.68637534635
+      ],
+      "tags": {
+        "group": "planet",
+        "source": "spice",
+        "barycenter": true
+      }
+    },
+    {
+      "body_id": "phobos",
+      "display_name": "Phobos",
+      "spice_target": "401",
+      "mass_kg": 1.0659e+16,
+      "radius_cm": 1126670.0,
+      "position_cm": [
+        20558561836013.74,
+        3961843585305.8755,
+        -418388420678.91455
+      ],
+      "velocity_cm_s": [
+        -190941.0851965257,
+        2516810.6961931786,
+        -31003.966955678665
+      ],
+      "tags": {
+        "group": "moon",
+        "source": "spice",
+        "barycenter": false,
+        "requires_kernel": "mars_moons",
+        "parent_body_id": "mars"
+      }
+    },
+    {
+      "body_id": "deimos",
+      "display_name": "Deimos",
+      "spice_target": "402",
+      "mass_kg": 1476200000000000.0,
+      "radius_cm": 620000.0,
+      "position_cm": [
+        20560846016361.246,
+        3963671395891.667,
+        -419278098748.6569
+      ],
+      "velocity_cm_s": [
+        -419988.44909864734,
+        2708095.1637072195,
+        92532.6582403958
+      ],
+      "tags": {
+        "group": "moon",
+        "source": "spice",
+        "barycenter": false,
+        "requires_kernel": "mars_moons",
+        "parent_body_id": "mars"
+      }
+    },
+    {
+      "body_id": "io",
+      "display_name": "Io",
+      "spice_target": "501",
+      "mass_kg": 8.931938e+22,
+      "radius_cm": 182160000.0,
+      "position_cm": [
+        -39862419573420.49,
+        67803801410766.46,
+        612866502662.4352
+      ],
+      "velocity_cm_s": [
+        -1719152.981245376,
+        1031395.902074033,
+        78674.58490843987
+      ],
+      "tags": {
+        "group": "moon",
+        "source": "spice",
+        "barycenter": false,
+        "requires_kernel": "jupiter_moons",
+        "parent_body_id": "jupiter_barycenter"
+      }
+    },
+    {
+      "body_id": "europa",
+      "display_name": "Europa",
+      "spice_target": "502",
+      "mass_kg": 4.799844e+22,
+      "radius_cm": 156080000.0,
+      "position_cm": [
+        -39880443730638.59,
+        67853750965223.47,
+        614202245833.5221
+      ],
+      "velocity_cm_s": [
+        -2430729.863830862,
+        -149016.00825807313,
+        15247.045101849599
+      ],
+      "tags": {
+        "group": "moon",
+        "source": "spice",
+        "barycenter": false,
+        "requires_kernel": "jupiter_moons",
+        "parent_body_id": "jupiter_barycenter"
+      }
+    },
+    {
+      "body_id": "ganymede",
+      "display_name": "Ganymede",
+      "spice_target": "503",
+      "mass_kg": 1.4819e+23,
+      "radius_cm": 263410000.0,
+      "position_cm": [
+        -40008943533648.74,
+        67779452179904.09,
+        609848371530.515
+      ],
+      "velocity_cm_s": [
+        -1034296.4737289833,
+        -1681227.4203627566,
+        -11675.84538252715
+      ],
+      "tags": {
+        "group": "moon",
+        "source": "spice",
+        "barycenter": false,
+        "requires_kernel": "jupiter_moons",
+        "parent_body_id": "jupiter_barycenter"
+      }
+    },
+    {
+      "body_id": "callisto",
+      "display_name": "Callisto",
+      "spice_target": "504",
+      "mass_kg": 1.075938e+23,
+      "radius_cm": 241030000.00000003,
+      "position_cm": [
+        -40028135142725.34,
+        67648591669529.76,
+        605679507867.6254
+      ],
+      "velocity_cm_s": [
+        -529920.8664239788,
+        -1140632.2055524148,
+        19389.659790492788
+      ],
+      "tags": {
+        "group": "moon",
+        "source": "spice",
+        "barycenter": false,
+        "requires_kernel": "jupiter_moons",
+        "parent_body_id": "jupiter_barycenter"
+      }
+    },
+    {
+      "body_id": "mimas",
+      "display_name": "Mimas",
+      "spice_target": "601",
+      "mass_kg": 3.7493e+19,
+      "radius_cm": 19820000.0,
+      "position_cm": [
+        140765384415424.8,
+        15395302826998.451,
+        -5870566704675.023
+      ],
+      "velocity_cm_s": [
+        335764.83001022995,
+        2120132.565747601,
+        -640477.238256173
+      ],
+      "tags": {
+        "group": "moon",
+        "source": "spice",
+        "barycenter": false,
+        "requires_kernel": "saturn_moons",
+        "parent_body_id": "saturn_barycenter"
+      }
+    },
+    {
+      "body_id": "enceladus",
+      "display_name": "Enceladus",
+      "spice_target": "602",
+      "mass_kg": 1.08022e+20,
+      "radius_cm": 25210000.0,
+      "position_cm": [
+        140739039031224.9,
+        15382600388372.447,
+        -5860898218900.944
+      ],
+      "velocity_cm_s": [
+        1015511.2877258585,
+        502577.30241391185,
+        114496.05202603177
+      ],
+      "tags": {
+        "group": "moon",
+        "source": "spice",
+        "barycenter": false,
+        "requires_kernel": "saturn_moons",
+        "parent_body_id": "saturn_barycenter"
+      }
+    },
+    {
+      "body_id": "tethys",
+      "display_name": "Tethys",
+      "spice_target": "603",
+      "mass_kg": 6.17449e+20,
+      "radius_cm": 53110000.0,
+      "position_cm": [
+        140718387528951.28,
+        15401921726006.512,
+        -5869640848602.531
+      ],
+      "velocity_cm_s": [
+        -123360.10784642721,
+        -50456.991138470665,
+        509515.65749414393
+      ],
+      "tags": {
+        "group": "moon",
+        "source": "spice",
+        "barycenter": false,
+        "requires_kernel": "saturn_moons",
+        "parent_body_id": "saturn_barycenter"
+      }
+    },
+    {
+      "body_id": "dione",
+      "display_name": "Dione",
+      "spice_target": "604",
+      "mass_kg": 1.095452e+21,
+      "radius_cm": 56140000.0,
+      "position_cm": [
+        140756911710530.8,
+        15368955356094.387,
+        -5855494460323.576
+      ],
+      "velocity_cm_s": [
+        808808.1306626712,
+        1135820.4042703395,
+        -196825.97150327516
+      ],
+      "tags": {
+        "group": "moon",
+        "source": "spice",
+        "barycenter": false,
+        "requires_kernel": "saturn_moons",
+        "parent_body_id": "saturn_barycenter"
+      }
+    },
+    {
+      "body_id": "rhea",
+      "display_name": "Rhea",
+      "spice_target": "605",
+      "mass_kg": 2.306518e+21,
+      "radius_cm": 76380000.0,
+      "position_cm": [
+        140718424705318.42,
+        15364306183807.615,
+        -5849216432734.306
+      ],
+      "velocity_cm_s": [
+        543391.7655400144,
+        512954.2125153131,
+        159820.41476830147
+      ],
+      "tags": {
+        "group": "moon",
+        "source": "spice",
+        "barycenter": false,
+        "requires_kernel": "saturn_moons",
+        "parent_body_id": "saturn_barycenter"
+      }
+    },
+    {
+      "body_id": "titan",
+      "display_name": "Titan",
+      "spice_target": "606",
+      "mass_kg": 1.3452e+23,
+      "radius_cm": 257473000.0,
+      "position_cm": [
+        140722601858576.62,
+        15296657017870.783,
+        -5815079669830.823
+      ],
+      "velocity_cm_s": [
+        388113.19707395625,
+        847425.6383795297,
+        -7640.099650437282
+      ],
+      "tags": {
+        "group": "moon",
+        "source": "spice",
+        "barycenter": false,
+        "requires_kernel": "saturn_moons",
+        "parent_body_id": "saturn_barycenter"
+      }
+    },
+    {
+      "body_id": "iapetus",
+      "display_name": "Iapetus",
+      "spice_target": "608",
+      "mass_kg": 1.805635e+21,
+      "radius_cm": 73450000.0,
+      "position_cm": [
+        141043305417677.7,
+        15555318665981.096,
+        -5966508668405.722
+      ],
+      "velocity_cm_s": [
+        -318332.57421912934,
+        1250938.9517246273,
+        -45584.76146907236
+      ],
+      "tags": {
+        "group": "moon",
+        "source": "spice",
+        "barycenter": false,
+        "requires_kernel": "saturn_moons",
+        "parent_body_id": "saturn_barycenter"
+      }
+    },
+    {
+      "body_id": "pluto",
+      "display_name": "Pluto",
+      "spice_target": "999",
+      "mass_kg": 1.303e+22,
+      "radius_cm": 118830000.0,
+      "position_cm": [
+        293280310012989.94,
+        -441533879235205.2,
+        -37587228066559.53
+      ],
+      "velocity_cm_s": [
+        468562.158772092,
+        181098.3386242923,
+        -152857.812911926
+      ],
+      "tags": {
+        "group": "dwarf_planet",
+        "source": "spice",
+        "barycenter": false,
+        "requires_kernel": "pluto_moons"
+      }
+    },
+    {
+      "body_id": "charon",
+      "display_name": "Charon",
+      "spice_target": "901",
+      "mass_kg": 1.586e+21,
+      "radius_cm": 60600000.0,
+      "position_cm": [
+        293281694945934.94,
+        -441533079398211.5,
+        -37588360014734.984
+      ],
+      "velocity_cm_s": [
+        464067.0798024666,
+        166224.56279168226,
+        -168871.88105236177
+      ],
+      "tags": {
+        "group": "moon",
+        "source": "spice",
+        "barycenter": false,
+        "requires_kernel": "pluto_moons",
+        "parent_body_id": "pluto"
+      }
+    },
+    {
+      "body_id": "nix",
+      "display_name": "Nix",
+      "spice_target": "902",
+      "mass_kg": 4.5e+16,
+      "radius_cm": 1950000.0,
+      "position_cm": [
+        293277031538805.56,
+        -441537228384610.94,
+        -37586885975947.41
+      ],
+      "velocity_cm_s": [
+        465066.6885192633,
+        184320.57002754108,
+        -141586.40082492048
+      ],
+      "tags": {
+        "group": "moon",
+        "source": "spice",
+        "barycenter": false,
+        "requires_kernel": "pluto_moons",
+        "parent_body_id": "pluto"
+      }
+    },
+    {
+      "body_id": "hydra",
+      "display_name": "Hydra",
+      "spice_target": "903",
+      "mass_kg": 4.8e+16,
+      "radius_cm": 2550000.0,
+      "position_cm": [
+        293276907339373.5,
+        -441538855482883.94,
+        -37589290208387.64
+      ],
+      "velocity_cm_s": [
+        462054.05895251903,
+        179534.7524018638,
+        -143866.9600997562
+      ],
+      "tags": {
+        "group": "moon",
+        "source": "spice",
+        "barycenter": false,
+        "requires_kernel": "pluto_moons",
+        "parent_body_id": "pluto"
+      }
+    }
+  ],
+  "time_basis": {
+    "type": "seconds_since_epoch",
+    "unit": "s",
+    "epoch_utcgregorian": "21 May 2026 00:00:00.000",
+    "epoch_et_seconds_tdb": 832593669.1851524,
+    "source": "spice"
+  }
+}

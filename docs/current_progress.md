@@ -1,15 +1,24 @@
 # Current CDE2 Web Progress
 
-Last updated: 2026-08-14.
+Historical checkpoint: 2026-08-14. Supersession note: 2026-08-25.
 
-This note summarizes the current dashboard/runtime state, including the
-TypeScript frontend architecture and local Operator checkpoints, as a handoff
-for future work.
+> **Historical handoff, not an operating guide.** The current single-entry
+> workflow supersedes every setup, build, test, start, and release command in
+> this dated record. Use `QUICKSTART_zh-CN.md` for daily work,
+> `docs/windows-wsl-install.md` for installation, `docs/build-test.md` for
+> build/test, `docs/runtime-protocol.md` for runtime behavior, and
+> `docs/source-release.md` for releases. Root-level Python entry points,
+> `scripts/dev.py`, tracked `static/`, `temp/`, and other paths named below are
+> preserved only as historical evidence; do not use them as current paths.
 
-## 2026-08-14 Windows/WSL Hybrid Migration
+This note preserves dashboard/runtime state, TypeScript architecture, and
+Operator checkpoints as an implementation handoff.
 
-The active development boundary now uses a single Windows source tree plus a
-Linux-native execution shadow:
+## 2026-08-14 Windows/WSL Hybrid Migration (Historical)
+
+At that checkpoint, the development boundary used the following workstation
+paths. The current public tools discover the Windows clone and selected WSL
+distribution/user and allocate a per-checkout native state root instead:
 
 ```text
 Windows Codex/source/Git: D:\Code\cde2_web
@@ -18,20 +27,18 @@ Linux native state root:  /home/codexdev/.local/state/cde2_web
 Linux executor shadow:    /home/codexdev/.local/state/cde2_web/workspace
 ```
 
-- Windows Codex edits the source, and all Git operations run from
-  `D:\Code\cde2_web` in Windows. This is the only writable source/Git root.
+- Windows Codex edited the source, and all Git operations ran from
+  `D:\Code\cde2_web` in Windows on that workstation.
 - Linux builds, tests, package management, shell scripts, frontend dependencies,
   Jolt binaries, caches, logs, and backend processes run only in Debian WSL.
-- `scripts/dev.py`, launched from `/mnt/d/Code/cde2_web`, synchronizes Linux
-  work into `$CDE2_WSL_STATE_ROOT/workspace`. `CDE2_WSL_STATE_ROOT` defaults to
-  `/home/codexdev/.local/state/cde2_web`.
-- `bootstrap-frontend` installs Linux `node_modules` in the workspace shadow
-  and Playwright Chromium under the native state root at
-  `$CDE2_WSL_STATE_ROOT/playwright`; `exec -- <command>` runs direct runtime
-  commands in the shadow. `build-frontend` is the only exception to the Windows
-  file-editing boundary: it builds in Linux and deliberately exports generated
-  tracked `static/` output to the Windows source tree. All other source edits
-  remain Windows operations.
+- At that checkpoint, `scripts/dev.py` synchronized Linux work into a native
+  WSL shadow.
+- At that checkpoint, `bootstrap-frontend`, `exec`, and `build-frontend`
+  managed the frontend and direct shadow commands. In particular,
+  `build-frontend` exported generated tracked `static/` assets. Those internal
+  command names and that export contract have since been retired; current
+  artifacts remain outside the source checkout as specified in
+  `docs/build-test.md`.
 - Never use Linux `git` against the Windows source view or issue interactive
   Git commands from WSL, and never edit the shadow. The driver may invoke
   Windows `git.exe` through WSL interop for read-only root, revision, and status
@@ -42,7 +49,7 @@ Linux executor shadow:    /home/codexdev/.local/state/cde2_web/workspace
 - `cde2_wsl` is a Codex project alias for this hybrid workflow, not a
   repository. Do not create `D:\Code\cde2_wsl`.
 
-This migration changes workspace ownership and execution routing, not the
+That migration changed workspace ownership and execution routing, not the
 2026-08-11 runtime acceptance conclusions below. The validated Operator,
 frontend, REBOUND/SPICE/rail, Jolt collision authority, GMAT bridge, recovery,
 and loopback-only networking semantics remain the baseline to preserve.
@@ -110,43 +117,45 @@ Use bounded retry/backoff and wait for the port to become bindable; do not use
 
 | Document | Role |
 |---|---|
-| `AGENTS.md`, `README.md` | Primary project boundary and operational entry point |
-| `README_zh-CN.md` | Maintained Chinese entry point |
-| `docs/wsl_development.md` | Windows-source/WSL-shadow setup, update, daily start, and recovery authority |
-| `BUILD_GUIDE.md` | Build, test, artifact, and runtime-validation reference |
-| `GUIDE.md` | Dashboard and direct-runtime usage guide |
-| `SOURCE_BUILD_README.md`, `docs/gmat_parallel.md` | Current specialized references |
-| `CLAUDE.md` | Current Claude Code compatibility guidance |
-| `docs/current_progress.md` | Dated acceptance and implementation handoff |
+| `AGENTS.md` | Workspace boundary and contributor policy |
+| `README.md`, `README_zh-CN.md` | Project overview and navigation only |
+| `QUICKSTART_zh-CN.md` | Unique daily command entry |
+| `docs/windows-wsl-install.md` | Unique Windows + WSL2 installation authority |
+| `docs/build-test.md` | Build, test, artifact, and validation authority |
+| `docs/runtime-protocol.md` | Dashboard, runtime, and protocol authority |
+| `docs/source-release.md` | Local deterministic source-release authority |
+| `docs/wsl_development.md`, `docs/gmat_parallel.md` | Focused supplemental references |
+| `docs/CLAUDE-legacy.md` | Archived Claude compatibility record and current-authority redirect |
+| `docs/current_progress.md` | Dated historical acceptance and implementation handoff |
 | `docs/superpowers/` dated plans/specs | Archived pre-cutover design records only |
 
 Archived notes may still show the former repository-local Windows `.conda`,
 `config-v1.json`, Windows Jolt/frontend runtime, or the old ext4 checkout as the
-active Git root. Those commands must not guide a new Codex task. A new task
-must use `D:\Code\cde2_web` for Windows editing/Git and launch Linux operations
-from `/mnt/d/Code/cde2_web` through the shadow-aware driver. Windows-native
-runtime remains limited to the browser and dedicated GMAT worker; the old
-`/home` and OneDrive checkouts are rollback-only.
+active Git root. Those commands must not guide a new task. Use the current
+Windows clone for editing/Git and root `cde2.ps1` for WSL execution. On this
+workstation the accepted clone remains `D:\Code\cde2_web`; public tooling does
+not encode that path. Windows-native runtime remains limited to the browser and
+dedicated GMAT worker; old WSL and OneDrive checkouts are rollback-only.
 
 ## Local Web Operator
 
-- `launcher.py` is now the thin entry point for a loopback-only browser
-  Operator at `http://127.0.0.1:8787`; `cde2_operator/` owns typed
-  configuration, command construction, process supervision, and the local API.
+- The current Operator implementation lives under `src/cde2/operator/` and
+  remains loopback-only at `http://127.0.0.1:8787`. Its public lifecycle entry
+  is root `cde2.ps1 start` / `cde2.ps1 stop`, not a root-level Python script.
 - The UI is workflow-first: Run coordinates Dashboard and REBOUND/rail
   streamers, while Jolt, Ephemeris, the GMAT bridge, and Components expose
   focused status, validated command previews, and bounded logs.
-- Normalized configuration is persisted to the shadow path
-  `temp/operator/config-v2.wsl.json`. Browser storage holds UI preferences, not
-  authoritative process commands.
+- Normalized configuration is persisted below the per-checkout WSL state at
+  `installed-runtime/operator/config-v3.wsl.json`. Browser storage holds UI
+  preferences, not authoritative process commands.
 - The Operator is the WSL-local control surface and must stay bound to
   `127.0.0.1`. Bootstrap now advertises the Linux/WSL/POSIX platform,
   action-level capabilities, and independent GMAT bridge service status.
 - GMAT being offline never invalidates global `config.canRun`; Dashboard,
   REBOUND, SPICE, rails, and Jolt remain independently runnable.
 - Closing the browser tab does not stop the supervisor or child processes.
-  Explicit UI shutdown and Ctrl+C in the terminal running `launcher.py` are the
-  clean shutdown paths for all managed processes.
+  Explicit UI shutdown, `cde2.ps1 stop`, and Ctrl+C in the terminal running
+  `cde2.ps1 start` are the clean shutdown paths for managed processes.
 
 ## Implemented Dashboard Runtime
 
@@ -270,62 +279,30 @@ runtime remains limited to the browser and dedicated GMAT worker; the old
 ## Build Hygiene
 
 - No supported ICX or Unreal build entry remains in `cde2_web`.
-- `scripts/dev.py` is the canonical WSL orchestrator launched from the Windows
-  source mapping. It synchronizes to `$CDE2_WSL_STATE_ROOT/workspace`, uses a
-  fresh Ninja build under `temp/build/linux/jolt-consumer/<Config>`, and
-  publishes `temp/bin/linux/<Config>/JoltConsumer` inside that shadow. Any
-  remaining platform path helpers are compatibility implementation details,
-  not a supported Windows Jolt/frontend runtime.
-- Repository scratch paths follow the ignored `temp/` layout documented in
-  `temp/README.md`; only `temp/inputs/` is tracked. Linux scratch, Python
-  bytecode, `node_modules`, build trees, test artifacts, caches, and logs live
-  beneath the native state/shadow root rather than the Windows source tree.
-- Windows is the supported source-editing and Git host. Its runtime entry points
-  are the browser and GMAT-worker setup/start scripts. Other PowerShell
-  build/test wrappers are pre-cutover compatibility artifacts, not a second
-  Windows frontend/Jolt runtime and not the canonical validation path.
+- Windows is the supported source-editing and Git host. Root `cde2.ps1` is the
+  sole collaborator-facing runtime/build entry; `tools/build/dev.py` is an
+  internal WSL orchestration module, not a second public CLI.
+- Editable code is classified under `src/cde2/`, `src/frontend/`, and
+  `src/native/jolt_consumer/`; vendored dependencies, tests, fixtures, and
+  environment locks live under `third_party/`, `tests/`, `examples/`, and
+  `config/environments/` respectively.
+- Build products, dependency trees, caches, logs, and mutable state stay outside
+  the Windows source checkout. WSL uses its XDG-managed per-checkout state and
+  immutable installed runtime; Windows external installation/data defaults to
+  `D:\Code\cde2_runtime` and remains configurable. There is no tracked
+  `static/` export or `build -UpdateStatic` command.
 - Linux JoltConsumer already emits versioned
   `cde2.jolt.collision_begin.v1` packets from its native `ContactListener`.
   Routing those packets into the Dashboard event stream and adding richer
   proximity/encounter semantics are follow-up work; collision authority must
   remain in Jolt.
 
-## Useful Verification Commands
+## Current Verification Pointer
 
-```bash
-cd /mnt/d/Code/cde2_web
-export CDE2_WSL_STATE_ROOT="${CDE2_WSL_STATE_ROOT:-/home/codexdev/.local/state/cde2_web}"
-source "$HOME/.local/share/anaconda3/etc/profile.d/conda.sh"
-conda activate cde2-wsl
-python scripts/dev.py bootstrap-python
-python scripts/dev.py bootstrap-frontend
-python scripts/dev.py doctor --profile wsl
-python scripts/dev.py check --config Release
-python scripts/dev.py build-jolt --config Release
-python scripts/dev.py test --config Release --full
-python scripts/dev.py build-frontend
-```
-
-The `check` driver command runs strict Vue/TypeScript checking and an isolated
-Vite build under the shadow path `temp/test-output/frontend-build/` without
-changing `static/`. The `test` driver command runs the Playwright browser suite;
-reports, traces, and screenshots stay under the shadow path
-`temp/test-output/`. `build-frontend` performs the sole controlled Linux export
-of generated tracked assets to the Windows source tree's `static/`; every other
-source edit remains a Windows operation.
-Python bytecode, `node_modules`, native build trees, test outputs, caches, and
-logs remain under the Linux-native state/shadow tree.
-
-The GMAT runtime is validated only in the pinned Windows worker runtime mirror:
-
-```powershell
-.\scripts\setup_gmat_worker.ps1
-.\scripts\start_gmat_bridge.ps1
-```
-
-Optional collision fixture smoke test:
-
-```bash
-python scripts/dev.py exec -- \
-  python test_collision.py --scenario two_groups --n 10 --t-end 1 --dt-out 0.2
-```
+This dated page intentionally no longer carries executable verification
+recipes. Run public commands through root `cde2.ps1` as described by
+`QUICKSTART_zh-CN.md`. Machine setup is manual and belongs only in
+`docs/windows-wsl-install.md`; build/test semantics belong in
+`docs/build-test.md`, runtime behavior in `docs/runtime-protocol.md`, and
+release rules in `docs/source-release.md`. The old PowerShell wrappers and
+direct `scripts/dev.py` examples represent the 2026-08-14 checkpoint only.
