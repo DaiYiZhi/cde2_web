@@ -40,6 +40,10 @@ Jolt 原生碰撞链，以及经过鉴权的 NASA GMAT R2026a Windows worker。
 | `stop` | 幂等停止能够证明属于当前 checkout/run 的进程；不会强杀未知端口占用者。 |
 | `package` | 仅在干净且精确位于一个 SemVer tag 的 checkout 上重新构建、测试，并生成确定性的本地源码 release；不会上传远端。 |
 
+已有 GMAT ZIP 或解压目录只作为首次导入来源。校验完成后，CDE2 始终从
+`%LOCALAPPDATA%\CDE2\gmat\R2026a` 的受管副本运行；日常命令不需要再次指定
+原始路径。
+
 日常操作请阅读[快速开始](QUICKSTART_zh-CN.md)，机器和依赖准备请阅读
 [Windows + WSL2 手工安装](docs/windows-wsl-install.md)。
 
@@ -70,11 +74,13 @@ Jolt 原生碰撞链，以及经过鉴权的 NASA GMAT R2026a Windows worker。
 | 上游原始 kernel | `third_party/ephemeris/kernels/` | 本机文件、ignored、只读，并按 tracked kernel manifest 校验；不得提交或打包 |
 | Kernel manifest 与上游归属信息 | `third_party/ephemeris/` | 受版本控制的源码元数据 |
 | 第一方天体常量与参考元数据 | `resources/ephemeris/` | 受版本控制的源码数据 |
-| 下载缓存、转换结果、rails 与测试缓存 | `temp/ephemeris/` | ignored 且可重建 |
+| 下载缓存、生成的 JSON/REBOUND、候选 Rail 与测试缓存 | `temp/ephemeris/` | ignored 且可重建 |
+| 正式采用的 Rail 输入 | 逻辑 `data/rails/`（物理 `<DataRoot>/rails/`） | streamer/Jolt 的持久用户/机器数据；不得提交或打包 |
 
 在已安装版本中，逻辑 `temp/ephemeris/` 默认映射到
 `<InstallRoot>\temp\ephemeris\`；用户持久数据继续独立保存在
-`<InstallRoot>\data\`。
+`<InstallRoot>\data\`。转换动作只生成可重建候选；显式采用动作先验证候选，
+再原子提升到 `data/rails/`，成功后才更新 streamer/Jolt 配置。
 
 ## 文档
 

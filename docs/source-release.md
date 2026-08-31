@@ -105,7 +105,7 @@ untracked、下载或机器状态不能混入 ZIP。主要 tracked 内容包括�
   raw kernels，以及任何未完成下载；
 - 源码工具的 `temp/ephemeris/`、installed runtime 的
   `<InstallRoot>\temp\ephemeris`，以及所有 generated snapshot、REBOUND input、
-  rail 与测试 cache；
+  candidate Rail 与测试 cache；
 - `node_modules`、Playwright browser、Python bytecode；
 - CMake/Ninja build tree、native executable、logs 或 test reports；
 - generated frontend `static/`（该目录不属于当前 source layout）。

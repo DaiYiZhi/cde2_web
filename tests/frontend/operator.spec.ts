@@ -30,12 +30,12 @@ test("portable defaults follow the installation, examples, data, and resource la
   expect(EMPTY_CONFIG.dashboard.replayPath).toBe("examples/replays/dashboard_sample.jsonl");
   expect(EMPTY_CONFIG.streamer).toMatchObject({
     inputPath: "examples/inputs/many_body_100.bin",
-    railsPath: "temp/ephemeris/rails/solar_system_de440.trk",
+    railsPath: "data/rails/solar_system_de440.trk",
     outputPath: "temp/ephemeris/outputs/rebound_jolt.jsonl",
   });
   expect(EMPTY_CONFIG.jolt).toMatchObject({
     binary: "bin/JoltConsumer",
-    railsPath: "temp/ephemeris/rails/solar_system_de440.trk",
+    railsPath: "data/rails/solar_system_de440.trk",
   });
   expect(EMPTY_CONFIG.ephemeris).toMatchObject({
     tlsPath: "third_party/ephemeris/kernels/naif0012.tls",
@@ -92,7 +92,7 @@ function commands() {
     { kind: "workflow.demo.streamer", argv: ["python", "-m", "cde2.streams.rebound"], cwd: "/workspace", display: "python -m cde2.streams.rebound --mode tcp --port 7777 --control-port 7778" },
     { kind: "dashboard", argv: ["python", "-m", "cde2.dashboard"], cwd: "/workspace", display: "python -m cde2.dashboard --listen 127.0.0.1:7777" },
     { kind: "streamer", argv: ["python", "-m", "cde2.streams.rebound"], cwd: "/workspace", display: "python -m cde2.streams.rebound --mode tcp --port 7777" },
-    { kind: "jolt", argv: ["/workspace/bin/JoltConsumer"], cwd: "/workspace", display: "/workspace/bin/JoltConsumer --rails temp/ephemeris/rails/solar_system_de440.trk" },
+    { kind: "jolt", argv: ["/workspace/bin/JoltConsumer"], cwd: "/workspace", display: "/workspace/bin/JoltConsumer --rails data/rails/solar_system_de440.trk" },
     { kind: "ephemeris", argv: ["python", "tools/ephemeris/create_solar_system_from_spice.py"], cwd: "/workspace", display: "python tools/ephemeris/create_solar_system_from_spice.py" },
   ];
 }
@@ -344,11 +344,23 @@ test("complete demo action explains the independent Jolt binary chain", async ({
   await expect.poll(() => mock.actions.some((action) => action.action === "workflow.startDemo")).toBe(true);
 });
 
+test("stop-workload and close controls expose different ownership scopes", async ({ page }) => {
+  const mock = await openOperator(page);
+  const stopWorkload = page.getByRole("button", { name: "停止运行组件", exact: true });
+  await expect(stopWorkload).toHaveAttribute("title", /保留 Operator 和外部 Windows GMAT bridge/);
+  await expect(page.getByRole("button", { name: "关闭", exact: true })).toHaveAttribute("title", /关闭本地 Operator/);
+
+  await stopWorkload.click();
+  await expect.poll(() => mock.actions.some((action) => action.action === "system.stopAll")).toBe(true);
+  expect(mock.actions.some((action) => action.action === "system.shutdown")).toBe(false);
+});
+
 test("component fields follow source, output, and future backend modes", async ({ page }) => {
   const mock = await openOperator(page);
   await page.getByRole("button", { name: "组件", exact: true }).click();
   const source = page.getByLabel("Source", { exact: true });
   await source.selectOption("rails");
+  await expect(page.getByLabel("标准 Rail 输入（data/rails）", { exact: true })).toHaveValue("data/rails/solar_system_de440.trk");
   await expect(page.getByLabel("Dynamic backend", { exact: true })).toBeVisible();
   await expect(page.getByLabel("Integrator", { exact: true })).toHaveCount(0);
 
@@ -364,6 +376,18 @@ test("component fields follow source, output, and future backend modes", async (
   await expect(page.getByTestId("gmat-future-fallback")).toHaveCount(0);
   mock.setGmatBridge({ state: "offline", ready: false, code: "gmat_bridge_offline", message: "Windows GMAT bridge is not reachable" });
   await expect(page.getByTestId("gmat-future-fallback")).toContainText("Windows GMAT bridge is not reachable");
+});
+
+test("rail lifecycle copy distinguishes generated candidates from the canonical input", async ({ page }) => {
+  await openOperator(page);
+  await page.getByRole("button", { name: "星历", exact: true }).click();
+  await expect(page.getByText("临时生成输出（temp/ephemeris）", { exact: true })).toBeVisible();
+  await expect(page.getByLabel("临时 Rail 候选", { exact: true })).toHaveValue("temp/ephemeris/rails/solar_system_de440.trk");
+  await expect(page.getByRole("button", { name: "提升生成 Rail 为标准输入", exact: true })).toBeVisible();
+
+  await page.getByRole("button", { name: "Jolt", exact: true }).click();
+  await expect(page.getByRole("button", { name: "标准 Rail 直读", exact: true })).toBeVisible();
+  await expect(page.getByLabel("标准 Rail 输入（data/rails）", { exact: true })).toHaveValue("data/rails/solar_system_de440.trk");
 });
 
 test("preview validation preserves invalid text and intentionally blank path rows", async ({ page }) => {

@@ -24,22 +24,22 @@
       <template #footer>
         <button type="button" class="op-button op-button--primary" :disabled="!config.canRun || Boolean(runtime.acting)" @click="run('workflow.startDemo')">{{ runtime.acting === "workflow.startDemo" ? "编排中…" : "启动完整演示" }}</button>
         <button v-if="runtime.actionAvailable('system.openDashboard')" type="button" class="op-button" :disabled="!runtime.canExecute('system.openDashboard') || Boolean(runtime.acting)" :title="actionHint('system.openDashboard')" @click="runtime.openDashboard()">打开演示 Dashboard</button>
-        <button type="button" class="op-button op-button--danger" :disabled="Boolean(runtime.safetyActing)" @click="run('system.stopAll')">停止演示全部</button>
+        <button type="button" class="op-button op-button--danger" :disabled="Boolean(runtime.safetyActing)" title="停止演示工作负载；保留 Operator 和外部 Windows GMAT bridge" @click="run('system.stopAll')">停止演示组件</button>
       </template>
     </SectionCard>
 
-    <SectionCard title="实时数据链" description="保留原有 Dashboard + JSONL Streamer 工作流，可选择 REBOUND 或 rail。">
+    <SectionCard title="实时数据链" description="保留原有 Dashboard + JSONL Streamer 工作流，可选择 REBOUND 或 data/rails 下的标准 Rail 输入。">
       <div class="op-form-grid">
-        <TextField v-model="draft.streamer.source" label="轨道来源" path="streamer.source" :options="[{ value: 'rebound', label: 'REBOUND 动态积分' }, { value: 'rails', label: 'CDE2TRK1 ephemeris rails' }]" />
+        <TextField v-model="draft.streamer.source" label="轨道来源" path="streamer.source" :options="[{ value: 'rebound', label: 'REBOUND 动态积分' }, { value: 'rails', label: 'CDE2TRK1 标准 Rail' }]" />
         <PathField v-if="draft.streamer.source === 'rebound'" v-model="draft.streamer.inputPath" label="REBOUND input" path="streamer.inputPath" :filters="[{ name: 'REBOUND input', patterns: ['*.bin'] }]" />
-        <PathField v-else v-model="draft.streamer.railsPath" label="Rail cache" path="streamer.railsPath" :filters="[{ name: 'CDE2 rails', patterns: ['*.trk'] }]" />
+        <PathField v-else v-model="draft.streamer.railsPath" label="标准 Rail 输入（data/rails）" path="streamer.railsPath" :filters="[{ name: 'CDE2 rails', patterns: ['*.trk'] }]" />
         <TextField v-model="draft.dashboard.listenHost" label="Dashboard 数据监听地址" path="dashboard.listenHost" />
         <TextField v-model="draft.dashboard.listenPort" label="Dashboard 数据端口" path="dashboard.listenPort" numeric />
       </div>
       <template #footer>
         <button type="button" class="op-button op-button--primary" :disabled="!config.canRun || Boolean(runtime.acting)" @click="run('workflow.startRealtime')">{{ runtime.acting === "workflow.startRealtime" ? "启动中…" : "启动实时可视化" }}</button>
         <button v-if="runtime.actionAvailable('system.openDashboard')" type="button" class="op-button" :disabled="!runtime.canExecute('system.openDashboard') || Boolean(runtime.acting)" :title="actionHint('system.openDashboard')" @click="runtime.openDashboard()">打开 Dashboard</button>
-        <button type="button" class="op-button op-button--danger" :disabled="Boolean(runtime.safetyActing)" @click="run('system.stopAll')">停止全部</button>
+        <button type="button" class="op-button op-button--danger" :disabled="Boolean(runtime.safetyActing)" title="停止实时工作负载；保留 Operator 和外部 Windows GMAT bridge" @click="run('system.stopAll')">停止实时组件</button>
       </template>
     </SectionCard>
 

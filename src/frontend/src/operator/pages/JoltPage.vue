@@ -1,14 +1,14 @@
 <template>
   <div class="op-page" data-testid="operator-jolt-page">
-    <div class="op-page__intro"><div><p class="op-eyebrow">COLLISION RUNTIME</p><h1>JoltConsumer</h1><p>构建并运行权威碰撞/接触 runtime。完整演示中的 Jolt 使用独立 binary stream；碰撞事件当前只写入 Jolt 日志，尚未回流 Dashboard。Rail 直读与 binary stream 监听互斥。</p></div><div class="op-intro-processes"><ProcessCard process-key="jolt" label="Jolt" short="JO" /><ProcessCard process-key="jolt_streamer" label="Binary" short="BS" /><ProcessCard process-key="jolt_build" label="Build" short="BL" /></div></div>
+    <div class="op-page__intro"><div><p class="op-eyebrow">COLLISION RUNTIME</p><h1>JoltConsumer</h1><p>构建并运行权威碰撞/接触 runtime。完整演示中的 Jolt 使用独立 binary stream；碰撞事件当前只写入 Jolt 日志，尚未回流 Dashboard。data/rails 下的标准 Rail 直读与 binary stream 监听互斥。</p></div><div class="op-intro-processes"><ProcessCard process-key="jolt" label="Jolt" short="JO" /><ProcessCard process-key="jolt_streamer" label="Binary" short="BS" /><ProcessCard process-key="jolt_build" label="Build" short="BL" /></div></div>
 
     <SectionCard title="运行模式" description="选择 JoltConsumer 的输入协议。" accent>
       <div class="op-segmented" role="group" aria-label="Jolt mode">
-        <button type="button" :class="{ active: draft.jolt.mode === 'rails' }" @click="draft.jolt.mode = 'rails'">Rail cache 直读</button>
+        <button type="button" :class="{ active: draft.jolt.mode === 'rails' }" @click="draft.jolt.mode = 'rails'">标准 Rail 直读</button>
         <button type="button" :class="{ active: draft.jolt.mode === 'stream' }" @click="draft.jolt.mode = 'stream'">Binary stream 监听</button>
       </div>
       <div class="op-form-grid">
-        <PathField v-if="draft.jolt.mode === 'rails'" v-model="draft.jolt.railsPath" label="CDE2TRK1 rail cache" path="jolt.railsPath" :filters="[{ name: 'CDE2 rails', patterns: ['*.trk'] }]" />
+        <PathField v-if="draft.jolt.mode === 'rails'" v-model="draft.jolt.railsPath" label="标准 Rail 输入（data/rails）" path="jolt.railsPath" :filters="[{ name: 'CDE2 rails', patterns: ['*.trk'] }]" />
         <template v-else>
           <TextField v-model="draft.jolt.streamPort" label="Binary stream port" path="jolt.streamPort" numeric />
           <TextField v-model="draft.jolt.streamTimeScale" label="Stream time scale" path="jolt.streamTimeScale" numeric />

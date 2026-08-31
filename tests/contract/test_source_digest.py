@@ -117,6 +117,52 @@ def test_runtime_identity_includes_new_runtime_layout_but_not_docs_or_tests(tmp_
     assert source_digest.runtime_identity(tmp_path)["contentDigest"] != after_first_party
 
 
+def test_runtime_identity_reuses_the_source_snapshot_hashes(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    files = [
+        package_source.PayloadFile("README.md", 0o644, b"overview\n"),
+        package_source.PayloadFile("src/cde2/runtime/core.py", 0o644, b"VALUE = 1\n"),
+        package_source.PayloadFile("tools/runtime/runtime.sh", 0o755, b"#!/bin/sh\n"),
+    ]
+    _write_release(tmp_path, files)
+    original = source_digest._sha256_file
+    reads: list[Path] = []
+
+    def recording_sha256(path: Path) -> str:
+        reads.append(path)
+        return original(path)
+
+    monkeypatch.setattr(source_digest, "_sha256_file", recording_sha256)
+    runtime = source_digest.runtime_identity(tmp_path, include_files=True)
+
+    assert len(reads) == len(files)
+    assert len(set(reads)) == len(files)
+    assert {record["path"] for record in runtime["files"]} == {
+        "src/cde2/runtime/core.py",
+        "tools/runtime/runtime.sh",
+    }
+
+
+def test_runtime_identity_from_snapshot_preserves_the_byte_contract(tmp_path: Path) -> None:
+    files = [
+        package_source.PayloadFile("README.md", 0o644, b"overview\n"),
+        package_source.PayloadFile("src/cde2/runtime/core.py", 0o644, b"VALUE = 1\n"),
+        package_source.PayloadFile("tools/runtime/runtime.sh", 0o755, b"#!/bin/sh\n"),
+    ]
+    _write_release(tmp_path, files)
+    snapshot = source_digest.source_identity(tmp_path, include_files=True)
+    derived = source_digest.runtime_identity_from_source(snapshot, include_files=True)
+    expected_digest, expected_records = source_digest._digest_files(
+        tmp_path,
+        ["src/cde2/runtime/core.py", "tools/runtime/runtime.sh"],
+    )
+
+    assert derived["contentDigest"] == expected_digest
+    assert derived["files"] == expected_records
+
+
 def test_gitless_release_ignores_all_external_and_generated_roots(tmp_path: Path) -> None:
     item = package_source.PayloadFile("src/cde2/__init__.py", 0o644, b"\n")
     _write_release(tmp_path, [item])

@@ -141,6 +141,7 @@ D:\Code\cde2_runtime\
   temp\ephemeris\
     downloads\ outputs\ rails\ tests\
   data\
+    rails\
   packages\
 ```
 
@@ -154,8 +155,10 @@ native binary 回 source checkout。同一 runtime digest 在不同 distro、用
 Conda prefix、state root、外部 roots 或 source provenance 下使用独立
 host-binding digest，不会静默复用另一套主机绑定。
 
-`data\` 是用户持久数据根；`-DataRoot` 只覆盖这一位置。逻辑
-`temp/ephemeris/...` 在 installed runtime 中默认映射到
+`data\` 是用户持久数据根；`-DataRoot` 只覆盖这一位置。正式采用的 Rail 使用
+逻辑 `data/rails/...`，物理映射到 `<DataRoot>\rails\...`。逻辑
+`temp/ephemeris/...` 只保存下载、生成的 JSON/REBOUND、候选 Rail 和测试 cache，
+在 installed runtime 中默认映射到
 `<InstallRoot>\temp\ephemeris\...`；显式 `TempRoot` 时映射到
 `<TempRoot>\ephemeris\...`，始终不随 `DataRoot` 改变。Windows source 维护工具
 则把相同逻辑 cache 写到 ignored `<SourceRoot>\temp\ephemeris\...`。
@@ -168,6 +171,12 @@ GMAT sidecar 保持在：
 %LOCALAPPDATA%\CDE2\gmat\R2026a
 %LOCALAPPDATA%\CDE2\envs\gmat-worker
 ```
+
+`-GmatSource` 和 `CDE2_GMAT_SOURCE` 只选择首次导入或恢复使用的本地 ZIP/目录；
+它们不重定位 GMAT，也不是运行时输入路径。worker manifest 始终绑定经过完整
+校验的 managed runtime `%LOCALAPPDATA%\CDE2\gmat\R2026a`。来源路径不写入
+源码、build manifest 或 release；受管 runtime 已存在时优先验证并复用，即使
+原始 ZIP/目录后来被移动也不影响日常命令。
 
 WSL/Windows manifests 记录 runtime/source identity、配置、工具版本、artifact
 路径及 SHA-256、immutable installation 和 GMAT worker manifest。任何缺失、
@@ -276,6 +285,7 @@ CDE2_INSTALL_ROOT
 CDE2_DATA_ROOT
 CDE2_TEMP_ROOT
 CDE2_EPHEMERIS_ROOT
+CDE2_GMAT_SOURCE
 CDE2_BUILD_CONFIG
 ```
 

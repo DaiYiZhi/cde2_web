@@ -12,7 +12,7 @@
         <span class="op-connection" :data-state="runtime.socketState"><i></i>{{ connectionLabel }}</span>
         <button type="button" class="op-button op-button--quiet" :disabled="!config.dirty || config.saving" @click="runtime.saveConfig()">{{ config.saving ? "保存中…" : config.dirty ? "保存草稿" : "配置已保存" }}</button>
         <button type="button" class="op-button op-button--quiet" @click="ui.toggleLogs()">日志 <span v-if="logs.entries.length" class="op-count">{{ logs.entries.length }}</span></button>
-        <button type="button" class="op-button op-button--danger" :disabled="Boolean(runtime.safetyActing)" @click="runtime.execute('system.stopAll')">停止全部</button>
+        <button type="button" class="op-button op-button--danger" :disabled="Boolean(runtime.safetyActing)" title="停止 Dashboard、Streamer 与 Jolt 等运行组件；保留 Operator 和外部 Windows GMAT bridge" @click="runtime.execute('system.stopAll')">停止运行组件</button>
         <button type="button" class="op-button op-button--quiet" :disabled="Boolean(runtime.safetyActing)" title="停止受管进程并关闭本地 Operator" @click="runtime.execute('system.shutdown')">关闭</button>
       </div>
     </div>

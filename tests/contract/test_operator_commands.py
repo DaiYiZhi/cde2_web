@@ -48,6 +48,9 @@ def test_default_config_round_trips_as_frontend_strings() -> None:
     assert isinstance(payload["dashboard"]["webPort"], str)
     assert isinstance(payload["streamer"]["future"]["workers"], str)
     assert payload["jolt"]["threads"] == ""
+    assert payload["streamer"]["railsPath"] == "data/rails/solar_system_de440.trk"
+    assert payload["jolt"]["railsPath"] == "data/rails/solar_system_de440.trk"
+    assert payload["ephemeris"]["railsOutputPath"] == "temp/ephemeris/rails/solar_system_de440.trk"
     assert Path(payload["jolt"]["binary"]).stem == "JoltConsumer"
     assert "exePath" not in payload["jolt"]
     parsed, issues = parse_config(payload, ROOT)
@@ -69,12 +72,19 @@ def test_factory_maps_raw_ephemeris_cache_and_durable_data_roots(
     factory = CommandFactory(ROOT, python=Path(sys.executable))
     config = default_config(ROOT)
     ephemeris = factory.ephemeris(config).argv
+    rails_streamer = factory.streamer(
+        dataclasses.replace(config, streamer=dataclasses.replace(config.streamer, source="rails"))
+    ).argv
+    rails_jolt = factory.jolt(config).argv
 
     assert factory.path("third_party/ephemeris/kernels/de440.bsp") == str(
         (ephemeris_root / "kernels" / "de440.bsp").resolve()
     )
     assert factory.path("temp/ephemeris/rails/solar_system_de440.trk") == str(
         (temp_root / "ephemeris" / "rails" / "solar_system_de440.trk").resolve()
+    )
+    assert factory.path("data/rails/solar_system_de440.trk") == str(
+        (data_root / "rails" / "solar_system_de440.trk").resolve()
     )
     assert factory.path("data/results/reviewed.json") == str(
         (data_root / "results" / "reviewed.json").resolve()
@@ -85,9 +95,15 @@ def test_factory_maps_raw_ephemeris_cache_and_durable_data_roots(
     assert option(ephemeris, "--snapshot-json") == str(
         (temp_root / "ephemeris" / "outputs" / "solar_system_de440.json").resolve()
     )
+    assert option(ephemeris, "--rebound-output") == str(
+        (temp_root / "ephemeris" / "outputs" / "solar_system_de440.bin").resolve()
+    )
     assert option(ephemeris, "--rails-output") == str(
         (temp_root / "ephemeris" / "rails" / "solar_system_de440.trk").resolve()
     )
+    expected_rail = str((data_root / "rails" / "solar_system_de440.trk").resolve())
+    assert option(rails_streamer, "--input") == expected_rail
+    assert option(rails_jolt, "--rails") == expected_rail
 
 
 def test_default_token_path_is_server_derived_from_home_or_xdg(
@@ -298,6 +314,103 @@ def test_persistence_is_atomic_portable_and_quarantines_bad_files(tmp_path: Path
     recovered = store.load()
     assert recovered.revision == 0 and recovered.diagnostic
     assert list(store.path.parent.glob("config-v3.wsl.corrupt-*.json"))
+
+
+def test_v3_known_generated_bundle_moves_to_temp_without_changing_rail_inputs(
+    tmp_path: Path,
+) -> None:
+    root = tmp_path / "checkout"
+    root.mkdir()
+    store = ConfigStore(root)
+    defaults = default_config(root)
+    legacy = dataclasses.replace(
+        defaults,
+        streamer=dataclasses.replace(
+            defaults.streamer,
+            input_path="data/outputs/solar_system_de440.bin",
+            rails_path="data/rails/solar_system_de440.trk",
+            output_path="data/outputs/rebound_jolt.jsonl",
+        ),
+        jolt=dataclasses.replace(
+            defaults.jolt,
+            rails_path="data/rails/solar_system_de440.trk",
+        ),
+        ephemeris=dataclasses.replace(
+            defaults.ephemeris,
+            snapshot_json_path="data/outputs/solar_system_de440.json",
+            rebound_output_path="data/outputs/solar_system_de440.bin",
+            rails_output_path="data/rails/solar_system_de440.trk",
+        ),
+    )
+    store.save(legacy, 9)
+
+    loaded = store.load()
+
+    assert loaded.revision == 9
+    assert loaded.diagnostic and "generated outputs" in loaded.diagnostic
+    assert loaded.config.streamer.rails_path == "data/rails/solar_system_de440.trk"
+    assert loaded.config.jolt.rails_path == "data/rails/solar_system_de440.trk"
+    assert loaded.config.streamer.input_path == defaults.ephemeris.rebound_output_path
+    assert loaded.config.streamer.output_path == defaults.streamer.output_path
+    assert loaded.config.ephemeris.snapshot_json_path == defaults.ephemeris.snapshot_json_path
+    assert loaded.config.ephemeris.rebound_output_path == defaults.ephemeris.rebound_output_path
+    assert loaded.config.ephemeris.rails_output_path == defaults.ephemeris.rails_output_path
+    rewritten = json.loads(store.path.read_text(encoding="utf-8"))
+    assert rewritten["revision"] == 9
+    assert rewritten["config"]["ephemeris"]["railsOutputPath"] == defaults.ephemeris.rails_output_path
+
+
+def test_v3_layout_migration_finishes_a_partially_migrated_rebound_input(
+    tmp_path: Path,
+) -> None:
+    root = tmp_path / "checkout"
+    root.mkdir()
+    store = ConfigStore(root)
+    defaults = default_config(root)
+    partial = dataclasses.replace(
+        defaults,
+        streamer=dataclasses.replace(
+            defaults.streamer,
+            source="rails",
+            input_path="data/outputs/solar_system_de440.bin",
+        ),
+    )
+    store.save(partial, 9)
+
+    loaded = store.load()
+
+    assert loaded.revision == 9
+    assert loaded.diagnostic and "REBOUND input" in loaded.diagnostic
+    assert loaded.config.streamer.source == "rails"
+    assert loaded.config.streamer.input_path == defaults.ephemeris.rebound_output_path
+    assert loaded.config.streamer.rails_path == defaults.streamer.rails_path
+    rewritten = json.loads(store.path.read_text(encoding="utf-8"))
+    assert rewritten["config"]["streamer"]["inputPath"] == (
+        defaults.ephemeris.rebound_output_path
+    )
+
+
+def test_v3_layout_migration_preserves_custom_durable_output_bundle(tmp_path: Path) -> None:
+    root = tmp_path / "checkout"
+    root.mkdir()
+    store = ConfigStore(root)
+    defaults = default_config(root)
+    custom = dataclasses.replace(
+        defaults,
+        ephemeris=dataclasses.replace(
+            defaults.ephemeris,
+            snapshot_json_path="data/results/reviewed-snapshot.json",
+            rebound_output_path="data/results/reviewed-rebound.bin",
+            rails_output_path="data/rails/reviewed-system.trk",
+        ),
+    )
+    store.save(custom, 4)
+
+    loaded = store.load()
+
+    assert loaded.revision == 4
+    assert loaded.diagnostic is None
+    assert loaded.config == portable_config(custom, root)
 
 
 def test_v1_migration_preserves_legacy_file_but_drops_windows_paths(tmp_path: Path) -> None:

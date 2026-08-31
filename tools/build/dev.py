@@ -22,6 +22,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Sequence
@@ -127,6 +128,27 @@ FIRST_PARTY_PYTEST_EXCLUSIONS = frozenset((
     # against R2026a and then performs authenticated bridge smoke tests.
     "test_gmat_maneuver.py",
 ))
+
+
+@dataclass(frozen=True, slots=True)
+class PreparedWorkspace:
+    root: Path
+    source_identity: dict[str, object]
+    shadow_verified: bool = True
+
+
+@contextmanager
+def _timed_phase(name: str):
+    started = time.perf_counter()
+    print(f"[verify] phase={name} state=begin", flush=True)
+    try:
+        yield
+    except Exception:
+        elapsed_ms = round((time.perf_counter() - started) * 1000)
+        print(f"[verify] phase={name} state=failed elapsed_ms={elapsed_ms}", flush=True)
+        raise
+    elapsed_ms = round((time.perf_counter() - started) * 1000)
+    print(f"[verify] phase={name} state=passed elapsed_ms={elapsed_ms}", flush=True)
 
 
 class DevError(RuntimeError):
@@ -236,25 +258,68 @@ def _source_file_allowed(relative: Path) -> bool:
     return True
 
 
-def _source_files(root: Path) -> list[Path]:
-    identity = _portable_source_identity(root, include_files=True)
+def _source_snapshot_records(
+    root: Path,
+    identity: dict[str, object] | None = None,
+    *,
+    validate_source_paths: bool = True,
+) -> tuple[dict[str, object], list[tuple[Path, dict[str, object]]]]:
+    root = root.resolve()
+    if identity is None:
+        identity = _portable_source_identity(root, include_files=True)
+    digest = identity.get("contentDigest")
+    if not isinstance(digest, str) or len(digest) != 64:
+        raise DevError("portable source identity has no valid content digest")
+    identity_root = identity.get("root")
+    if identity.get("kind") in {"git", "release"} and (
+        not isinstance(identity_root, str) or Path(identity_root).resolve() != root
+    ):
+        raise DevError("portable source identity belongs to a different source root")
     records = identity.get("files")
     if not isinstance(records, list):
         raise DevError("portable source identity did not return its exact files list")
-    files: list[Path] = []
+    selected: list[tuple[Path, dict[str, object]]] = []
+    digest_records: list[tuple[str, str]] = []
+    seen: set[str] = set()
     for record in records:
         if not isinstance(record, dict) or not isinstance(record.get("path"), str):
             raise DevError("portable source identity contains an invalid file record")
         relative = Path(str(record["path"]))
-        if relative.is_absolute() or ".." in relative.parts:
+        key = relative.as_posix()
+        size = record.get("size")
+        expected_hash = record.get("sha256")
+        if relative.is_absolute() or ".." in relative.parts or key in seen:
             raise DevError(f"portable source identity contains an unsafe path: {relative}")
-        if record.get("size") == -1:
+        if not isinstance(size, int) or isinstance(size, bool) or size < -1:
+            raise DevError(f"portable source identity contains an invalid size for {relative}")
+        if (
+            not isinstance(expected_hash, str)
+            or len(expected_hash) != 64
+            or any(character not in "0123456789abcdef" for character in expected_hash)
+        ):
+            raise DevError(f"portable source identity contains an invalid digest for {relative}")
+        seen.add(key)
+        digest_records.append((key, expected_hash))
+        if size == -1:
             continue
         path = root / relative
-        if not path.is_file() or path.is_symlink():
+        if validate_source_paths and (not path.is_file() or path.is_symlink()):
             raise DevError(f"source identity file is missing or unsafe: {path}")
-        files.append(path)
-    return files
+        selected.append((path, record))
+    snapshot_digest = hashlib.sha256()
+    for key, expected_hash in sorted(digest_records, key=lambda item: item[0].encode("utf-8")):
+        snapshot_digest.update(key.encode("utf-8"))
+        snapshot_digest.update(b"\0")
+        snapshot_digest.update(expected_hash.encode("ascii"))
+        snapshot_digest.update(b"\0")
+    if snapshot_digest.hexdigest() != digest:
+        raise DevError("portable source identity file records do not match its content digest")
+    return identity, selected
+
+
+def _source_files(root: Path) -> list[Path]:
+    _identity, records = _source_snapshot_records(root)
+    return [path for path, _record in records]
 
 
 def _normalize_sync_metadata(value: object) -> dict[str, int | str] | None:
@@ -397,11 +462,20 @@ def _portable_source_identity(root: Path, *, include_files: bool = False) -> dic
     return payload
 
 
-def _portable_runtime_identity(root: Path, *, include_files: bool = False) -> dict[str, object]:
+def _portable_runtime_identity(
+    root: Path,
+    *,
+    include_files: bool = False,
+    source_identity: dict[str, object] | None = None,
+) -> dict[str, object]:
     try:
-        from tools.build.source_digest import runtime_identity
+        from tools.build.source_digest import runtime_identity, runtime_identity_from_source
 
-        payload = runtime_identity(root, include_files=include_files)
+        payload = (
+            runtime_identity_from_source(source_identity, include_files=include_files)
+            if source_identity is not None
+            else runtime_identity(root, include_files=include_files)
+        )
     except (OSError, ValueError, RuntimeError, subprocess.SubprocessError, json.JSONDecodeError) as exc:
         raise DevError(f"cannot compute portable runtime identity for {root}: {exc}") from exc
     digest = payload.get("contentDigest")
@@ -410,34 +484,52 @@ def _portable_runtime_identity(root: Path, *, include_files: bool = False) -> di
     return payload
 
 
-def _synchronized_source_identity(source_root: Path, runtime_root: Path) -> dict[str, object]:
+def _synchronized_source_identity(
+    source_root: Path,
+    runtime_root: Path,
+    source_identity: dict[str, object] | None = None,
+) -> dict[str, object]:
     """Prove every source-digest input is identical in the execution shadow."""
 
-    payload = _portable_source_identity(source_root, include_files=True)
-    records = payload.get("files")
-    if not isinstance(records, list):
+    payload, records = _source_snapshot_records(source_root, source_identity)
+    raw_records = payload.get("files")
+    if not isinstance(raw_records, list):
         raise DevError("portable source identity did not return file records")
-    for record in records:
-        if not isinstance(record, dict) or not isinstance(record.get("path"), str):
-            raise DevError("portable source identity contains an invalid file record")
-        relative = Path(str(record["path"]))
-        if relative.is_absolute() or ".." in relative.parts:
-            raise DevError(f"portable source identity contains an unsafe path: {relative}")
-        expected_hash = record.get("sha256")
-        expected_size = record.get("size")
-        destination = runtime_root / relative
-        if expected_size == -1:
+    for record in raw_records:
+        if isinstance(record, dict) and record.get("size") == -1:
+            relative = Path(str(record["path"]))
+            destination = runtime_root / relative
             if destination.exists():
                 raise DevError(f"deleted source path remains in the runtime shadow: {destination}")
-            continue
-        if not isinstance(expected_hash, str) or len(expected_hash) != 64:
-            raise DevError(f"portable source identity has an invalid digest for {relative}")
+    for _source, record in records:
+        relative = Path(str(record["path"]))
+        expected_hash = record.get("sha256")
+        destination = runtime_root / relative
         if not destination.is_file() or destination.is_symlink() or _sha256(destination) != expected_hash:
             raise DevError(
                 f"runtime shadow does not match source-digest input {relative}; rerun after source synchronization"
             )
-    payload.pop("files", None)
-    return payload
+    portable = dict(payload)
+    portable.pop("files", None)
+    return portable
+
+
+def _portable_identity_from_snapshot(
+    source_root: Path,
+    source_identity: dict[str, object],
+) -> dict[str, object]:
+    # A successful synchronization already checked every source path and
+    # proved the shadow bytes against this exact snapshot.  Revalidate the
+    # snapshot structure here without issuing another cross-DrvFS stat for
+    # every Windows source file.
+    payload, _records = _source_snapshot_records(
+        source_root,
+        source_identity,
+        validate_source_paths=False,
+    )
+    portable = dict(payload)
+    portable.pop("files", None)
+    return portable
 
 
 def _content_digest(root: Path, files: Sequence[Path] | None = None) -> str:
@@ -502,10 +594,17 @@ def _directory_artifact(path: Path, root: Path) -> dict[str, object]:
 def _sync_metadata(
     source: Path,
     previous: dict[str, int | str] | None,
+    *,
+    expected_size: int | None = None,
+    expected_sha256: str | None = None,
 ) -> dict[str, int | str]:
     stat = source.stat()
+    if expected_size is not None and stat.st_size != expected_size:
+        raise DevError(f"source changed while its WSL snapshot was being prepared: {source}")
     metadata: dict[str, int | str] = {"size": stat.st_size, "mtimeNs": stat.st_mtime_ns}
-    if stat.st_size <= SYNC_HASH_LIMIT:
+    if expected_sha256 is not None:
+        metadata["sha256"] = expected_sha256
+    elif stat.st_size <= SYNC_HASH_LIMIT:
         # DrvFS/9p metadata alone is not an authority boundary: an editor,
         # checkout, or restore can replace a file with equal size and mtime.
         # Rehash manageable source files on every sync so the shadow can never
@@ -522,6 +621,40 @@ def _destination_matches(destination: Path, metadata: dict[str, int | str]) -> b
         return False
     expected_digest = metadata.get("sha256")
     return not isinstance(expected_digest, str) or _sha256(destination) == expected_digest
+
+
+def _assert_source_snapshot_stable(
+    source_root: Path,
+    source_identity: dict[str, object],
+    source_by_key: dict[str, Path],
+    metadata_by_key: dict[str, dict[str, int | str]],
+) -> None:
+    """Reject ordinary source/file-set races without rereading file contents."""
+
+    for key, source in source_by_key.items():
+        stat = source.stat()
+        expected = metadata_by_key[key]
+        if stat.st_size != expected["size"] or stat.st_mtime_ns != expected["mtimeNs"]:
+            raise DevError(f"source changed while its WSL snapshot was being synchronized: {source}")
+
+    if source_identity.get("kind") not in {"git", "release"}:
+        return
+    try:
+        from tools.build.source_digest import source_paths
+
+        live_paths = source_paths(source_root)
+    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError, json.JSONDecodeError) as exc:
+        raise DevError(f"cannot recheck the synchronized source path set: {exc}") from exc
+    records = source_identity.get("files")
+    if not isinstance(records, list):
+        raise DevError("portable source identity did not return file records")
+    snapshot_paths = sorted([
+        str(record["path"])
+        for record in records
+        if isinstance(record, dict) and isinstance(record.get("path"), str)
+    ], key=lambda value: value.encode("utf-8"))
+    if live_paths != snapshot_paths:
+        raise DevError("the Windows source file set changed while it was being synchronized; rerun the command")
 
 
 def _prune_empty_parents(path: Path, workspace: Path) -> None:
@@ -556,7 +689,13 @@ def _ensure_workspace_parent(workspace: Path, relative_parent: Path, *, create: 
     return True
 
 
-def _atomic_copy_source(source: Path, destination: Path) -> None:
+def _atomic_copy_source(
+    source: Path,
+    destination: Path,
+    *,
+    expected_size: int | None = None,
+    expected_sha256: str | None = None,
+) -> None:
     """Replace a managed leaf without ever following a destination symlink."""
 
     descriptor, temporary_name = tempfile.mkstemp(
@@ -567,6 +706,10 @@ def _atomic_copy_source(source: Path, destination: Path) -> None:
     temporary = Path(temporary_name)
     try:
         shutil.copy2(source, temporary, follow_symlinks=False)
+        if expected_size is not None and temporary.stat().st_size != expected_size:
+            raise DevError(f"source changed while it was copied into the WSL shadow: {source}")
+        if expected_sha256 is not None and _sha256(temporary) != expected_sha256:
+            raise DevError(f"source changed while it was copied into the WSL shadow: {source}")
         os.replace(temporary, destination)
     finally:
         temporary.unlink(missing_ok=True)
@@ -698,6 +841,7 @@ def sync_wsl_workspace(
     state_root: Path | None = None,
     *,
     source_revision: str = "",
+    source_identity: dict[str, object] | None = None,
     _lock_held: bool = False,
 ) -> Path:
     """Incrementally mirror portable source into the native WSL state tree.
@@ -718,6 +862,7 @@ def sync_wsl_workspace(
                 source_root,
                 state_root,
                 source_revision=source_revision,
+                source_identity=source_identity,
                 _lock_held=True,
             )
     workspace = state_root / "workspace"
@@ -740,14 +885,21 @@ def sync_wsl_workspace(
     for relative in MUTABLE_RUNTIME_SEEDS:
         old_files.pop(relative.as_posix(), None)
 
-    sources = _source_files(source_root)
+    source_identity, source_records = _source_snapshot_records(source_root, source_identity)
     new_files: dict[str, dict[str, int | str]] = {}
     source_by_key: dict[str, Path] = {}
-    for source in sources:
+    record_by_key: dict[str, dict[str, object]] = {}
+    for source, record in source_records:
         relative = source.relative_to(source_root)
         key = relative.as_posix()
-        new_files[key] = _sync_metadata(source, old_files.get(key))
+        new_files[key] = _sync_metadata(
+            source,
+            old_files.get(key),
+            expected_size=int(record["size"]),
+            expected_sha256=str(record["sha256"]),
+        )
         source_by_key[key] = source
+        record_by_key[key] = record
 
     removed = 0
     for key in sorted(set(old_files) - set(new_files), key=lambda value: value.count("/"), reverse=True):
@@ -770,6 +922,18 @@ def sync_wsl_workspace(
             _prune_empty_parents(destination.parent, workspace)
             removed += 1
 
+    raw_records = source_identity.get("files")
+    if not isinstance(raw_records, list):
+        raise DevError("portable source identity did not return file records")
+    for record in raw_records:
+        if not isinstance(record, dict) or record.get("size") != -1:
+            continue
+        relative = Path(str(record["path"]))
+        if _ensure_workspace_parent(workspace, relative.parent, create=False):
+            destination = workspace / relative
+            if destination.exists():
+                raise DevError(f"deleted source path remains in the runtime shadow: {destination}")
+
     copied = 0
     unchanged = 0
     repaired = 0
@@ -789,12 +953,19 @@ def sync_wsl_workspace(
                     f"managed source changed from a directory to a file but the shadow directory "
                     f"is not empty: {destination}; use a fresh CDE2_WSL_STATE_ROOT"
                 ) from exc
-        _atomic_copy_source(source, destination)
+        record = record_by_key[key]
+        _atomic_copy_source(
+            source,
+            destination,
+            expected_size=int(record["size"]),
+            expected_sha256=str(record["sha256"]),
+        )
         copied += 1
         if old_files.get(key) == metadata:
             repaired += 1
 
     seeded = _seed_mutable_runtime_files(source_root, workspace)
+    _assert_source_snapshot_stable(source_root, source_identity, source_by_key, new_files)
 
     temporary = manifest_path.with_suffix(".tmp")
     temporary.write_text(
@@ -1106,15 +1277,34 @@ def command_build(
     root: Path,
     source_root: Path,
     config: str,
+    *,
+    source_identity: dict[str, object] | None = None,
+    shadow_verified: bool = False,
 ) -> Path:
     """Build and atomically install a source-independent runtime payload."""
 
-    portable_identity = _synchronized_source_identity(source_root, root)
+    with _timed_phase("shadow-integrity"):
+        if shadow_verified:
+            if source_identity is None:
+                raise DevError("verified shadow evidence requires a source snapshot")
+            portable_identity = _portable_identity_from_snapshot(source_root, source_identity)
+        else:
+            portable_identity = (
+                _synchronized_source_identity(source_root, root, source_identity)
+                if source_identity is not None
+                else _synchronized_source_identity(source_root, root)
+            )
     source_digest = str(portable_identity["contentDigest"])
-    runtime_identity = _portable_runtime_identity(source_root)
+    with _timed_phase("runtime-identity"):
+        runtime_identity = (
+            _portable_runtime_identity(source_root, source_identity=source_identity)
+            if source_identity is not None
+            else _portable_runtime_identity(source_root)
+        )
     runtime_input_digest = str(runtime_identity["contentDigest"])
-    tools = _tool_inventory()
-    toolchain = _toolchain_fingerprint(tools)
+    with _timed_phase("toolchain-fingerprint"):
+        tools = _tool_inventory()
+        toolchain = _toolchain_fingerprint(tools)
     runtime_digest = _runtime_digest(runtime_input_digest, config, toolchain)
     artifact_version = runtime_digest[:16]
     artifact_root = root / "temp" / "artifacts" / config / artifact_version
@@ -1221,15 +1411,38 @@ def _manifest_artifact_path(root: Path, value: object, subject: str) -> Path:
     return path
 
 
-def verify_build(root: Path, source_root: Path, config: str) -> Path:
+def verify_build(
+    root: Path,
+    source_root: Path,
+    config: str,
+    *,
+    source_identity: dict[str, object] | None = None,
+    shadow_verified: bool = False,
+) -> Path:
     """Fail closed unless the current synchronized source and artifacts match."""
 
-    portable_identity = _synchronized_source_identity(source_root, root)
+    with _timed_phase("shadow-integrity"):
+        if shadow_verified:
+            if source_identity is None:
+                raise DevError("verified shadow evidence requires a source snapshot")
+            portable_identity = _portable_identity_from_snapshot(source_root, source_identity)
+        else:
+            portable_identity = (
+                _synchronized_source_identity(source_root, root, source_identity)
+                if source_identity is not None
+                else _synchronized_source_identity(source_root, root)
+            )
     source_digest = str(portable_identity["contentDigest"])
-    runtime_identity = _portable_runtime_identity(source_root)
+    with _timed_phase("runtime-identity"):
+        runtime_identity = (
+            _portable_runtime_identity(source_root, source_identity=source_identity)
+            if source_identity is not None
+            else _portable_runtime_identity(source_root)
+        )
     runtime_input_digest = str(runtime_identity["contentDigest"])
-    tools = _tool_inventory()
-    toolchain = _toolchain_fingerprint(tools)
+    with _timed_phase("toolchain-fingerprint"):
+        tools = _tool_inventory()
+        toolchain = _toolchain_fingerprint(tools)
     runtime_digest = _runtime_digest(runtime_input_digest, config, toolchain)
     artifact_version = runtime_digest[:16]
     manifest_path = root / "temp" / "artifacts" / config / artifact_version / "build-manifest.json"
@@ -1255,30 +1468,32 @@ def verify_build(root: Path, source_root: Path, config: str) -> Path:
     if payload.get("tools") != tools:
         raise DevError(f"build manifest tool inventory no longer matches the active environment: {manifest_path}")
 
-    artifacts = payload.get("artifacts")
-    if not isinstance(artifacts, dict):
-        raise DevError(f"build manifest artifacts section is invalid: {manifest_path}")
-    frontend = artifacts.get("frontend")
-    jolt = artifacts.get("jolt")
-    if not isinstance(frontend, dict) or not isinstance(jolt, dict):
-        raise DevError(f"build manifest frontend/Jolt entries are invalid: {manifest_path}")
-    frontend_path = _manifest_artifact_path(root, frontend.get("path"), "frontend")
-    jolt_path = _manifest_artifact_path(root, jolt.get("path"), "jolt")
-    if not frontend_path.is_dir() or _directory_artifact(frontend_path, root) != frontend:
-        raise DevError(f"frontend artifact hash/path does not match build manifest: {frontend_path}")
-    if not jolt_path.is_file() or _artifact_file(jolt_path, root) != jolt:
-        raise DevError(f"Jolt artifact hash/path does not match build manifest: {jolt_path}")
+    with _timed_phase("artifact-integrity"):
+        artifacts = payload.get("artifacts")
+        if not isinstance(artifacts, dict):
+            raise DevError(f"build manifest artifacts section is invalid: {manifest_path}")
+        frontend = artifacts.get("frontend")
+        jolt = artifacts.get("jolt")
+        if not isinstance(frontend, dict) or not isinstance(jolt, dict):
+            raise DevError(f"build manifest frontend/Jolt entries are invalid: {manifest_path}")
+        frontend_path = _manifest_artifact_path(root, frontend.get("path"), "frontend")
+        jolt_path = _manifest_artifact_path(root, jolt.get("path"), "jolt")
+        if not frontend_path.is_dir() or _directory_artifact(frontend_path, root) != frontend:
+            raise DevError(f"frontend artifact hash/path does not match build manifest: {frontend_path}")
+        if not jolt_path.is_file() or _artifact_file(jolt_path, root) != jolt:
+            raise DevError(f"Jolt artifact hash/path does not match build manifest: {jolt_path}")
 
     installation_value = runtime.get("installation")
     if not isinstance(installation_value, str) or not installation_value:
         raise DevError(f"build manifest runtime installation is missing: {manifest_path}")
     runtime_installation = Path(installation_value).resolve()
-    try:
-        from tools.runtime.install_payload import verify_manifest
+    with _timed_phase("runtime-payload-integrity"):
+        try:
+            from tools.runtime.install_payload import verify_manifest
 
-        verify_manifest(runtime_installation, runtime_digest)
-    except (OSError, ValueError, RuntimeError, json.JSONDecodeError) as exc:
-        raise DevError(f"installed runtime payload is invalid: {exc}") from exc
+            verify_manifest(runtime_installation, runtime_digest)
+        except (OSError, ValueError, RuntimeError, json.JSONDecodeError) as exc:
+            raise DevError(f"installed runtime payload is invalid: {exc}") from exc
 
     print(f"[build] source-digest: {source_digest}", flush=True)
     print(f"[build] runtime-input-digest: {runtime_input_digest}", flush=True)
@@ -1381,11 +1596,23 @@ def command_test(
     full: bool,
     *,
     quick: bool = False,
+    source_identity: dict[str, object] | None = None,
+    shadow_verified: bool = False,
 ) -> None:
     # Test results are meaningful only for the exact source and toolchain that
     # produced the versioned artifacts. Keep this check inside the high-level
     # command so callers need only one prepare/sync WSL invocation.
-    manifest_path = verify_build(root, source_root, config)
+    manifest_path = (
+        verify_build(
+            root,
+            source_root,
+            config,
+            source_identity=source_identity,
+            shadow_verified=shadow_verified,
+        )
+        if source_identity is not None
+        else verify_build(root, source_root, config)
+    )
     consumer = _manifest_jolt_artifact(root, manifest_path)
     command_check(root, config, jolt=consumer)
     if quick:
@@ -1424,11 +1651,39 @@ def command_test(
     print("[dev] tests completed")
 
 
-def command_release_gate(root: Path, source_root: Path, config: str) -> Path:
-    manifest_path = command_build(root, source_root, config)
-    command_test(root, source_root, config, full=True)
+def command_release_gate(
+    root: Path,
+    source_root: Path,
+    config: str,
+    *,
+    source_identity: dict[str, object] | None = None,
+    shadow_verified: bool = False,
+) -> Path:
+    manifest_path = command_build(
+        root,
+        source_root,
+        config,
+        source_identity=source_identity,
+        shadow_verified=shadow_verified,
+    )
+    # A release gate can run for a long time. Re-snapshot once after the build
+    # rather than silently reusing stale source evidence across the full test.
+    refreshed_identity = _portable_source_identity(source_root, include_files=True)
+    if (
+        source_identity is not None
+        and refreshed_identity.get("contentDigest") != source_identity.get("contentDigest")
+    ):
+        raise DevError("the Windows source changed during the release build; rerun the command")
+    command_test(
+        root,
+        source_root,
+        config,
+        full=True,
+        source_identity=refreshed_identity,
+        shadow_verified=False,
+    )
     mark_build_verified(manifest_path, "full")
-    verify_build(root, source_root, config)
+    verify_build(root, source_root, config, source_identity=refreshed_identity)
     print(f"[dev] release gate passed: {manifest_path}", flush=True)
     return manifest_path
 
@@ -1440,11 +1695,23 @@ def command_start(
     *,
     no_browser: bool = False,
     run_id: str = "",
+    source_identity: dict[str, object] | None = None,
+    shadow_verified: bool = False,
 ) -> None:
     # Starting is deliberately a freshness-gated high-level action. The
     # launcher inherits the foreground terminal and therefore owns the normal
     # Ctrl+C shutdown path for its supervised children.
-    manifest_path = verify_build(root, source_root, config)
+    manifest_path = (
+        verify_build(
+            root,
+            source_root,
+            config,
+            source_identity=source_identity,
+            shadow_verified=shadow_verified,
+        )
+        if source_identity is not None
+        else verify_build(root, source_root, config)
+    )
     try:
         payload = json.loads(manifest_path.read_text(encoding="utf-8"))
         frontend_record = payload["artifacts"]["frontend"]
@@ -1664,7 +1931,7 @@ def _require_wsl_toolchain() -> None:
             raise DevError(f"{name} must come from the active Linux Conda environment, got {executable or 'not found'}")
 
 
-def prepare_wsl_workspace(source_root: Path) -> Path:
+def prepare_wsl_workspace(source_root: Path) -> PreparedWorkspace:
     source_root = source_root.resolve()
     _require_wsl_toolchain()
     source_fs = _filesystem_type(source_root)
@@ -1696,12 +1963,16 @@ def prepare_wsl_workspace(source_root: Path) -> Path:
         revision_before, identity_source = _source_revision(source_root)
         if not revision_before:
             raise DevError(f"could not resolve the authoritative source identity: {identity_source}")
-        workspace = sync_wsl_workspace(
-            source_root,
-            state_root,
-            source_revision=revision_before,
-            _lock_held=True,
-        )
+        with _timed_phase("source-snapshot"):
+            source_identity = _portable_source_identity(source_root, include_files=True)
+        with _timed_phase("wsl-shadow-sync"):
+            workspace = sync_wsl_workspace(
+                source_root,
+                state_root,
+                source_revision=revision_before,
+                source_identity=source_identity,
+                _lock_held=True,
+            )
         revision_after, _identity_source_after = _source_revision(source_root)
         if revision_after != revision_before:
             raise DevError(
@@ -1710,7 +1981,7 @@ def prepare_wsl_workspace(source_root: Path) -> Path:
             )
     os.environ[RUNTIME_ROOT_ENV] = str(workspace)
     os.environ[SOURCE_REVISION_ENV] = revision_before
-    return workspace
+    return PreparedWorkspace(workspace, source_identity)
 
 
 def doctor(root: Path, profile: str = "wsl") -> int:
@@ -1975,23 +2246,51 @@ def main(argv: Sequence[str] | None = None) -> int:
             digest = str(_portable_source_identity(source_root)["contentDigest"])
             print(f"[build] source-digest: {digest}", flush=True)
             return 0
-        root = prepare_wsl_workspace(source_root)
+        prepared = prepare_wsl_workspace(source_root)
+        root = prepared.root
+        source_identity = prepared.source_identity
         if args.command == "bootstrap-python":
             bootstrap_python(root)
         elif args.command == "bootstrap-frontend":
             bootstrap_frontend(root)
         elif args.command == "build":
-            command_build(root, source_root, args.config)
+            command_build(
+                root,
+                source_root,
+                args.config,
+                source_identity=source_identity,
+                shadow_verified=prepared.shadow_verified,
+            )
         elif args.command == "build-jolt":
             build_jolt(root, args.config, args.jobs)
         elif args.command == "check":
             command_check(root, args.config)
         elif args.command == "test":
-            command_test(root, source_root, args.config, args.full, quick=args.quick)
+            command_test(
+                root,
+                source_root,
+                args.config,
+                args.full,
+                quick=args.quick,
+                source_identity=source_identity,
+                shadow_verified=prepared.shadow_verified,
+            )
         elif args.command == "verify-build":
-            verify_build(root, source_root, args.config)
+            verify_build(
+                root,
+                source_root,
+                args.config,
+                source_identity=source_identity,
+                shadow_verified=prepared.shadow_verified,
+            )
         elif args.command == "release-gate":
-            command_release_gate(root, source_root, args.config)
+            command_release_gate(
+                root,
+                source_root,
+                args.config,
+                source_identity=source_identity,
+                shadow_verified=prepared.shadow_verified,
+            )
         elif args.command == "start":
             command_start(
                 root,
@@ -1999,6 +2298,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                 args.config,
                 no_browser=args.no_browser,
                 run_id=args.run_id,
+                source_identity=source_identity,
+                shadow_verified=prepared.shadow_verified,
             )
         elif args.command == "run-jolt":
             run_jolt(root, args.config, args.arguments)

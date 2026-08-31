@@ -229,6 +229,28 @@ class GmatExtractionTests(unittest.TestCase):
             self.assertEqual(metadata["sourceSha256"], download_gmat.directory_identity(source).sha256)
 
     @unittest.skipUnless(sys.version_info[:2] == (3, 11), "startup builder requires the supported Python 3.11")
+    def test_existing_managed_runtime_does_not_require_the_original_import_source(self) -> None:
+        manifest = download_gmat.load_manifest()
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            installed = make_gmat_runtime(root / "installed" / "R2026a")
+            download_gmat.validate_runtime(
+                installed,
+                manifest,
+                python_executable=Path(sys.executable),
+                regenerate_startup=True,
+            )
+            missing_source = root / "source moved after import" / "GMAT R2026a.zip"
+            reused = download_gmat.install_from_source(
+                missing_source,
+                installed,
+                manifest,
+                python_executable=Path(sys.executable),
+                probe_binding=False,
+            )
+            self.assertEqual(reused, installed.resolve())
+
+    @unittest.skipUnless(sys.version_info[:2] == (3, 11), "startup builder requires the supported Python 3.11")
     def test_failed_forced_replacement_preserves_existing_runtime(self) -> None:
         manifest = download_gmat.load_manifest()
         with tempfile.TemporaryDirectory() as temporary:

@@ -60,7 +60,7 @@ per-checkout state, not inside the immutable payload. Installed-runtime
 ephemeris cache is also outside the payload, physically under
 `<InstallRoot>\temp\ephemeris` by default or `<TempRoot>\ephemeris` when
 explicitly overridden; `DataRoot` remains reserved for user-owned persistent
-data.
+data, including formally adopted Rail inputs under logical `data/rails/`.
 
 ## Startup sequence and readiness
 
@@ -158,9 +158,11 @@ Portable relative paths resolve by prefix:
 - `temp/ephemeris/...` resolves to disposable ephemeris cache: direct
   source-maintainer commands use `<SourceRoot>\temp\ephemeris`, while the
   installed runtime defaults to `<InstallRoot>\temp\ephemeris` and honors an
-  explicit `<TempRoot>\ephemeris` mapping;
+  explicit `<TempRoot>\ephemeris` mapping. Ephemeris conversion writes its JSON
+  snapshot, REBOUND input, and candidate Rail here;
 - `data/...` resolves inside the configured external persistent-data root and
-  must not be used as the automatic ephemeris cache;
+  must not be used as the automatic ephemeris cache. A Rail explicitly adopted
+  for long-term streamer/Jolt use lives under logical `data/rails/`;
 - `bin/...` resolves inside the immutable artifact root;
 - other relative component paths resolve inside the immutable app root.
 
@@ -266,17 +268,29 @@ skipped native test is failure.
 
 ## SPICE rails and dynamic overlays
 
-Large solar-system bodies should be converted to `CDE2TRK1` caches and sampled
-as kinematic bodies or trigger volumes. Dynamically created spacecraft, probes,
-debris, and player entities remain runtime-propagated.
+Large solar-system bodies should be converted to `CDE2TRK1` candidates,
+explicitly adopted as durable Rail inputs, and sampled as kinematic bodies or
+trigger volumes. Dynamically created spacecraft, probes, debris, and player
+entities remain runtime-propagated.
 
 Upstream BSP/TLS inputs are not caches: their local authority is the ignored,
 read-only `third_party/ephemeris/kernels/` directory and every accepted file
 must match the tracked kernel manifest. CDE2-authored body constants remain in
-`resources/ephemeris/body_constants.json`. Conversion snapshots, REBOUND
-outputs, rail files, partial downloads, and tests use logical
-`temp/ephemeris/{outputs,rails,downloads,tests}` and may be deleted and rebuilt.
+`resources/ephemeris/body_constants.json`. Partial downloads, conversion JSON
+snapshots, REBOUND outputs, candidate Rail files, and tests use logical
+`temp/ephemeris/{downloads,outputs,rails,tests}` and may be deleted and rebuilt.
 They never enter the immutable payload, Git, or a source ZIP.
+
+Conversion and adoption are separate transactions. `ephemeris.convert` writes
+only disposable candidates under `temp/ephemeris/`; it never overwrites a Rail
+that components already consume. The explicit "adopt generated Rail" action
+must validate the complete candidate, stage a copy inside the selected
+DataRoot, and atomically replace the canonical durable target under
+`data/rails/`. Only after promotion succeeds may the Operator update both
+streamer and Jolt to the durable path. A missing, invalid, interrupted, or
+failed promotion leaves the previous durable Rail and configuration unchanged.
+The adopted Rail remains external user/machine data and is excluded from Git,
+the immutable payload, and source releases.
 
 For rail streams, `--dynamic-backend rebound` is the normal overlay backend.
 Rail bodies provide external gravity but remain kinematic. `rk4` and `constant`

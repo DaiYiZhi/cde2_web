@@ -158,6 +158,11 @@ GMAT R2026a 是完整 `build`、`test` 与 `start` 的必需组件。它不进�
 %LOCALAPPDATA%\CDE2\config\gmat-bridge.token
 ```
 
+需要区分两个概念：本地官方 ZIP/已解压目录只是可选的 **import source**；
+校验和原子导入完成后，`build/test/start` 只使用上述
+`%LOCALAPPDATA%\CDE2\gmat\R2026a` **managed runtime**，不会直接执行外部
+可变目录，也不要求每次重新传入来源路径。
+
 仓库中的 `third_party/gmat/R2026a.manifest.json` 固定官方 URL、期望字节数、
 SHA-256 与必需文件。单用途下载器使用 `.part` 续传、三次有界重试和
 fail-closed 校验。网络失败或内容校验失败后不会安装未验证文件。
@@ -199,6 +204,26 @@ GMAT runtime、worker 和下载缓存不会自动删除。
 .\cde2.ps1 build -GmatSource "D:\Installers\gmat-win-R2026a.zip"
 ```
 
+若希望首次安装或灾难恢复时自动采用同一来源，可配置 Windows 当前用户环境
+变量。它不改变 managed runtime 的最终位置，也不进入 Git、worker manifest
+或源码 release：
+
+```powershell
+$GmatImport = "D:\Installers\gmat-win-R2026a.zip" # 也可以是已解压目录
+[Environment]::SetEnvironmentVariable("CDE2_GMAT_SOURCE", $GmatImport, "User")
+$env:CDE2_GMAT_SOURCE = $GmatImport # 让当前 PowerShell 立即生效
+.\cde2.ps1 build
+```
+
+用户级变量会自动出现在以后新开的 PowerShell 中。CDE2 只在 managed runtime
+尚不存在且未显式传入 `-GmatSource` 时读取它；所以完成导入后，即使原 ZIP 被
+移动或删除，现有受管安装仍可继续验证和复用。清除偏好时执行：
+
+```powershell
+[Environment]::SetEnvironmentVariable("CDE2_GMAT_SOURCE", $null, "User")
+Remove-Item Env:CDE2_GMAT_SOURCE -ErrorAction SilentlyContinue
+```
+
 版本与分发关系见 [NASA GMAT R2026a release](https://github.com/nasa/GMAT/releases/tag/R2026a)
 和 [官方 SourceForge R2026a 目录](https://sourceforge.net/projects/gmat/files/GMAT/GMAT-R2026a/)。
 
@@ -214,7 +239,13 @@ rail 时，才准备相应的原始内核。
 |---|---|---|
 | 上游原始内核 | `third_party/ephemeris/kernels/` | 只保存与 tracked manifest 一致的完整 BSP/TLS；ignored、校验后只读，不进入 Git、build payload 或源码 ZIP |
 | CDE2 第一方元数据 | `resources/ephemeris/body_constants.json` | 受版本控制；不要把下载数据或派生轨迹放入此目录 |
-| 可重建缓存 | `temp/ephemeris/{downloads,outputs,rails,tests}` | `.part`、snapshot、REBOUND 输出、rail 和测试 scratch；可删除重建，永不提交 |
+| 可重建候选缓存 | `temp/ephemeris/{downloads,outputs,rails,tests}` | `.part`、生成的 JSON snapshot、REBOUND 输出、候选 Rail 和测试 scratch；可删除重建，永不提交 |
+| 正式采用的 Rail 本体 | `data/rails/` | streamer/Jolt 长期读取的持久输入；只能由显式采用动作在验证候选后原子提升，或由用户明确导入；不进入 Git、build payload 或源码 ZIP |
+
+`ephemeris.convert` 只负责在 `temp/ephemeris/{outputs,rails}` 生成候选，不会
+直接写入或覆盖 `data/rails/`。在 Operator 中显式执行“采用生成 Rail”后，系统
+先验证候选，再在 DataRoot 内暂存并原子替换正式 Rail；只有成功后才更新
+streamer/Jolt 配置。验证、复制或替换失败时，已有正式 Rail 和配置保持不变。
 
 下载器必须从已创建的 WSL project environment 运行。以下 PowerShell 调用
 复用内部 WSL runner，因此即使 checkout 路径包含空格或 Unicode，也不需要
@@ -262,8 +293,9 @@ $SpiceTool = @(
 替代 recommended 文件。
 
 这里的 `temp/ephemeris/` 是源码维护缓存。installed runtime 使用相同逻辑路径
-时，物理位置是 `<InstallRoot>\temp\ephemeris\...`；`DataRoot` 始终只保存用户
-明确要求持久化的数据。完整数据合同见
+时，物理位置是 `<InstallRoot>\temp\ephemeris\...`；`DataRoot` 只保存用户明确
+要求持久化的数据，其中正式采用的 Rail 位于逻辑 `data/rails/`（默认物理位置
+`<InstallRoot>\data\rails\...`）。完整数据合同见
 [third_party/ephemeris/README.md](../third_party/ephemeris/README.md)。
 
 ## 8. 验收安装
@@ -302,6 +334,7 @@ Windows、Git、WSL、Conda、GMAT、token、端口与当前构建，并给出�
 -DataRoot     > CDE2_DATA_ROOT        > <InstallRoot>\data
 -TempRoot     > CDE2_TEMP_ROOT        > <InstallRoot>\temp
 -EphemerisRoot > CDE2_EPHEMERIS_ROOT  > <SourceRoot>\third_party\ephemeris
+-GmatSource    > CDE2_GMAT_SOURCE     > manifest 校验下载（仅 managed runtime 缺失时）
                 CDE2_WSL_CONDA_BASE   > 非交互 Conda 自动发现
                 CDE2_WSL_CONDA_PREFIX > cde2-wsl named environment
 ```

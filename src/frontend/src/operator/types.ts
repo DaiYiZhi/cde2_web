@@ -301,7 +301,7 @@ export const EMPTY_CONFIG: OperatorConfig = {
     controlTargets: ["127.0.0.1:7778", "127.0.0.1:7779"],
   },
   streamer: {
-    source: "rebound", inputPath: "examples/inputs/many_body_100.bin", railsPath: "temp/ephemeris/rails/solar_system_de440.trk",
+    source: "rebound", inputPath: "examples/inputs/many_body_100.bin", railsPath: "data/rails/solar_system_de440.trk",
     snapshot: "-1", integrator: "", dt: "", epochUtcGregorian: "", tEnd: "3600", dtOut: "0.1",
     future: { horizon: "3600", samples: "720", every: "60", maxPoints: "24000", workers: "1", backend: "native", gmatCentralBody: "Earth", gmatCentralIndex: "-1", gmatUnits: "auto", gmatGroups: ["ship", "probe", "debris"] },
     dynamicBackend: "rebound", positionScale: "1.0", radiusScale: "1.0", defaultRadius: "0.02",
@@ -310,7 +310,7 @@ export const EMPTY_CONFIG: OperatorConfig = {
   },
   jolt: {
     binary: "bin/JoltConsumer", buildConfig: "Release", mode: "rails",
-    railsPath: "temp/ephemeris/rails/solar_system_de440.trk", streamPort: "7777", streamTimeScale: "1.0", controlPort: "7779",
+    railsPath: "data/rails/solar_system_de440.trk", streamPort: "7777", streamTimeScale: "1.0", controlPort: "7779",
     duration: "3600", physicsDt: "0.0166667", timeScale: "1.0", positionScale: "1e-11", radiusScale: "1e-11",
     originBody: "earth", threads: "", collisionSteps: "1", realtime: true,
   },

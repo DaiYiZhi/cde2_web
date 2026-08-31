@@ -102,8 +102,11 @@ test reports, logs, and runtime state must remain in their managed ignored or
 external locations. The only upstream ephemeris binaries allowed in the source
 checkout are manifest-verified, machine-local, read-only files under
 `third_party/ephemeris/kernels/`; they are ignored and never enter Git or a
-source release. Rebuildable ephemeris downloads, outputs, rails, and test data
-belong under logical `temp/ephemeris/`, not `resources/` or `data/`.
+source release. Rebuildable ephemeris downloads, generated snapshots and
+REBOUND outputs, candidate rails, and test data belong under logical
+`temp/ephemeris/`, not `resources/` or `data/`. A rail explicitly adopted for
+long-term runtime use belongs at logical `data/rails/`, which maps physically
+to `<DataRoot>/rails/`; it is durable user/machine state, never source content.
 
 `third_party/ephemeris/kernels.manifest.json` is the authority for every local
 raw kernel admitted under `third_party/ephemeris/kernels/`. A raw file must be
@@ -111,9 +114,9 @@ downloaded or imported into a temporary location, validated for its expected
 byte count, SHA-256, and required SPICE structure, atomically promoted, and
 made read-only. Never consume, rename into place, commit, package, or silently
 trust an unverified kernel. Download `.part` files and all derived snapshots,
-REBOUND inputs, rails, and ephemeris test data belong under logical
+REBOUND inputs, candidate rails, and ephemeris test data belong under logical
 `temp/ephemeris/`. The checkout must not grow a generic `data/ephemeris/`
-compatibility tree.
+compatibility tree or a source-local `data/rails/` authority.
 
 ## Runtime and state layout
 
@@ -136,12 +139,21 @@ workstation, the default Windows installation/output root is the sibling
 `D:\Code\cde2_runtime`; public tooling derives the sibling path from the clone
 unless `-InstallRoot`/`CDE2_INSTALL_ROOT` overrides it. Persistent user data
 defaults to `<InstallRoot>\data`; `-DataRoot`/`CDE2_DATA_ROOT` changes only that
-durable-data root. Disposable runtime products default to `<InstallRoot>\temp`;
+durable-data root, including formally adopted rails under logical
+`data/rails/`. Disposable runtime products default to `<InstallRoot>\temp`;
 `-TempRoot`/`CDE2_TEMP_ROOT` changes only that cache root. Installed-runtime
 ephemeris cache paths are logical
 `temp/ephemeris/...` and map physically to
 `<InstallRoot>\temp\ephemeris\...`. Direct source-maintainer tooling uses the
 checkout's ignored `temp/ephemeris/` instead.
+
+`ephemeris.convert` must write its generated JSON snapshot, REBOUND input, and
+candidate rail only under logical `temp/ephemeris/`. The explicit
+"adopt generated Rail" action must validate the complete candidate, stage the
+durable copy inside the selected DataRoot, atomically promote it to logical
+`data/rails/`, and only then update streamer/Jolt configuration. A failed
+validation or promotion must leave both the previously adopted rail and active
+configuration unchanged. Generation alone is never adoption.
 
 The Windows install root contains the version selector/dispatcher, immutable
 content-addressed installations, durable `data`, disposable `temp`, and local
@@ -161,6 +173,15 @@ GMAT is separate from both source and the general runtime installation:
 %LOCALAPPDATA%\CDE2\workers\<runtime-digest>
 %LOCALAPPDATA%\CDE2\config\gmat-bridge.token
 ```
+
+`-GmatSource` and the optional Windows user environment variable
+`CDE2_GMAT_SOURCE` identify a bootstrap ZIP/extracted directory only. The
+explicit parameter wins; the environment preference is consulted only when a
+managed runtime is absent. Neither may relocate execution to a mutable
+external tree or bypass version, archive integrity, required-file, Python 3.11
+binding, core-DLL, startup-file, staging, or atomic-promotion checks. Once
+installed, all public commands use the managed R2026a runtime above, and a
+moved/deleted bootstrap source must not invalidate it.
 
 Never store machine paths, downloaded GMAT content, workers, environments, or
 secrets in Git.
@@ -274,9 +295,10 @@ runtimes, workers, or rollback checkouts automatically.
 Do not commit `third_party/ephemeris/kernels/` or `temp/ephemeris/`. The tracked
 ephemeris kernel manifest, upstream attribution, first-party body metadata, and
 small reviewed examples are source; raw upstream kernels and derived caches are
-machine state. A durable generated result must be intentionally reviewed and
-promoted to `examples/` or another documented user-data location before it is
-treated as source.
+machine state. A generated rail becomes durable runtime data only through the
+documented atomic promotion into logical `data/rails/`; a generated result may
+be treated as source only after separate intentional review and promotion to
+`examples/` or another documented tracked-data location.
 
 Unreal-specific code is out of scope. UE plugins, host projects, Unreal bridge
 services, `rebound_unreal_bridge.py`, UnrealJolt integration, and Unreal tests

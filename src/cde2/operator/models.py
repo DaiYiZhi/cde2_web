@@ -100,7 +100,7 @@ class FutureConfig:
 class StreamerConfig:
     source: str = "rebound"
     input_path: str = "examples/inputs/many_body_100.bin"
-    rails_path: str = "temp/ephemeris/rails/solar_system_de440.trk"
+    rails_path: str = "data/rails/solar_system_de440.trk"
     snapshot: int = -1
     integrator: str = ""
     dt: float | None = None
@@ -129,7 +129,7 @@ class JoltConfig:
     binary: str = field(default_factory=_default_jolt_executable)
     build_config: str = field(default_factory=_default_build_config)
     mode: str = "rails"
-    rails_path: str = "temp/ephemeris/rails/solar_system_de440.trk"
+    rails_path: str = "data/rails/solar_system_de440.trk"
     stream_port: int = 7777
     stream_time_scale: float = 1.0
     control_port: int = 7779

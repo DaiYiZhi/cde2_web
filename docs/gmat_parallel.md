@@ -82,6 +82,10 @@ the public stream into Unix/ISO timestamps.
 Windows worker Python, pinned R2026a Console path, explicit external output
 directory, and explicit scripts.
 
+The Console path must come from the managed runtime shown below.
+`CDE2_GMAT_SOURCE` is only a bootstrap import preference and must never be used
+as the batch execution root.
+
 Example:
 
 ```powershell

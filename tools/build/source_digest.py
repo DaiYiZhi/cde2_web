@@ -130,6 +130,23 @@ def _release_files(root: Path, manifest: dict[str, object]) -> list[str]:
     return sorted(names, key=lambda value: value.encode("utf-8"))
 
 
+def source_paths(root: Path) -> list[str]:
+    """Return the portable source path set without reading file contents."""
+
+    root = root.resolve(strict=True)
+    if (root / ".git").exists():
+        return _checkout_files(root)
+    release_path = root / RELEASE_MANIFEST
+    if release_path.is_file():
+        release = json.loads(release_path.read_text(encoding="utf-8"))
+        if release.get("schema") != "cde2.source-release.v1":
+            raise RuntimeError(f"unsupported {RELEASE_MANIFEST} schema")
+        return _release_files(root, release)
+    raise RuntimeError(
+        f"source root contains neither .git nor {RELEASE_MANIFEST}: {root}"
+    )
+
+
 def _digest_files(root: Path, names: Iterable[str]) -> tuple[str, list[dict[str, object]]]:
     digest = hashlib.sha256()
     records: list[dict[str, object]] = []
@@ -154,6 +171,49 @@ def _digest_files(root: Path, names: Iterable[str]) -> tuple[str, list[dict[str,
         digest.update(b"\0")
         records.append({"path": name, "size": size, "sha256": file_hash})
     return digest.hexdigest(), records
+
+
+def _digest_records(
+    records: Iterable[dict[str, object]],
+) -> tuple[str, list[dict[str, object]]]:
+    """Rebuild an identity from already verified per-file digests.
+
+    A source snapshot is immutable for the lifetime of one high-level command.
+    Deriving a narrower identity from that snapshot must not reopen the same
+    Windows/DrvFS files: the path + NUL + SHA-256 + NUL byte contract is
+    sufficient and is identical to :func:`_digest_files`.
+    """
+
+    normalized: list[dict[str, object]] = []
+    seen: set[str] = set()
+    for record in records:
+        if not isinstance(record, dict) or not isinstance(record.get("path"), str):
+            raise RuntimeError("source identity contains an invalid file record")
+        name = PurePosixPath(str(record["path"])).as_posix()
+        relative = PurePosixPath(name)
+        if relative.is_absolute() or ".." in relative.parts or name in seen:
+            raise RuntimeError(f"source identity contains an unsafe or duplicate path: {name!r}")
+        size = record.get("size")
+        file_hash = record.get("sha256")
+        if not isinstance(size, int) or isinstance(size, bool) or size < -1:
+            raise RuntimeError(f"source identity contains an invalid size for {name}")
+        if (
+            not isinstance(file_hash, str)
+            or len(file_hash) != 64
+            or any(character not in "0123456789abcdef" for character in file_hash)
+        ):
+            raise RuntimeError(f"source identity contains an invalid SHA-256 for {name}")
+        seen.add(name)
+        normalized.append({"path": name, "size": size, "sha256": file_hash})
+
+    digest = hashlib.sha256()
+    ordered = sorted(normalized, key=lambda item: str(item["path"]).encode("utf-8"))
+    for record in ordered:
+        digest.update(str(record["path"]).encode("utf-8"))
+        digest.update(b"\0")
+        digest.update(str(record["sha256"]).encode("ascii"))
+        digest.update(b"\0")
+    return digest.hexdigest(), ordered
 
 
 def source_identity(root: Path, include_files: bool = False) -> dict[str, object]:
@@ -210,26 +270,23 @@ def source_identity(root: Path, include_files: bool = False) -> dict[str, object
     return payload
 
 
-def runtime_identity(root: Path, include_files: bool = False) -> dict[str, object]:
-    """Return the content identity for inputs that can change a runtime build.
+def runtime_identity_from_source(
+    source: dict[str, object],
+    include_files: bool = False,
+) -> dict[str, object]:
+    """Derive runtime inputs from one already hashed source snapshot."""
 
-    Documentation and tests remain part of ``source_identity`` provenance but
-    deliberately do not invalidate an already installed runnable payload.
-    """
-
-    source = source_identity(root, include_files=True)
     source_files = source.get("files")
     if not isinstance(source_files, list):
         raise RuntimeError("source identity did not provide its files list")
-    names: list[str] = []
+    selected: list[dict[str, object]] = []
     for record in source_files:
         if not isinstance(record, dict) or not isinstance(record.get("path"), str):
             raise RuntimeError("source identity contains an invalid file record")
         name = PurePosixPath(str(record["path"])).as_posix()
         if name in RUNTIME_INCLUDED_FILES or any(name.startswith(prefix) for prefix in RUNTIME_INCLUDED_PREFIXES):
-            names.append(name)
-    names = sorted(set(names), key=lambda value: value.encode("utf-8"))
-    digest, records = _digest_files(root.resolve(strict=True), names)
+            selected.append(record)
+    digest, records = _digest_records(selected)
     payload: dict[str, object] = {
         "schema": "cde2.runtime-input-identity.v1",
         "kind": source["kind"],
@@ -250,6 +307,19 @@ def runtime_identity(root: Path, include_files: bool = False) -> dict[str, objec
     if include_files:
         payload["files"] = records
     return payload
+
+
+def runtime_identity(root: Path, include_files: bool = False) -> dict[str, object]:
+    """Return the content identity for inputs that can change a runtime build.
+
+    Documentation and tests remain part of ``source_identity`` provenance but
+    deliberately do not invalidate an already installed runnable payload.
+    Each source file is opened at most once; the runtime subset is derived from
+    the verified per-file records instead of rereading almost the whole tree.
+    """
+
+    source = source_identity(root, include_files=True)
+    return runtime_identity_from_source(source, include_files=include_files)
 
 
 def main() -> int:

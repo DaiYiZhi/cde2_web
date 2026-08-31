@@ -1025,7 +1025,7 @@ static void PrintUsage()
 {
     cout << "Usage:\n"
          << "  JoltConsumer.exe --port 7777 --time-scale 1\n"
-         << "  JoltConsumer.exe --rails temp\\ephemeris\\rails\\solar_system_de440.trk --physics-dt 0.0166667 --time-scale 3600 --position-scale 1e-11\n"
+         << "  JoltConsumer.exe --rails data\\rails\\solar_system_de440.trk --physics-dt 0.0166667 --time-scale 3600 --position-scale 1e-11\n"
          << "\nOptions:\n"
          << "  --rails <path>          Run fixed-step rail mode from CDE2TRK1 cache.\n"
          << "  --port <port>           Stream mode TCP port.\n"

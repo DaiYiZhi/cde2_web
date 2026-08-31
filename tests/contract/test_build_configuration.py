@@ -448,7 +448,10 @@ def test_nested_driver_maps_shadow_back_to_windows_source() -> None:
     try:
         os.environ[dev.SOURCE_ROOT_ENV] = str(source_root)
         os.environ[dev.RUNTIME_ROOT_ENV] = str(runtime_root)
-        dev.prepare_wsl_workspace = lambda root: captured.append(root) or runtime_root
+        dev.prepare_wsl_workspace = lambda root: dev.PreparedWorkspace(
+            captured.append(root) or runtime_root,
+            {},
+        )
         dev.build_jolt = lambda root, config, jobs: runtime_root / "JoltConsumer"
         check(dev.main(["--root", str(runtime_root), "build-jolt", "--config", "Release"]) == 0, "nested build-jolt succeeds")
         check(captured == [source_root.resolve()], "nested command maps the shadow to Windows source authority")
@@ -1069,6 +1072,7 @@ def test_frontend_build_is_anchored_under_src_and_output_is_ephemeral() -> None:
 
 
 def test_windows_gmat_worker_is_external_immutable_and_release_gated() -> None:
+    runner = _read(ROOT / "cde2.ps1")
     environment = _read(ROOT / "config" / "environments" / "environment-gmat-worker.yml")
     for value in ("name: cde2-gmat-worker", "conda-forge", "nodefaults", "python=3.11", "aiohttp>=3.9"):
         check(value in environment, f"GMAT worker environment contains {value}")
@@ -1092,6 +1096,12 @@ def test_windows_gmat_worker_is_external_immutable_and_release_gated() -> None:
         check(required in payload, f"immutable GMAT worker payload contains {required}")
     test_source = _read(ROOT / "tests" / "windows" / "test_gmat_maneuver.py")
     check("CDE2_GMAT_DIR is required" in test_source, "direct GMAT test cannot fall back to repository runtime")
+    check('$script:ManagedGmatRuntime = Join-Path $script:LocalCde2Root "gmat\\R2026a"' in runner, "public runner has one managed GMAT runtime")
+    check('-not $PSBoundParameters.ContainsKey("GmatSource")' in runner, "explicit GMAT source overrides the environment preference")
+    check('$Action -in @("build", "package")' in runner, "GMAT source environment is bootstrap-only")
+    check('-not (Test-Path -LiteralPath $script:ManagedGmatRuntime -PathType Container)' in runner, "installed managed GMAT runtime wins over a stale import preference")
+    check('$GmatSource = [string]$env:CDE2_GMAT_SOURCE' in runner, "build/package honor CDE2_GMAT_SOURCE")
+    check('optional GMAT import source' in runner and '-WarningOnly' in runner, "doctor reports a stale optional GMAT source without rejecting a valid managed runtime")
 
 
 def test_package_contract_uses_new_source_layout_and_external_output() -> None:
@@ -1110,6 +1120,86 @@ def test_package_contract_uses_new_source_layout_and_external_output() -> None:
     check("third_party" not in package_source.ROOT_EXCLUDED_NAMES, "tracked third-party source is included")
     for name in ("data", "static", "temp", "dist", "node_modules"):
         check(name in package_source.ROOT_EXCLUDED_NAMES, f"release staging excludes {name}")
+
+
+def test_root_generic_capture_preserves_exit_codes_across_powershell_hosts() -> None:
+    runner = _read(ROOT / "cde2.ps1")
+    native_argument_source = "function ConvertTo-Cde2ProcessArgument" + runner.split("function ConvertTo-Cde2ProcessArgument", 1)[1].split("function Read-Cde2SharedLog", 1)[0]
+    child_arguments_source = "function Get-ChildPowerShellArguments" + runner.split("function Get-ChildPowerShellArguments", 1)[1].split("function Invoke-Cde2PowerShellFile", 1)[0]
+    capture_source = "function Invoke-Cde2PowerShellFile" + runner.split("function Invoke-Cde2PowerShellFile", 1)[1].split("function Get-WslRunnerArguments", 1)[0]
+    for value in (
+        "-RedirectStandardOutput $stdoutPath", "-RedirectStandardError $stderrPath",
+        "$process.Handle", "$process.WaitForExit()", "$process.HasExited",
+        "$null -eq $exitCode", "[int]$exitCode", "$process.Dispose()",
+    ):
+        check(value in capture_source, f"generic root capture contains {value}")
+    check(
+        capture_source.index("$process.Handle") < capture_source.index("$process.WaitForExit()"),
+        "generic root capture materializes the process handle before waiting",
+    )
+
+    if _powershell_executable() is None:
+        return
+    with tempfile.TemporaryDirectory(prefix="cde2-root-generic-capture-") as temporary:
+        root = Path(temporary)
+        child = root / "capture-child.ps1"
+        child.write_text(
+            "param([Parameter(Mandatory = $true)][int]$ExitCode)\n"
+            "Write-Output \"GENERIC_STDOUT_$ExitCode\"\n"
+            "[Console]::Error.WriteLine(\"GENERIC_STDERR_$ExitCode\")\n"
+            "exit $ExitCode\n",
+            encoding="utf-8",
+        )
+        probe = root / "generic-capture-probe.ps1"
+        probe.write_text(
+            "param(\n"
+            "    [Parameter(Mandatory = $true)][string]$ProbeRoot,\n"
+            "    [Parameter(Mandatory = $true)][string]$ChildScript\n"
+            ")\n"
+            "Set-StrictMode -Version 3.0\n"
+            "$ErrorActionPreference = 'Stop'\n"
+            "$script:PowerShellExe = (Get-Process -Id $PID -ErrorAction Stop).Path\n"
+            "$script:LocalCde2Root = Join-Path $ProbeRoot 'CDE2'\n"
+            + native_argument_source
+            + child_arguments_source
+            + capture_source
+            + r'''
+$success = @(Invoke-Cde2PowerShellFile -ScriptPath $ChildScript -Arguments @("0") -Capture)
+foreach ($expected in @("GENERIC_STDOUT_0", "GENERIC_STDERR_0")) {
+    if ($success -notcontains $expected) {
+        throw "Successful capture did not return '$expected'."
+    }
+}
+$failed = $false
+try {
+    Invoke-Cde2PowerShellFile -ScriptPath $ChildScript -Arguments @("7") -Capture | Out-Null
+}
+catch {
+    $failed = $true
+    if (-not $_.Exception.Message.Contains("failed with exit code 7.")) {
+        throw "Non-zero capture did not preserve exit code 7: $($_.Exception.Message)"
+    }
+}
+if (-not $failed) { throw "Non-zero capture unexpectedly succeeded." }
+$captureRoot = Join-Path $script:LocalCde2Root "temp\process-capture"
+if ((Test-Path -LiteralPath $captureRoot) -and @(Get-ChildItem -LiteralPath $captureRoot -File).Count -ne 0) {
+    throw "Generic capture files were not cleaned precisely."
+}
+Write-Output "ROOT_GENERIC_CAPTURE_OK"
+''',
+            encoding="utf-8",
+        )
+        for executable in _powershell_executables():
+            completed = _run_powershell(
+                probe,
+                str(root),
+                str(child),
+                executable=executable,
+            )
+            detail = completed.stdout + completed.stderr
+            host = Path(executable).name
+            check(completed.returncode == 0, f"generic root capture preserves exit codes in {host}: " + detail.strip())
+            check("ROOT_GENERIC_CAPTURE_OK" in detail, f"generic root capture returns output and cleans files in {host}: " + detail.strip())
 
 
 def test_root_gmat_worker_capture_waits_only_for_the_direct_child() -> None:
@@ -1404,6 +1494,7 @@ def main() -> None:
         test_frontend_build_is_anchored_under_src_and_output_is_ephemeral,
         test_windows_gmat_worker_is_external_immutable_and_release_gated,
         test_package_contract_uses_new_source_layout_and_external_output,
+        test_root_generic_capture_preserves_exit_codes_across_powershell_hosts,
         test_root_gmat_worker_capture_waits_only_for_the_direct_child,
         test_installed_worker_capture_waits_only_for_the_direct_child,
         test_runner_propagates_native_failure,

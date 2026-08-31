@@ -26,6 +26,7 @@ $ErrorActionPreference = "Stop"
 $script:Cde2Root = (Resolve-Path -LiteralPath $PSScriptRoot -ErrorAction Stop).ProviderPath
 $script:PowerShellExe = (Get-Process -Id $PID -ErrorAction Stop).Path
 $script:LocalCde2Root = Join-Path $env:LOCALAPPDATA "CDE2"
+$script:ManagedGmatRuntime = Join-Path $script:LocalCde2Root "gmat\R2026a"
 $script:DoctorFailures = 0
 
 function Test-Cde2WindowsPathContains {
@@ -98,6 +99,17 @@ if (-not $PSBoundParameters.ContainsKey("Config") -and -not [string]::IsNullOrWh
     $Config = $env:CDE2_BUILD_CONFIG
 }
 
+# A persistent Windows preference is only a bootstrap source.  Once the
+# managed runtime exists, normal builds validate and reuse it without touching
+# the original ZIP/directory, so moving that source later cannot break CDE2.
+if (
+    -not $PSBoundParameters.ContainsKey("GmatSource") `
+    -and $Action -in @("build", "package") `
+    -and -not (Test-Path -LiteralPath $script:ManagedGmatRuntime -PathType Container)
+) {
+    $GmatSource = [string]$env:CDE2_GMAT_SOURCE
+}
+
 if ($Quick -and $Action -ne "test") {
     throw "-Quick is valid only with 'test'."
 }
@@ -152,9 +164,20 @@ function Invoke-Cde2PowerShellFile {
                 -RedirectStandardError $stderrPath `
                 -WindowStyle Hidden `
                 -PassThru
+            # Windows PowerShell 5.1 can expose a null ExitCode for a
+            # redirected Start-Process unless its Process handle is
+            # materialized before waiting for the direct child to exit.
+            $null = $process.Handle
             $process.WaitForExit()
             $process.Refresh()
+            if (-not $process.HasExited) {
+                throw "$([IO.Path]::GetFileName($ScriptPath)) did not exit after WaitForExit."
+            }
             $exitCode = $process.ExitCode
+            if ($null -eq $exitCode) {
+                throw "$([IO.Path]::GetFileName($ScriptPath)) exited without an available exit code."
+            }
+            $exitCode = [int]$exitCode
             $captured = New-Object System.Collections.Generic.List[string]
             foreach ($path in @($stdoutPath, $stderrPath)) {
                 if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { continue }
@@ -990,7 +1013,9 @@ function Assert-OrchestratorBuildCurrent {
         throw "GMAT worker manifest was modified. Run: .\cde2.ps1 build -Config $Config"
     }
     if (-not $SkipWslVerification) {
-        Invoke-WslDev -DevArguments @("verify-build", "--config", $Config)
+        # Keep WSL verification progress visible even though Invoke-Cde2Start
+        # discards this function's manifest return value with Out-Null.
+        Invoke-WslDev -DevArguments @("verify-build", "--config", $Config) | Out-Host
     }
     return $manifest
 }
@@ -1139,8 +1164,29 @@ function Invoke-Cde2Doctor {
     Add-DoctorCheck "WSL" ($null -ne (Get-Command wsl.exe -ErrorAction SilentlyContinue)) "" "Install WSL2 and one glibc x86_64 distribution."
     $workerPython = Join-Path $script:LocalCde2Root "envs\gmat-worker\python.exe"
     Add-DoctorCheck "Windows GMAT Conda environment" (Test-Path -LiteralPath $workerPython -PathType Leaf) $workerPython "Create the exact win-64 lock environment described in docs/windows-wsl-install.md."
-    $gmatRuntime = Join-Path $script:LocalCde2Root "gmat\R2026a"
-    Add-DoctorCheck "GMAT R2026a runtime" (Test-Path -LiteralPath $gmatRuntime -PathType Container) $gmatRuntime ".\tools\gmat\gmat_worker.ps1 -Action build -WorkspaceRoot `"$script:Cde2Root`" -GmatSource <zip-or-directory>"
+    $gmatRuntime = $script:ManagedGmatRuntime
+    Add-DoctorCheck "GMAT R2026a runtime" (Test-Path -LiteralPath $gmatRuntime -PathType Container) $gmatRuntime ".\cde2.ps1 build -Config $Config -GmatSource <zip-or-directory>"
+    $configuredGmatSource = [string]$env:CDE2_GMAT_SOURCE
+    if (-not [string]::IsNullOrWhiteSpace($configuredGmatSource)) {
+        try {
+            $resolvedGmatSource = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($configuredGmatSource)
+            $sourceExists = (Test-Path -LiteralPath $resolvedGmatSource -PathType Leaf) -or (Test-Path -LiteralPath $resolvedGmatSource -PathType Container)
+            Add-DoctorCheck `
+                "optional GMAT import source" `
+                $sourceExists `
+                $resolvedGmatSource `
+                "Correct or clear the Windows user environment variable CDE2_GMAT_SOURCE; an existing managed runtime remains usable." `
+                -WarningOnly
+        }
+        catch {
+            Add-DoctorCheck `
+                "optional GMAT import source" `
+                $false `
+                $configuredGmatSource `
+                "Correct or clear the Windows user environment variable CDE2_GMAT_SOURCE; an existing managed runtime remains usable." `
+                -WarningOnly
+        }
+    }
     $token = Join-Path $script:LocalCde2Root "config\gmat-bridge.token"
     Add-DoctorCheck "GMAT token" (Test-Path -LiteralPath $token -PathType Leaf) $token "Run the documented GMAT worker preparation, then rerun doctor."
 
@@ -1255,7 +1301,18 @@ function Read-Cde2SharedLog {
 }
 
 function Invoke-Cde2Start {
-    Assert-OrchestratorBuildCurrent | Out-Null
+    $verificationWatch = [Diagnostics.Stopwatch]::StartNew()
+    Write-Host "[start] phase=build-verification state=begin"
+    try {
+        Assert-OrchestratorBuildCurrent | Out-Null
+    }
+    catch {
+        $verificationWatch.Stop()
+        Write-Host "[start] phase=build-verification state=failed elapsed_ms=$([Math]::Round($verificationWatch.Elapsed.TotalMilliseconds))"
+        throw
+    }
+    $verificationWatch.Stop()
+    Write-Host "[start] phase=build-verification state=passed elapsed_ms=$([Math]::Round($verificationWatch.Elapsed.TotalMilliseconds))"
     $runtimeRunner = Join-Path $InstallRoot "cde2-runtime.ps1"
     if (-not (Test-Path -LiteralPath $runtimeRunner -PathType Leaf)) {
         throw "Installed runtime launcher is missing. Run: .\cde2.ps1 build -Config $Config"
@@ -1265,6 +1322,7 @@ function Invoke-Cde2Start {
     if ($WslUser) { $arguments += @("-WslUser", $WslUser) }
     if ($StateRoot) { $arguments += @("-StateRoot", $StateRoot) }
     if ($NoBrowser) { $arguments += "-NoBrowser" }
+    Write-Host "[start] phase=service-launch state=begin"
     Invoke-Cde2PowerShellFile -ScriptPath $runtimeRunner -Arguments $arguments
 }
 

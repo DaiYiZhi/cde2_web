@@ -117,6 +117,7 @@ D:\Code\cde2_runtime\
   temp\ephemeris\
     downloads\ outputs\ rails\ tests\
   data\
+    rails\
   packages\
 ```
 
@@ -138,14 +139,16 @@ checkout 的父目录。`-EphemerisRoot`/`CDE2_EPHEMERIS_ROOT` 可选择另一�
 |---|---|---|
 | 上游 raw kernels | `<SourceRoot>\third_party\ephemeris\kernels\` | BSP/TLS 等机器本地只读输入；必须匹配 tracked kernel manifest；ignored，不进入 Git、shadow、payload 或 source ZIP |
 | 第一方 metadata | `resources/ephemeris/body_constants.json` | CDE2 维护并受版本控制；随 managed source、payload 和 source ZIP 发布 |
-| 派生 cache | 逻辑 `temp/ephemeris/{downloads,outputs,rails,tests}` | `.part`、snapshot、REBOUND output、CDE2TRK1 rail 与测试数据；可删除并重建，永不提交 |
+| 派生候选 cache | 逻辑 `temp/ephemeris/{downloads,outputs,rails,tests}` | `.part`、生成的 snapshot、REBOUND output、候选 CDE2TRK1 Rail 与测试数据；可删除并重建，永不提交 |
+| 正式采用的 Rail 本体 | 逻辑 `data/rails/` | streamer/Jolt 的持久输入；显式采用动作验证候选后在 DataRoot 内原子提升；不进入源码、payload 或 source ZIP |
 
 在 Windows source 上直接执行维护工具时，cache 的物理根是
 `<SourceRoot>\temp\ephemeris`。从 installed runtime 执行同一逻辑动作时，默认
 物理根是 `<InstallRoot>\temp\ephemeris`；显式 `TempRoot` 时则是
-`<TempRoot>\ephemeris`。路径映射不能回退到 `DataRoot`；需要长期保存的研究
-结果必须由用户显式复制到持久数据目录，小型稳定 fixture 则经审阅后加入
-`examples/` 或 `tests/`。
+`<TempRoot>\ephemeris`。转换输出路径不能回退到 `DataRoot`。正式采用 Rail 时，
+Operator 必须先验证候选，在 DataRoot 内暂存并原子替换逻辑 `data/rails/` 目标，
+成功后才更新组件配置；其他需要长期保存的研究结果由用户显式写入持久数据
+目录，小型稳定 fixture 则经审阅后加入 `examples/` 或 `tests/`。
 
 tracked-only managed sync 不复制 ignored raw kernels 或 cache。WSL ephemeris
 工具只能通过 runner 提供的已验证、只读 raw 映射和显式 cache 映射访问它们；

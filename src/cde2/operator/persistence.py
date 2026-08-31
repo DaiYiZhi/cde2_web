@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import os
 import threading
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -71,10 +71,28 @@ class ConfigStore:
                 if issues:
                     joined = "; ".join(f"{issue.path}: {issue.message}" for issue in issues[:5])
                     raise ValueError(f"stored config failed validation: {joined}")
+                config = portable_config(config, self.root)
                 updated_at = payload.get("updatedAt")
                 if not isinstance(updated_at, str):
                     updated_at = _utc_now()
-                return StoredConfig(portable_config(config, self.root), revision, updated_at)
+                config, layout_diagnostic = _migrate_generated_output_layout(config, self.root)
+                if layout_diagnostic is not None:
+                    try:
+                        stored = self.save(config, revision)
+                    except OSError as exc:
+                        return StoredConfig(
+                            config,
+                            revision,
+                            updated_at,
+                            f"{layout_diagnostic}; could not persist migration: {exc}",
+                        )
+                    return StoredConfig(
+                        stored.config,
+                        stored.revision,
+                        stored.updated_at,
+                        layout_diagnostic,
+                    )
+                return StoredConfig(config, revision, updated_at)
             except IncompatibleConfig as exc:
                 backup = self._quarantine("incompatible")
                 return StoredConfig(default_config(self.root), 0, _utc_now(), f"{exc}; moved to {backup}")
@@ -231,6 +249,79 @@ class ConfigStore:
 
 class IncompatibleConfig(ValueError):
     pass
+
+
+def _migrate_generated_output_layout(
+    config: OperatorConfig,
+    root: Path,
+) -> tuple[OperatorConfig, str | None]:
+    """Move one known v3 generated-output bundle out of durable user data.
+
+    Canonical Rail inputs live under ``data/rails``.  An intermediate v3
+    default also placed every generated output there or under ``data/outputs``.
+    Match the complete old bundle so custom durable output paths are preserved,
+    while also recognizing the exact REBOUND input left by an earlier partial
+    migration of that same bundle.
+    """
+
+    streamer = config.streamer
+    ephemeris = config.ephemeris
+    defaults = default_config(root)
+    legacy_output_bundle = (
+        streamer.output_path == "data/outputs/rebound_jolt.jsonl"
+        and ephemeris.snapshot_json_path == "data/outputs/solar_system_de440.json"
+        and ephemeris.rebound_output_path == "data/outputs/solar_system_de440.bin"
+        and ephemeris.rails_output_path == "data/rails/solar_system_de440.trk"
+    )
+    current_output_bundle = (
+        streamer.output_path == defaults.streamer.output_path
+        and ephemeris.snapshot_json_path == defaults.ephemeris.snapshot_json_path
+        and ephemeris.rebound_output_path == defaults.ephemeris.rebound_output_path
+        and ephemeris.rails_output_path == defaults.ephemeris.rails_output_path
+    )
+    legacy_rebound_input = (
+        streamer.input_path == "data/outputs/solar_system_de440.bin"
+        and (legacy_output_bundle or current_output_bundle)
+    )
+    if not legacy_output_bundle and not legacy_rebound_input:
+        return config, None
+
+    migrated = replace(
+        config,
+        streamer=replace(
+            streamer,
+            input_path=(
+                defaults.ephemeris.rebound_output_path
+                if legacy_rebound_input
+                else streamer.input_path
+            ),
+            output_path=(
+                defaults.streamer.output_path
+                if legacy_output_bundle
+                else streamer.output_path
+            ),
+        ),
+        ephemeris=(
+            replace(
+                ephemeris,
+                snapshot_json_path=defaults.ephemeris.snapshot_json_path,
+                rebound_output_path=defaults.ephemeris.rebound_output_path,
+                rails_output_path=defaults.ephemeris.rails_output_path,
+            )
+            if legacy_output_bundle
+            else ephemeris
+        ),
+    )
+    migrated_items: list[str] = []
+    if legacy_output_bundle:
+        migrated_items.append("generated outputs")
+    if legacy_rebound_input:
+        migrated_items.append("matching REBOUND input")
+    return (
+        portable_config(migrated, root),
+        f"migrated {' and '.join(migrated_items)} from durable data to temp/ephemeris; "
+        "canonical Rail inputs remain under data/rails",
+    )
 
 
 def _merge_known(target: dict[str, Any], value: Any, keys: set[str]) -> None:

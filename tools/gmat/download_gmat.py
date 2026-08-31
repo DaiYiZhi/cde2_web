@@ -493,9 +493,8 @@ def install_from_source(
 ) -> Path:
     """Validate a local ZIP/directory in staging and atomically promote it."""
 
-    source = source.expanduser().resolve(strict=True)
     install_dir = install_dir.expanduser().resolve(strict=False)
-    if install_dir.exists() and source == install_dir:
+    if install_dir.exists() and not force:
         validate_runtime(
             install_dir,
             manifest,
@@ -504,7 +503,12 @@ def install_from_source(
             probe_binding=probe_binding,
         )
         return install_dir
-    if install_dir.exists() and not force:
+
+    # Resolve the external source only when an import is actually required.
+    # A persistent bootstrap preference may legitimately disappear after a
+    # verified managed runtime has been installed.
+    source = source.expanduser().resolve(strict=True)
+    if install_dir.exists() and source == install_dir:
         validate_runtime(
             install_dir,
             manifest,

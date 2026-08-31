@@ -43,6 +43,11 @@ Run the following commands from the repository root in Windows PowerShell:
 | `stop` | Idempotently stops only processes proven to belong to this checkout/run; unknown port owners are never killed. |
 | `package` | From a clean checkout at one exact SemVer tag, rebuilds and tests before creating a deterministic local source release. It does not publish remotely. |
 
+An existing GMAT ZIP or extracted directory is only a first-import source.
+After validation, CDE2 runs the managed copy under
+`%LOCALAPPDATA%\CDE2\gmat\R2026a`; routine commands do not require the path
+again.
+
 See the [Chinese quick start](QUICKSTART_zh-CN.md) for daily operation and the
 [Windows + WSL2 installation guide](docs/windows-wsl-install.md) for machine
 and dependency provisioning.
@@ -75,11 +80,14 @@ the repository root.
 | Upstream raw kernels | `third_party/ephemeris/kernels/` | Machine-local, ignored, read-only, and verified against the tracked kernel manifest; never committed or packaged |
 | Kernel manifest and upstream attribution | `third_party/ephemeris/` | Tracked source metadata |
 | First-party body constants and reference metadata | `resources/ephemeris/` | Tracked source data |
-| Downloads, converted outputs, rails, and test caches | `temp/ephemeris/` | Ignored and rebuildable |
+| Downloads, converted JSON/REBOUND outputs, candidate rails, and test caches | `temp/ephemeris/` | Ignored and rebuildable |
+| Formally adopted Rail inputs | Logical `data/rails/` (physical `<DataRoot>/rails/`) | Durable user/machine data for streamer/Jolt; never committed or packaged |
 
 In an installed version, logical `temp/ephemeris/` paths map by default to
 `<InstallRoot>\temp\ephemeris\`. Persistent user data remains separate under
-`<InstallRoot>\data\`.
+`<InstallRoot>\data\`. Conversion only creates disposable candidates; the
+explicit adopt action validates and atomically promotes a candidate Rail into
+`data/rails/` before streamer/Jolt configuration changes.
 
 ## Documentation
 

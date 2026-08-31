@@ -29,11 +29,11 @@
       </template>
     </SectionCard>
 
-    <SectionCard title="Trajectory Streamer" description="REBOUND 动态积分或 ephemeris rail 采样，输出 JSONL。">
+    <SectionCard title="Trajectory Streamer" description="REBOUND 动态积分，或读取 data/rails 下的标准 ephemeris Rail，输出 JSONL。">
       <div class="op-form-grid">
-        <TextField v-model="draft.streamer.source" label="Source" path="streamer.source" :options="[{ value: 'rebound', label: 'REBOUND input' }, { value: 'rails', label: 'CDE2TRK1 rail cache' }]" />
+        <TextField v-model="draft.streamer.source" label="Source" path="streamer.source" :options="[{ value: 'rebound', label: 'REBOUND input' }, { value: 'rails', label: 'CDE2TRK1 标准 Rail' }]" />
         <PathField v-if="draft.streamer.source === 'rebound'" v-model="draft.streamer.inputPath" label="REBOUND input" path="streamer.inputPath" :filters="[{ name: 'REBOUND input', patterns: ['*.bin'] }]" />
-        <PathField v-else v-model="draft.streamer.railsPath" label="Rail cache" path="streamer.railsPath" :filters="[{ name: 'CDE2 rails', patterns: ['*.trk'] }]" />
+        <PathField v-else v-model="draft.streamer.railsPath" label="标准 Rail 输入（data/rails）" path="streamer.railsPath" :filters="[{ name: 'CDE2 rails', patterns: ['*.trk'] }]" />
       </div>
 
       <h3 class="op-form-heading">时间与缩放</h3>

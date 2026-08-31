@@ -23,7 +23,7 @@ from cde2.runtime.future_wire import encode_future_trails_packet
 from cde2.runtime.paths import runtime_paths
 from cde2.streams import rails as rails_to_jolt
 
-DEFAULT_RAILS = runtime_paths().temp_root / "ephemeris" / "rails" / "solar_system_de440.trk"
+DEFAULT_RAILS = runtime_paths().data_root / "rails" / "solar_system_de440.trk"
 
 
 @dataclass

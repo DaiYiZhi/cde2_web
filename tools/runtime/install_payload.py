@@ -18,6 +18,7 @@ from typing import Iterable
 
 BUFFER_SIZE = 1024 * 1024
 SCHEMA = "cde2.runtime-manifest.v1"
+MANIFEST_NAME = "runtime-manifest.json"
 
 
 def sha256_file(path: Path) -> str:
@@ -28,20 +29,26 @@ def sha256_file(path: Path) -> str:
     return digest.hexdigest()
 
 
-def payload_files(root: Path) -> list[dict[str, object]]:
-    records: list[dict[str, object]] = []
+def _payload_paths(root: Path) -> Iterable[tuple[Path, str]]:
     for path in sorted(root.rglob("*"), key=lambda item: item.relative_to(root).as_posix().encode("utf-8")):
         if path.is_symlink():
             raise RuntimeError(f"runtime payload may not contain symlinks: {path}")
-        if not path.is_file() or path.name == "runtime-manifest.json":
-            continue
         relative = path.relative_to(root).as_posix()
+        if not path.is_file() or relative == MANIFEST_NAME:
+            continue
+        yield path, relative
+
+
+def payload_files(root: Path) -> list[dict[str, object]]:
+    records: list[dict[str, object]] = []
+    for path, relative in _payload_paths(root):
+        metadata = path.stat()
         records.append(
             {
                 "path": relative,
-                "size": path.stat().st_size,
+                "size": metadata.st_size,
                 "sha256": sha256_file(path),
-                "executable": bool(path.stat().st_mode & stat.S_IXUSR),
+                "executable": bool(metadata.st_mode & stat.S_IXUSR),
             }
         )
     return records
@@ -108,34 +115,66 @@ def copy_licenses(root: Path, destination: Path) -> None:
 
 
 def verify_manifest(installation: Path, expected_runtime_digest: str) -> dict[str, object]:
-    manifest_path = installation / "runtime-manifest.json"
-    if not manifest_path.is_file():
+    if installation.is_symlink() or not installation.is_dir():
+        raise RuntimeError(f"runtime installation is missing or unsafe: {installation}")
+    manifest_path = installation / MANIFEST_NAME
+    if manifest_path.is_symlink() or not manifest_path.is_file():
         raise RuntimeError(f"runtime manifest is missing: {manifest_path}")
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    if not isinstance(manifest, dict):
+        raise RuntimeError(f"runtime manifest is not an object: {manifest_path}")
     if manifest.get("schema") != SCHEMA or manifest.get("runtimeDigest") != expected_runtime_digest:
         raise RuntimeError(f"runtime manifest identity mismatch: {manifest_path}")
     entries = manifest.get("files")
     if not isinstance(entries, list):
         raise RuntimeError(f"runtime manifest has no files list: {manifest_path}")
-    seen: set[str] = set()
+    expected: dict[str, dict[str, object]] = {}
     for entry in entries:
         if not isinstance(entry, dict) or not isinstance(entry.get("path"), str):
             raise RuntimeError(f"runtime manifest contains an invalid file record: {manifest_path}")
         relative = PurePosixPath(str(entry["path"]))
-        if relative.is_absolute() or ".." in relative.parts:
-            raise RuntimeError(f"runtime manifest contains an unsafe path: {relative}")
         name = relative.as_posix()
-        if name in seen:
+        if (
+            relative.is_absolute()
+            or ".." in relative.parts
+            or name in ("", ".", MANIFEST_NAME)
+            or "\x00" in name
+        ):
+            raise RuntimeError(f"runtime manifest contains an unsafe path: {relative}")
+        if name in expected:
             raise RuntimeError(f"runtime manifest contains a duplicate path: {name}")
-        seen.add(name)
-        path = installation.joinpath(*relative.parts)
-        if not path.is_file() or path.is_symlink():
-            raise RuntimeError(f"installed runtime file is missing or unsafe: {path}")
-        if path.stat().st_size != entry.get("size") or sha256_file(path) != entry.get("sha256"):
+        size = entry.get("size")
+        checksum = entry.get("sha256")
+        executable = entry.get("executable")
+        if (
+            not isinstance(size, int)
+            or isinstance(size, bool)
+            or size < 0
+            or not isinstance(checksum, str)
+            or len(checksum) != 64
+            or any(character not in "0123456789abcdef" for character in checksum)
+            or not isinstance(executable, bool)
+        ):
+            raise RuntimeError(f"runtime manifest contains an invalid file record: {manifest_path}")
+        expected[name] = entry
+
+    seen: set[str] = set()
+    for path, name in _payload_paths(installation):
+        entry = expected.get(name)
+        if entry is None:
+            raise RuntimeError(f"installed runtime has an unmanifested file: {path}")
+        metadata = path.stat()
+        if (
+            metadata.st_size != entry["size"]
+            or bool(metadata.st_mode & stat.S_IXUSR) != entry["executable"]
+            or sha256_file(path) != entry["sha256"]
+        ):
             raise RuntimeError(f"installed runtime file does not match its manifest: {path}")
-    actual = {record["path"] for record in payload_files(installation)}
-    if actual != seen:
-        raise RuntimeError(f"installed runtime has unmanifested or missing files: {installation}")
+        seen.add(name)
+    missing = set(expected).difference(seen)
+    if missing:
+        missing_path = installation.joinpath(*PurePosixPath(min(missing)).parts)
+        raise RuntimeError(f"installed runtime file is missing or unsafe: {missing_path}")
     return manifest
 
 

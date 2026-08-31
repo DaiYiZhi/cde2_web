@@ -17,8 +17,9 @@ CDE2 将源码、上游原始数据、可重建缓存、构建状态、可运行
 | Windows 源码 | 当前 Git checkout，例如 `D:\Code\cde2_web` | 唯一可编辑源码和 Git 权威；支持其他本地盘符、空格和 Unicode 路径 |
 | Windows 可运行安装 | 源码同级的 `cde2_runtime`；当前工作站为 `D:\Code\cde2_runtime` | `build` 发布不可变、按摘要寻址的运行版本；可用 `-InstallRoot` 覆盖 |
 | 上游星历原始数据 | `<SourceRoot>\third_party\ephemeris\kernels` | 只允许 manifest 校验通过的本机只读 BSP/TLS 等；ignored，不进入 Git、build payload 或源码包；高级场景可用 `-EphemerisRoot` 选择同结构的本地根 |
-| 星历逻辑缓存 | `temp/ephemeris/{downloads,outputs,rails,tests}` | 可删除并重建；源码维护工具物理写入 `<SourceRoot>\temp\ephemeris`，installed runtime 默认写入 `<InstallRoot>\temp\ephemeris`；可用 `-TempRoot` 改变 installed cache 根 |
-| 用户持久数据 | `<InstallRoot>\data` | 用户主动保存的输入、项目数据和研究结果；可用 `-DataRoot` 覆盖，不用于自动生成的星历缓存 |
+| 星历逻辑缓存 | `temp/ephemeris/{downloads,outputs,rails,tests}` | `.part`、生成的 JSON snapshot、REBOUND input、候选 Rail 和测试数据；可删除并重建；源码维护工具物理写入 `<SourceRoot>\temp\ephemeris`，installed runtime 默认写入 `<InstallRoot>\temp\ephemeris`；可用 `-TempRoot` 改变 installed cache 根 |
+| 正式采用的 Rail 本体 | `data/rails/` | streamer/Jolt 的长期 Rail 输入；installed runtime 默认物理位置为 `<InstallRoot>\data\rails`，只能由显式“采用生成 Rail”动作或用户明确导入，不能由转换动作直接覆盖 |
+| 用户持久数据 | `<InstallRoot>\data` | 用户主动保存的输入、项目数据、正式采用的 Rail 和研究结果；可用 `-DataRoot` 覆盖，不用于转换过程自动生成的候选缓存 |
 | GMAT 与 Windows worker | `%LOCALAPPDATA%\CDE2` | GMAT R2026a、worker Conda 环境、只读 worker、token、构建记录和运行日志 |
 | WSL checkout state | `${XDG_STATE_HOME:-$HOME/.local/state}/cde2_web/<source-path-hash>` | Linux 原生文件系统中的同步 workspace、缓存、测试状态和 Operator 配置 |
 | WSL 可运行 payload | `${XDG_DATA_HOME:-$HOME/.local/share}/cde2/installations/...` | `build` 生成的不可变 Linux runtime；不要直接编辑 |
@@ -29,9 +30,14 @@ CDE2 将源码、上游原始数据、可重建缓存、构建状态、可运行
 - 不要编辑 WSL 同步 workspace，也不要对它运行 Linux Git。
 - `-StateRoot` 必须是 WSL 原生路径，例如 `/home/alice/.local/state/cde2`，不能是 `/mnt/c/...`。
 - 上游 kernel 只能由 ephemeris 受控下载/校验流程写入 `third_party/ephemeris/kernels/`，并须与 tracked manifest 匹配；不得手工改名、覆盖或提交。
-- `.part`、snapshot、REBOUND 派生输入、rail 和测试数据只能写入对应的 `temp/ephemeris/` cache；需要长期保存时，显式复制到用户持久数据根或审阅后晋升为小型 `examples/` fixture。
+- `.part`、生成的 snapshot、REBOUND 派生输入、候选 Rail 和测试数据只能写入对应的 `temp/ephemeris/` cache；正式采用候选 Rail 时使用 Operator 的显式采用动作，由它校验后原子提升到 `data/rails/`，不要手工覆盖持久 Rail。
 - 构建产物、日志、token 和 release 文件不得写回 tracked source；raw kernel 与 cache 虽位于约定目录，也始终 ignored。
 - `static/` 不再属于源码或 release 合同；`build` 不读取、创建或更新 tracked `static/`。
+
+星历“转换”和“采用”是两个独立动作：`ephemeris.convert` 只在
+`temp/ephemeris/{outputs,rails}` 生成可重建候选；显式“采用生成 Rail”会先验证
+完整候选，再在 DataRoot 内暂存并原子替换 `data/rails/` 中的正式 Rail，成功后
+才让 streamer/Jolt 指向它。采用失败时，原有正式 Rail 和组件配置都保持不变。
 
 ## 2. 首次验收与最短启动路径
 
@@ -159,11 +165,11 @@ Set-Location -LiteralPath "D:\Code\cde2_web"
 | `-WslUser <name>` | 选择该发行版中的 Linux 用户 |
 | `-StateRoot <linux-path>` | 指定该 clone 的 WSL 原生 state root |
 | `-InstallRoot <windows-path>` | 指定仓库外的 Windows 安装根；默认是源码同级 `cde2_runtime`；不得与源码目录互相包含 |
-| `-DataRoot <windows-path>` | 指定用户持久数据根；默认 `<InstallRoot>\data`；不改变 `third_party/ephemeris` 或 `temp/ephemeris`，且不得与源码目录互相包含 |
+| `-DataRoot <windows-path>` | 指定用户持久数据根及 `data/rails/` 正式 Rail 位置；默认 `<InstallRoot>\data`；不改变 `third_party/ephemeris` 或 `temp/ephemeris`，且不得与源码目录互相包含 |
 | `-TempRoot <windows-path>` | 指定 installed runtime 的 disposable cache 根；默认 `<InstallRoot>\temp`，星历缓存位于其 `ephemeris/` 子目录；不得位于源码目录内 |
 | `-EphemerisRoot <windows-path>` | 指定上游星历 authority 根；默认 `<SourceRoot>\third_party\ephemeris`，必须包含 tracked-compatible `kernels.manifest.json` 与 ignored `kernels/` |
 | `-Config <name>` | `Debug`、`Release` 或 `Distribution`；默认 `Release` |
-| `-GmatSource <path>` | 仅 `build/package`；导入本地 GMAT ZIP 或已解压目录 |
+| `-GmatSource <path>` | 仅 `build/package`；显式选择首次导入用的 GMAT ZIP 或已解压目录，不是运行路径 |
 | `-Quick` | 仅 `test`；执行快速测试 |
 | `-NoBrowser` | 仅 `start`；完整启动但不打开浏览器 |
 
@@ -186,10 +192,25 @@ CDE2_INSTALL_ROOT
 CDE2_DATA_ROOT
 CDE2_TEMP_ROOT
 CDE2_EPHEMERIS_ROOT
+CDE2_GMAT_SOURCE
 CDE2_BUILD_CONFIG
 ```
 
-解析优先级为：命令行参数 > 环境变量 > 自动发现或默认值。不要把本机路径、Conda prefix 或 secret 写入 Git。
+`CDE2_GMAT_SOURCE` 是可选的 Windows 用户级“首次导入来源”。只有受管 runtime
+尚不存在、当前动作是 `build/package` 且没有显式 `-GmatSource` 时才会读取；
+成功导入后始终从 `%LOCALAPPDATA%\CDE2\gmat\R2026a` 运行，后续
+`build/test/start` 无需再次传路径。永久配置并让当前 PowerShell 立即生效：
+
+```powershell
+$GmatImport = "D:\Installers\gmat-win-R2026a.zip" # 也可以是已解压的 R2026a 目录
+[Environment]::SetEnvironmentVariable("CDE2_GMAT_SOURCE", $GmatImport, "User")
+$env:CDE2_GMAT_SOURCE = $GmatImport
+```
+
+已有受管 runtime 总是先验证并复用。只有它不存在时，首次导入来源的优先级才是
+“显式 `-GmatSource` > `CDE2_GMAT_SOURCE` > manifest 固定的官方下载”。其他
+参数仍遵循“命令行参数 > 环境变量 > 自动发现或默认值”。不要把本机路径、
+Conda prefix 或 secret 写入 Git。
 
 ## 6. 故障处理
 
@@ -199,7 +220,7 @@ CDE2_BUILD_CONFIG
 | 报告 build manifest 缺失、stale、mixed 或配置不一致 | 使用相同 `-Config` 与 `-InstallRoot` 重新执行 `build`，再运行 `test/start` |
 | `build` 后 Git 工作树出现生成文件 | 不要提交这些文件；确认命令从 Windows 源码根执行并运行 `git status` 定位非标准写入 |
 | ephemeris kernel 缺失或 manifest 校验失败 | 重新执行受控 ephemeris 下载/校验；最终 raw 文件只能位于 `third_party/ephemeris/kernels/`，不要把 `.part` 或未校验文件当作输入 |
-| 星历转换输出写到 `data/` 或源码其他目录 | 改用逻辑 `temp/ephemeris/...`；installed runtime 会映射到 `<InstallRoot>\temp\ephemeris`，`DataRoot` 只保存用户明确要求持久化的结果 |
+| 星历转换输出写到 `data/` 或源码其他目录 | 将 JSON、REBOUND 和候选 Rail 输出恢复为逻辑 `temp/ephemeris/...`；installed runtime 会映射到 `<InstallRoot>\temp\ephemeris`。需要长期使用 Rail 时执行显式“采用生成 Rail”，由它原子提升到 DataRoot 的 `data/rails/`，不要把转换输出直接改到 `data/` |
 | `-StateRoot` 被拒绝，或 state 位于 `/mnt/<drive>` | 改用 WSL 原生绝对路径；不同 clone 应使用不同 state root |
 | GMAT health、R2026a 或 worker digest 验证失败 | 先 `stop`，运行 `doctor`，按安装文档验证 GMAT/worker；源码变化后重新 `build` |
 | `start` 报告 `7777`–`8791` 端口冲突 | 先运行 `stop`，再运行 `doctor` 查看具体 PID；无法证明归属时不要强制结束进程 |

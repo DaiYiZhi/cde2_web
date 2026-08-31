@@ -5,9 +5,11 @@ from __future__ import annotations
 import asyncio
 import copy
 import dataclasses
+import json
 import os
 import signal
 import socket
+import struct
 import sys
 import threading
 import time
@@ -31,7 +33,12 @@ from cde2.operator.app import (
     stop_operator,
 )
 from cde2.operator.commands import CommandSpec
-from cde2.operator.controller import OperatorController, OperatorError, _service_signature
+from cde2.operator.controller import (
+    OperatorController,
+    OperatorError,
+    _port_available,
+    _service_signature,
+)
 from cde2.operator.events import EventHub
 from cde2.operator.models import default_config
 from cde2.operator.supervisor import ProcessSupervisor, RunConflict, SupervisorError
@@ -41,12 +48,119 @@ from tests._support import REPO_ROOT
 ROOT = REPO_ROOT
 
 
+def _minimal_rail_bytes() -> bytes:
+    header = json.dumps(
+        {
+            "schema": "cde2.trajectory_rails.v1",
+            "frame_count": 1,
+            "body_count": 1,
+            "sample_dt_seconds": 3600.0,
+            "bodies": [{"body_id": "sun", "display_name": "Sun"}],
+        },
+        separators=(",", ":"),
+    ).encode("utf-8")
+    return b"CDE2TRK1" + struct.pack("<I", len(header)) + header + struct.pack("<6d", *([0.0] * 6))
+
+
 async def _wait_until(predicate, timeout: float, message: str) -> None:
     deadline = asyncio.get_running_loop().time() + timeout
     while not predicate():
         if asyncio.get_running_loop().time() >= deadline:
             raise AssertionError(message)
         await asyncio.sleep(0.02)
+
+
+@pytest.mark.skipif(os.name == "nt", reason="the installed runtime performs admission in Linux")
+def test_port_probe_allows_time_wait_but_rejects_a_live_listener() -> None:
+    listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    client = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    accepted: socket.socket | None = None
+    try:
+        listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        listener.bind(("127.0.0.1", 0))
+        port = int(listener.getsockname()[1])
+        listener.listen(1)
+        assert not _port_available("127.0.0.1", port)
+
+        client.settimeout(2.0)
+        client.connect(("127.0.0.1", port))
+        accepted, _ = listener.accept()
+        accepted.shutdown(socket.SHUT_WR)
+        accepted.close()
+        accepted = None
+        assert client.recv(1) == b""
+        client.close()
+        listener.close()
+
+        # The server side actively closed an established connection, leaving
+        # its local port in TIME_WAIT.  A bare bind reproduces the old false
+        # conflict, while the real listener's SO_REUSEADDR semantics allow an
+        # immediate safe restart.
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as bare_probe:
+            with pytest.raises(OSError):
+                bare_probe.bind(("127.0.0.1", port))
+        assert _port_available("127.0.0.1", port)
+    finally:
+        if accepted is not None:
+            accepted.close()
+        client.close()
+        listener.close()
+
+
+def test_use_generated_rails_requires_the_temp_output_before_committing(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async def scenario() -> None:
+        temp_root = tmp_path / "runtime-temp"
+        data_root = tmp_path / "runtime-data"
+        monkeypatch.setenv("CDE2_TEMP_ROOT", str(temp_root))
+        monkeypatch.setenv("CDE2_DATA_ROOT", str(data_root))
+        controller = OperatorController(ROOT, config_path=tmp_path / "config.json")
+        try:
+            assert controller.config.streamer.rails_path == "data/rails/solar_system_de440.trk"
+            assert controller.config.ephemeris.rails_output_path == (
+                "temp/ephemeris/rails/solar_system_de440.trk"
+            )
+            with pytest.raises(OperatorError) as missing_rebound:
+                await controller._use_ephemeris_output(rails=False)
+            assert missing_rebound.value.code == "file_missing"
+            assert missing_rebound.value.details["path"] == "ephemeris.reboundOutputPath"
+            assert controller.revision == 0
+
+            with pytest.raises(OperatorError) as captured:
+                await controller._use_ephemeris_output(rails=True)
+            assert captured.value.code == "file_missing"
+            assert captured.value.details["path"] == "ephemeris.railsOutputPath"
+            assert controller.revision == 0
+
+            generated = temp_root / "ephemeris" / "rails" / "solar_system_de440.trk"
+            generated.parent.mkdir(parents=True)
+            canonical = data_root / "rails" / "solar_system_de440.trk"
+            canonical.parent.mkdir(parents=True)
+            canonical.write_bytes(b"previous canonical Rail")
+            generated.write_bytes(b"CDE2TRK1")
+            with pytest.raises(OperatorError) as invalid:
+                await controller._use_ephemeris_output(rails=True)
+            assert invalid.value.code == "invalid_rail_output"
+            assert controller.revision == 0
+            assert canonical.read_bytes() == b"previous canonical Rail"
+
+            generated.write_bytes(_minimal_rail_bytes())
+            await controller._use_ephemeris_output(rails=True)
+
+            assert controller.revision == 1
+            assert controller.config.streamer.rails_path == "data/rails/solar_system_de440.trk"
+            assert controller.config.jolt.rails_path == "data/rails/solar_system_de440.trk"
+            assert controller.config.ephemeris.rails_output_path == (
+                "temp/ephemeris/rails/solar_system_de440.trk"
+            )
+            assert generated.is_file()
+            assert canonical.read_bytes() == generated.read_bytes()
+        finally:
+            await controller.shutdown()
+
+    asyncio.run(scenario())
 
 
 def test_supervisor_requires_exact_run_id_and_bounds_logs(tmp_path: Path) -> None:
@@ -1096,6 +1210,179 @@ def test_reused_complete_demo_stays_attached_until_original_operator_stops(
     assert "attached read-only to an existing complete demo" in output
     assert "complete demo is ready" in output
     assert "existing complete demo stopped; attachment closed" in output
+
+
+def test_idle_existing_operator_is_resumed_before_read_only_attachment(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    root = tmp_path / "checkout"
+    root.mkdir()
+    config_path = root / "state/operator/config-v3.wsl.json"
+    idle = {
+        "completeReady": False,
+        "demoIdle": True,
+        "processStates": {
+            "jolt": "stopped",
+            "jolt_streamer": "stopped",
+            "dashboard": "stopped",
+            "streamer": "stopped",
+        },
+        "revision": 7,
+        "previewHash": "preview-7",
+        "url": "http://127.0.0.1:8787/#token=existing-operator-token",
+        "runId": "a" * 32,
+        "instanceId": "existing-idle-operator",
+        "rootFingerprint": _root_fingerprint(root),
+        "port": 8787,
+        "token": "existing-operator-token",
+    }
+    ready = {
+        **idle,
+        "completeReady": True,
+        "demoIdle": False,
+        "processStates": {
+            "jolt": "ready",
+            "jolt_streamer": "ready",
+            "dashboard": "ready",
+            "streamer": "ready",
+        },
+    }
+    resumed: list[dict[str, object]] = []
+    monkeypatch.setattr(operator_app, "_existing_operator_status", lambda *args, **kwargs: idle)
+
+    def fake_resume(*args, **kwargs):
+        resumed.append(kwargs)
+        return ready
+
+    monkeypatch.setattr(operator_app, "_resume_existing_operator_demo", fake_resume)
+    monkeypatch.setattr(
+        operator_app,
+        "_wait_for_existing_operator",
+        lambda *args, **kwargs: (_ for _ in ()).throw(KeyboardInterrupt()),
+    )
+
+    result = operator_app.run_operator(
+        root,
+        port=8787,
+        open_browser=False,
+        config_path=config_path,
+        start_demo=True,
+        run_id="c" * 32,
+        source_digest="b" * 64,
+        build_config="Release",
+    )
+
+    assert result == 0
+    assert len(resumed) == 1
+    assert resumed[0]["existing"] is idle
+    output = capsys.readouterr().out
+    assert "resumed the complete demo in the existing authenticated Operator" in output
+    assert "attached read-only to an existing complete demo" in output
+
+
+def test_resume_existing_operator_posts_start_demo_and_requires_ready(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    root = tmp_path / "checkout"
+    root.mkdir()
+    idle = {
+        "completeReady": False,
+        "demoIdle": True,
+        "processStates": {
+            "jolt": "stopped",
+            "jolt_streamer": "stopped",
+            "dashboard": "stopped",
+            "streamer": "stopped",
+        },
+        "revision": 11,
+        "previewHash": "preview-11",
+        "url": "http://127.0.0.1:8787/#token=secret",
+        "runId": "a" * 32,
+        "instanceId": "idle-instance",
+        "rootFingerprint": _root_fingerprint(root),
+        "port": 8787,
+        "token": "secret",
+    }
+    ready = {**idle, "completeReady": True, "demoIdle": False}
+    requests: list[dict[str, object]] = []
+
+    def fake_request(url: str, *, token: str, timeout: float, payload=None):
+        requests.append({"url": url, "token": token, "timeout": timeout, "payload": payload})
+        return {"ok": True, "action": "workflow.startDemo"}
+
+    monkeypatch.setattr(operator_app, "_operator_request", fake_request)
+    monkeypatch.setattr(operator_app, "_existing_operator_status", lambda *args, **kwargs: ready)
+
+    result = operator_app._resume_existing_operator_demo(
+        root,
+        expected_port=8787,
+        config_path=root / "state/operator/config-v3.wsl.json",
+        expected_source_digest="b" * 64,
+        expected_build_config="Release",
+        existing=idle,
+    )
+
+    assert result is ready
+    assert requests == [{
+        "url": "http://127.0.0.1:8787/api/operator/v1/actions",
+        "token": "secret",
+        "timeout": 30.0,
+        "payload": {
+            "action": "workflow.startDemo",
+            "configRevision": 11,
+            "previewHash": "preview-11",
+        },
+    }]
+
+
+def test_existing_partial_demo_is_not_mutated_by_another_start(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    root = tmp_path / "checkout"
+    root.mkdir()
+    partial = {
+        "completeReady": False,
+        "demoIdle": False,
+        "processStates": {
+            "jolt": "ready",
+            "jolt_streamer": "stopped",
+            "dashboard": "stopped",
+            "streamer": "stopped",
+        },
+        "url": "http://127.0.0.1:8787/#token=existing-operator-token",
+        "runId": "a" * 32,
+        "instanceId": "partial-operator",
+        "rootFingerprint": _root_fingerprint(root),
+        "port": 8787,
+        "token": "existing-operator-token",
+    }
+    monkeypatch.setattr(operator_app, "_existing_operator_status", lambda *args, **kwargs: partial)
+    resume_attempts: list[object] = []
+    monkeypatch.setattr(
+        operator_app,
+        "_resume_existing_operator_demo",
+        lambda *args, **kwargs: resume_attempts.append((args, kwargs)),
+    )
+
+    result = operator_app.run_operator(
+        root,
+        port=8787,
+        open_browser=False,
+        config_path=root / "state/operator/config-v3.wsl.json",
+        start_demo=True,
+        run_id="c" * 32,
+        source_digest="b" * 64,
+        build_config="Release",
+    )
+
+    assert result == 1
+    assert resume_attempts == []
+    assert "neither ready nor idle" in capsys.readouterr().err
 
 
 def test_attached_ctrl_c_detaches_without_stopping_original_run(

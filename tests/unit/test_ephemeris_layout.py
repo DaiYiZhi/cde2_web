@@ -40,7 +40,8 @@ def test_active_cli_examples_use_the_ephemeris_temp_layout() -> None:
         encoding="utf-8"
     )
 
-    assert r"temp\\ephemeris\\rails\\solar_system_de440.trk" in jolt_source
+    assert r"data\\rails\\solar_system_de440.trk" in jolt_source
+    assert r"temp\\ephemeris\\rails\\solar_system_de440.trk" not in jolt_source
     assert r"temp\\rails\\solar_system_de440.trk" not in jolt_source
     assert "CDE2_TEMP_ROOT" in scenario_help
     assert "CDE2_DATA_ROOT" not in scenario_help

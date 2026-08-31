@@ -48,7 +48,7 @@ from cde2.runtime.paths import runtime_paths
 PATHS = runtime_paths()
 ROOT = PATHS.app_root
 LOCAL_REBOUND = ROOT / "third_party" / "rebound"
-DEFAULT_INPUT = PATHS.temp_root / "ephemeris" / "rails" / "solar_system_de440.trk"
+DEFAULT_INPUT = PATHS.data_root / "rails" / "solar_system_de440.trk"
 DEFAULT_OUTPUT = PATHS.temp_root / "streams" / "rails_jolt_stream.jsonl"
 MAGIC = b"CDE2TRK1"
 SCHEMA = "rebound.jolt.kinematic.v1"
