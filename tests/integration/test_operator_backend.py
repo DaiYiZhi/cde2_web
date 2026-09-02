@@ -17,7 +17,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
-from aiohttp import WSMsgType
+from aiohttp import WSCloseCode, WSMsgType
 from aiohttp.test_utils import TestClient, TestServer
 
 import cde2.operator.app as operator_app
@@ -161,6 +161,88 @@ def test_use_generated_rails_requires_the_temp_output_before_committing(
             await controller.shutdown()
 
     asyncio.run(scenario())
+
+
+def test_use_download_keys_updates_bsp_and_tls_paths_atomically(tmp_path: Path) -> None:
+    async def scenario() -> None:
+        controller = OperatorController(ROOT, config_path=tmp_path / "config.json")
+        try:
+            controller.config = dataclasses.replace(
+                controller.config,
+                ephemeris=dataclasses.replace(
+                    controller.config.ephemeris,
+                    bsp_paths=("data/spice/old-selection.bsp",),
+                    download_kernels=("de440", "naif0012", "future_kernel"),
+                    tls_path="data/spice/naif0012.tls",
+                ),
+            )
+
+            details = await controller._use_download_keys()
+
+            assert details["unknownKeys"] == ["future_kernel"]
+            assert controller.revision == 1
+            assert controller.config.ephemeris.bsp_paths == (
+                "third_party/ephemeris/kernels/de440.bsp",
+            )
+            assert controller.config.ephemeris.tls_path == (
+                "third_party/ephemeris/kernels/naif0012.tls"
+            )
+            stored = controller.store.load()
+            assert stored.revision == 1
+            assert stored.config.ephemeris == controller.config.ephemeris
+        finally:
+            await controller.shutdown()
+
+    asyncio.run(scenario())
+
+
+def test_use_download_keys_with_only_tls_preserves_the_existing_bsp_selection(
+    tmp_path: Path,
+) -> None:
+    async def scenario() -> None:
+        controller = OperatorController(ROOT, config_path=tmp_path / "config.json")
+        try:
+            selected_bsp = ("third_party/ephemeris/kernels/custom-selection.bsp",)
+            controller.config = dataclasses.replace(
+                controller.config,
+                ephemeris=dataclasses.replace(
+                    controller.config.ephemeris,
+                    bsp_paths=selected_bsp,
+                    download_kernels=("naif0012",),
+                    tls_path="data/ephemeris/naif0012.tls",
+                ),
+            )
+
+            details = await controller._use_download_keys()
+
+            assert details["unknownKeys"] == []
+            assert controller.revision == 1
+            assert controller.config.ephemeris.bsp_paths == selected_bsp
+            assert controller.config.ephemeris.tls_path == (
+                "third_party/ephemeris/kernels/naif0012.tls"
+            )
+        finally:
+            await controller.shutdown()
+
+    asyncio.run(scenario())
+
+
+def test_ephemeris_preflight_rejects_an_empty_bsp_selection(tmp_path: Path) -> None:
+    controller = OperatorController(ROOT, config_path=tmp_path / "config.json")
+    controller._require_file = lambda value, field: None  # type: ignore[method-assign]
+    config = dataclasses.replace(
+        controller.config,
+        ephemeris=dataclasses.replace(controller.config.ephemeris, bsp_paths=()),
+    )
+
+    with pytest.raises(OperatorError) as captured:
+        controller._preflight_ephemeris(config)
+
+    assert captured.value.status == 422
+    assert len(captured.value.issues) == 1
+    issue = captured.value.issues[0]
+    assert issue.path == "ephemeris.bspPaths"
+    assert "BSP" in issue.message
 
 
 def test_supervisor_requires_exact_run_id_and_bounds_logs(tmp_path: Path) -> None:
@@ -882,6 +964,42 @@ def test_websocket_requires_first_frame_token_and_sends_snapshot(tmp_path: Path)
             assert "processes" in event["payload"]
             await socket.close()
         finally:
+            await client.close()
+
+    asyncio.run(scenario())
+
+
+def test_operator_shutdown_closes_authenticated_event_websockets(tmp_path: Path) -> None:
+    async def scenario() -> None:
+        token = "shutdown-websocket-token"
+        app = create_operator_app(ROOT, config_path=tmp_path / "config.json", token=token)
+        server = TestServer(app, shutdown_timeout=30.0)
+        client = TestClient(server)
+        socket = None
+        close_message = None
+        await client.start_server()
+        try:
+            socket = await client.ws_connect("/api/operator/v1/events")
+            await socket.send_json({"type": "auth", "token": token, "lastSeq": 0})
+            snapshot = await socket.receive(timeout=2)
+            assert snapshot.type == WSMsgType.TEXT
+            assert snapshot.json()["type"] == "snapshot"
+            assert len(app[operator_app.WEBSOCKETS_KEY]) == 1
+
+            close_message = asyncio.create_task(socket.receive())
+            await asyncio.sleep(0)
+            await asyncio.wait_for(server.close(), timeout=2.0)
+            closed = await asyncio.wait_for(close_message, timeout=1.0)
+            assert closed.type == WSMsgType.CLOSE
+            assert closed.data == WSCloseCode.GOING_AWAY
+            assert socket.close_code == WSCloseCode.GOING_AWAY
+            assert not app[operator_app.WEBSOCKETS_KEY]
+        finally:
+            if close_message is not None and not close_message.done():
+                close_message.cancel()
+                await asyncio.gather(close_message, return_exceptions=True)
+            if socket is not None and not socket.closed:
+                await socket.close()
             await client.close()
 
     asyncio.run(scenario())

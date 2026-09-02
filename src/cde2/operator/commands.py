@@ -23,6 +23,7 @@ DEMO_JSONL_CONTROL_PORT = 7778
 DEMO_BINARY_CONTROL_PORT = 7779
 DEMO_JOLT_STREAM_PORT = 7780
 DEMO_DASHBOARD_WEB_PORT = 8788
+DEMO_INPUT_PATH = "examples/inputs/many_body_100.bin"
 
 
 @dataclass(frozen=True, slots=True)
@@ -218,10 +219,10 @@ class CommandFactory:
         """Return the fixed, loopback-only configuration for the complete demo.
 
         The demo intentionally runs two independent REBOUND consumers from the
-        same input: JSONL feeds the browser Dashboard, while the compact binary
-        stream feeds JoltConsumer.  Keeping the ports fixed makes admission and
-        rollback deterministic and prevents the two control servers from
-        accidentally sharing a listener.
+        same installed example: JSONL feeds the browser Dashboard, while the
+        compact binary stream feeds JoltConsumer.  Keeping both the input and
+        ports fixed makes admission and rollback deterministic and prevents a
+        disposable user-selected input from breaking the installed demo.
         """
         dashboard = dataclasses.replace(
             config.dashboard,
@@ -237,6 +238,7 @@ class CommandFactory:
         streamer = dataclasses.replace(
             config.streamer,
             source="rebound",
+            input_path=DEMO_INPUT_PATH,
             mode="tcp",
             host=DEMO_HOST,
             port=DEMO_DASHBOARD_STREAM_PORT,

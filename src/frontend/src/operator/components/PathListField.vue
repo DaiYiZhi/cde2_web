@@ -39,7 +39,13 @@ const picking = ref(false);
 const pickerError = ref("");
 const issues = computed(() => props.path ? store.issuesFor(props.path) : []);
 const canPick = computed(() => runtime.capabilities.filePicker.available);
-const pickerHint = computed(() => runtime.capabilities.filePicker.reason || (runtime.platform.pathStyle === "posix" ? "请输入 WSL POSIX 路径。" : "请手工输入路径。"));
+const pickerHint = computed(() => {
+  if (runtime.platform.pathStyle === "posix") {
+    const pathGuidance = "推荐使用 third_party/...、temp/...、data/... 等逻辑路径；也接受绝对 WSL POSIX 路径。";
+    return runtime.capabilities.filePicker.reason ? `${runtime.capabilities.filePicker.reason} ${pathGuidance}` : pathGuidance;
+  }
+  return runtime.capabilities.filePicker.reason || "请手工输入路径。";
+});
 const replace = (index: number, value: string) => {
   const next = [...props.modelValue]; next[index] = value; emit("update:modelValue", next);
 };

@@ -15,8 +15,9 @@ import urllib.request
 import webbrowser
 from pathlib import Path
 from typing import Any, Awaitable, Callable
+from weakref import WeakSet
 
-from aiohttp import WSMsgType, web
+from aiohttp import WSCloseCode, WSMsgType, web
 
 from cde2.runtime.paths import runtime_paths
 
@@ -35,6 +36,9 @@ SHUTDOWN_KEY: web.AppKey[asyncio.Event] = web.AppKey("operator_shutdown", asynci
 PICKER_KEY: web.AppKey[Any] = web.AppKey("operator_file_picker", object)
 INSTANCE_KEY: web.AppKey[dict[str, str]] = web.AppKey("operator_instance", dict)
 STATIC_ROOT_KEY: web.AppKey[Path] = web.AppKey("operator_static_root", Path)
+WEBSOCKETS_KEY: web.AppKey[WeakSet[web.WebSocketResponse]] = web.AppKey(
+    "operator_websockets", WeakSet
+)
 
 INSTANCE_STATE_NAME = "operator-instance-v1.json"
 STATIC_ROOT_ENV = "CDE2_STATIC_ROOT"
@@ -65,6 +69,7 @@ def create_operator_app(
     app[TOKEN_KEY] = auth_token
     app[SHUTDOWN_KEY] = shutdown_event
     app[STATIC_ROOT_KEY] = static_root
+    app[WEBSOCKETS_KEY] = WeakSet()
     app[INSTANCE_KEY] = {
         "id": secrets.token_urlsafe(24),
         "rootFingerprint": _root_fingerprint(root),
@@ -90,6 +95,7 @@ def create_operator_app(
         app.router.add_static("/assets/", assets, show_index=False, append_version=False)
         app.router.add_static("/static/assets/", assets, show_index=False, append_version=False)
     app.on_startup.append(_on_startup)
+    app.on_shutdown.append(_on_shutdown)
     app.on_cleanup.append(_on_cleanup)
     return app
 
@@ -121,6 +127,30 @@ async def _security_middleware(request: web.Request, handler: Callable[[web.Requ
 
 async def _on_startup(app: web.Application) -> None:
     await app[CONTROLLER_KEY].initialize()
+
+
+async def _on_shutdown(app: web.Application) -> None:
+    """Release authenticated event sockets before aiohttp waits for handlers.
+
+    ``AppRunner.cleanup`` otherwise leaves each live Operator browser WebSocket
+    request running until aiohttp's shutdown timeout.  The public ``stop``
+    command has a shorter ownership-verification timeout, so an open dashboard
+    could make a clean shutdown look like a failure even though every workload
+    had already stopped.
+    """
+
+    sockets = tuple(app[WEBSOCKETS_KEY])
+    if sockets:
+        await asyncio.gather(
+            *(
+                socket.close(
+                    code=WSCloseCode.GOING_AWAY,
+                    message=b"operator shutdown",
+                )
+                for socket in sockets
+            ),
+            return_exceptions=True,
+        )
 
 
 async def _on_cleanup(app: web.Application) -> None:
@@ -201,30 +231,38 @@ async def _logs(request: web.Request) -> web.Response:
 
 
 async def _events(request: web.Request) -> web.StreamResponse:
-    socket = web.WebSocketResponse(heartbeat=30, max_msg_size=64 * 1024)
+    socket = web.WebSocketResponse(
+        heartbeat=30,
+        max_msg_size=64 * 1024,
+        timeout=2.0,
+    )
     await socket.prepare(request)
-    try:
-        message = await asyncio.wait_for(socket.receive(), timeout=5.0)
-    except asyncio.TimeoutError:
-        await socket.close(code=4001, message=b"authentication timeout")
-        return socket
-    if message.type != WSMsgType.TEXT:
-        await socket.close(code=4001, message=b"authentication required")
-        return socket
-    try:
-        auth = json.loads(message.data)
-    except json.JSONDecodeError:
-        await socket.close(code=4001, message=b"invalid authentication frame")
-        return socket
-    supplied = auth.get("token") if isinstance(auth, dict) else None
-    if not isinstance(supplied, str) or not secrets.compare_digest(supplied, request.app[TOKEN_KEY]):
-        await socket.close(code=4001, message=b"invalid operator token")
-        return socket
-
-    subscription_id, subscription = await request.app[CONTROLLER_KEY].events.subscribe()
+    request.app[WEBSOCKETS_KEY].add(socket)
+    subscription_id: int | None = None
     receive_task: asyncio.Task[web.WSMessage] | None = None
     event_task: asyncio.Task[dict[str, Any]] | None = None
     try:
+        try:
+            message = await asyncio.wait_for(socket.receive(), timeout=5.0)
+        except asyncio.TimeoutError:
+            await socket.close(code=4001, message=b"authentication timeout")
+            return socket
+        if message.type != WSMsgType.TEXT:
+            await socket.close(code=4001, message=b"authentication required")
+            return socket
+        try:
+            auth = json.loads(message.data)
+        except json.JSONDecodeError:
+            await socket.close(code=4001, message=b"invalid authentication frame")
+            return socket
+        supplied = auth.get("token") if isinstance(auth, dict) else None
+        if not isinstance(supplied, str) or not secrets.compare_digest(
+            supplied, request.app[TOKEN_KEY]
+        ):
+            await socket.close(code=4001, message=b"invalid operator token")
+            return socket
+
+        subscription_id, subscription = await request.app[CONTROLLER_KEY].events.subscribe()
         await socket.send_json({
             "type": "snapshot",
             "seq": request.app[CONTROLLER_KEY].events.sequence,
@@ -261,10 +299,18 @@ async def _events(request: web.Request) -> web.StreamResponse:
     except (ConnectionResetError, asyncio.CancelledError):
         pass
     finally:
-        for task in (receive_task, event_task):
-            if task is not None and not task.done():
-                task.cancel()
-        await request.app[CONTROLLER_KEY].events.unsubscribe(subscription_id)
+        pending = [
+            task
+            for task in (receive_task, event_task)
+            if task is not None and not task.done()
+        ]
+        for task in pending:
+            task.cancel()
+        if pending:
+            await asyncio.gather(*pending, return_exceptions=True)
+        if subscription_id is not None:
+            await request.app[CONTROLLER_KEY].events.unsubscribe(subscription_id)
+        request.app[WEBSOCKETS_KEY].discard(socket)
         await socket.close()
     return socket
 
@@ -447,7 +493,9 @@ async def _serve_operator(
     except ValueError as exc:
         print(f"[operator] startup configuration error: {exc}", file=sys.stderr)
         return 2
-    runner = web.AppRunner(app, access_log=None)
+    # Keep the server-side graceful-shutdown bound comfortably below the
+    # authenticated stop command's 15-second ownership-verification window.
+    runner = web.AppRunner(app, access_log=None, shutdown_timeout=5.0)
     await runner.setup()
     site = web.TCPSite(runner, "127.0.0.1", port)
     state_path: Path | None = None

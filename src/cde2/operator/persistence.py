@@ -11,9 +11,11 @@ from pathlib import Path
 from typing import Any
 
 from cde2.operator.models import (
+    EPHEMERIS_KERNEL_FILENAMES,
     SCHEMA_VERSION,
     OperatorConfig,
     default_config,
+    ephemeris_kernel_path,
     parse_config,
     portable_config,
 )
@@ -75,7 +77,15 @@ class ConfigStore:
                 updated_at = payload.get("updatedAt")
                 if not isinstance(updated_at, str):
                     updated_at = _utc_now()
-                config, layout_diagnostic = _migrate_generated_output_layout(config, self.root)
+                layout_diagnostics: list[str] = []
+                for migrate_layout in (
+                    _migrate_ephemeris_kernel_layout,
+                    _migrate_generated_output_layout,
+                ):
+                    config, diagnostic = migrate_layout(config, self.root)
+                    if diagnostic is not None:
+                        layout_diagnostics.append(diagnostic)
+                layout_diagnostic = "; ".join(layout_diagnostics) or None
                 if layout_diagnostic is not None:
                     try:
                         stored = self.save(config, revision)
@@ -249,6 +259,67 @@ class ConfigStore:
 
 class IncompatibleConfig(ValueError):
     pass
+
+
+def _migrate_ephemeris_kernel_layout(
+    config: OperatorConfig,
+    root: Path,
+) -> tuple[OperatorConfig, str | None]:
+    """Move known v3 raw-kernel defaults from DataRoot to EphemerisRoot.
+
+    Two intermediate v3 layouts used ``data/spice`` and ``data/ephemeris``
+    for manifest-owned raw inputs.  Schema v3 persisted those values after the
+    raw-kernel authority moved to ``third_party/ephemeris/kernels``.  Rewrite
+    only exact known defaults so unrelated user-selected paths remain intact.
+    """
+
+    ephemeris = config.ephemeris
+    legacy_to_current = {
+        f"{prefix}/{filename}": ephemeris_kernel_path(key)
+        for prefix in ("data/spice", "data/ephemeris")
+        for key, filename in EPHEMERIS_KERNEL_FILENAMES.items()
+    }
+    migrated_bsp_paths = tuple(
+        legacy_to_current.get(path, path) for path in ephemeris.bsp_paths
+    )
+    migrated_tls_path = legacy_to_current.get(ephemeris.tls_path, ephemeris.tls_path)
+    legacy_body_paths = {
+        "data/spice/body_constants.json",
+        "data/ephemeris/body_constants.json",
+    }
+    migrated_body_path = (
+        default_config(root).ephemeris.body_config_path
+        if ephemeris.body_config_path in legacy_body_paths
+        else ephemeris.body_config_path
+    )
+    if (
+        migrated_bsp_paths == ephemeris.bsp_paths
+        and migrated_tls_path == ephemeris.tls_path
+        and migrated_body_path == ephemeris.body_config_path
+    ):
+        return config, None
+
+    migrated = replace(
+        config,
+        ephemeris=replace(
+            ephemeris,
+            bsp_paths=migrated_bsp_paths,
+            tls_path=migrated_tls_path,
+            body_config_path=migrated_body_path,
+        ),
+    )
+    migrated_fields: list[str] = []
+    if migrated_bsp_paths != ephemeris.bsp_paths:
+        migrated_fields.append("BSP inputs")
+    if migrated_tls_path != ephemeris.tls_path:
+        migrated_fields.append("TLS input")
+    if migrated_body_path != ephemeris.body_config_path:
+        migrated_fields.append("body constants")
+    return (
+        portable_config(migrated, root),
+        f"migrated {'/'.join(migrated_fields)} from legacy DataRoot paths to "
+        "the manifest-owned EphemerisRoot layout",
+    )
 
 
 def _migrate_generated_output_layout(

@@ -38,11 +38,14 @@ from cde2.operator.commands import (
 )
 from cde2.operator.events import EventHub
 from cde2.operator.models import (
+    EPHEMERIS_KERNEL_FILENAMES,
+    EPHEMERIS_TLS_KEY,
     GmatConfig,
     SCHEMA_VERSION,
     OperatorConfig,
     ValidationIssue,
     default_config,
+    ephemeris_kernel_path,
     parse_config,
     portable_config,
 )
@@ -1279,25 +1282,34 @@ class OperatorController:
         return self.config
 
     async def _use_download_keys(self) -> dict[str, Any]:
-        names = {
-            "de440": "de440.bsp", "de440s": "de440s.bsp", "mars_moons": "mar099s.bsp",
-            "jupiter_moons": "jup365.bsp", "saturn_moons": "sat441.bsp",
-            "pluto_moons": "plu060.bsp", "asteroids_300": "codes_300ast_20100725.bsp",
-        }
+        selected = self.config.ephemeris.download_kernels
         unknown = [
-            key for key in self.config.ephemeris.download_kernels
-            if key not in names and key != "naif0012"
+            key for key in selected if key not in EPHEMERIS_KERNEL_FILENAMES
         ]
         paths = list(dict.fromkeys(
-            f"third_party/ephemeris/kernels/{names[key]}"
-            for key in self.config.ephemeris.download_kernels if key in names
+            ephemeris_kernel_path(key)
+            for key in selected
+            if key in EPHEMERIS_KERNEL_FILENAMES
+            and EPHEMERIS_KERNEL_FILENAMES[key].endswith(".bsp")
         ))
-        if not paths:
-            return {"unknownKeys": unknown, "message": "no BSP kernel keys were recognized"}
+        use_tls = EPHEMERIS_TLS_KEY in selected
+        if not paths and not use_tls:
+            return {"unknownKeys": unknown, "message": "no conversion input keys were recognized"}
         paths.sort(key=_bsp_load_sort_key)
+        ephemeris = dataclasses.replace(
+            self.config.ephemeris,
+            bsp_paths=tuple(paths) if paths else self.config.ephemeris.bsp_paths,
+            tls_path=(
+                ephemeris_kernel_path(EPHEMERIS_TLS_KEY)
+                if use_tls
+                else self.config.ephemeris.tls_path
+            ),
+        )
+        if ephemeris == self.config.ephemeris:
+            return {"unknownKeys": unknown, "message": "conversion inputs already match selected keys"}
         config = dataclasses.replace(
             self.config,
-            ephemeris=dataclasses.replace(self.config.ephemeris, bsp_paths=tuple(paths)),
+            ephemeris=ephemeris,
         )
         async with self._config_lock:
             await self._commit_locked(config)
@@ -1490,6 +1502,17 @@ class OperatorController:
             self._require_available_port(c.control_host, c.control_port, "streamer.controlPort")
 
     def _preflight_ephemeris(self, config: OperatorConfig) -> None:
+        if not config.ephemeris.bsp_paths:
+            raise OperatorError(
+                422,
+                "validation_failed",
+                "configuration is invalid",
+                issues=(ValidationIssue(
+                    "ephemeris.bspPaths",
+                    "required",
+                    "at least one BSP kernel is required for ephemeris conversion",
+                ),),
+            )
         self._require_file(config.ephemeris.tls_path, "ephemeris.tlsPath")
         self._require_file(config.ephemeris.body_config_path, "ephemeris.bodyConfigPath")
         for index, path in enumerate(config.ephemeris.bsp_paths):

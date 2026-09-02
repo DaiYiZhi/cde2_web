@@ -1,8 +1,13 @@
 <template>
   <div class="op-page" data-testid="operator-ephemeris-page">
-    <div class="op-page__intro"><div><p class="op-eyebrow">SPICE PIPELINE</p><h1>星历与 Rail 构建</h1><p>下载本地 NAIF kernels，采样快照，并在 temp/ephemeris 中生成可重建的 REBOUND input 与 CDE2TRK1 Rail 候选文件。</p></div><ProcessCard process-key="ephemeris" label="Ephemeris job" short="EP" /></div>
+    <div class="op-page__intro"><div><p class="op-eyebrow">SPICE PIPELINE</p><h1>星历与 Rail 构建</h1><p>从只读的本地 NAIF kernels 采样快照，并在 TempRoot 中生成可重建的 REBOUND input 与 CDE2TRK1 Rail 候选文件。</p></div><ProcessCard process-key="ephemeris" label="Ephemeris job" short="EP" /></div>
 
-    <SectionCard title="本地 SPICE kernels" description="BSP 可以多选；TLS 与 body config 使用单文件。" accent>
+    <div class="op-notice" data-testid="ephemeris-root-boundary">
+      <strong>三类路径各自独立</strong>
+      <span>third_party/ephemeris/... → EphemerisRoot（原始只读 kernels）；temp/ephemeris/... → TempRoot（可重建生成物）；data/rails/... → DataRoot（仅显式提升 Rail 时持久写入）。build 不会把 raw kernel 复制到 DataRoot。</span>
+    </div>
+
+    <SectionCard title="原始 SPICE kernels（EphemerisRoot）" description="推荐使用 third_party/ephemeris/kernels/... 逻辑路径；BSP 可以多选，TLS 与 body config 使用单文件。" accent>
       <div class="op-form-grid">
         <PathListField v-model="draft.ephemeris.bspPaths" label="BSP / SPK files" path="ephemeris.bspPaths" :filters="[{ name: 'SPK / BSP', patterns: ['*.bsp'] }]" />
         <PathField v-model="draft.ephemeris.tlsPath" label="Leap seconds (TLS)" path="ephemeris.tlsPath" :filters="[{ name: 'Leap seconds', patterns: ['*.tls'] }]" />
@@ -12,7 +17,7 @@
       <template #footer>
         <button type="button" class="op-button" :disabled="Boolean(runtime.acting)" @click="run('ephemeris.downloadKernels')">下载 kernels</button>
         <button type="button" class="op-button" :disabled="Boolean(runtime.acting)" @click="run('ephemeris.listKernels')">列出可用 keys</button>
-        <button type="button" class="op-button" :disabled="Boolean(runtime.acting)" @click="run('ephemeris.useDownloadKeys')">将 keys 设为 BSP</button>
+        <button type="button" class="op-button" :disabled="Boolean(runtime.acting)" @click="run('ephemeris.useDownloadKeys')">将 keys 设为转换输入</button>
       </template>
     </SectionCard>
 
@@ -28,7 +33,7 @@
       </div>
     </SectionCard>
 
-    <SectionCard title="临时生成输出（temp/ephemeris）" description="转换结果可删除并重建；提升 Rail 后，Streamer 与 Jolt 使用 data/rails 下的标准输入。">
+    <SectionCard title="临时生成输出（temp/ephemeris）" description="转换结果位于 TempRoot，可删除并重建。采用临时 REBOUND input 只更新当前输入路径，不会复制到 DataRoot；只有显式提升 Rail 才会写入 data/rails。">
       <div class="op-form-grid">
         <PathField v-model="draft.ephemeris.snapshotJsonPath" label="临时 Snapshot JSON" path="ephemeris.snapshotJsonPath" kind="save" default-extension=".json" />
         <div class="op-output-block">
@@ -43,7 +48,7 @@
       <template #footer>
         <button type="button" class="op-button op-button--primary" :disabled="!config.canRun || Boolean(runtime.acting)" @click="run('ephemeris.convert')">转换星历</button>
         <button type="button" class="op-button op-button--danger" :disabled="Boolean(runtime.safetyActing) || !runtime.canStop('ephemeris')" @click="run('ephemeris.stop')">停止导入</button>
-        <button type="button" class="op-button" :disabled="Boolean(runtime.acting)" @click="run('ephemeris.useReboundOutput')">采用临时 REBOUND input</button>
+        <button type="button" class="op-button" :disabled="Boolean(runtime.acting)" title="只更新 Streamer 输入路径，不会复制到 DataRoot" @click="run('ephemeris.useReboundOutput')">将临时 REBOUND 设为当前输入</button>
         <button type="button" class="op-button" :disabled="Boolean(runtime.acting)" @click="run('ephemeris.useRailsOutput')">提升生成 Rail 为标准输入</button>
       </template>
     </SectionCard>

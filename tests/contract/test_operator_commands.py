@@ -13,6 +13,7 @@ from cde2.operator.commands import (
     DEMO_BINARY_CONTROL_PORT,
     DEMO_DASHBOARD_STREAM_PORT,
     DEMO_DASHBOARD_WEB_PORT,
+    DEMO_INPUT_PATH,
     DEMO_JOLT_STREAM_PORT,
     DEMO_JSONL_CONTROL_PORT,
     CommandFactory,
@@ -50,6 +51,14 @@ def test_default_config_round_trips_as_frontend_strings() -> None:
     assert payload["jolt"]["threads"] == ""
     assert payload["streamer"]["railsPath"] == "data/rails/solar_system_de440.trk"
     assert payload["jolt"]["railsPath"] == "data/rails/solar_system_de440.trk"
+    assert payload["ephemeris"]["bspPaths"]
+    assert all(
+        path.startswith("third_party/ephemeris/kernels/")
+        for path in payload["ephemeris"]["bspPaths"]
+    )
+    assert payload["ephemeris"]["tlsPath"] == (
+        "third_party/ephemeris/kernels/naif0012.tls"
+    )
     assert payload["ephemeris"]["railsOutputPath"] == "temp/ephemeris/rails/solar_system_de440.trk"
     assert Path(payload["jolt"]["binary"]).stem == "JoltConsumer"
     assert "exePath" not in payload["jolt"]
@@ -203,6 +212,7 @@ def test_complete_demo_commands_use_fixed_independent_data_chains() -> None:
         streamer=dataclasses.replace(
             base.streamer,
             source="rails",
+            input_path="temp/ephemeris/outputs/not-generated.bin",
             mode="file",
             control_port=9001,
         ),
@@ -214,8 +224,15 @@ def test_complete_demo_commands_use_fixed_independent_data_chains() -> None:
     jsonl = factory.demo_streamer(config).argv
     jolt = factory.demo_jolt(config).argv
     binary = factory.demo_jolt_streamer(config).argv
+    user_rebound = factory.workflow_streamer(
+        dataclasses.replace(
+            config,
+            streamer=dataclasses.replace(config.streamer, source="rebound"),
+        )
+    ).argv
 
     assert demo.streamer.source == "rebound"
+    assert demo.streamer.input_path == DEMO_INPUT_PATH
     assert demo.dashboard.web_port == DEMO_DASHBOARD_WEB_PORT
     assert option(dashboard, "--listen") == f"127.0.0.1:{DEMO_DASHBOARD_STREAM_PORT}"
     assert option(dashboard, "--port") == str(DEMO_DASHBOARD_WEB_PORT)
@@ -228,14 +245,19 @@ def test_complete_demo_commands_use_fixed_independent_data_chains() -> None:
         f"127.0.0.1:{DEMO_BINARY_CONTROL_PORT}",
     ]
     assert jsonl[1:3] == ("-m", "cde2.streams.rebound")
+    assert option(jsonl, "--input") == factory.path(DEMO_INPUT_PATH)
     assert option(jsonl, "--port") == str(DEMO_DASHBOARD_STREAM_PORT)
     assert option(jsonl, "--control-port") == str(DEMO_JSONL_CONTROL_PORT)
     assert Path(jolt[0]).stem == "JoltConsumer"
     assert option(jolt, "--port") == str(DEMO_JOLT_STREAM_PORT)
     assert binary[1:3] == ("-m", "cde2.streams.binary")
+    assert option(binary, "--input") == factory.path(DEMO_INPUT_PATH)
     assert option(binary, "--port") == str(DEMO_JOLT_STREAM_PORT)
     assert option(binary, "--control-port") == str(DEMO_BINARY_CONTROL_PORT)
     assert "--realtime" in binary
+    assert option(user_rebound, "--input") == factory.path(
+        "temp/ephemeris/outputs/not-generated.bin"
+    )
 
 
 def test_validation_rejects_non_finite_and_boolean_numbers() -> None:
@@ -411,6 +433,90 @@ def test_v3_layout_migration_preserves_custom_durable_output_bundle(tmp_path: Pa
     assert loaded.revision == 4
     assert loaded.diagnostic is None
     assert loaded.config == portable_config(custom, root)
+
+
+def test_v3_kernel_migration_repairs_known_spice_paths_and_preserves_custom_inputs(
+    tmp_path: Path,
+) -> None:
+    root = tmp_path / "checkout"
+    root.mkdir()
+    store = ConfigStore(root)
+    defaults = default_config(root)
+    legacy = dataclasses.replace(
+        defaults,
+        ephemeris=dataclasses.replace(
+            defaults.ephemeris,
+            bsp_paths=(
+                "data/spice/mar099s.bsp",
+                "data/ephemeris/jup365.bsp",
+                "data/spice/custom-local.bsp",
+                "/srv/cde2/custom-external.bsp",
+            ),
+            tls_path="data/spice/naif0012.tls",
+        ),
+    )
+    store.save(legacy, 11)
+
+    loaded = store.load()
+
+    assert loaded.revision == 11
+    assert loaded.diagnostic is not None
+    assert loaded.config.ephemeris.bsp_paths == (
+        "third_party/ephemeris/kernels/mar099s.bsp",
+        "third_party/ephemeris/kernels/jup365.bsp",
+        "data/spice/custom-local.bsp",
+        "/srv/cde2/custom-external.bsp",
+    )
+    assert loaded.config.ephemeris.tls_path == (
+        "third_party/ephemeris/kernels/naif0012.tls"
+    )
+    rewritten = json.loads(store.path.read_text(encoding="utf-8"))
+    assert rewritten["revision"] == 11
+    assert rewritten["config"]["ephemeris"]["bspPaths"] == list(
+        loaded.config.ephemeris.bsp_paths
+    )
+    assert rewritten["config"]["ephemeris"]["tlsPath"] == (
+        "third_party/ephemeris/kernels/naif0012.tls"
+    )
+
+    reloaded = store.load()
+    assert reloaded.revision == 11
+    assert reloaded.config == loaded.config
+    assert reloaded.diagnostic is None
+
+
+def test_v3_kernel_migration_repairs_the_historical_data_ephemeris_bundle(
+    tmp_path: Path,
+) -> None:
+    root = tmp_path / "checkout"
+    root.mkdir()
+    store = ConfigStore(root)
+    defaults = default_config(root)
+    filenames = tuple(Path(path).name for path in defaults.ephemeris.bsp_paths)
+    legacy = dataclasses.replace(
+        defaults,
+        ephemeris=dataclasses.replace(
+            defaults.ephemeris,
+            bsp_paths=tuple(f"data/ephemeris/{name}" for name in filenames),
+            tls_path="data/ephemeris/naif0012.tls",
+            body_config_path="data/ephemeris/body_constants.json",
+        ),
+    )
+    store.save(legacy, 6)
+
+    loaded = store.load()
+
+    assert loaded.revision == 6
+    assert loaded.diagnostic is not None
+    assert loaded.config.ephemeris.bsp_paths == tuple(
+        f"third_party/ephemeris/kernels/{name}" for name in filenames
+    )
+    assert loaded.config.ephemeris.tls_path == (
+        "third_party/ephemeris/kernels/naif0012.tls"
+    )
+    assert loaded.config.ephemeris.body_config_path == (
+        "resources/ephemeris/body_constants.json"
+    )
 
 
 def test_v1_migration_preserves_legacy_file_but_drops_windows_paths(tmp_path: Path) -> None:

@@ -381,8 +381,18 @@ test("component fields follow source, output, and future backend modes", async (
 test("rail lifecycle copy distinguishes generated candidates from the canonical input", async ({ page }) => {
   await openOperator(page);
   await page.getByRole("button", { name: "星历", exact: true }).click();
+  const rootBoundary = page.getByTestId("ephemeris-root-boundary");
+  await expect(rootBoundary).toContainText("third_party/ephemeris/... → EphemerisRoot");
+  await expect(rootBoundary).toContainText("temp/ephemeris/... → TempRoot");
+  await expect(rootBoundary).toContainText("data/rails/... → DataRoot");
+  await expect(rootBoundary).toContainText("build 不会把 raw kernel 复制到 DataRoot");
+  await expect(page.getByRole("button", { name: "将 keys 设为转换输入", exact: true })).toBeVisible();
+  const bspField = page.locator(".op-field").filter({ hasText: "BSP / SPK files" });
+  await expect(bspField).toContainText("推荐使用 third_party/...、temp/...、data/... 等逻辑路径");
+  await expect(bspField).toContainText("也接受绝对 WSL POSIX 路径");
   await expect(page.getByText("临时生成输出（temp/ephemeris）", { exact: true })).toBeVisible();
   await expect(page.getByLabel("临时 Rail 候选", { exact: true })).toHaveValue("temp/ephemeris/rails/solar_system_de440.trk");
+  await expect(page.getByRole("button", { name: "将临时 REBOUND 设为当前输入", exact: true })).toHaveAttribute("title", "只更新 Streamer 输入路径，不会复制到 DataRoot");
   await expect(page.getByRole("button", { name: "提升生成 Rail 为标准输入", exact: true })).toBeVisible();
 
   await page.getByRole("button", { name: "Jolt", exact: true }).click();

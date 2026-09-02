@@ -13,6 +13,33 @@ from typing import Any, Iterable, Mapping
 
 SCHEMA_VERSION = 3
 
+EPHEMERIS_KERNEL_ROOT = "third_party/ephemeris/kernels"
+EPHEMERIS_KERNEL_FILENAMES: Mapping[str, str] = {
+    "de440": "de440.bsp",
+    "de440s": "de440s.bsp",
+    "naif0012": "naif0012.tls",
+    "mars_moons": "mar099s.bsp",
+    "jupiter_moons": "jup365.bsp",
+    "saturn_moons": "sat441.bsp",
+    "pluto_moons": "plu060.bsp",
+    "asteroids_300": "codes_300ast_20100725.bsp",
+}
+DEFAULT_EPHEMERIS_DOWNLOAD_KEYS = (
+    "de440", "naif0012", "mars_moons", "jupiter_moons",
+    "saturn_moons", "asteroids_300", "pluto_moons",
+)
+DEFAULT_EPHEMERIS_BSP_KEYS = (
+    "mars_moons", "jupiter_moons", "saturn_moons",
+    "asteroids_300", "pluto_moons", "de440",
+)
+EPHEMERIS_TLS_KEY = "naif0012"
+
+
+def ephemeris_kernel_path(key: str) -> str:
+    """Return the portable logical path for one manifest-owned raw kernel."""
+
+    return str(PurePosixPath(EPHEMERIS_KERNEL_ROOT) / EPHEMERIS_KERNEL_FILENAMES[key])
+
 
 def _default_build_config() -> str:
     value = os.environ.get("CDE2_BUILD_CONFIG", "Release").strip()
@@ -147,11 +174,8 @@ class JoltConfig:
 @dataclass(frozen=True, slots=True)
 class EphemerisConfig:
     bsp_paths: tuple[str, ...] = ()
-    download_kernels: tuple[str, ...] = (
-        "de440", "naif0012", "mars_moons", "jupiter_moons",
-        "saturn_moons", "asteroids_300", "pluto_moons",
-    )
-    tls_path: str = "third_party/ephemeris/kernels/naif0012.tls"
+    download_kernels: tuple[str, ...] = DEFAULT_EPHEMERIS_DOWNLOAD_KEYS
+    tls_path: str = ephemeris_kernel_path(EPHEMERIS_TLS_KEY)
     body_config_path: str = "resources/ephemeris/body_constants.json"
     epoch: str = "2026-05-21 00:00:00 UTC"
     frame: str = "ECLIPJ2000"
@@ -299,10 +323,6 @@ def default_config(root: Path) -> OperatorConfig:
     cpu_count = os.cpu_count() or 2
     workers = max(1, min(4, cpu_count))
     jolt_path = _default_jolt_executable()
-    bsp_names = (
-        "mar099s.bsp", "jup365.bsp", "sat441.bsp",
-        "codes_300ast_20100725.bsp", "plu060.bsp", "de440.bsp",
-    )
     return OperatorConfig(
         streamer=dataclasses.replace(
             StreamerConfig(), future=dataclasses.replace(FutureConfig(), workers=workers)
@@ -310,9 +330,7 @@ def default_config(root: Path) -> OperatorConfig:
         jolt=dataclasses.replace(JoltConfig(), binary=jolt_path),
         ephemeris=dataclasses.replace(
             EphemerisConfig(),
-            bsp_paths=tuple(
-                f"third_party/ephemeris/kernels/{name}" for name in bsp_names
-            ),
+            bsp_paths=tuple(ephemeris_kernel_path(key) for key in DEFAULT_EPHEMERIS_BSP_KEYS),
         ),
         gmat=GmatConfig(),
     )
