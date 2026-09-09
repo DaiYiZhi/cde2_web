@@ -1,5 +1,10 @@
 # GMAT Integration and Parallel Batch Studies
 
+> Historical record, retired in September 2026. CDE2 now uses
+> [native maneuvers](native-maneuvers.md). The bridge, worker and commands
+> described below have been removed from the active runtime and build contract.
+> This page is preserved for interpreting old studies, not for installation or operation.
+
 CDE2 uses NASA GMAT R2026a for mission-analysis operations that benefit from a
 mature flight-dynamics engine: future trajectory prediction, finite burns,
 targeting, optimization, and independent trade-study cases.

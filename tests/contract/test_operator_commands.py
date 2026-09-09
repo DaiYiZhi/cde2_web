@@ -115,20 +115,6 @@ def test_factory_maps_raw_ephemeris_cache_and_durable_data_roots(
     assert option(rails_jolt, "--rails") == expected_rail
 
 
-def test_default_token_path_is_server_derived_from_home_or_xdg(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.setenv("HOME", "/home/codexdev")
-    monkeypatch.delenv("XDG_CONFIG_HOME", raising=False)
-    assert default_config(ROOT).gmat.token_file == "/home/codexdev/.config/cde2/gmat-bridge.token"
-
-    monkeypatch.setenv("XDG_CONFIG_HOME", "/home/codexdev/.local/config")
-    assert default_config(ROOT).gmat.token_file == "/home/codexdev/.local/config/cde2/gmat-bridge.token"
-
-    monkeypatch.setenv("XDG_CONFIG_HOME", "relative-config")
-    assert default_config(ROOT).gmat.token_file == "/home/codexdev/.config/cde2/gmat-bridge.token"
-
-
 def test_command_factory_preserves_launcher_semantics_and_precision() -> None:
     factory = CommandFactory(ROOT, python=Path(sys.executable))
     base = default_config(ROOT)
@@ -286,22 +272,6 @@ def test_validation_keeps_runtime_network_endpoints_on_loopback() -> None:
     } <= paths
 
 
-def test_disabled_gmat_does_not_gate_non_gmat_runtime_on_bridge_fields() -> None:
-    payload = default_config(ROOT).to_dict()
-    payload["gmat"].update(
-        {
-            "mode": "disabled",
-            "bridgeUrl": "",
-            "tokenFile": "",
-            "expectedVersion": "",
-        }
-    )
-    parsed, issues = parse_config(payload, ROOT)
-    assert parsed.gmat.mode == "disabled"
-    issue_paths = {issue.path for issue in issues}
-    assert not {"gmat.bridgeUrl", "gmat.tokenFile", "gmat.expectedVersion"} & issue_paths
-
-
 def test_wsl_profile_rejects_absolute_and_relative_windows_paths() -> None:
     payload = default_config(ROOT).to_dict()
     payload["streamer"]["inputPath"] = r"temp\\inputs\\many_body.bin"
@@ -328,14 +298,14 @@ def test_persistence_is_atomic_portable_and_quarantines_bad_files(tmp_path: Path
     saved = store.save(external, 3)
     assert saved.revision == 3
     document = json.loads(store.path.read_text(encoding="utf-8"))
-    assert document["schemaVersion"] == 3
+    assert document["schemaVersion"] == 4
     assert document["revision"] == 3
     loaded = store.load()
     assert loaded.config == external
     store.path.write_text("{ definitely not json", encoding="utf-8")
     recovered = store.load()
     assert recovered.revision == 0 and recovered.diagnostic
-    assert list(store.path.parent.glob("config-v3.wsl.corrupt-*.json"))
+    assert list(store.path.parent.glob("config-v4.wsl.corrupt-*.json"))
 
 
 def test_v3_known_generated_bundle_moves_to_temp_without_changing_rail_inputs(
@@ -554,6 +524,36 @@ def test_v1_migration_preserves_legacy_file_but_drops_windows_paths(tmp_path: Pa
     assert Path(loaded.config.jolt.binary).stem == "JoltConsumer"
     assert "old-checkout" not in json.dumps(loaded.config.to_dict())
     assert store.path.is_file()
+
+
+def test_v3_migration_keeps_user_paths_and_explicit_units_without_touching_source(tmp_path: Path) -> None:
+    root = tmp_path / "checkout"
+    legacy_path = root / "temp/operator/config-v3.wsl.json"
+    legacy_path.parent.mkdir(parents=True)
+    legacy = default_config(root).to_dict()
+    legacy["streamer"]["inputPath"] = "/user/scenarios/orbit.bin"
+    legacy["streamer"].pop("inputUnits")
+    legacy["streamer"]["future"].update(backend="gmat", gmatUnits="km", gmatTimeout=20)
+    legacy["gmat"] = {"rootPath": "C:/legacy/gmat", "version": "R2026a"}
+    legacy["ephemeris"]["tlsPath"] = "data/ephemeris/naif0012.tls"
+    original = json.dumps({"schemaVersion": 3, "revision": 12, "config": legacy}).encode()
+    legacy_path.write_bytes(original)
+    legacy_path.chmod(0o444)
+    try:
+        store = ConfigStore(root)
+        loaded = store.load()
+        assert loaded.revision == 12
+        assert loaded.config.streamer.input_path == "/user/scenarios/orbit.bin"
+        assert loaded.config.streamer.input_units == "km"
+        assert loaded.config.streamer.future.backend == "native"
+        assert loaded.config.ephemeris.tls_path == "third_party/ephemeris/kernels/naif0012.tls"
+        assert legacy_path.read_bytes() == original
+        saved = json.loads(store.path.read_text())
+        assert saved["schemaVersion"] == 4
+        assert "gmat" not in json.dumps(saved).lower()
+        assert store.load().config == loaded.config
+    finally:
+        legacy_path.chmod(0o644)
 
 
 if __name__ == "__main__":

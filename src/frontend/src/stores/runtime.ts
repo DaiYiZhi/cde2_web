@@ -1,8 +1,6 @@
-import { computed, reactive, ref, shallowRef } from "vue";
+import { computed, reactive, ref } from "vue";
 import { defineStore } from "pinia";
 import {
-  GMAT_CENTRAL_BODIES,
-  MANEUVER_GROUPS,
   clamp,
   cloneVisual,
   defaultVisual,
@@ -18,7 +16,6 @@ import type {
   BodyState,
   DashboardCommand,
   InboundPacket,
-  ManeuverDraft,
   SpawnDraft,
   UnknownRecord,
   ViewerFrame,
@@ -26,18 +23,11 @@ import type {
 } from "../types/dashboard";
 import { isRecord, plainClone, sameBodyIndex } from "../types/dashboard";
 
-type ManeuverStatus = "idle" | "pending" | "ready" | "active" | "complete" | "error";
-
 interface SeekPreview {
   targetTime: number | null;
   count: number | null;
   error: string;
   pending: boolean;
-}
-
-function bodyGroup(meta: BodyMetadata | undefined): string {
-  const tags = isRecord(meta?.tags) ? meta.tags : {};
-  return String(meta?.group || tags.group || "unknown");
 }
 
 function finite(value: unknown, fallback = 0): number {
@@ -80,65 +70,6 @@ export const useRuntimeStore = defineStore("runtime", () => {
     visual: defaultVisual(0.02),
   });
   let spawnCounter = 1;
-
-  const maneuver = reactive<ManeuverDraft>({
-    targetIdx: null,
-    centralBody: "Earth",
-    axes: "VNB",
-    durationSeconds: 60,
-    thrust: 1_000,
-    isp: 300,
-    dryMass: 850,
-    fuelMass: 100,
-    direction: { x: 1, y: 0, z: 0 },
-    samples: 64,
-  });
-  const maneuverStatus = ref<ManeuverStatus>("idle");
-  const maneuverError = ref("");
-  const maneuverLastResult = shallowRef<InboundPacket | null>(null);
-  const maneuverPendingCommand = ref("");
-  let pendingManeuverSignature = "";
-  const previewSignature = ref("");
-
-  const maneuverTargets = computed(() => stream.catalog.filter((meta) => {
-    const tags = isRecord(meta.tags) ? meta.tags : {};
-    return MANEUVER_GROUPS.has(bodyGroup(meta)) && tags.dynamic === true && tags.rail_overlay === true;
-  }));
-
-  const selectedManeuverTarget = computed(() => maneuverTargets.value.find((body) => sameBodyIndex(body.idx, maneuver.targetIdx)) || null);
-  const currentManeuverSignature = computed(() => JSON.stringify({
-    targetIdx: maneuver.targetIdx,
-    centralBody: maneuver.centralBody,
-    axes: maneuver.axes,
-    durationSeconds: maneuver.durationSeconds,
-    thrust: maneuver.thrust,
-    isp: maneuver.isp,
-    dryMass: maneuver.dryMass,
-    fuelMass: maneuver.fuelMass,
-    direction: maneuver.direction,
-    samples: maneuver.samples,
-  }));
-  const canSendManeuver = computed(() => Boolean(selectedManeuverTarget.value && stream.isConnected && maneuverStatus.value !== "pending"));
-  const canCommitManeuver = computed(() => canSendManeuver.value
-    && maneuverLastResult.value?.ok !== false
-    && maneuverLastResult.value?.type === "maneuver_plan"
-    && previewSignature.value === currentManeuverSignature.value);
-
-  const maneuverFinalSpeed = computed(() => {
-    const final = isRecord(maneuverLastResult.value?.final_state) ? maneuverLastResult.value.final_state : {};
-    const [vx, vy, vz] = [finite(final.vx), finite(final.vy), finite(final.vz)];
-    return Math.sqrt(vx * vx + vy * vy + vz * vz);
-  });
-
-  const maneuverStatusText = computed(() => {
-    if (maneuverStatus.value === "pending") return `pending ${maneuverPendingCommand.value || "maneuver"}`;
-    if (maneuverStatus.value === "active") return "burn active";
-    if (maneuverStatus.value === "complete") return "burn complete";
-    if (maneuverStatus.value === "error") return "maneuver failed";
-    if (canCommitManeuver.value) return "preview ready";
-    if (maneuverLastResult.value?.type === "maneuver_plan" && previewSignature.value !== currentManeuverSignature.value) return "preview stale — run again";
-    return selectedManeuverTarget.value ? "ready" : "select dynamic body";
-  });
 
   function send(command: DashboardCommand): boolean {
     const result = stream.sendCommand(command);
@@ -247,106 +178,6 @@ export const useRuntimeStore = defineStore("runtime", () => {
       sendRuntimeSeek(resolveRuntimeJump(seekInput.value).fields);
     } catch (error: unknown) {
       events.appendDispatch({ ok: false, command: "runtime_seek", error: error instanceof Error ? error.message : String(error) });
-    }
-  }
-
-  function ensureManeuverTarget(): void {
-    if (selectedManeuverTarget.value) return;
-    maneuver.targetIdx = maneuverTargets.value.find((body) => sameBodyIndex(body.idx, workspace.focusBodyIdx))?.idx ?? maneuverTargets.value[0]?.idx ?? null;
-  }
-
-  function useFocusForManeuver(): void {
-    const focused = maneuverTargets.value.find((body) => sameBodyIndex(body.idx, workspace.focusBodyIdx));
-    if (focused) {
-      maneuver.targetIdx = focused.idx;
-      maneuverError.value = "";
-    } else {
-      maneuverError.value = "focused body is not a dynamic overlay";
-    }
-  }
-
-  function buildManeuverCommand(command: "plan_finite_burn" | "commit_finite_burn"): DashboardCommand {
-    const target = selectedManeuverTarget.value;
-    if (!target) throw new Error("select a dynamic overlay target first");
-    const direction = [Number(maneuver.direction.x), Number(maneuver.direction.y), Number(maneuver.direction.z)];
-    const magnitude = Math.sqrt(direction.reduce((sum, value) => sum + value * value, 0));
-    if (!(maneuver.durationSeconds > 0)) throw new Error("duration must be positive");
-    if (!(maneuver.thrust > 0)) throw new Error("thrust must be positive");
-    if (!(maneuver.isp > 0)) throw new Error("Isp must be positive");
-    if (!(maneuver.dryMass > 0)) throw new Error("dry mass must be positive");
-    if (!(maneuver.fuelMass >= 0)) throw new Error("fuel mass must be non-negative");
-    if (!(magnitude > 0)) throw new Error("direction must be non-zero");
-    return {
-      type: "command",
-      target: "streamer",
-      command,
-      idx: target.idx,
-      source_index: target.idx,
-      body_id: target.id,
-      duration_s: maneuver.durationSeconds,
-      thrust_n: maneuver.thrust,
-      isp_s: maneuver.isp,
-      dry_mass_kg: maneuver.dryMass,
-      fuel_mass_kg: maneuver.fuelMass,
-      direction,
-      axes: maneuver.axes || "VNB",
-      central_body: maneuver.centralBody || "Earth",
-      samples: clamp(Math.round(maneuver.samples || 64), 2, 4_096),
-    };
-  }
-
-  function sendManeuver(command: "plan_finite_burn" | "commit_finite_burn"): void {
-    if (command === "commit_finite_burn" && !canCommitManeuver.value) {
-      maneuverStatus.value = "error";
-      maneuverError.value = "preview is missing or stale";
-      return;
-    }
-    try {
-      const signature = currentManeuverSignature.value;
-      if (!send(buildManeuverCommand(command))) throw new Error("websocket is not connected");
-      maneuverStatus.value = "pending";
-      maneuverPendingCommand.value = command;
-      maneuverError.value = "";
-      pendingManeuverSignature = signature;
-    } catch (error: unknown) {
-      maneuverStatus.value = "error";
-      maneuverError.value = error instanceof Error ? error.message : String(error);
-    }
-  }
-
-  function syncManeuverMass(packet: InboundPacket): void {
-    const remaining = Number(packet.remaining_fuel_kg);
-    if (Number.isFinite(remaining)) maneuver.fuelMass = Math.max(0, remaining);
-    const final = isRecord(packet.final_state) ? packet.final_state : {};
-    const finalMass = Number(final.mass_kg);
-    if (Number.isFinite(finalMass)) maneuver.dryMass = Math.max(1, finalMass - maneuver.fuelMass);
-  }
-
-  function handleManeuverEvent(packet: InboundPacket): void {
-    if (packet.type === "command_ack" && maneuverStatus.value === "pending" && packet.command === maneuverPendingCommand.value && packet.ok === false) {
-      maneuverStatus.value = "error";
-      maneuverPendingCommand.value = "";
-      maneuverError.value = String(packet.error || "command was not accepted");
-      return;
-    }
-    if (!["maneuver_plan", "maneuver_commit", "maneuver_complete"].includes(packet.type)) return;
-    maneuverLastResult.value = packet;
-    maneuverPendingCommand.value = "";
-    if (packet.ok === false) {
-      maneuverStatus.value = "error";
-      maneuverError.value = String(packet.error || "maneuver failed");
-    } else if (packet.type === "maneuver_commit") {
-      maneuverStatus.value = "active";
-      maneuverError.value = "";
-      syncManeuverMass(packet);
-    } else if (packet.type === "maneuver_complete") {
-      maneuverStatus.value = "complete";
-      maneuverError.value = "";
-      syncManeuverMass(packet);
-    } else {
-      maneuverStatus.value = "ready";
-      maneuverError.value = "";
-      previewSignature.value = pendingManeuverSignature;
     }
   }
 
@@ -485,7 +316,6 @@ export const useRuntimeStore = defineStore("runtime", () => {
       clearSeekPreview();
       if ("paused" in packet) paused.value = Boolean(packet.paused);
     }
-    handleManeuverEvent(packet);
   }
 
   return {
@@ -495,17 +325,6 @@ export const useRuntimeStore = defineStore("runtime", () => {
     seekInput,
     seekPreview,
     spawn,
-    maneuver,
-    maneuverStatus,
-    maneuverError,
-    maneuverLastResult,
-    maneuverTargets,
-    selectedManeuverTarget,
-    canSendManeuver,
-    canCommitManeuver,
-    maneuverFinalSpeed,
-    maneuverStatusText,
-    gmatCentralBodies: GMAT_CENTRAL_BODIES,
     applyTimingStatus,
     sendRuntimeTiming,
     togglePaused,
@@ -513,9 +332,6 @@ export const useRuntimeStore = defineStore("runtime", () => {
     updateSeekPreviewFromFrame,
     stepRuntime,
     jumpRuntime,
-    ensureManeuverTarget,
-    useFocusForManeuver,
-    sendManeuver,
     sendAddBody,
     sendSetVisual,
     handleEvent,

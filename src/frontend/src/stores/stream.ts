@@ -203,6 +203,10 @@ export const useStreamStore = defineStore("stream", () => {
     postWorker({ type: "set_seek_preview", targetTime });
   }
 
+  function setManeuverPreview(packet: UnknownRecord | null): void {
+    postWorker({ type: "set_maneuver_preview", packet });
+  }
+
   function clearHistory(): void {
     postWorker({ type: "clear_history" });
   }
@@ -270,6 +274,7 @@ export const useStreamStore = defineStore("stream", () => {
     sendCommand,
     configure,
     setSeekPreview,
+    setManeuverPreview,
     clearHistory,
     compactHistory,
     exportState,

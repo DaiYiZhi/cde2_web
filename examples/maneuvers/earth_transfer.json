@@ -1,0 +1,18 @@
+{
+  "schema": "cde2.maneuver-plan.v1",
+  "id": "earth-transfer", "name": "Earth orbit demonstration", "revision": 1,
+  "body_id": "ship", "scene_frame": "Earth-centered demonstration inertial",
+  "segments": [
+    {
+      "id": "prograde-impulse", "kind": "impulse", "start_s": 0,
+      "duration_s": 0, "isp_s": 300, "delta_v_m_s": 20,
+      "direction": { "mode": "frame", "frame": "RTN", "reference_body_id": "earth", "vector": [0, 1, 0] }
+    },
+    {
+      "id": "shaped-burn", "kind": "burn", "start_s": 600,
+      "duration_s": 120, "isp_s": 300,
+      "thrust_curve": [{ "t_s": 0, "thrust_n": 0 }, { "t_s": 30, "thrust_n": 200 }, { "t_s": 90, "thrust_n": 200 }, { "t_s": 120, "thrust_n": 0 }],
+      "direction": { "mode": "frame", "frame": "RTN", "reference_body_id": "earth", "vector": [0, 1, 0] }
+    }
+  ]
+}

@@ -23,8 +23,8 @@ WSL XDG data installation
   content-addressed runnable Python/frontend/Jolt payload
 ```
 
-Windows 还负责浏览器和独立的 GMAT worker。WSL 从不加载 `gmatpy` 或运行
-Windows GMAT executable；它通过 authenticated loopback bridge 调用 GMAT。
+Windows 还负责浏览器和安装版 launcher。原生机动与隔离的预览进程由 WSL
+运行，使用同一个 vendored REBOUND IAS15 环境。
 
 公共工具支持任意本地 Windows 盘符，以及包含空格或 Unicode 的路径。当前
 维护工作站使用 `D:\Code\cde2_web`，这不是 runner 的硬编码要求。
@@ -72,13 +72,13 @@ hash 根据规范化 Windows source path 计算，使不同 clone 不会争用 s
   sync.lock                          cross-process synchronization lock
   playwright/                        pinned Chromium cache
   installed-runtime/
-    operator/config-v3.wsl.json      mutable Operator configuration
+    operator/config-v4.wsl.json      mutable Operator configuration
     runs/ logs/                      process ownership and bounded logs
 ```
 
-旧 v1/v2 Operator config 是只读 migration input。首次采用新 per-checkout state
+旧 v1/v2/v3 Operator config 是只读 migration input。首次采用新 per-checkout state
 时，若旧 state 的 source identity 匹配，runner 最多复制一次用户配置种子；不
-移动、不覆写、不删除旧 shadow/state。v3 persistence 完成后，legacy 文件仍
+移动、不覆写、不删除旧 shadow/state。v4 persistence 完成后，legacy 文件仍
 保留。
 
 ## Immutable WSL installation
@@ -121,8 +121,8 @@ D:\Code\cde2_runtime\
   packages\
 ```
 
-Windows installation record 引用 immutable WSL payload 和 Windows GMAT
-worker，并记录完整文件 hash。host-binding digest 隔离 distro、用户、Conda、
+Windows installation record 引用 immutable WSL payload 和 Windows
+launcher，并记录完整文件 hash。host-binding digest 隔离 distro、用户、Conda、
 state root 和 source provenance，避免同 runtime digest 错接旧环境。
 `-InstallRoot`/`CDE2_INSTALL_ROOT`、`-DataRoot`/`CDE2_DATA_ROOT` 与
 `-TempRoot`/`CDE2_TEMP_ROOT` 可覆盖 Windows install、持久数据和 disposable
@@ -200,7 +200,7 @@ exact-lock project environment。
 
 ## Loopback and process ownership
 
-Operator、Dashboard、JSONL/binary control、Jolt 和 GMAT bridge 都只能绑定
+Operator、Dashboard、JSONL/binary control 和 Jolt 都只能绑定
 `127.0.0.1`：
 
 | Port | Owner |
@@ -211,25 +211,20 @@ Operator、Dashboard、JSONL/binary control、Jolt 和 GMAT bridge 都只能绑�
 | 7780 | JoltConsumer binary listener |
 | 8787 | Operator HTTP/API |
 | 8788 | Dashboard HTTP/WebSocket |
-| 8791 | authenticated Windows GMAT bridge |
 
 未知进程占用端口时，runner 报告具体 owner 并失败；不会切换到 `0.0.0.0`、
 自动换端口或强杀进程。`stop` 依据 runtime digest、run ID、PID/start time 和
-state records 只停止 owned components。兼容的外部 GMAT bridge 可以复用，
-但 CDE2 不取得其生命周期所有权。
+state records 只停止 owned components。
 
-## GMAT token boundary
+## Maneuver persistence and process boundary
 
-Windows token 位于 `%LOCALAPPDATA%\CDE2\config\gmat-bridge.token`，ACL 只允许
-当前用户。worker driver 通过 stdin 同步到所选 WSL 用户的
-`~/.config/cde2/gmat-bridge.token` 并设置 `0600`。
+Portable 方案原子保存在 `<DataRoot>/maneuvers/`；保存或装载不启动运行时，
+执行状态和预览 token 不写入方案。重启后必须重新绑定目标、预览并确认。
+Operator 使用 `config-v4.wsl.json`，迁移时只读旧 v1–v3 配置。
 
-token 绝不进入 argv、URL、logs、build/release manifest、source package 或
-test fixture。不要为排错打印 token。
-
-GMAT runtime、Conda prefix 和 workers 保持在 `%LOCALAPPDATA%\CDE2`；worker
-按 runtime digest 内容寻址。runtime inputs 改变后必须重新 build，旧 worker
-不会被 mutable source 直接执行。
+预览使用独立的 WSL Python 进程；超时或崩溃只清理本次拥有的预测进程。
+实际机动由 streamer 的 IAS15 authority 执行，状态经数据流回传 Dashboard。
+KSP 节点扩展只改草稿，不直接改场景中的实际位置或速度。
 
 ## Recovery principles
 

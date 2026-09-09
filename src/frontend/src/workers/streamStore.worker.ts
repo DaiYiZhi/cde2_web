@@ -1153,6 +1153,9 @@ function rebuildBodiesFromMeta() {
 
 function applyInit(packet: any) {
   state.streamInfo = {
+    stream_instance_id: packet.stream_instance_id,
+    context_revision: packet.context_revision,
+    maneuver_capabilities: packet.maneuver_capabilities,
     units: packet.units,
     G: packet.G,
     position_scale: packet.position_scale,
@@ -1293,7 +1296,6 @@ function handlePacket(packet: any) {
   if (packet.type === "init") applyInit(packet);
   else if (packet.type === "state") applyState(packet);
   else if (packet.type === "future_trails") applyFutureTrails(packet);
-  else if (packet.type === "maneuver_plan" || packet.type === "maneuver_commit" || packet.type === "maneuver_complete") applyManeuverPacket(packet);
   else if (packet.type === "runtime_timing") applyRuntimeTiming(packet);
   else if (packet.type === "runtime_seek") applyRuntimeSeek(packet);
   else if (packet.type === "collision" || packet.type === "command_ack") self.postMessage({ type: "event", event: packet });
@@ -1740,6 +1742,12 @@ function configure(next: any) {
 self.onmessage = (event) => {
   const message = event.data || {};
   if (message.type === "configure") configure(message.config || {});
+  else if (message.type === "set_maneuver_preview") {
+    state.maneuverTrails.clear();
+    if (message.packet) applyManeuverPacket(message.packet);
+    state.version += 1;
+    scheduleViewer(true);
+  }
   else if (message.type === "ingest") ingestText(message.text);
   else if (message.type === "ingest_binary") handleBinaryPacket(message.buffer);
   else if (message.type === "export_state") exportState(message.requestId || null);

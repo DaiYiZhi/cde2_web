@@ -1,6 +1,6 @@
 {
   "name": "cde2-frontend",
-  "version": "1.0.0",
+  "version": "0.1.2",
   "description": "Vue and TypeScript frontend for the CDE2 Dashboard and Operator.",
   "private": true,
   "type": "module",

@@ -146,6 +146,7 @@ class CommandFactory:
         return self._spec("streamer", argv)
 
     def _future_args(self, argv: list[str], config: OperatorConfig, *, include_backend: bool) -> None:
+        argv += ["--input-units", config.streamer.input_units]
         f = config.streamer.future
         argv += [
             "--future-horizon", _number(f.horizon),
@@ -157,27 +158,7 @@ class CommandFactory:
         if include_backend:
             argv += [
                 "--future-backend", f.backend,
-                "--future-gmat-central-body", f.gmat_central_body,
-                "--future-gmat-central-index", str(f.gmat_central_index),
-                "--future-gmat-units", f.gmat_units,
-                "--future-gmat-groups", ",".join(f.gmat_groups) or "ship,probe,debris",
             ]
-        self._gmat_bridge_args(argv, config)
-
-    def _gmat_bridge_args(self, argv: list[str], config: OperatorConfig) -> None:
-        gmat = config.gmat
-        argv += ["--gmat-mode", gmat.mode]
-        if gmat.mode != "bridge":
-            return
-        argv += [
-            "--gmat-bridge-url", gmat.bridge_url,
-            "--gmat-bridge-token-file", self.path(gmat.token_file),
-            "--gmat-health-timeout", _number(gmat.health_timeout_s),
-            "--gmat-future-timeout", _number(gmat.future_timeout_s),
-            "--gmat-finite-burn-timeout", _number(gmat.finite_burn_timeout_s),
-            "--gmat-future-fallback", gmat.future_fallback,
-            "--gmat-expected-version", gmat.expected_version,
-        ]
 
     def jolt(self, config: OperatorConfig) -> CommandSpec:
         c = config.jolt

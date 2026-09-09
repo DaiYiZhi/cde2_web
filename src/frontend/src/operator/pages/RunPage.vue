@@ -19,12 +19,12 @@
     <SectionCard title="完整本地演示" description="按固定端口安全启动 Jolt binary 链与 Dashboard JSONL 链。" accent>
       <div class="op-notice" data-testid="operator-demo-boundary">
         <strong>两条独立数据链</strong>
-        <span>JoltConsumer 从 7780 接收独立 binary stream；Dashboard 从 7777 接收 JSONL。Jolt 碰撞事件目前只显示在 Jolt 日志中，尚未回流 Dashboard 事件面板。GMAT bridge 是可选的外部前置服务。</span>
+        <span>JoltConsumer 从 7780 接收独立 binary stream；Dashboard 从 7777 接收 JSONL。Jolt 碰撞事件目前只显示在 Jolt 日志中，尚未回流 Dashboard 事件面板。原生机动由 REBOUND 数据流执行。</span>
       </div>
       <template #footer>
         <button type="button" class="op-button op-button--primary" :disabled="!config.canRun || Boolean(runtime.acting)" @click="run('workflow.startDemo')">{{ runtime.acting === "workflow.startDemo" ? "编排中…" : "启动完整演示" }}</button>
         <button v-if="runtime.actionAvailable('system.openDashboard')" type="button" class="op-button" :disabled="!runtime.canExecute('system.openDashboard') || Boolean(runtime.acting)" :title="actionHint('system.openDashboard')" @click="runtime.openDashboard()">打开演示 Dashboard</button>
-        <button type="button" class="op-button op-button--danger" :disabled="Boolean(runtime.safetyActing)" title="停止演示工作负载；保留 Operator 和外部 Windows GMAT bridge" @click="run('system.stopAll')">停止演示组件</button>
+        <button type="button" class="op-button op-button--danger" :disabled="Boolean(runtime.safetyActing)" title="停止演示工作负载；保留 Operator" @click="run('system.stopAll')">停止演示组件</button>
       </template>
     </SectionCard>
 
@@ -39,7 +39,7 @@
       <template #footer>
         <button type="button" class="op-button op-button--primary" :disabled="!config.canRun || Boolean(runtime.acting)" @click="run('workflow.startRealtime')">{{ runtime.acting === "workflow.startRealtime" ? "启动中…" : "启动实时可视化" }}</button>
         <button v-if="runtime.actionAvailable('system.openDashboard')" type="button" class="op-button" :disabled="!runtime.canExecute('system.openDashboard') || Boolean(runtime.acting)" :title="actionHint('system.openDashboard')" @click="runtime.openDashboard()">打开 Dashboard</button>
-        <button type="button" class="op-button op-button--danger" :disabled="Boolean(runtime.safetyActing)" title="停止实时工作负载；保留 Operator 和外部 Windows GMAT bridge" @click="run('system.stopAll')">停止实时组件</button>
+        <button type="button" class="op-button op-button--danger" :disabled="Boolean(runtime.safetyActing)" title="停止实时工作负载；保留 Operator" @click="run('system.stopAll')">停止实时组件</button>
       </template>
     </SectionCard>
 

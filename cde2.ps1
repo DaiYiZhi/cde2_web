@@ -16,8 +16,7 @@ param(
     [string]$Config = "Release",
 
     [switch]$Quick,
-    [switch]$NoBrowser,
-    [string]$GmatSource = ""
+    [switch]$NoBrowser
 )
 
 Set-StrictMode -Version 3.0
@@ -26,7 +25,6 @@ $ErrorActionPreference = "Stop"
 $script:Cde2Root = (Resolve-Path -LiteralPath $PSScriptRoot -ErrorAction Stop).ProviderPath
 $script:PowerShellExe = (Get-Process -Id $PID -ErrorAction Stop).Path
 $script:LocalCde2Root = Join-Path $env:LOCALAPPDATA "CDE2"
-$script:ManagedGmatRuntime = Join-Path $script:LocalCde2Root "gmat\R2026a"
 $script:DoctorFailures = 0
 
 function Test-Cde2WindowsPathContains {
@@ -99,25 +97,11 @@ if (-not $PSBoundParameters.ContainsKey("Config") -and -not [string]::IsNullOrWh
     $Config = $env:CDE2_BUILD_CONFIG
 }
 
-# A persistent Windows preference is only a bootstrap source.  Once the
-# managed runtime exists, normal builds validate and reuse it without touching
-# the original ZIP/directory, so moving that source later cannot break CDE2.
-if (
-    -not $PSBoundParameters.ContainsKey("GmatSource") `
-    -and $Action -in @("build", "package") `
-    -and -not (Test-Path -LiteralPath $script:ManagedGmatRuntime -PathType Container)
-) {
-    $GmatSource = [string]$env:CDE2_GMAT_SOURCE
-}
-
 if ($Quick -and $Action -ne "test") {
     throw "-Quick is valid only with 'test'."
 }
 if ($NoBrowser -and $Action -ne "start") {
     throw "-NoBrowser is valid only with 'start'."
-}
-if (-not [string]::IsNullOrWhiteSpace($GmatSource) -and $Action -notin @("build", "package")) {
-    throw "-GmatSource is valid only with 'build' or 'package'."
 }
 if ($Action -eq "package" -and $Config -ne "Release") {
     throw "Source releases always use Release configuration; omit -Config or pass -Config Release."
@@ -248,180 +232,14 @@ function Invoke-WslDev {
     return Invoke-Cde2PowerShellFile -ScriptPath $runner -Arguments $arguments -Capture:$Capture
 }
 
-function Get-GmatWorkerArguments {
-    param(
-        [Parameter(Mandatory = $true)][string]$WorkerAction,
-        [string]$SourceDigest = "",
-        [int]$ExpectedPid = 0,
-        [string]$ResultFile = ""
-    )
-
-    $arguments = @("-Action", $WorkerAction, "-WorkspaceRoot", $script:Cde2Root)
-    if (-not [string]::IsNullOrWhiteSpace($SourceDigest)) {
-        $arguments += @("-SourceDigest", $SourceDigest)
-    }
-    if ($ExpectedPid -gt 0) {
-        $arguments += @("-ExpectedPid", [string]$ExpectedPid)
-    }
-    if (-not [string]::IsNullOrWhiteSpace($GmatSource)) {
-        $arguments += @("-GmatSource", $GmatSource)
-    }
-    if (-not [string]::IsNullOrWhiteSpace($Distro)) {
-        $arguments += @("-Distro", $Distro)
-    }
-    if (-not [string]::IsNullOrWhiteSpace($WslUser)) {
-        $arguments += @("-WslUser", $WslUser)
-    }
-    if (-not [string]::IsNullOrWhiteSpace($ResultFile)) {
-        $arguments += @("-ResultFile", $ResultFile)
-    }
-    return $arguments
-}
-
-function Invoke-GmatWorker {
-    param(
-        [Parameter(Mandatory = $true)][string]$WorkerAction,
-        [string]$SourceDigest = "",
-        [int]$ExpectedPid = 0,
-        [switch]$Capture
-    )
-
-    $worker = Join-Path $script:Cde2Root "tools\gmat\gmat_worker.ps1"
-    if (-not (Test-Path -LiteralPath $worker -PathType Leaf)) {
-        throw "GMAT worker driver is missing: $worker"
-    }
-
-    if ($Capture) {
-        # A started GMAT bridge can inherit the worker host's standard handles.
-        # Managed redirection would then keep capture files locked until that
-        # long-lived descendant exits.  Receive only the worker's bounded JSON
-        # result through its private result-file channel and wait for the
-        # direct PowerShell process without attaching stdout/stderr capture.
-        $captureRoot = Join-Path $script:LocalCde2Root "temp\process-capture"
-        New-Item -ItemType Directory -Force -Path $captureRoot | Out-Null
-        $captureId = [Guid]::NewGuid().ToString("N")
-        $resultPath = Join-Path $captureRoot "$captureId.worker-result.json"
-        $arguments = Get-GmatWorkerArguments `
-            -WorkerAction $WorkerAction `
-            -SourceDigest $SourceDigest `
-            -ExpectedPid $ExpectedPid `
-            -ResultFile $resultPath
-        $hostArguments = @(Get-ChildPowerShellArguments -ScriptPath $worker) + $arguments
-        $process = $null
-        try {
-            $commandLine = ($hostArguments | ForEach-Object {
-                ConvertTo-Cde2ProcessArgument -Value ([string]$_)
-            }) -join ' '
-            $process = Start-Process `
-                -FilePath $script:PowerShellExe `
-                -ArgumentList $commandLine `
-                -WindowStyle Hidden `
-                -PassThru
-            $process.WaitForExit()
-            $process.Refresh()
-            if (-not $process.HasExited) {
-                throw "GMAT worker '$WorkerAction' direct process did not exit after WaitForExit."
-            }
-            $exitCode = [int]$process.ExitCode
-            if ($exitCode -ne 0) {
-                throw "GMAT worker '$WorkerAction' failed with exit code $exitCode."
-            }
-            if (-not (Test-Path -LiteralPath $resultPath -PathType Leaf)) {
-                throw "GMAT worker '$WorkerAction' did not write its result file."
-            }
-            $output = New-Object System.Collections.Generic.List[string]
-            Get-Content -LiteralPath $resultPath -Encoding UTF8 | ForEach-Object {
-                $line = [string]$_
-                $output.Add($line)
-                Write-Host $line
-            }
-            return @($output)
-        }
-        finally {
-            if ($process) { $process.Dispose() }
-            if (Test-Path -LiteralPath $resultPath) {
-                Remove-Item -LiteralPath $resultPath -Force -ErrorAction Stop
-            }
-        }
-    }
-
-    $arguments = Get-GmatWorkerArguments `
-        -WorkerAction $WorkerAction `
-        -SourceDigest $SourceDigest `
-        -ExpectedPid $ExpectedPid
-    return Invoke-Cde2PowerShellFile -ScriptPath $worker -Arguments $arguments
-}
-
-function ConvertFrom-Cde2LastJsonLine {
-    param(
-        [Parameter(Mandatory = $true)][AllowEmptyString()][string[]]$Output,
-        [Parameter(Mandatory = $true)][string]$ExpectedAction
-    )
-
-    for ($index = $Output.Count - 1; $index -ge 0; $index--) {
-        $line = ([string]$Output[$index]).Trim()
-        if (-not $line.StartsWith("{")) { continue }
-        try { $payload = $line | ConvertFrom-Json }
-        catch { continue }
-        if (
-            $payload.PSObject.Properties.Name -contains "action" `
-            -and [string]$payload.action -eq $ExpectedAction
-        ) {
-            return $payload
-        }
-    }
-    throw "GMAT worker did not return its expected '$ExpectedAction' JSON result."
-}
-
-function Start-GmatWorkerLease {
-    param([Parameter(Mandatory = $true)][string]$SourceDigest)
-
-    $output = @(Invoke-GmatWorker -WorkerAction "start" -SourceDigest $SourceDigest -Capture)
-    $lease = ConvertFrom-Cde2LastJsonLine -Output $output -ExpectedAction "start"
-    if ($lease.ok -ne $true -or [string]$lease.sourceDigest -ne $SourceDigest) {
-        throw "GMAT worker start returned a non-ready or mismatched lease."
-    }
-    return $lease
-}
-
-function Stop-GmatWorkerLease {
-    param(
-        [Parameter(Mandatory = $true)]$Lease,
-        [Parameter(Mandatory = $true)][string]$SourceDigest
-    )
-
-    if ($Lease.created -eq $true -and $Lease.owned -eq $true -and [int]$Lease.pid -gt 0) {
-        Invoke-GmatWorker `
-            -WorkerAction "stop" `
-            -SourceDigest $SourceDigest `
-            -ExpectedPid ([int]$Lease.pid)
-    }
-}
-
-function Get-WindowsWorkerPython {
-    $python = Join-Path $script:LocalCde2Root "envs\gmat-worker\python.exe"
-    if (-not (Test-Path -LiteralPath $python -PathType Leaf)) {
-        throw "Windows GMAT worker Python is missing: $python`nFollow docs/windows-wsl-install.md, then rerun .\cde2.ps1 doctor."
-    }
-    return $python
-}
-
 function Get-Cde2ContentDigest {
     param([ValidateSet("source", "runtime")][string]$Kind = "source")
-
-    $python = Get-WindowsWorkerPython
-    $scriptPath = Join-Path $script:Cde2Root "tools\build\source_digest.py"
-    $output = @(& $python -B $scriptPath --root $script:Cde2Root --kind $Kind --digest-only 2>&1)
-    if ($LASTEXITCODE -ne 0) {
-        throw "Could not compute source digest: $($output -join [Environment]::NewLine)"
-    }
-    $digest = ($output | Select-Object -Last 1).ToString().Trim().ToLowerInvariant()
-    if ($digest -notmatch '^[0-9a-f]{64}$') {
-        throw "Source digest tool returned an invalid value: $digest"
-    }
+    # Read-only query through the selected WSL environment; no source sync.
+    $output = @(Invoke-WslDev -DevArguments @("source-digest", "--kind", $Kind) -Capture)
+    $digest = Get-BuildOutputValue -Output $output -Name "source-digest"
+    if ($digest -notmatch '^[0-9a-f]{64}$') { throw "Invalid content digest: $digest" }
     return $digest
 }
-
 function Get-Cde2SourceDigest { return Get-Cde2ContentDigest -Kind "source" }
 
 function Get-Cde2RuntimeInputDigest { return Get-Cde2ContentDigest -Kind "runtime" }
@@ -619,20 +437,14 @@ function Install-Cde2WindowsRuntime {
         [Parameter(Mandatory = $true)][string]$ResolvedDistro,
         [Parameter(Mandatory = $true)][string]$ResolvedWslUser,
         [Parameter(Mandatory = $true)][string]$ResolvedCondaBase,
-        [Parameter(Mandatory = $true)][string]$ResolvedCondaPrefix,
-        [Parameter(Mandatory = $true)][string]$WorkerManifest
+        [Parameter(Mandatory = $true)][string]$ResolvedCondaPrefix
     )
 
     foreach ($value in @($SourceDigest, $RuntimeInputDigest, $RuntimeDigest)) {
         if ($value -notmatch '^[0-9a-f]{64}$') { throw "Cannot install a runtime with an invalid digest: $value" }
     }
-    if (-not (Test-Path -LiteralPath $WorkerManifest -PathType Leaf)) {
-        throw "GMAT worker manifest is missing: $WorkerManifest"
-    }
-    $workerPayload = Get-Content -LiteralPath $WorkerManifest -Raw -Encoding UTF8 | ConvertFrom-Json
-    $workerManifestHash = (Get-FileHash -LiteralPath $WorkerManifest -Algorithm SHA256).Hash.ToLowerInvariant()
     $binding = [ordered]@{
-        schema = "cde2.windows-host-binding.v1"
+        schema = "cde2.windows-host-binding.v2"
         sourceDigest = $SourceDigest
         runtimeInputDigest = $RuntimeInputDigest
         runtimeDigest = $RuntimeDigest
@@ -649,10 +461,6 @@ function Install-Cde2WindowsRuntime {
             condaBase = $ResolvedCondaBase
             condaPrefix = $ResolvedCondaPrefix
         }
-        gmat = [ordered]@{
-            payloadDigest = [string]$workerPayload.payloadDigest
-            manifestSha256 = $workerManifestHash
-        }
     }
     $bindingDigest = Get-Cde2StringSha256 -Value ($binding | ConvertTo-Json -Depth 16 -Compress)
     $configurationRoot = Join-Path $InstallRoot "installations\$Config"
@@ -662,7 +470,7 @@ function Install-Cde2WindowsRuntime {
     if (Test-Path -LiteralPath $recordPath -PathType Leaf) {
         $existing = Get-Content -LiteralPath $recordPath -Raw -Encoding UTF8 | ConvertFrom-Json
         if (
-            $existing.schema -ne "cde2.windows-installation.v1" `
+            $existing.schema -ne "cde2.windows-installation.v2" `
             -or $existing.runtimeDigest -ne $RuntimeDigest `
             -or $existing.bindingDigest -ne $bindingDigest
         ) {
@@ -676,40 +484,13 @@ function Install-Cde2WindowsRuntime {
         try {
             New-Item -ItemType Directory -Path $stage | Out-Null
             $launcher = Join-Path $stage "launcher"
-            $workspace = Join-Path $launcher "workspace"
             Copy-Cde2InstallationFile `
                 -Source (Join-Path $script:Cde2Root "tools\runtime\run.ps1") `
                 -Destination (Join-Path $launcher "run.ps1")
-            foreach ($relative in @(
-                "tools\gmat\download_gmat.py",
-                "tools\gmat\gmat_smoke.py",
-                "tools\gmat\gmat_worker.py",
-                "tools\gmat\gmat_worker.ps1",
-                "tools\build\source_digest.py",
-                "tools\wsl\token-sync.sh",
-                "config\environments\conda-lock-win-64.txt",
-                "config\environments\environment-gmat-worker.yml",
-                "third_party\gmat\R2026a.manifest.json",
-                "CDE2_RELEASE.json"
-            )) {
-                $source = Join-Path $script:Cde2Root $relative
-                if ($relative -eq "CDE2_RELEASE.json" -and -not (Test-Path -LiteralPath $source -PathType Leaf)) { continue }
-                Copy-Cde2InstallationFile -Source $source -Destination (Join-Path $workspace $relative)
-            }
-            Copy-Cde2InstallationFile `
-                -Source (Join-Path $script:Cde2Root "src\cde2\__init__.py") `
-                -Destination (Join-Path $workspace "src\cde2\__init__.py")
-            Copy-Cde2InstallationTree `
-                -Source (Join-Path $script:Cde2Root "src\cde2\gmat_bridge") `
-                -Destination (Join-Path $workspace "src\cde2\gmat_bridge")
-            Copy-Cde2InstallationTree `
-                -Source (Join-Path $script:Cde2Root "src\cde2\runtime") `
-                -Destination (Join-Path $workspace "src\cde2\runtime")
-
             $runtimeManifestWindows = Convert-WslPathToWindows -LinuxPath $WslRuntimeManifest
             Copy-Cde2InstallationFile -Source $runtimeManifestWindows -Destination (Join-Path $stage "runtime-manifest.json")
             $record = [ordered]@{
-                schema = "cde2.windows-installation.v1"
+                schema = "cde2.windows-installation.v2"
                 bindingDigest = $bindingDigest
                 runtimeDigest = $RuntimeDigest
                 runtimeInputDigest = $RuntimeInputDigest
@@ -726,12 +507,6 @@ function Install-Cde2WindowsRuntime {
                     stateRoot = $WslRuntimeState
                     condaBase = $ResolvedCondaBase
                     condaPrefix = $ResolvedCondaPrefix
-                }
-                gmat = [ordered]@{
-                    workerDigest = $RuntimeDigest
-                    payloadDigest = [string]$workerPayload.payloadDigest
-                    workerDirectory = (Split-Path -Parent $WorkerManifest)
-                    workerManifestSha256 = $workerManifestHash
                 }
             }
             Write-Cde2JsonAtomic -Path (Join-Path $stage "installation.json") -Payload $record
@@ -845,14 +620,6 @@ function Write-OrchestratorBuildManifest {
         [Parameter(Mandatory = $true)][string]$InstallationRecord
     )
 
-    $workerManifest = Join-Path $script:LocalCde2Root "workers\$RuntimeDigest\worker-manifest.json"
-    if (-not (Test-Path -LiteralPath $workerManifest -PathType Leaf)) {
-        throw "GMAT build did not create its worker manifest: $workerManifest"
-    }
-    $workerPayload = Get-Content -LiteralPath $workerManifest -Raw -Encoding UTF8 | ConvertFrom-Json
-    if ([string]$workerPayload.sourceDigest -ne $RuntimeDigest) {
-        throw "GMAT worker manifest runtime digest does not match the WSL build."
-    }
     $installationDirectory = Split-Path -Parent $InstallationRecord
     Assert-Cde2WindowsInstallationIntegrity -InstallationRoot $installationDirectory
     $dispatcherPath = Join-Path $InstallRoot "cde2-runtime.ps1"
@@ -870,7 +637,7 @@ function Write-OrchestratorBuildManifest {
     New-Item -ItemType Directory -Force -Path $buildDirectory | Out-Null
     $manifestPath = Join-Path $buildDirectory "build-manifest.json"
     $manifest = [ordered]@{
-        schema = "cde2.orchestrator-build.v2"
+        schema = "cde2.orchestrator-build.v3"
         sourceRoot = $script:Cde2Root
         sourceDigest = $SourceDigest
         runtimeInputDigest = $RuntimeInputDigest
@@ -898,13 +665,6 @@ function Write-OrchestratorBuildManifest {
             checksums = (Join-Path $installationDirectory "SHA256SUMS")
             dispatcher = $dispatcherPath
             dispatcherSha256 = (Get-FileHash -LiteralPath $dispatcherPath -Algorithm SHA256).Hash.ToLowerInvariant()
-        }
-        gmat = [ordered]@{
-            workerDirectory = (Split-Path -Parent $workerManifest)
-            manifestPath = $workerManifest
-            manifestSha256 = (Get-FileHash -LiteralPath $workerManifest -Algorithm SHA256).Hash.ToLowerInvariant()
-            payloadDigest = [string]$workerPayload.payloadDigest
-            runtime = $workerPayload.runtime
         }
     }
     $temporary = "$manifestPath.tmp"
@@ -937,7 +697,7 @@ function Assert-OrchestratorBuildCurrent {
         throw "The selected runtime has no orchestrator manifest. Run: .\cde2.ps1 build -Config $Config"
     }
     $manifest = Get-Content -LiteralPath $manifestPath -Raw -Encoding UTF8 | ConvertFrom-Json
-    if ($manifest.schema -ne "cde2.orchestrator-build.v2" -or
+    if ($manifest.schema -ne "cde2.orchestrator-build.v3" -or
         $manifest.runtimeDigest -ne $runtimeDigest -or
         $manifest.runtimeInputDigest -ne $runtimeInputDigest -or
         $manifest.config -ne $Config -or
@@ -973,7 +733,7 @@ function Assert-OrchestratorBuildCurrent {
     Assert-Cde2WindowsInstallationIntegrity -InstallationRoot $installationDirectory
     $record = Get-Content -LiteralPath $installationRecord -Raw -Encoding UTF8 | ConvertFrom-Json
     if (
-        $record.schema -ne "cde2.windows-installation.v1" `
+        $record.schema -ne "cde2.windows-installation.v2" `
         -or $record.bindingDigest -ne $bindingDigest `
         -or $record.runtimeDigest -ne $runtimeDigest `
         -or $record.runtimeInputDigest -ne $manifest.runtimeInputDigest `
@@ -1004,14 +764,6 @@ function Assert-OrchestratorBuildCurrent {
     if ($dispatcherHash -ne [string]$manifest.installation.dispatcherSha256) {
         throw "The stable runtime dispatcher was modified. Run: .\cde2.ps1 build -Config $Config"
     }
-    $workerManifest = [string]$manifest.gmat.manifestPath
-    if (-not (Test-Path -LiteralPath $workerManifest -PathType Leaf)) {
-        throw "GMAT worker artifact is missing. Run: .\cde2.ps1 build -Config $Config"
-    }
-    $actualWorkerHash = (Get-FileHash -LiteralPath $workerManifest -Algorithm SHA256).Hash.ToLowerInvariant()
-    if ($actualWorkerHash -ne [string]$manifest.gmat.manifestSha256) {
-        throw "GMAT worker manifest was modified. Run: .\cde2.ps1 build -Config $Config"
-    }
     if (-not $SkipWslVerification) {
         # Keep WSL verification progress visible even though Invoke-Cde2Start
         # discards this function's manifest return value with Out-Null.
@@ -1021,17 +773,9 @@ function Assert-OrchestratorBuildCurrent {
 }
 
 function Invoke-Cde2Build {
-    $sourceDigest = Get-Cde2SourceDigest
-    $runtimeInputDigest = Get-Cde2RuntimeInputDigest
     $output = @(Invoke-WslDev -DevArguments @("build", "--config", $Config) -Capture)
-    $builtDigest = Get-BuildOutputValue -Output $output -Name "source-digest"
-    if ($builtDigest -ne $sourceDigest) {
-        throw "Source changed while building (Windows $sourceDigest, WSL $builtDigest). Rerun: .\cde2.ps1 build -Config $Config"
-    }
-    $builtRuntimeInputDigest = Get-BuildOutputValue -Output $output -Name "runtime-input-digest"
-    if ($builtRuntimeInputDigest -ne $runtimeInputDigest) {
-        throw "Runtime inputs changed while building. Rerun: .\cde2.ps1 build -Config $Config"
-    }
+    $sourceDigest = Get-BuildOutputValue -Output $output -Name "source-digest"
+    $runtimeInputDigest = Get-BuildOutputValue -Output $output -Name "runtime-input-digest"
     $runtimeDigest = Get-BuildOutputValue -Output $output -Name "runtime-digest"
     $wslManifest = Get-BuildOutputValue -Output $output -Name "manifest"
     $frontendArtifact = Get-BuildOutputValue -Output $output -Name "frontend-artifact"
@@ -1060,8 +804,6 @@ function Invoke-Cde2Build {
     if ((Get-Cde2RuntimeInputDigest) -ne $runtimeInputDigest) {
         throw "Runtime inputs changed after the WSL build. Rerun: .\cde2.ps1 build -Config $Config"
     }
-    Invoke-GmatWorker -WorkerAction "build" -SourceDigest $runtimeDigest
-    $workerManifest = Join-Path $script:LocalCde2Root "workers\$runtimeDigest\worker-manifest.json"
     $installationRecord = Install-Cde2WindowsRuntime `
         -SourceDigest $sourceDigest `
         -RuntimeInputDigest $runtimeInputDigest `
@@ -1072,8 +814,7 @@ function Invoke-Cde2Build {
         -ResolvedDistro $resolvedDistro `
         -ResolvedWslUser $resolvedWslUser `
         -ResolvedCondaBase $resolvedCondaBase `
-        -ResolvedCondaPrefix $resolvedCondaPrefix `
-        -WorkerManifest $workerManifest
+        -ResolvedCondaPrefix $resolvedCondaPrefix
     Write-OrchestratorBuildManifest `
         -SourceDigest $sourceDigest `
         -RuntimeInputDigest $runtimeInputDigest `
@@ -1162,34 +903,6 @@ function Invoke-Cde2Doctor {
     Add-DoctorCheck "public runner" (Test-Path -LiteralPath (Join-Path $script:Cde2Root "tools\wsl\run.ps1")) "" "Restore tracked tools/wsl/run.ps1."
     Add-DoctorCheck "Git for Windows" ($null -ne (Get-Command git.exe -ErrorAction SilentlyContinue)) "" "Install Git for Windows and reopen PowerShell."
     Add-DoctorCheck "WSL" ($null -ne (Get-Command wsl.exe -ErrorAction SilentlyContinue)) "" "Install WSL2 and one glibc x86_64 distribution."
-    $workerPython = Join-Path $script:LocalCde2Root "envs\gmat-worker\python.exe"
-    Add-DoctorCheck "Windows GMAT Conda environment" (Test-Path -LiteralPath $workerPython -PathType Leaf) $workerPython "Create the exact win-64 lock environment described in docs/windows-wsl-install.md."
-    $gmatRuntime = $script:ManagedGmatRuntime
-    Add-DoctorCheck "GMAT R2026a runtime" (Test-Path -LiteralPath $gmatRuntime -PathType Container) $gmatRuntime ".\cde2.ps1 build -Config $Config -GmatSource <zip-or-directory>"
-    $configuredGmatSource = [string]$env:CDE2_GMAT_SOURCE
-    if (-not [string]::IsNullOrWhiteSpace($configuredGmatSource)) {
-        try {
-            $resolvedGmatSource = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($configuredGmatSource)
-            $sourceExists = (Test-Path -LiteralPath $resolvedGmatSource -PathType Leaf) -or (Test-Path -LiteralPath $resolvedGmatSource -PathType Container)
-            Add-DoctorCheck `
-                "optional GMAT import source" `
-                $sourceExists `
-                $resolvedGmatSource `
-                "Correct or clear the Windows user environment variable CDE2_GMAT_SOURCE; an existing managed runtime remains usable." `
-                -WarningOnly
-        }
-        catch {
-            Add-DoctorCheck `
-                "optional GMAT import source" `
-                $false `
-                $configuredGmatSource `
-                "Correct or clear the Windows user environment variable CDE2_GMAT_SOURCE; an existing managed runtime remains usable." `
-                -WarningOnly
-        }
-    }
-    $token = Join-Path $script:LocalCde2Root "config\gmat-bridge.token"
-    Add-DoctorCheck "GMAT token" (Test-Path -LiteralPath $token -PathType Leaf) $token "Run the documented GMAT worker preparation, then rerun doctor."
-
     $doctorDigest = ""
     try {
         $doctorManifest = Assert-OrchestratorBuildCurrent -SkipWslVerification
@@ -1197,27 +910,16 @@ function Invoke-Cde2Doctor {
         Add-DoctorCheck "current immutable build" $true ([string]$doctorManifest.installation.record)
     }
     catch {
-        Add-DoctorCheck "current immutable build" $false $_.Exception.Message "Complete the Windows GMAT environment, then run .\cde2.ps1 build -Config $Config"
+        Add-DoctorCheck "current immutable build" $false $_.Exception.Message "Run .\cde2.ps1 build -Config $Config"
     }
 
-    foreach ($port in @(7777, 7778, 7779, 7780, 8787, 8788, 8791)) {
+    foreach ($port in @(7777, 7778, 7779, 7780, 8787, 8788)) {
         $owner = Get-LoopbackPortOwnerDetail -Port $port
         $occupied = -not [string]::IsNullOrWhiteSpace($owner)
         if (-not $occupied) { $owner = "available" }
         Add-DoctorCheck "loopback port $port" (-not $occupied) $owner ".\cde2.ps1 stop; if still occupied, inspect $owner before retrying"
     }
 
-    try {
-        if ($doctorDigest) {
-            Invoke-GmatWorker -WorkerAction "doctor" -SourceDigest $doctorDigest
-        }
-        else {
-            throw "No current runtime is installed. Run .\cde2.ps1 build."
-        }
-    }
-    catch {
-        Add-DoctorCheck "GMAT worker doctor" $false $_.Exception.Message "Follow docs/windows-wsl-install.md section 'GMAT R2026a'."
-    }
     try {
         Invoke-WslDev -DevArguments @("doctor", "--profile", "wsl")
     }
@@ -1232,26 +934,14 @@ function Invoke-Cde2Doctor {
 
 function Invoke-Cde2Test {
     # dev.py test performs the WSL manifest/artifact verification in the same
-    # prepare/sync pass as the tests. The Windows sidecar is checked here.
+    # prepare/sync pass as the tests. The Windows installation is checked here.
     $buildManifest = Assert-OrchestratorBuildCurrent -SkipWslVerification
     if ($Quick) {
         Invoke-WslDev -DevArguments @("test", "--config", $Config, "--quick")
         return
     }
-    $digest = [string]$buildManifest.runtimeDigest
-    $gmatLease = $null
-    try {
-        $gmatLease = Start-GmatWorkerLease -SourceDigest $digest
-        Invoke-WslDev -DevArguments @("test", "--config", $Config, "--full")
-        Invoke-GmatWorker -WorkerAction "test" -SourceDigest $digest
-    }
-    finally {
-        if ($gmatLease) {
-            try { Stop-GmatWorkerLease -Lease $gmatLease -SourceDigest $digest } catch { Write-Warning $_ }
-        }
-    }
+    Invoke-WslDev -DevArguments @("test", "--config", $Config, "--full")
 }
-
 function ConvertTo-Cde2ProcessArgument {
     param([AllowEmptyString()][string]$Value)
 
@@ -1404,24 +1094,6 @@ function Convert-WindowsPathToWsl {
     return [string]$converted[0]
 }
 
-function Resolve-Cde2WindowsConda {
-    $command = Get-Command conda.exe -ErrorAction SilentlyContinue
-    if ($command) { return $command.Source }
-    $candidates = New-Object System.Collections.Generic.List[string]
-    if ($env:ProgramData) {
-        $candidates.Add((Join-Path $env:ProgramData "anaconda3\Scripts\conda.exe"))
-        $candidates.Add((Join-Path $env:ProgramData "miniconda3\Scripts\conda.exe"))
-    }
-    if ($env:USERPROFILE) {
-        $candidates.Add((Join-Path $env:USERPROFILE "anaconda3\Scripts\conda.exe"))
-        $candidates.Add((Join-Path $env:USERPROFILE "miniconda3\Scripts\conda.exe"))
-    }
-    foreach ($candidate in $candidates) {
-        if (Test-Path -LiteralPath $candidate -PathType Leaf) { return $candidate }
-    }
-    throw "A Windows conda.exe is required for fresh-prefix unpacked release verification."
-}
-
 function Invoke-Cde2ReleaseEnvironmentHelper {
     param(
         [Parameter(Mandatory = $true)][string]$WorkspaceRoot,
@@ -1467,9 +1139,7 @@ function Invoke-ExtractedReleaseVerification {
     $previousLocalAppData = [string]$env:LOCALAPPDATA
     $previousWslCondaPrefix = [string]$env:CDE2_WSL_CONDA_PREFIX
     $previousWslInstallRoot = [string]$env:CDE2_WSL_INSTALL_ROOT
-    $temporaryTokenMayHaveBeenSynced = $false
     $verificationFailure = $null
-    $tokenRestoreFailure = $null
     try {
         Expand-Archive -LiteralPath $ArchivePath -DestinationPath $verificationParent -Force
         $releaseRoot = Join-Path $verificationParent "cde2_web-$Tag"
@@ -1517,20 +1187,12 @@ function Invoke-ExtractedReleaseVerification {
 
         $temporaryLocalAppData = Join-Path $verificationParent "Local App Data"
         New-Item -ItemType Directory -Force -Path $temporaryLocalAppData | Out-Null
-        $temporaryWindowsPrefix = Join-Path $temporaryLocalAppData "CDE2\envs\gmat-worker"
-        $windowsConda = Resolve-Cde2WindowsConda
-        & $windowsConda create --yes --prefix $temporaryWindowsPrefix --file (Join-Path $releaseRoot "config\environments\conda-lock-win-64.txt")
-        if ($LASTEXITCODE -ne 0) {
-            throw "Fresh Windows GMAT worker Conda prefix creation failed with exit code $LASTEXITCODE."
-        }
         $env:LOCALAPPDATA = $temporaryLocalAppData
 
         Invoke-Cde2PowerShellFile -ScriptPath $releaseRunner -Arguments (@("version") + $common)
-        $installedGmat = Join-Path $script:LocalCde2Root "gmat\R2026a"
-        $temporaryTokenMayHaveBeenSynced = $true
         Invoke-Cde2PowerShellFile `
             -ScriptPath $releaseRunner `
-            -Arguments (@("build", "-GmatSource", $installedGmat) + $common)
+            -Arguments (@("build") + $common)
         Invoke-Cde2PowerShellFile -ScriptPath $releaseRunner -Arguments (@("doctor") + $common)
         Invoke-Cde2PowerShellFile -ScriptPath $releaseRunner -Arguments (@("test") + $common)
         $startStdout = Join-Path $verificationParent "start-smoke.stdout.log"
@@ -1606,10 +1268,6 @@ function Invoke-ExtractedReleaseVerification {
         else {
             $env:CDE2_WSL_INSTALL_ROOT = $previousWslInstallRoot
         }
-        if ($temporaryTokenMayHaveBeenSynced) {
-            try { Invoke-GmatWorker -WorkerAction "sync-token" }
-            catch { $tokenRestoreFailure = $_ }
-        }
         try {
             Invoke-Cde2ReleaseEnvironmentHelper `
                 -WorkspaceRoot $script:Cde2Root `
@@ -1625,13 +1283,7 @@ function Invoke-ExtractedReleaseVerification {
         }
     }
     if ($verificationFailure) {
-        if ($tokenRestoreFailure) {
-            Write-Warning "The original WSL GMAT token could not be restored: $tokenRestoreFailure"
-        }
         throw $verificationFailure
-    }
-    if ($tokenRestoreFailure) {
-        throw "Unpacked release verification passed, but the original WSL GMAT token could not be restored: $tokenRestoreFailure"
     }
 }
 
@@ -1720,13 +1372,18 @@ function Invoke-Cde2Package {
             throw "Source changed during the release gate. Rerun package from a clean tag."
         }
 
-        $python = Get-WindowsWorkerPython
-        $packager = Join-Path $script:Cde2Root "tools\release\package_source.py"
         New-Item -ItemType Directory -Force -Path $stageRoot | Out-Null
-        & $python $packager --root $script:Cde2Root --version $tag --package-root $stageRoot
-        if ($LASTEXITCODE -ne 0) {
-            throw "Deterministic source packaging failed with exit code $LASTEXITCODE."
-        }
+        $sourceTar = Join-Path $stageRoot "source.tar"
+        & git.exe -C $script:Cde2Root archive --format=tar --output=$sourceTar HEAD
+        if ($LASTEXITCODE -ne 0) { throw "Windows git archive failed." }
+        $sourceTarHash = (Get-FileHash -LiteralPath $sourceTar -Algorithm SHA256).Hash.ToLowerInvariant()
+        Invoke-WslDev -DevArguments @(
+            "package-source", "--version", $tag,
+            "--package-root", (Convert-WindowsPathToWsl -WindowsPath $stageRoot),
+            "--source-tar", (Convert-WindowsPathToWsl -WindowsPath $sourceTar),
+            "--source-tar-sha256", $sourceTarHash
+        )
+        Remove-Item -LiteralPath $sourceTar
         $archive = Join-Path $stageRoot "CDE2-Source-$tag.zip"
         Invoke-ExtractedReleaseVerification -ArchivePath $archive -Tag $tag
         $packageRoot = Join-Path $InstallRoot "packages"

@@ -1,0 +1,235 @@
+# 原生机动与可视化节点接口
+
+原生机动由 `src/cde2/maneuvers/` 实现，使用 vendored REBOUND IAS15。
+该模块负责推力、燃料、方向、事件边界和方案版本；轨道数值积分仍由 REBOUND
+完成。当前支持三自由度质点飞行，不计算姿态转动惯量、发动机响应延迟或自动
+轨道优化。GMAT 已退出 CDE2 的运行、环境、构建、测试和源码发布依赖。
+
+## 从地球轨道示例开始
+
+先从 Windows 源码根执行公共工作流：
+
+```powershell
+.\cde2.ps1 doctor
+.\cde2.ps1 build
+.\cde2.ps1 test
+.\cde2.ps1 start
+```
+
+默认完整演示继续使用无量纲 `many_body_100.bin`。进行物理机动时，在
+Operator 中停止当前工作负载，打开组件配置，选择：
+
+| 设置 | 值 |
+|---|---|
+| Streamer source | REBOUND |
+| REBOUND input | `examples/inputs/maneuver_earth_orbit.json` |
+| Integrator | `ias15` |
+| Input units | `auto` |
+| t end | 至少 `3600` 秒 |
+| Future backend | `native` |
+| Time scale | 首次试用建议 `1` |
+
+保存配置，启动使用当前配置的用户工作流，然后打开 Dashboard。
+“完整演示”动作使用固定示例，不采用这里的用户输入。
+
+1. 在机动面板选择 `ship`，点击“暂停并规划”，等待运行时确认暂停。
+2. 展开“保存与装载方案”，导入
+   [earth_transfer.json](../examples/maneuvers/earth_transfer.json)。
+3. 检查参考天体 `earth`、方案时序和方向，点击“预览 Preview”。
+4. 查看预测轨迹、节点数与结束燃料，点击“确认执行”。
+5. 恢复时间推进，观察运行时回传的位置、速度、当前推力与剩余燃料。
+
+示例包括一次 20 m/s 的顺轨脉冲，以及偏移 600 秒开始、持续 120 秒的梯形
+推力燃烧。示例飞船干质量 850 kg、燃料 100 kg，REBOUND 引力质量为零。
+恒星、行星和大型 Rail 本体不能作为可机动目标；动态飞船可以。
+
+## 单位与方向
+
+机动计划统一使用米、秒、千克、牛顿和秒比冲，标准重力常数
+`g0 = 9.80665 m/s²`。输入轨道可以使用 cm、m 或 km；相应速度必须是
+cm/s、m/s 或 km/s，时间为秒，质量为 kg。
+
+`streamer.inputUnits` 支持 `auto/cm/m/km`。auto 读取输入 metadata；
+显式选择与 metadata 冲突时拒绝机动。界面距离单位、`positionScale` 和
+Three.js 相机缩放只影响显示，不决定推力或 Δv 的物理单位。无量纲演示
+不能靠改变显示单位获得物理含义。
+
+| 方向模式 | 合同 |
+|---|---|
+| 轨道参考系 | 只使用 RTN 或 VNB，指定参考天体，积分子步实时重算轨道局部轴 |
+| 绝对方向向量 | 在计划的 `scene_frame` 惯性系中保持方向 |
+| 绝对空间目标点 | `point_m` 为固定惯性坐标点，随飞船运动重算指向 |
+| 方向曲线 | 在惯性系、RTN 或 VNB 中定义单位方向关键帧，关键帧之间作球面插值 |
+
+RTN 的 X/Y/Z 分别为径向 R、顺轨 T、轨道法向 N；VNB 的 X/Y/Z 分别为
+速度 V、轨道法向 N、副法向 B。退化轨道轴、零方向、目标点与飞船重合会
+返回错误。相邻方向恰好反向时必须增加中间关键帧，以明确转动路径。
+
+推力关键帧之间线性插值。燃料用曲线的解析积分
+`∫T dt / (Isp × g0)` 核算；脉冲使用火箭方程核算耗油。
+积分回调只计算瞬时加速度，不能在 IAS15 试探子步中重复扣油。
+节点、推力/方向关键帧和修改生效时刻都是明确的积分边界。
+
+## 计划、预约与修改
+
+方案 schema 是 `cde2.maneuver-plan.v1`：
+
+```json
+{
+  "schema": "cde2.maneuver-plan.v1",
+  "id": "transfer-1",
+  "name": "顺轨抬升",
+  "revision": 1,
+  "body_id": "ship",
+  "scene_frame": "Earth-centered demonstration inertial",
+  "segments": [{
+    "id": "node-1",
+    "kind": "impulse",
+    "start_s": 0,
+    "duration_s": 0,
+    "isp_s": 300,
+    "delta_v_m_s": 20,
+    "direction": {
+      "mode": "frame",
+      "frame": "RTN",
+      "reference_body_id": "earth",
+      "vector": [0, 1, 0]
+    }
+  }]
+}
+```
+
+每个机动段有稳定 ID。段之间的空隙是无推力滑行；支持最多 128 段，每条曲线
+最多 256 个关键帧。段按开始偏移排列且不能重叠。一个飞船同一时刻只有一个
+活动方案，多个飞船可以分别执行自己的方案。脉冲是零时长事件，燃烧段必须
+有正时长，输入方案必须能由可用燃料和仿真/Rail 时间覆盖完整执行。
+
+暂停规划使用当前运行时刻作为生效时刻。运行中预约使用未来仿真秒作为
+`effective_time_s`，应给预览与人工确认留下足够时间；加速倍率越大，
+需要留出的仿真时间越长。
+
+运行中修改使用“编辑生效后的剩余计划”。新草稿保持方案 ID，revision
+增加 1，并截取生效时刻之后的曲线。预览和编辑期间旧方案继续执行。
+确认后旧方案仍执行到指定未来边界，再切换为新版本。已经花费的燃料、
+施加的脉冲和执行历史不可被新草稿撤销。一个目标同时最多有一次已确认、
+尚未生效的修改。终止机动立即停止后续推力和待执行事件，但不撤销既有 Δv。
+
+## 控制协议
+
+Dashboard 通过 `useStreamStore().sendCommand()` 发送下列字段，经
+Dashboard 命令通道转发给拥有动态实体的 streamer：
+
+```json
+{
+  "type": "command",
+  "target": "streamer",
+  "command": "maneuver.preview",
+  "request_id": "unique-request-id",
+  "stream_instance_id": "runtime-instance-id",
+  "body_id": "ship",
+  "effective_time_s": 120,
+  "replace_active": false,
+  "horizon_s": 3600,
+  "samples": 256,
+  "plan": {}
+}
+```
+
+上例 `plan` 必须替换为完整方案。预览先返回 `queued: true`，完成后返回
+同一 request_id 的 `maneuver_result`。成功结果包含 `preview_token`、
+`context_revision`、计划 ID/revision、SI 轨迹、节点和预计结束状态。
+samples 范围为 2–8192，所有天体合计最多 262144 个预览位置点，预测超时
+为 30 秒；超限时缩短时域或降低采样数。
+
+| 命令 | 行为 |
+|---|---|
+| `maneuver.status` | 查询实例、能力、仿真时间和飞船实际执行状态 |
+| `maneuver.preview` | 隔离进程中预测完整候选；不修改实际飞船 |
+| `maneuver.commit` | 用 preview_token 确认新方案 |
+| `maneuver.update` | 用 replace_active 预览的 token 确认未来修改 |
+| `maneuver.abort` | 终止目标的活动方案与待生效修改 |
+| `maneuver.save/list/load` | 保存、列出或装载方案文件；不点火 |
+
+确认只携带 token、body_id 和相关请求/实例字段；运行时以预览中保留的完整
+方案为准。request_id 重试具有幂等性，同一 ID 改变内容会被拒绝。
+实例变化、拓扑/控制上下文变化使预览失效。晚于生效时间的确认返回
+`preview_expired`，不能悄悄把点火时间移到“现在”。
+
+主要拒绝码包括 `units_required`、`units_conflict`、
+`integrator_required`、`ineligible_target`、`frame_mismatch`、
+`time_coverage`、`stale_preview`、`preview_expired`、
+`revision_conflict`、`revision_pending` 和预测失败/超时。
+错误回复保留请求、目标和实例关联信息，前端不得接受不匹配的预览结果。
+
+实际状态通过 `maneuver_state` 和普通位置/速度数据帧回传；执行完成、失败、
+终止通过 `maneuver_event` 回传。连接中断后清除本地 token，重连查询状态，
+不自动重发结果不明的确认。关闭 Dashboard 不会自动终止已确认的运行时机动。
+
+## 保存与迁移
+
+保存文件在 `<DataRoot>/maneuvers/<plan-id>.json`，用临时文件、fsync 和
+原子替换完成；单文件最多 1 MiB。它只保存可移植方案，不保存运行时 token、
+自动点火时间、进程身份或继续执行指令。重启后装载为草稿，需要重新选择
+运行时目标、绑定惯性系、预览并确认。
+
+Operator 提供经过本地会话鉴权的文件接口，工作流停止时也可使用：
+
+- GET `/api/operator/v1/maneuvers/plans`
+- GET `/api/operator/v1/maneuvers/plans/{plan_id}`
+- PUT `/api/operator/v1/maneuvers/plans/{plan_id}`
+
+Operator 配置使用 `operator/config-v4.wsl.json`。旧 v1–v3 文件只读迁移，
+旧 GMAT 配置不带入 v4；显式 `future.gmatUnits` 转换为
+`streamer.inputUnits`，future backend 统一为 native。v3 自选 WSL 路径与
+可移植设置保留。旧安装、环境和凭据不会自动删除。
+
+## KSP 式节点扩展
+
+正式入口是
+[`ManeuverEditorPort`](../src/frontend/src/types/maneuvers.ts)，实现由
+[`useManeuversStore().editor`](../src/frontend/src/stores/maneuvers.ts)
+提供。表单和未来的三维节点手柄共享同一份草稿，不各自保留第二份执行状态。
+
+```ts
+const editor = useManeuversStore().editor;
+const unsubscribe = editor.subscribe((snapshot) => {
+  // snapshot.plan / effectiveTimeS / nodes / preview / canConfirm
+  // 将 SI 位置变换到当前视图坐标后绘制，不写实际飞船位置。
+});
+
+editor.beginGesture();
+const id = editor.addNode(1200, "impulse"); // 绝对仿真秒
+editor.setNodeDeltaV(id, { radial: 0, prograde: 20, normal: 0 }, "earth");
+editor.setNodeTime(id, 1230);
+editor.endGesture(); // cancelGesture() 恢复拖拽前的草稿和选中节点
+
+editor.preview();   // 异步预览
+// 用户检查后：
+editor.confirm();
+unsubscribe();
+```
+
+节点投影包含稳定 `node_id/segment_id/plan_id/revision`、
+`time_s`、`position_m`、`velocity_m_s`、惯性方向、
+可选 RTN 基底、Δv、持续时间和可编辑能力。预览节点位置对应事件开始位置，
+由后端预测得到；草稿变化后必须重新预览才能得到新的轨迹位置。
+`snapshot()` 返回独立副本，消费者修改它不会改变 store。
+
+接口还支持选中/删除节点、完整方向设置、手势取消和中止机动。RTN Δv
+手柄用于脉冲，有限燃烧使用方向和推力曲线。渲染器负责拾取、显示坐标变换、
+轨道线插值和手柄绘制；拖拽只修改草稿，确认仍走原有运行时协议。
+本次交付保留并验证接口，完整 Three.js 三维 gizmo 是后续 UI 工作。
+
+## 验收合同
+
+完整 `cde2.ps1 test` 同时执行既有 Jolt/Playwright 门禁和原生机动验收：
+
+- 解析火箭方程、曲线燃料和单位换算；
+- 地球轨道一小时、不同输出步长的预览/实际执行偏差小于 0.1 m 和 1e-4 m/s；
+- REBOUND/Rail 真实 TCP 暂停规划、运行中预约、确认、未来修改边界与燃料；
+- 过期、重复、乱序或目标不符的确认；预览进程崩溃后实际运行继续；
+- 100 次连续预览、提交、执行并回收预测进程；
+- 浏览器表单、错误恢复、断线处理、节点 ID/时间/RTN Δv 与手势取消。
+
+这些测试缺失或被跳过都不能满足完整门禁。`test -Quick` 是编辑循环检查，
+不替代完整测试。

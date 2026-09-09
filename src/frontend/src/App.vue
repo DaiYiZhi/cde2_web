@@ -216,7 +216,7 @@ watch(() => stream.tableFrame, (frame) => {
   workspace.applyStreamInfo(frame.streamInfo);
   workspace.pruneCatalogState();
   runtime.applyTimingStatus(frame.runtimeTiming, false);
-  runtime.ensureManeuverTarget();
+
   if (runtime.seekInput) runtime.refreshSeekPreview();
 });
 

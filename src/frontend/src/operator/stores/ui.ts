@@ -1,7 +1,7 @@
 import { defineStore } from "pinia";
 import type { OperatorRoute } from "../types";
 
-const ROUTES: OperatorRoute[] = ["run", "jolt", "ephemeris", "gmat", "components"];
+const ROUTES: OperatorRoute[] = ["run", "jolt", "ephemeris", "components"];
 const routeFromHash = (): OperatorRoute => {
   const route = window.location.hash.slice(1).split(/[?&]/)[0] as OperatorRoute;
   return ROUTES.includes(route) ? route : "run";

@@ -71,7 +71,7 @@ function Assert-Cde2InstallationChecksums {
 Assert-Cde2InstallationChecksums -RecordPath $InstallationRecord
 
 $record = Get-Content -LiteralPath $InstallationRecord -Raw -Encoding UTF8 | ConvertFrom-Json
-if ($record.schema -ne "cde2.windows-installation.v1") {
+if ($record.schema -ne "cde2.windows-installation.v2") {
     throw "Unsupported CDE2 installation record: $InstallationRecord"
 }
 $runtimeDigest = [string]$record.runtimeDigest
@@ -112,8 +112,6 @@ if (-not $StateRoot.StartsWith('/') -or $StateRoot.StartsWith('/mnt/', [StringCo
 $condaBase = [string]$record.wsl.condaBase
 $condaPrefix = [string]$record.wsl.condaPrefix
 $runtimeScript = "$payloadRoot/tools/runtime.sh"
-$workerDigest = [string]$record.gmat.workerDigest
-if ([string]::IsNullOrWhiteSpace($workerDigest)) { $workerDigest = $runtimeDigest }
 
 function ConvertTo-Cde2NativeArgument {
     param([AllowEmptyString()][string]$Value)
@@ -210,102 +208,6 @@ function Invoke-Cde2RuntimeWsl {
     }
 }
 
-function Get-Cde2WorkerArguments {
-    param(
-        [Parameter(Mandatory = $true)][string]$WorkerAction,
-        [string]$ResultFile = ""
-    )
-
-    $workerWorkspace = Join-Path $PSScriptRoot "workspace"
-    $workerDriver = Join-Path $workerWorkspace "tools\gmat\gmat_worker.ps1"
-    if (-not (Test-Path -LiteralPath $workerDriver -PathType Leaf)) {
-        throw "The installed GMAT worker driver is missing: $workerDriver"
-    }
-    $arguments = @(
-        "-NoLogo", "-NoProfile"
-    )
-    $powerShellExe = (Get-Process -Id $PID -ErrorAction Stop).Path
-    if ($powerShellExe.EndsWith("powershell.exe", [StringComparison]::OrdinalIgnoreCase)) {
-        $arguments += @("-ExecutionPolicy", "Bypass")
-    }
-    $arguments += @(
-        "-File", $workerDriver,
-        "-Action", $WorkerAction,
-        "-WorkspaceRoot", $workerWorkspace,
-        "-SourceDigest", $workerDigest
-    )
-    if (-not [string]::IsNullOrWhiteSpace($Distro)) { $arguments += @("-Distro", $Distro) }
-    if (-not [string]::IsNullOrWhiteSpace($WslUser)) { $arguments += @("-WslUser", $WslUser) }
-    if (-not [string]::IsNullOrWhiteSpace($ResultFile)) { $arguments += @("-ResultFile", $ResultFile) }
-    return [pscustomobject]@{ Executable = $powerShellExe; Arguments = $arguments }
-}
-
-function Invoke-Cde2Worker {
-    param(
-        [Parameter(Mandatory = $true)][ValidateSet("doctor", "start", "stop")][string]$WorkerAction,
-        [switch]$Capture
-    )
-
-    if ($Capture) {
-        # The GMAT bridge can inherit its launcher's stdout/stderr handles.
-        # Do not attach managed capture pipes or Start-Process redirection to
-        # that process tree.  The worker writes its bounded, non-secret lease
-        # to a private result file while this launcher waits only for the
-        # direct worker process.
-        $captureRoot = Join-Path $env:LOCALAPPDATA "CDE2\temp\process-capture"
-        New-Item -ItemType Directory -Force -Path $captureRoot | Out-Null
-        $captureId = [Guid]::NewGuid().ToString("N")
-        $resultPath = Join-Path $captureRoot "$captureId.worker-result.json"
-        $command = Get-Cde2WorkerArguments -WorkerAction $WorkerAction -ResultFile $resultPath
-        $process = $null
-        try {
-            $commandLine = @($command.Arguments | ForEach-Object {
-                ConvertTo-Cde2NativeArgument -Value ([string]$_)
-            }) -join ' '
-            $process = Start-Process `
-                -FilePath $command.Executable `
-                -ArgumentList $commandLine `
-                -WindowStyle Hidden `
-                -PassThru
-            $process.WaitForExit()
-            $process.Refresh()
-            if (-not $process.HasExited) {
-                throw "GMAT worker '$WorkerAction' direct process did not exit after WaitForExit."
-            }
-            $exitCode = [int]$process.ExitCode
-            if ($exitCode -ne 0) { throw "GMAT worker '$WorkerAction' failed with exit code $exitCode." }
-            if (-not (Test-Path -LiteralPath $resultPath -PathType Leaf)) {
-                throw "GMAT worker '$WorkerAction' did not write its result file."
-            }
-            $output = New-Object System.Collections.Generic.List[string]
-            Get-Content -LiteralPath $resultPath -Encoding UTF8 | ForEach-Object {
-                $line = [string]$_
-                $output.Add($line)
-                Write-Host $line
-            }
-            return @($output)
-        }
-        finally {
-            if ($process) { $process.Dispose() }
-            Remove-Item -LiteralPath $resultPath -Force -ErrorAction SilentlyContinue
-        }
-    }
-    $command = Get-Cde2WorkerArguments -WorkerAction $WorkerAction
-    & $command.Executable @($command.Arguments)
-    if ($LASTEXITCODE -ne 0) { throw "GMAT worker '$WorkerAction' failed with exit code $LASTEXITCODE." }
-}
-
-function Get-Cde2WorkerLease {
-    $output = @(Invoke-Cde2Worker -WorkerAction "start" -Capture)
-    for ($index = $output.Count - 1; $index -ge 0; $index--) {
-        $line = ([string]$output[$index]).Trim()
-        if (-not $line.StartsWith('{')) { continue }
-        try { $candidate = $line | ConvertFrom-Json } catch { continue }
-        if ($candidate.action -eq "start" -and $candidate.ok -eq $true) { return $candidate }
-    }
-    throw "The installed GMAT worker did not return a valid start lease."
-}
-
 function Read-Cde2Log {
     param([Parameter(Mandatory = $true)][string]$Path)
     if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) { return "" }
@@ -343,13 +245,11 @@ function Invoke-Cde2InstalledDoctor {
     if (-not (Get-Command wsl.exe -ErrorAction SilentlyContinue)) { throw "WSL is unavailable." }
     New-Item -ItemType Directory -Force -Path $DataRoot, $TempRoot, $EphemerisRoot, (Join-Path $EphemerisRoot "kernels") | Out-Null
     Invoke-Cde2RuntimeWsl -RuntimeAction "doctor"
-    Invoke-Cde2Worker -WorkerAction "doctor"
     Write-Host "[doctor] installed runtime is ready" -ForegroundColor Green
 }
 
 function Invoke-Cde2InstalledStart {
     New-Item -ItemType Directory -Force -Path $DataRoot, $TempRoot, $EphemerisRoot, (Join-Path $EphemerisRoot "kernels") | Out-Null
-    $lease = $null
     $process = $null
     $runId = [Guid]::NewGuid().ToString("N")
     $logRoot = Join-Path $env:LOCALAPPDATA "CDE2\logs\runtime"
@@ -358,7 +258,6 @@ function Invoke-Cde2InstalledStart {
     $stderrPath = Join-Path $logRoot "$runtimeDigest-$runId.stderr.log"
     $removeLogs = $false
     try {
-        $lease = Get-Cde2WorkerLease
         $wslArguments = Get-Cde2RuntimeArguments -RuntimeAction "start" -RunId $runId
         $commandLine = ($wslArguments | ForEach-Object { ConvertTo-Cde2NativeArgument ([string]$_) }) -join ' '
         $process = Start-Process `
@@ -408,9 +307,6 @@ function Invoke-Cde2InstalledStart {
                 if (-not $process.HasExited) { Stop-Process -Id $process.Id -Force -ErrorAction SilentlyContinue }
             }
         }
-        if ($lease -and $lease.created -eq $true -and $lease.owned -eq $true) {
-            try { Invoke-Cde2Worker -WorkerAction "stop" } catch { Write-Warning $_ }
-        }
         if ($removeLogs) {
             Remove-Item -LiteralPath $stdoutPath, $stderrPath -Force -ErrorAction SilentlyContinue
         }
@@ -423,7 +319,6 @@ function Invoke-Cde2InstalledStart {
 function Invoke-Cde2InstalledStop {
     $failures = New-Object System.Collections.Generic.List[string]
     try { Invoke-Cde2RuntimeWsl -RuntimeAction "stop" } catch { $failures.Add($_.Exception.Message) }
-    try { Invoke-Cde2Worker -WorkerAction "stop" } catch { $failures.Add($_.Exception.Message) }
     if ($failures.Count -ne 0) {
         throw "One or more installed CDE2 components could not be stopped:`n  $($failures -join "`n  ")"
     }

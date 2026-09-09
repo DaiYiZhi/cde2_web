@@ -580,232 +580,6 @@ def test_cancelled_config_commit_keeps_disk_and_memory_in_sync(tmp_path: Path) -
     asyncio.run(scenario())
 
 
-def test_gmat_service_refresh_caches_and_coalesces_concurrent_requests(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    async def scenario() -> None:
-        controller = OperatorController(ROOT, config_path=tmp_path / "config.json")
-        calls = {"health": 0, "version": 0}
-
-        class FakeClient:
-            def health(self):
-                calls["health"] += 1
-                # Keep the first probe in flight long enough for all force
-                # callers to queue behind the same single-flight refresh.
-                time.sleep(0.05)
-                return SimpleNamespace(ready=True, queue_depth=2, generation=4)
-
-            def version(self):
-                calls["version"] += 1
-                return SimpleNamespace(
-                    protocol_version="1",
-                    worker_version="worker-test",
-                    gmat_release="R2026a",
-                    source_revision="same-revision",
-                    capabilities=(
-                        "health",
-                        "version",
-                        "future_prediction",
-                        "finite_burn",
-                    ),
-                )
-
-        client = FakeClient()
-        controller._gmat_client = lambda gmat=None: client  # type: ignore[method-assign]
-        monkeypatch.setattr(
-            "cde2.operator.controller._git_revision",
-            lambda root: "same-revision",
-        )
-        try:
-            statuses = await asyncio.gather(*(
-                controller._refresh_gmat_service(publish=False, force=True)
-                for _ in range(6)
-            ))
-            assert calls == {"health": 1, "version": 1}
-            assert {status["checkedAt"] for status in statuses} == {statuses[0]["checkedAt"]}
-            assert statuses[0]["ready"] is True
-            assert statuses[0]["queueDepth"] == 2
-            assert statuses[0]["generation"] == 4
-
-            cached = await controller.gmat_service_status()
-            assert calls == {"health": 1, "version": 1}
-            assert cached["services"]["gmatBridge"]["checkedAt"] == statuses[0]["checkedAt"]
-
-            controller._gmat_service_refreshed_at -= 2.1
-            expired = await controller._refresh_gmat_service(publish=False)
-            assert calls == {"health": 2, "version": 2}
-            assert expired["endpoint"] == controller.config.gmat.bridge_url
-
-            changed = copy.deepcopy(controller.config.to_dict())
-            changed["gmat"]["bridgeUrl"] = "http://127.0.0.1:8792"
-            saved = await controller.update_config(controller.revision, changed)
-            assert calls == {"health": 3, "version": 3}
-            assert saved["services"]["gmatBridge"]["endpoint"] == "http://127.0.0.1:8792"
-            assert saved["services"]["gmatBridge"]["checkedAt"]
-            assert "capabilities" in saved
-        finally:
-            await controller.shutdown()
-
-    asyncio.run(scenario())
-
-
-def test_gmat_service_ready_requires_health_version_source_and_capabilities(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    async def direct_to_thread(function, /, *args, **kwargs):
-        # This test exercises readiness classification, not executor behavior.
-        # Keeping the fake calls inline also makes it independent from any
-        # process-wide executor work left by lifecycle tests running in parallel.
-        return function(*args, **kwargs)
-
-    monkeypatch.setattr(asyncio, "to_thread", direct_to_thread)
-
-    async def scenario() -> None:
-        controller = OperatorController(ROOT, config_path=tmp_path / "config.json")
-        current = {
-            "health_ready": True,
-            "runtime": "R2026a",
-            "worker_source": "same-revision",
-            "local_source": "same-revision",
-            "capabilities": ("health", "version", "future_prediction", "finite_burn"),
-        }
-
-        class FakeClient:
-            def health(self):
-                return SimpleNamespace(
-                    ready=current["health_ready"], queue_depth=0, generation=1
-                )
-
-            def version(self):
-                return SimpleNamespace(
-                    protocol_version="1",
-                    worker_version="worker-test",
-                    gmat_release=current["runtime"],
-                    source_revision=current["worker_source"],
-                    capabilities=current["capabilities"],
-                )
-
-        controller._gmat_client = lambda gmat=None: FakeClient()  # type: ignore[method-assign]
-        monkeypatch.setattr(
-            "cde2.operator.controller._git_revision",
-            lambda root: current["local_source"],
-        )
-        try:
-            healthy = await controller._probe_gmat_service(controller.config.gmat)
-            assert healthy["state"] == "online"
-            assert healthy["ready"] is True
-            assert healthy["sourceDirty"] is False
-            assert healthy["localSourceDirty"] is False
-
-            cases = (
-                ({"health_ready": False}, "engine_not_ready"),
-                ({"runtime": "R2027a"}, "runtime_version_mismatch"),
-                ({"worker_source": "other-revision"}, "source_revision_mismatch"),
-                ({"local_source": "same-revision-dirty"}, "local_source_dirty"),
-                ({"worker_source": "same-revision-dirty"}, "worker_source_dirty"),
-                ({"capabilities": ("health", "version")}, "capability_incomplete"),
-            )
-            baseline = dict(current)
-            for changes, expected_code in cases:
-                current.clear()
-                current.update(baseline)
-                current.update(changes)
-                status = await controller._probe_gmat_service(controller.config.gmat)
-                assert status["state"] == "degraded", expected_code
-                assert status["ready"] is False, expected_code
-                assert status["code"] == expected_code
-        finally:
-            await controller.shutdown()
-
-    asyncio.run(scenario())
-
-
-def test_gmat_service_uses_exact_content_digest_for_dirty_development(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    expected = "d" * 64
-    monkeypatch.setenv("CDE2_SOURCE_DIGEST", expected)
-
-    async def scenario() -> None:
-        controller = OperatorController(ROOT, config_path=tmp_path / "config.json")
-        current_digest = {"value": expected}
-
-        class FakeClient:
-            def health(self):
-                return SimpleNamespace(ready=True, queue_depth=0, generation=1)
-
-            def version(self):
-                return SimpleNamespace(
-                    protocol_version="1",
-                    worker_version="worker-test",
-                    gmat_release="R2026a",
-                    source_revision="same-revision-dirty",
-                    source_digest=current_digest["value"],
-                    capabilities=("health", "version", "future_prediction", "finite_burn"),
-                )
-
-        controller._gmat_client = lambda gmat=None: FakeClient()  # type: ignore[method-assign]
-        monkeypatch.setattr(
-            "cde2.operator.controller._git_revision",
-            lambda root: "same-revision-dirty",
-        )
-        try:
-            ready = await controller._probe_gmat_service(controller.config.gmat)
-            assert ready["ready"] is True
-            assert ready["sourceDigest"] == expected
-
-            current_digest["value"] = "e" * 64
-            mismatch = await controller._probe_gmat_service(controller.config.gmat)
-            assert mismatch["ready"] is False
-            assert mismatch["code"] == "source_digest_mismatch"
-        finally:
-            await controller.shutdown()
-
-    asyncio.run(scenario())
-
-
-def test_gmat_service_signature_covers_freshness_and_worker_state() -> None:
-    baseline = {
-        "state": "online",
-        "ready": True,
-        "code": None,
-        "message": "ready",
-        "checkedAt": "2026-08-10T00:00:00Z",
-        "endpoint": "http://127.0.0.1:8791",
-        "bridgeVersion": "worker-1",
-        "runtimeVersion": "R2026a",
-        "sourceCommit": "windows-commit",
-        "localSourceCommit": "wsl-commit",
-        "sourceDirty": False,
-        "localSourceDirty": False,
-        "capabilities": ["health", "version"],
-        "queueDepth": 0,
-        "generation": 1,
-    }
-    variants = {
-        "state": "degraded",
-        "ready": False,
-        "code": "runtime_version_mismatch",
-        "message": "not ready",
-        "checkedAt": "2026-08-10T00:00:10Z",
-        "endpoint": "http://127.0.0.1:8792",
-        "bridgeVersion": "worker-2",
-        "runtimeVersion": "R2027a",
-        "sourceCommit": "other-windows-commit",
-        "localSourceCommit": "other-wsl-commit",
-        "sourceDirty": True,
-        "localSourceDirty": True,
-        "capabilities": ["health"],
-        "queueDepth": 3,
-        "generation": 2,
-    }
-    signature = _service_signature(baseline)
-    for field, value in variants.items():
-        changed = dict(baseline)
-        changed[field] = value
-        assert _service_signature(changed) != signature, field
-
-
 def test_authenticated_api_shapes_revision_conflict_and_safe_stop(tmp_path: Path) -> None:
     async def scenario() -> None:
         token = "operator-test-token"
@@ -821,7 +595,7 @@ def test_authenticated_api_shapes_revision_conflict_and_safe_stop(tmp_path: Path
             response = await client.get("/api/operator/v1/bootstrap", headers=headers)
             assert response.status == 200
             bootstrap = await response.json()
-            assert bootstrap["schemaVersion"] == 3
+            assert bootstrap["schemaVersion"] == 4
             assert bootstrap["config"]["runtimeProfile"] == "wsl"
             assert isinstance(bootstrap["previews"]["commands"], list)
             assert {"key", "state", "runId"} <= bootstrap["processes"]["dashboard"].keys()
@@ -829,17 +603,9 @@ def test_authenticated_api_shapes_revision_conflict_and_safe_stop(tmp_path: Path
             assert "jolt_streamer" in bootstrap["processes"]
             assert bootstrap["operatorInstance"]["id"]
 
-            response = await client.get(
-                "/api/operator/v1/services/gmat-bridge", headers=headers
-            )
-            assert response.status == 200
-            service_refresh = await response.json()
-            assert set(service_refresh) == {"services", "capabilities"}
-            assert "gmatBridge" in service_refresh["services"]
-            service_text = repr(service_refresh)
-            assert token not in service_text
-            assert "tokenFile" not in service_text
-
+            assert bootstrap["services"] == {"maneuvers": {"backend": "native"}}
+            assert "gmat" not in bootstrap["config"]
+            assert bootstrap["schemaVersion"] == 4
             root_page = await client.get("/")
             root_text = await root_page.text()
             assert root_page.status == 200
@@ -1742,6 +1508,38 @@ def test_stop_all_reports_unstopped_process_and_shutdown_closes_admission(tmp_pa
             )
         await controller.shutdown()
 
+    asyncio.run(scenario())
+
+
+def test_maneuver_plan_api_is_authenticated_atomic_and_never_starts_runtime(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    async def scenario() -> None:
+        monkeypatch.setenv("CDE2_DATA_ROOT", str(tmp_path / "data"))
+        app = create_operator_app(ROOT, config_path=tmp_path / "config.json", token="plans-test-token")
+        client = TestClient(TestServer(app))
+        await client.start_server()
+        headers = {AUTH_HEADER: "plans-test-token"}
+        plan = json.loads((ROOT / "examples/maneuvers/earth_transfer.json").read_text())
+        endpoint = f"/api/operator/v1/maneuvers/plans/{plan['id']}"
+        try:
+            assert (await client.put(endpoint, json=plan)).status == 401
+            saved = await client.put(endpoint, json=plan, headers=headers)
+            assert saved.status == 200, await saved.text()
+            stored_path = tmp_path / "data/maneuvers" / f"{plan['id']}.json"
+            original = stored_path.read_bytes()
+            bad = copy.deepcopy(plan)
+            bad["segments"][0]["isp_s"] = 0
+            assert (await client.put(endpoint, json=bad, headers=headers)).status == 422
+            assert stored_path.read_bytes() == original
+            loaded = await client.get(endpoint, headers=headers)
+            assert (await loaded.json())["plan"]["id"] == plan["id"]
+            listed = await client.get("/api/operator/v1/maneuvers/plans", headers=headers)
+            assert [p["id"] for p in (await listed.json())["plans"]] == [plan["id"]]
+            assert (await client.get("/api/operator/v1/maneuvers/plans/missing", headers=headers)).status == 404
+            bootstrap = await (await client.get("/api/operator/v1/bootstrap", headers=headers)).json()
+            assert all(p["state"] == "stopped" for p in bootstrap["processes"].values())
+            assert b"preview_token" not in original and b"effective_time_s" not in original
+        finally:
+            await client.close()
     asyncio.run(scenario())
 
 

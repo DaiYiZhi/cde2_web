@@ -269,7 +269,7 @@ def build_release_manifest(identity: GitIdentity, files: list[PayloadFile]) -> d
             for item in files
         ],
         "notes": {
-            "gmat": "GMAT runtime, worker environment, and token are intentionally excluded.",
+            "maneuvers": "Saved plans and live execution state are user data, excluded from source releases.",
             "joltEvents": "The binary Jolt demo logs collision events; Dashboard event routing is not included.",
         },
     }
@@ -440,6 +440,7 @@ def _write_external_metadata(
 
 def create_release(
     root: Path, package_root: Path, requested_version: str = "",
+    *, source_tar: Path | None = None, source_tar_sha256: str = "",
 ) -> tuple[Path, Path, Path]:
     root = root.resolve(strict=True)
     identity = require_release_identity(root, requested_version)
@@ -449,7 +450,17 @@ def create_release(
     scratch_parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="release-", dir=scratch_parent) as temporary:
         tar_path = Path(temporary) / "source.tar"
-        _archive_tar(root, tar_path, identity.commit)
+        if source_tar is None:
+            if os.name != "nt":
+                raise RuntimeError("Create the source archive with Windows Git through cde2.ps1 package")
+            _archive_tar(root, tar_path, identity.commit)
+        else:
+            # Copy before validating to bind the exact bytes consumed below.
+            shutil.copyfile(source_tar, tar_path)
+            with tar_path.open("rb") as handle:
+                actual_hash = hashlib.file_digest(handle, "sha256").hexdigest()
+            if not re.fullmatch(r"[0-9a-f]{64}", source_tar_sha256) or actual_hash != source_tar_sha256:
+                raise RuntimeError("Windows source archive checksum mismatch")
         current_head = _run_git(root, "rev-parse", "HEAD").strip()
         if current_head != identity.commit:
             raise RuntimeError(

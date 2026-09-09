@@ -78,7 +78,6 @@ def make_runtime_args(args: argparse.Namespace, *, backend: str | None = None) -
         dynamic_backend=backend or args.dynamic_backend,
         dynamic_max_step=args.dynamic_max_step,
         dynamic_softening=args.dynamic_softening,
-        gmat_maneuver_timeout=180.0,
     )
 
 

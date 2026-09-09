@@ -80,11 +80,11 @@ def test_runtime_identity_includes_new_runtime_layout_but_not_docs_or_tests(tmp_
         package_source.PayloadFile("third_party/rebound/rebound.c", 0o644, b"/* rebound */\n"),
         package_source.PayloadFile("third_party/reboundx/reboundx.c", 0o644, b"/* reboundx */\n"),
         package_source.PayloadFile("third_party/jolt/Build/CMakeLists.txt", 0o644, b"project(jolt)\n"),
-        package_source.PayloadFile("third_party/gmat/R2026a.manifest.json", 0o644, b"{}\n"),
+        package_source.PayloadFile("resources/maneuver-profile.json", 0o644, b"{}\n"),
         package_source.PayloadFile("third_party/ephemeris/kernels.manifest.json", 0o644, b"{}\n"),
         package_source.PayloadFile("tools/build/dev.py", 0o644, b"# build\n"),
         package_source.PayloadFile("tools/runtime/runtime.sh", 0o755, b"#!/bin/sh\n"),
-        package_source.PayloadFile("tools/gmat/gmat_worker.py", 0o644, b"# worker\n"),
+        package_source.PayloadFile("src/cde2/maneuvers/dynamics.py", 0o644, b"# worker\n"),
         package_source.PayloadFile("examples/inputs/example.bin", 0o644, b"fixture"),
         package_source.PayloadFile("config/environments/lock.txt", 0o644, b"lock\n"),
         package_source.PayloadFile("pyproject.toml", 0o644, b"[project]\nname='cde2'\n"),
@@ -100,10 +100,10 @@ def test_runtime_identity_includes_new_runtime_layout_but_not_docs_or_tests(tmp_
     assert "src/frontend/src/App.vue" in runtime_paths
     assert "src/native/jolt_consumer/JoltConsumer.cpp" in runtime_paths
     assert "third_party/rebound/rebound.c" in runtime_paths
-    assert "third_party/gmat/R2026a.manifest.json" in runtime_paths
+    assert "resources/maneuver-profile.json" in runtime_paths
     assert "third_party/ephemeris/kernels.manifest.json" in runtime_paths
     assert "tools/runtime/runtime.sh" in runtime_paths
-    assert "tools/gmat/gmat_worker.py" in runtime_paths
+    assert "src/cde2/maneuvers/dynamics.py" in runtime_paths
 
     (tmp_path / "README.md").write_text("revised overview\n", encoding="utf-8")
     assert source_digest.source_identity(tmp_path)["contentDigest"] != source_before

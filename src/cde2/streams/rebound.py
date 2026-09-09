@@ -21,9 +21,6 @@ from contextlib import AbstractContextManager
 from pathlib import Path
 from typing import Any, Iterable, Sequence
 
-from cde2.gmat_bridge.client import BridgeClientError
-from cde2.gmat_bridge.future import DEFAULT_GMAT_DIR
-from cde2.gmat_bridge.runtime import add_gmat_bridge_arguments, bridge_client_from_args
 from cde2.runtime.future_wire import (
     binary_envelope,
     encode_future_trails_arrays,
@@ -41,6 +38,8 @@ from cde2.runtime.timing import (
 )
 from cde2.runtime.time_basis import time_basis_from_metadata, utcgregorian_at
 from cde2.runtime.paths import runtime_paths
+from cde2.maneuvers.future import ManeuverFuture
+from cde2.streams.native_maneuvers import attach_rebound, refresh_rebound
 
 # ---------------- 路径与全局变量 ----------------
 
@@ -251,6 +250,8 @@ def load_input_metadata_packet(input_path: str | None) -> dict[str, Any]:
     if not input_path:
         return {}
     metadata_path = Path(input_path).with_suffix(Path(input_path).suffix + ".json")
+    if Path(input_path).suffix.lower() == ".json":
+        metadata_path = Path(input_path)
     if not metadata_path.exists():
         return {}
     try:
@@ -434,6 +435,31 @@ def build_default_simulation() -> Any:
 def load_simulation(path: Path, snapshot: int) -> Any:
     """从 REBOUND SimulationArchive 或二进制文件加载仿真。"""
     rebound_module = load_rebound_module()
+    if path.suffix.lower() == ".json":
+        from cde2.maneuvers.model import Units, identifier, number, vec
+        data = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(data, dict) or data.get("schema") != "cde2.physical-scene.v1":
+            raise ValueError("JSON input must use cde2.physical-scene.v1")
+        Units.from_metadata(data)
+        bodies = data.get("bodies")
+        if not isinstance(bodies, list) or not 1 <= len(bodies) <= 10000:
+            raise ValueError("A physical scene requires 1-10000 bodies")
+        sim = rebound_module.Simulation()
+        sim.integrator = "ias15"
+        sim.G = number(data.get("G"), "G", minimum=0)
+        ids = set()
+        for body in bodies:
+            if not isinstance(body, dict):
+                raise ValueError("Scene bodies must be objects")
+            body_id = identifier(body.get("body_id"), "body_id")
+            if body_id in ids:
+                raise ValueError("Scene body IDs must be unique")
+            ids.add(body_id)
+            x, y, z = vec(body.get("position"))
+            vx, vy, vz = vec(body.get("velocity"))
+            sim.add(m=number(body.get("mass_kg", 0), "mass_kg", minimum=0),
+                    r=number(body.get("radius", 0), "radius", minimum=0), x=x, y=y, z=z, vx=vx, vy=vy, vz=vz)
+        return sim
     return rebound_module.Simulation(str(path), snapshot=snapshot)
 
 # ---------------- 数据包构建 ----------------
@@ -728,206 +754,7 @@ def _normalize_id(value: Any) -> str:
     return str(value or "").strip().lower().replace(" ", "_")
 
 
-def _input_unit_to_km(args: argparse.Namespace) -> float | None:
-    unit = str(getattr(args, "future_gmat_units", "auto") or "auto").lower()
-    if unit == "auto":
-        units = getattr(args, "_input_metadata_units", {}) or {}
-        unit = str(units.get("position", "")).lower()
-    return {
-        "km": 1.0,
-        "kilometer": 1.0,
-        "kilometers": 1.0,
-        "m": 1.0e-3,
-        "meter": 1.0e-3,
-        "meters": 1.0e-3,
-        "cm": 1.0e-5,
-        "centimeter": 1.0e-5,
-        "centimeters": 1.0e-5,
-    }.get(unit)
-
-
-def _metadata_group(args: argparse.Namespace, index: int) -> str:
-    tags = body_metadata(args, index).get("tags", {})
-    if isinstance(tags, dict):
-        return str(tags.get("group", "")).lower()
-    return ""
-
-
-def _gmat_group_allowed(args: argparse.Namespace, index: int) -> bool:
-    configured = str(getattr(args, "future_gmat_groups", "ship,probe,debris") or "").strip().lower()
-    if configured in ("*", "all"):
-        return True
-    allowed = {part.strip() for part in configured.replace(";", ",").split(",") if part.strip()}
-    group = _metadata_group(args, index)
-    return bool(group and group in allowed)
-
-
-def _find_gmat_central_index(sim: Any, args: argparse.Namespace) -> int | None:
-    explicit = int(getattr(args, "future_gmat_central_index", -1))
-    if 0 <= explicit < len(sim.particles):
-        return explicit
-    wanted = _normalize_id(getattr(args, "future_gmat_central_body", "earth"))
-    aliases = {
-        "moon": {"moon", "luna"},
-        "luna": {"moon", "luna"},
-        "earth": {"earth", "terra"},
-        "sun": {"sun", "solar", "sol"},
-    }.get(wanted, {wanted})
-    for i, p in enumerate(sim.particles):
-        names = {
-            _normalize_id(particle_name(i, p, args)),
-            _normalize_id(body_metadata(args, i).get("display_name")),
-            _normalize_id(body_metadata(args, i).get("body_id")),
-        }
-        if names & aliases:
-            return i
-    return None
-
-
-def _gmat_future_initial_states(sim: Any, args: argparse.Namespace, central_index: int, unit_to_km: float) -> list[Any]:
-    from cde2.gmat_bridge.future import GmatInitialState
-
-    center = sim.particles[central_index]
-    states = []
-    for i, p in enumerate(sim.particles):
-        if i == central_index:
-            continue
-        if not args.include_static_source and i == 0:
-            continue
-        if not _gmat_group_allowed(args, i):
-            continue
-        mass = float(getattr(p, "m", 0.0))
-        if mass <= 0.0:
-            mass = 1000.0
-        states.append(
-            GmatInitialState(
-                source_index=i,
-                body_id=particle_name(i, p, args),
-                x_km=(float(p.x) - float(center.x)) * unit_to_km,
-                y_km=(float(p.y) - float(center.y)) * unit_to_km,
-                z_km=(float(p.z) - float(center.z)) * unit_to_km,
-                vx_km_s=(float(p.vx) - float(center.vx)) * unit_to_km,
-                vy_km_s=(float(p.vy) - float(center.vy)) * unit_to_km,
-                vz_km_s=(float(p.vz) - float(center.vz)) * unit_to_km,
-                mass_kg=mass,
-            )
-        )
-    return states
-
-
-def gmat_future_trails_packet(sim: Any, args: argparse.Namespace, copy_sim: bool = True) -> dict[str, Any] | None:
-    horizon = max(0.0, float(args.future_horizon or 0.0))
-    if horizon <= 0.0:
-        return None
-
-    unit_to_km = _input_unit_to_km(args)
-    if unit_to_km is None or unit_to_km <= 0.0:
-        raise RuntimeError("GMAT future backend requires physical input units: cm, m, or km")
-
-    central_index = _find_gmat_central_index(sim, args)
-    if central_index is None:
-        raise RuntimeError(f"GMAT future backend could not find central body {args.future_gmat_central_body!r}")
-
-    body_count = len(sim.particles) - (0 if args.include_static_source else 1)
-    samples = capped_future_samples(args.future_samples, body_count, getattr(args, "future_max_points", 6000))
-    dt = horizon / (samples - 1)
-    t0 = float(sim.t)
-
-    initial_states = _gmat_future_initial_states(sim, args, central_index, unit_to_km)
-    if not initial_states:
-        raise RuntimeError("GMAT future backend found no eligible dynamic bodies")
-
-    gmat_epoch = utcgregorian_at(getattr(args, "_time_basis", None), t0) or str(
-        getattr(args, "future_gmat_epoch", "") or ""
-    ).strip()
-    if not gmat_epoch:
-        raise RuntimeError(
-            "GMAT bridge future prediction requires stream time_basis or --future-gmat-epoch"
-        )
-
-    relative_points = bridge_client_from_args(args).predict_point_mass_relative(
-        initial_states,
-        horizon,
-        samples,
-        central_body=getattr(args, "future_gmat_central_body", "Earth"),
-        coordinate_system=getattr(args, "future_gmat_coordinate_system", ""),
-        epoch=gmat_epoch,
-        initial_step=max(1.0e-6, min(abs(dt), 3600.0)),
-        accuracy=getattr(args, "future_gmat_accuracy", 1.0e-10),
-    )
-
-    center_sim = sim.copy() if copy_sim else sim.copy()
-    trails = [
-        {
-            "body_id": state.body_id,
-            "idx": state.source_index,
-            "source_index": state.source_index,
-            "kind": "gmat",
-            "points": [],
-        }
-        for state in initial_states
-    ]
-    trail_by_index = {trail["source_index"]: trail for trail in trails}
-    scale = args.position_scale
-    unit_from_km = 1.0 / unit_to_km
-
-    for step in range(samples):
-        target_t = t0 + step * dt
-        if step > 0:
-            center_sim.integrate(target_t)
-        center = center_sim.particles[central_index]
-        for state in initial_states:
-            rel = relative_points[state.source_index][step]
-            trail_by_index[state.source_index]["points"].append(
-                [
-                    target_t,
-                    (float(center.x) + rel[0] * unit_from_km) * scale,
-                    (float(center.y) + rel[1] * unit_from_km) * scale,
-                    (float(center.z) + rel[2] * unit_from_km) * scale,
-                ]
-            )
-
-    return {
-        "type": "future_trails",
-        "schema": SCHEMA,
-        "source": "gmat",
-        "time": t0,
-        "t0": t0,
-        "horizon": horizon,
-        "dt": dt,
-        "trails": trails,
-    }
-
-
 def future_trails_packet(sim: Any, args: argparse.Namespace, copy_sim: bool = True) -> dict[str, Any] | None:
-    backend = str(getattr(args, "future_backend", "native") or "native").lower()
-    if backend in ("gmat", "auto"):
-        suppressed = getattr(args, "_gmat_future_suppressed", None)
-        if suppressed is None:
-            try:
-                result = gmat_future_trails_packet(sim, args, copy_sim=copy_sim)
-                setattr(args, "_gmat_future_degraded", None)
-                return result
-            except Exception as exc:
-                if isinstance(exc, BridgeClientError):
-                    setattr(
-                        args,
-                        "_gmat_future_degraded",
-                        {
-                            "code": exc.code,
-                            "status": exc.status,
-                            "retryable": exc.retryable,
-                            "message": exc.message,
-                        },
-                    )
-                    if exc.status in (401, 409):
-                        setattr(args, "_gmat_future_suppressed", exc.code)
-                if backend == "gmat":
-                    print(f"[rebound_to_jolt] GMAT future backend unavailable: {exc}", file=sys.stderr)
-                if backend == "gmat" and getattr(args, "gmat_future_fallback", "native") != "native":
-                    return None
-        elif backend == "gmat" and getattr(args, "gmat_future_fallback", "native") != "native":
-            return None
     return native_future_trails_packet(sim, args, copy_sim=copy_sim)
 
 
@@ -941,10 +768,13 @@ def future_trails_payload(sim: Any, args: argparse.Namespace, copy_sim: bool = T
 
 class FutureTrailWorker:
     def __init__(self) -> None:
+        self._native = ManeuverFuture()
         self._executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="future-trails")
         self._pending: Future[dict[str, Any] | bytes | None] | None = None
 
     def request(self, sim: Any, args: argparse.Namespace) -> bool:
+        if getattr(args, "_maneuver_flight", None) is not None:
+            return self._native.request(args._maneuver_service, args)
         if self._pending is not None and not self._pending.done():
             return False
         sim_copy = sim.copy()
@@ -952,6 +782,8 @@ class FutureTrailWorker:
         return True
 
     def pop_ready(self, wait: bool = False) -> dict[str, Any] | None:
+        if self._native.job is not None:
+            return self._native.pop_ready(wait)
         if self._pending is None:
             return None
         if not wait and not self._pending.done():
@@ -962,6 +794,7 @@ class FutureTrailWorker:
             self._pending = None
 
     def close(self) -> None:
+        self._native.close()
         self._executor.shutdown(wait=False, cancel_futures=True)
 
 
@@ -1242,6 +1075,7 @@ def run(args: argparse.Namespace) -> None:
     if args.dt is not None:
         sim.dt = args.dt
 
+    maneuver_service = attach_rebound(args, sim)
     timing = RuntimeTimingState(time_scale=args.time_scale, dt_out=args.dt_out)
     timing_snapshot = timing.snapshot()
     args.time_scale = timing_snapshot.time_scale
@@ -1281,7 +1115,11 @@ def run(args: argparse.Namespace) -> None:
             if seek is None:
                 return None, False
             if seek.target_time > float(sim.t) + 1.0e-12:
-                sim.integrate(seek.target_time)
+                if args._maneuver_flight is not None:
+                    args._maneuver_flight.advance(seek.target_time)
+                else:
+                    sim.integrate(seek.target_time)
+            maneuver_service.invalidate()
             timing_snapshot = timing.set_paused(True) if seek.pause_after else timing.snapshot()
             packet = runtime_seek_packet(
                 ok=True,
@@ -1296,6 +1134,8 @@ def run(args: argparse.Namespace) -> None:
             return packet, True
 
         def process_commands() -> tuple[bool, bool, bool, bool, bool]:
+            for completed in maneuver_service.poll():
+                sink.write(completed)
             settings_changed = False
             topology_changed = False
             visual_changed = False
@@ -1320,8 +1160,17 @@ def run(args: argparse.Namespace) -> None:
                         settings_changed = True
                     elif apply_add_body_command(sim, args, command):
                         topology_changed = True
+                        refresh_rebound(args, sim)
+                        maneuver_service.invalidate()
                     elif apply_set_visual_command(sim, args, command):
                         visual_changed = True
+                    else:
+                        response = maneuver_service.handle(command, float(sim.t))
+                        if response is not None:
+                            sink.write(response)
+                            settings_changed = settings_changed or (response.get("ok") and command.get("command") in {"maneuver.commit", "maneuver.update", "maneuver.abort"})
+                            if response.get("ok") and command.get("command") in {"maneuver.commit", "maneuver.update", "maneuver.abort"}:
+                                sink.write(snapshot_packet(sim, args))
                 if responder is not None:
                     if response is None:
                         response = runtime_seek_packet(ok=False, error="unsupported runtime command")
@@ -1330,8 +1179,8 @@ def run(args: argparse.Namespace) -> None:
 
         apply_timing_status(timing_snapshot.packet(ok=True))
         # 初始握手：先声明刚体属性，再发送初始状态
-        sink.write(create_packet(sim, args))
-        sink.write(create_packet(sim, args))
+        sink.write({**create_packet(sim, args), **maneuver_service.capabilities()})
+        sink.write(maneuver_service.state_packet())
         sink.write(snapshot_packet(sim, args))
         future_worker = FutureTrailWorker() if args.future_horizon > 0.0 else None
 
@@ -1341,9 +1190,12 @@ def run(args: argparse.Namespace) -> None:
         future_every = effective_future_every(args, args.dt_out)
         next_future_t = float(sim.t) + future_every
         if future_worker is not None:
-            packet = future_trails_payload(sim, args)
-            if packet is not None:
-                sink.write_future(packet, args)
+            if args._maneuver_flight is not None:
+                future_worker.request(sim, args)
+            else:
+                packet = future_trails_payload(sim, args)
+                if packet is not None:
+                    sink.write_future(packet, args)
 
         def refresh_future_after_seek() -> None:
             nonlocal future_worker, future_every, next_future_t
@@ -1373,7 +1225,7 @@ def run(args: argparse.Namespace) -> None:
                     future_every = effective_future_every(args, args.dt_out)
                     next_future_t = float(sim.t)
                     if topology_changed:
-                        sink.write(create_packet(sim, args))
+                        sink.write({**create_packet(sim, args), **maneuver_service.capabilities()})
                         sink.write(snapshot_packet(sim, args))
                     if future_worker is not None and future_worker.request(sim, args):
                         next_future_t = float(sim.t) + future_every
@@ -1387,7 +1239,11 @@ def run(args: argparse.Namespace) -> None:
                     continue
 
                 target_t = min(float(sim.t) + timing_snapshot.dt_out, args.t_end)
-                sim.integrate(target_t)                   # REBOUND 积分到目标时间
+                if args._maneuver_flight is not None:
+                    args._maneuver_flight.advance(target_t)
+                else:
+                    sim.integrate(target_t)
+                sink.write(maneuver_service.state_packet())
                 sink.write(snapshot_packet(sim, args))    # 输出该时间步状态
                 timing_changed = drain_control_statuses()
                 settings_changed, topology_changed, visual_changed, command_timing_changed, seek_changed = process_commands()
@@ -1404,7 +1260,7 @@ def run(args: argparse.Namespace) -> None:
                     future_every = effective_future_every(args, args.dt_out)
                     next_future_t = float(sim.t)
                     if topology_changed:
-                        sink.write(create_packet(sim, args))
+                        sink.write({**create_packet(sim, args), **maneuver_service.capabilities()})
                         sink.write(snapshot_packet(sim, args))
                     if future_worker is not None and future_worker.request(sim, args):
                         next_future_t = float(sim.t) + future_every
@@ -1435,6 +1291,7 @@ def run(args: argparse.Namespace) -> None:
                 if packet is not None:
                     sink.write_future(packet, args)
                 future_worker.close()
+            maneuver_service.close()
             control_server.close()
 
         # 仿真结束标记
@@ -1467,7 +1324,7 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--time-scale", type=float, default=1.0, help="实时模式下，每秒墙钟时间对应的仿真时间。")
     parser.add_argument("--control-host", default="127.0.0.1", help="Runtime control listen host.")
     parser.add_argument("--control-port", type=int, default=0, help="Runtime control TCP port; 0 disables.")
-    parser.add_argument("--epoch-utcgregorian", default="", help="Optional stream epoch override in GMAT UTCGregorian or UTC text.")
+    parser.add_argument("--epoch-utcgregorian", default="", help="Optional stream epoch override in UTCGregorian or UTC text.")
     parser.add_argument("--future-horizon", type=float, default=0.0, help="Future trail horizon in simulation seconds; 0 disables.")
     parser.add_argument("--future-samples", type=int, default=128, help="Samples per future trail packet.")
     parser.add_argument("--future-every", type=float, default=60.0, help="Future trail recompute interval in simulation seconds.")
@@ -1475,24 +1332,8 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--future-priority-indices", default="", help="Comma-separated source indices that should keep requested future sample density before background bodies.")
     parser.add_argument("--future-workers", type=int, default=1, help="Accepted for launcher parity; native REBOUND future prediction uses one simulation copy.")
     parser.add_argument("--future-wire-format", choices=("auto", "json", "binary"), default="json", help="Wire format for future_trails on TCP.")
-    parser.add_argument("--future-backend", choices=("native", "gmat", "auto"), default="native", help="Future trail backend for REBOUND streams.")
-    parser.add_argument("--future-gmat-dir", default=str(DEFAULT_GMAT_DIR), help=argparse.SUPPRESS)
-    parser.add_argument("--future-gmat-central-body", default="Earth", help="GMAT central body for dynamic future prediction.")
-    parser.add_argument("--future-gmat-central-index", type=int, default=-1, help="REBOUND particle index of the GMAT central body; -1 auto-detects by name.")
-    parser.add_argument("--future-gmat-coordinate-system", default="", help="GMAT coordinate system for initial relative states; default follows central body.")
-    parser.add_argument("--future-gmat-epoch", default="", help="Explicit GMAT UTCGregorian epoch when stream time_basis is unavailable.")
-    parser.add_argument("--future-gmat-units", choices=("auto", "cm", "m", "km"), default="auto", help="REBOUND position/velocity units for GMAT conversion.")
-    parser.add_argument("--future-gmat-groups", default="ship,probe,debris", help="Comma-separated body groups predicted by GMAT, or 'all'.")
-    parser.add_argument("--future-gmat-accuracy", type=float, default=1.0e-10, help="GMAT PrinceDormand78 accuracy.")
-    add_gmat_bridge_arguments(parser)
-    parser.add_argument(
-        "--no-future-gmat-fallback",
-        dest="gmat_future_fallback",
-        action="store_const",
-        const="disabled",
-        default=argparse.SUPPRESS,
-        help=argparse.SUPPRESS,
-    )
+    parser.add_argument("--future-backend", choices=("native",), default="native")
+    parser.add_argument("--input-units", choices=("auto", "cm", "m", "km"), default="auto", help="Physical source units; metadata wins and conflicts are rejected.")
     # --- 输出模式 ---
     parser.add_argument("--mode", choices=("stdout", "file", "tcp", "udp"), default="stdout",
                         help="输出模式：stdout（默认）、file、tcp、udp。")

@@ -1,0 +1,18 @@
+{
+  "schema": "cde2.physical-scene.v1",
+  "frame": "Earth-centered demonstration inertial",
+  "units": { "position": "m", "velocity": "m/s", "mass": "kg", "time": "s" },
+  "G": 6.6743e-11,
+  "bodies": [
+    {
+      "body_id": "earth", "display_name": "Earth", "mass_kg": 5.972168e24,
+      "radius": 6371000, "position": [0, 0, 0], "velocity": [0, 0, 0],
+      "tags": { "group": "planet" }
+    },
+    {
+      "body_id": "ship", "display_name": "Maneuver demonstrator", "mass_kg": 0,
+      "radius": 5, "position": [7000000, 0, 0], "velocity": [0, 7546.053, 0],
+      "tags": { "group": "ship", "dynamic": true, "maneuver_dry_mass_kg": 850, "maneuver_fuel_mass_kg": 100 }
+    }
+  ]
+}

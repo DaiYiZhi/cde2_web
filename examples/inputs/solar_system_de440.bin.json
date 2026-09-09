@@ -1,6 +1,8 @@
 {
   "schema": "cde2.rebound_input.metadata.v1",
   "source_schema": "cde2.solar_system.snapshot.v1",
+  "frame": "ECLIPJ2000",
+  "observer": "SSB",
   "source": {
     "bsp": [
       "third_party/ephemeris/kernels/mar099s.bsp",

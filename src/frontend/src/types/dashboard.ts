@@ -189,6 +189,7 @@ export interface WorkerConfig {
 }
 
 export type WorkerRequest =
+  | { type: "set_maneuver_preview"; packet: UnknownRecord | null }
   | { type: "configure"; config: WorkerConfig }
   | { type: "ingest"; text: string }
   | { type: "ingest_binary"; buffer: ArrayBuffer }
@@ -261,19 +262,6 @@ export interface PanelDefinition {
   layout: PanelLayoutNode;
   minW: number;
   minH: number;
-}
-
-export interface ManeuverDraft {
-  targetIdx: BodyIndex | null;
-  centralBody: string;
-  axes: string;
-  durationSeconds: number;
-  thrust: number;
-  isp: number;
-  dryMass: number;
-  fuelMass: number;
-  direction: { x: number; y: number; z: number };
-  samples: number;
 }
 
 export interface SpawnDraft {

@@ -22,7 +22,6 @@ import LogDrawer from "./components/LogDrawer.vue";
 import OperatorHeader from "./components/OperatorHeader.vue";
 import ComponentsPage from "./pages/ComponentsPage.vue";
 import EphemerisPage from "./pages/EphemerisPage.vue";
-import GmatPage from "./pages/GmatPage.vue";
 import JoltPage from "./pages/JoltPage.vue";
 import RunPage from "./pages/RunPage.vue";
 import { useOperatorConfigStore } from "./stores/config";
@@ -33,8 +32,8 @@ import { connectEvents, type EventConnection } from "./transport";
 import type { OperatorRoute } from "./types";
 
 const config = useOperatorConfigStore(); const runtime = useOperatorRuntimeStore(); const logs = useOperatorLogsStore(); const ui = useOperatorUiStore();
-const pages: Record<OperatorRoute, Component> = { run: markRaw(RunPage), jolt: markRaw(JoltPage), ephemeris: markRaw(EphemerisPage), gmat: markRaw(GmatPage), components: markRaw(ComponentsPage) };
-const kinds: Record<OperatorRoute, string[]> = { run: ["workflow"], jolt: ["jolt"], ephemeris: ["ephemeris", "kernel"], gmat: ["gmat"], components: ["dashboard", "streamer"] };
+const pages: Record<OperatorRoute, Component> = { run: markRaw(RunPage), jolt: markRaw(JoltPage), ephemeris: markRaw(EphemerisPage), components: markRaw(ComponentsPage) };
+const kinds: Record<OperatorRoute, string[]> = { run: ["workflow"], jolt: ["jolt"], ephemeris: ["ephemeris", "kernel"], components: ["dashboard", "streamer"] };
 const pageComponent = computed(() => pages[ui.route]); const previewKinds = computed(() => kinds[ui.route]);
 let events: EventConnection | null = null;
 let refreshTask: Promise<void> | null = null;

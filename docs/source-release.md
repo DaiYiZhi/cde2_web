@@ -17,7 +17,7 @@ installer、binary runtime bundle 或 GitHub Release，也不上传远端。
 - Git 可见的 worktree 完全干净，包含非 ignored 的 untracked 文件时也拒绝；
 - HEAD 恰好位于一个且仅一个 `vMAJOR.MINOR.PATCH` tag；
 - 使用 `Release` configuration；
-- exact Conda locks、frontend/Playwright、Jolt、GMAT R2026a 与当前 build
+- exact Linux Conda lock、frontend/Playwright、Jolt、原生机动 与当前 build
   toolchain 均可用。
 
 `package -Config Debug` 或 `Distribution` 会被拒绝。不要为打包临时修改
@@ -31,14 +31,14 @@ installer、binary runtime bundle 或 GitHub Release，也不上传远端。
 `package` 复用公共实现，依次完成：
 
 1. 记录 tag、commit、source content digest 和 runtime input digest；
-2. 执行同一套 Release `build`，生成 immutable WSL runtime 与 matching GMAT
-   worker；
-3. 执行完整 `test`，不允许跳过 Playwright、Jolt TCP e2e 或 GMAT smoke；
+2. 执行同一套 Release `build`，生成 immutable WSL runtime 与匹配的 Windows
+   launcher；
+3. 执行完整 `test`，不允许跳过 Playwright、Jolt TCP e2e 或原生机动验收；
 4. 通过 Windows `git.exe archive HEAD` 取得 tag 中的 tracked source；
 5. 以稳定顺序和固定 ZIP metadata 生成源码 ZIP；
 6. 验证 ZIP 路径安全、逐文件 size/hash、文件集合和 content digest；
 7. 解压到名称含空格的新临时 Windows 路径；
-8. 从 ZIP 内的 exact linux-64/win-64 locks 创建全新临时 Conda prefixes，
+8. 从 ZIP 内的 exact linux-64 lock 创建全新临时 WSL Conda prefix，
    在全新 WSL state/install roots 中按 REBOUND → REBOUNDx 顺序 bootstrap；
 9. 对解压副本执行 `version`、build、doctor、完整 test，以及
    `start -NoBrowser`/stop smoke；
@@ -84,7 +84,6 @@ untracked、下载或机器状态不能混入 ZIP。主要 tracked 内容包括�
 - `src/native/jolt_consumer/` native integration；
 - `third_party/jolt/`、`third_party/rebound/`、`third_party/reboundx/` 的
   vendored source 与 licenses；
-- `third_party/gmat/R2026a.manifest.json`（仅分发身份，不含 GMAT binary）；
 - `third_party/ephemeris/` 中受版本控制的 README（含上游 attribution）、
   kernel manifest 与 `kernels/.gitignore` sentinel（不含本机 raw 二进制）；
 - `tests/`；
@@ -133,7 +132,7 @@ ZIP 内置 manifest 的 schema 是 `cde2.source-release.v1`，记录：
 - version、tag、40-character commit 和 tag commit UTC time；
 - source content digest；
 - 每个 payload 文件的 relative path、size、mode 和 SHA-256；
-- GMAT binary、ephemeris raw/cache 排除和 Jolt event-routing 限制。
+- 用户机动方案、ephemeris raw/cache 排除和 Jolt event-routing 限制。
 
 manifest 不递归列出自身。解压目录没有 `.git` 时，runner 以该 manifest 作为
 只读 release identity，并重新计算本地内容状态：
@@ -163,16 +162,20 @@ Get-FileHash "$PackageRoot\CDE2-Source-v1.2.3.zip" -Algorithm SHA256
 Get-Content "$PackageRoot\CDE2-Source-v1.2.3.sha256"
 ```
 
-使用已锁定的 Windows GMAT worker Python 执行完整 ZIP manifest 验证：
+完整 ZIP manifest 验证由 `package` 自动执行，检查安全路径、唯一根、
+manifest schema、文件集合、逐文件 hash 和 aggregate content digest。
+维护者单独检查已有 ZIP 时，也必须通过受管 WSL driver 使用锁定环境
+（将参数中的路径替换为该 ZIP 的实际 WSL 挂载路径）：
 
 ```powershell
-$WorkerPython = Join-Path $env:LOCALAPPDATA "CDE2\envs\gmat-worker\python.exe"
-& $WorkerPython .\tools\release\package_source.py `
-  --verify "D:\Code\cde2_runtime\packages\CDE2-Source-v1.2.3.zip"
+.\tools\wsl\run.ps1 -DevArguments @(
+  'exec', '--', 'python', 'tools/release/package_source.py',
+  '--verify', '/mnt/d/Code/cde2_runtime/packages/CDE2-Source-v1.2.3.zip'
+)
 ```
 
-这项手工验证检查安全路径、唯一根、manifest schema、文件集合、逐文件 hash
-和 aggregate content digest。
+此只读诊断不替代完整 package gate。归档源始终由 Windows Git 创建，
+WSL packager 先复制并验证其 SHA-256，再检查 HEAD 未变化后读取。
 
 ## 常见拒绝原因
 
@@ -188,13 +191,13 @@ HEAD 必须恰好有一个形如 `v1.2.3` 的 tag。无 tag、多个 tag、非 S
 
 ### Runtime/build stale
 
-package 会重新运行 Release build；若 runtime inputs、toolchain 或 GMAT worker
+package 会重新运行 Release build；若 runtime inputs、toolchain 或 Windows launcher
 无法形成 matching manifests，则失败。按错误修复安装，不要复制其他 clone
 的 artifact。
 
-### Native 或 GMAT gate 失败
+### 原生机动、Jolt 或前端 gate 失败
 
-缺少/跳过 Jolt、GMAT 或 Playwright 都是 release failure。`test -Quick` 的
+缺少/跳过 Jolt、原生机动或 Playwright 都是 release failure。`test -Quick` 的
 成功不能替代完整 gate。
 
 ### Unpacked verification 失败
@@ -207,5 +210,5 @@ package 会重新运行 Release build；若 runtime inputs、toolchain 或 GMAT 
 
 本流程只验证技术可复现性，不扩大分发授权，也不改变项目第一方许可证。
 源码包保留 tag 中的第三方 LICENSE/NOTICE。未来若公开发布正式 release、组合
-binary runtime 或 GMAT binary，必须单独确认第一方许可证和所有组合分发
+binary runtime，必须单独确认第一方许可证和所有组合分发
 义务。

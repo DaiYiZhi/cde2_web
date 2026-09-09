@@ -36,6 +36,8 @@ class StreamCommandChannel:
             return False
         packet = {"type": "command", "command": name}
         allowed_fields = (
+            "request_id", "stream_instance_id", "plan", "plan_id", "preview_token",
+            "effective_time_s", "replace_active", "horizon_s",
             "future_horizon",
             "future_samples",
             "future_every",
@@ -132,6 +134,9 @@ def convert_create_bodies(packet: dict) -> dict:
         init["radius_scale"] = packet.get("radius_scale")
     if isinstance(packet.get("time_basis"), dict):
         init["time_basis"] = packet["time_basis"]
+    for key in ("stream_instance_id", "context_revision", "maneuver_capabilities"):
+        if key in packet:
+            init[key] = packet[key]
     return init
 
 
@@ -216,7 +221,7 @@ def dispatch_packet(packet: dict, broadcast: Callable[[dict], None]) -> bool:
         broadcast(convert_snapshot(packet))
     elif ptype == "future_trails":
         broadcast(convert_future_trails(packet))
-    elif ptype in {"maneuver_plan", "maneuver_commit", "maneuver_complete"}:
+    elif ptype in {"maneuver_result", "maneuver_state", "maneuver_event"}:
         broadcast(packet)
     elif ptype in {"runtime_timing", "runtime_seek"}:
         broadcast(packet)

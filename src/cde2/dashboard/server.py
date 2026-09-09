@@ -170,6 +170,7 @@ class DashboardServer:
         response: dict[str, Any] = {
             "type": "command_ack",
             "command": packet.get("command", ""),
+            "request_id": packet.get("request_id"),
             "ok": ok,
         }
         if error:

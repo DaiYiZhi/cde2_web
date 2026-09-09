@@ -43,7 +43,6 @@ BUILD_ENTRY_FILES = (
     ROOT / "cde2.ps1",
     ROOT / "pyproject.toml",
     ROOT / "config" / "environments" / "environment-wsl.yml",
-    ROOT / "config" / "environments" / "environment-gmat-worker.yml",
     ROOT / "tools" / "build" / "dev.py",
     ROOT / "tools" / "build" / "source_digest.py",
     ROOT / "tools" / "wsl" / "run.ps1",
@@ -54,8 +53,6 @@ BUILD_ENTRY_FILES = (
     ROOT / "tools" / "runtime" / "runtime.sh",
     ROOT / "tools" / "release" / "package_source.py",
     ROOT / "tools" / "release" / "env.sh",
-    ROOT / "tools" / "gmat" / "gmat_worker.ps1",
-    ROOT / "tools" / "gmat" / "gmat_worker.py",
     ROOT / "src" / "frontend" / "vite.config.ts",
     ROOT / "src" / "frontend" / "playwright.config.ts",
 )
@@ -146,7 +143,7 @@ def _create_installed_runtime_fixture(base: Path) -> tuple[Path, Path, Path]:
 
     record_path = installation / "installation.json"
     record = {
-        "schema": "cde2.windows-installation.v1",
+        "schema": "cde2.windows-installation.v2",
         "bindingDigest": binding_digest,
         "runtimeDigest": runtime_digest,
         "runtimeInputDigest": "c" * 64,
@@ -163,12 +160,6 @@ def _create_installed_runtime_fixture(base: Path) -> tuple[Path, Path, Path]:
             "stateRoot": "/tmp/cde2-contract-state",
             "condaBase": "/opt/conda",
             "condaPrefix": "/opt/conda/envs/cde2-wsl",
-        },
-        "gmat": {
-            "workerDigest": runtime_digest,
-            "payloadDigest": "e" * 64,
-            "workerDirectory": str(base / "worker"),
-            "workerManifestSha256": "f" * 64,
         },
     }
     record_path.write_text(
@@ -316,13 +307,12 @@ def test_source_vendor_tests_and_tools_are_classified() -> None:
         "src/cde2/operator",
         "src/cde2/runtime",
         "src/cde2/streams",
-        "src/cde2/gmat_bridge",
+        "src/cde2/maneuvers",
         "src/frontend",
         "src/native/jolt_consumer",
         "third_party/jolt",
         "third_party/rebound",
         "third_party/reboundx",
-        "third_party/gmat/R2026a.manifest.json",
         "tests/unit",
         "tests/contract",
         "tests/integration",
@@ -331,7 +321,6 @@ def test_source_vendor_tests_and_tools_are_classified() -> None:
         "tests/frontend",
         "examples/inputs/many_body_100.bin",
         "config/environments/conda-lock-linux-64.txt",
-        "config/environments/conda-lock-win-64.txt",
     )
     for relative in required:
         check((ROOT / relative).exists(), f"classified project path exists: {relative}")
@@ -365,7 +354,7 @@ def test_wsl_environment_is_reproducible_and_vendored_installs_are_sequential() 
     reboundx_call = driver.find('root / "third_party" / "reboundx"')
     check(0 <= rebound_call < reboundx_call, "build driver installs vendored REBOUND before REBOUNDx")
     check((ROOT / "config" / "environments" / "conda-lock-linux-64.txt").is_file(), "linux-64 exact lock exists")
-    check((ROOT / "config" / "environments" / "conda-lock-win-64.txt").is_file(), "win-64 exact lock exists")
+    check(not (ROOT / "config" / "environments" / "conda-lock-win-64.txt").exists(), "native maneuvers do not require a Windows Python environment")
 
 
 def test_internal_driver_exposes_only_current_low_level_commands() -> None:
@@ -805,7 +794,7 @@ def test_external_runtime_dispatcher_is_source_independent_and_path_safe() -> No
     check('Join-Path $InstallRoot "cde2-runtime.ps1"' in root_runner, "start/stop delegate through the external stable entry")
     check('Join-Path $script:Cde2Root "launcher.py"' not in root_runner, "public start never executes mutable checkout code")
     check("installationRecord" in dispatcher and "IsPathRooted" in dispatcher and '$_ -eq ".."' in dispatcher, "dispatcher rejects absolute/traversing installation records")
-    check("cde2.windows-installation.v1" in launcher and "runtimeDigest" in launcher, "installed launcher validates its runtime identity")
+    check("cde2.windows-installation.v2" in launcher and "runtimeDigest" in launcher, "installed launcher validates its runtime identity")
     check("$payloadRoot/tools/runtime.sh" in launcher, "installed launcher invokes the immutable WSL payload")
     for value in (
         "CDE2_APP_ROOT",
@@ -901,7 +890,7 @@ def test_windows_installation_is_double_addressed_and_integrity_checked() -> Non
     root_runner = _read(ROOT / "cde2.ps1")
     dispatcher = _read(ROOT / "tools" / "runtime" / "cde2-runtime.ps1")
     launcher = _read(ROOT / "tools" / "runtime" / "run.ps1")
-    check('schema = "cde2.windows-host-binding.v1"' in root_runner, "host/runtime binding has a versioned canonical schema")
+    check('schema = "cde2.windows-host-binding.v2"' in root_runner, "host/runtime binding has a versioned canonical schema")
     check(
         '$bindingDigest = Get-Cde2StringSha256 -Value ($binding | ConvertTo-Json -Depth 16 -Compress)' in root_runner,
         "binding digest is derived from the complete canonical host binding",
@@ -1071,39 +1060,6 @@ def test_frontend_build_is_anchored_under_src_and_output_is_ephemeral() -> None:
         check(value in playwright, f"Playwright config contains {value}")
 
 
-def test_windows_gmat_worker_is_external_immutable_and_release_gated() -> None:
-    runner = _read(ROOT / "cde2.ps1")
-    environment = _read(ROOT / "config" / "environments" / "environment-gmat-worker.yml")
-    for value in ("name: cde2-gmat-worker", "conda-forge", "nodefaults", "python=3.11", "aiohttp>=3.9"):
-        check(value in environment, f"GMAT worker environment contains {value}")
-    worker = _read(ROOT / "tools" / "gmat" / "gmat_worker.ps1")
-    payload = _read(ROOT / "tools" / "gmat" / "gmat_worker.py")
-    check('Join-Path $AppRoot "envs\\gmat-worker"' in worker, "GMAT environment is under user-local state")
-    check('Join-Path $AppRoot "workers"' in worker, "GMAT workers are installed outside source by digest")
-    check('Join-Path $WorkspaceRoot "third_party\\gmat\\R2026a.manifest.json"' in worker, "GMAT distribution is pinned by tracked manifest")
-    check('$HostAddress -ne "127.0.0.1"' in worker and '$HostAddress -ne "::1"' in worker, "GMAT bridge is loopback-only")
-    check("icacls.exe" in worker and '"/inheritance:r"' in worker and '"/grant:r"' in worker, "Windows token ACL is restricted")
-    check("AreAccessRulesProtected" in worker and "$Rules.Count -ne 1" in worker, "worker verifies current-user-only token access")
-    check('tests\\windows\\test_gmat_maneuver.py' in worker and 'tests\\windows\\test_gmat_distribution.py' in worker, "full Windows gate retains direct GMAT suites")
-    check("tools\\gmat\\gmat_smoke.py" in worker, "full Windows gate retains authenticated bridge smoke")
-    check("PYTHONDONTWRITEBYTECODE" in worker, "Windows GMAT gate does not write source bytecode")
-    for required in (
-        '"src/cde2/gmat_bridge/__main__.py"',
-        '"src/cde2/runtime/source_revision.py"',
-        '"config/environments/conda-lock-win-64.txt"',
-        '"third_party/gmat/R2026a.manifest.json"',
-    ):
-        check(required in payload, f"immutable GMAT worker payload contains {required}")
-    test_source = _read(ROOT / "tests" / "windows" / "test_gmat_maneuver.py")
-    check("CDE2_GMAT_DIR is required" in test_source, "direct GMAT test cannot fall back to repository runtime")
-    check('$script:ManagedGmatRuntime = Join-Path $script:LocalCde2Root "gmat\\R2026a"' in runner, "public runner has one managed GMAT runtime")
-    check('-not $PSBoundParameters.ContainsKey("GmatSource")' in runner, "explicit GMAT source overrides the environment preference")
-    check('$Action -in @("build", "package")' in runner, "GMAT source environment is bootstrap-only")
-    check('-not (Test-Path -LiteralPath $script:ManagedGmatRuntime -PathType Container)' in runner, "installed managed GMAT runtime wins over a stale import preference")
-    check('$GmatSource = [string]$env:CDE2_GMAT_SOURCE' in runner, "build/package honor CDE2_GMAT_SOURCE")
-    check('optional GMAT import source' in runner and '-WarningOnly' in runner, "doctor reports a stale optional GMAT source without rejecting a valid managed runtime")
-
-
 def test_package_contract_uses_new_source_layout_and_external_output() -> None:
     package = _read(ROOT / "tools" / "release" / "package_source.py")
     for value in (
@@ -1202,259 +1158,6 @@ Write-Output "ROOT_GENERIC_CAPTURE_OK"
             check("ROOT_GENERIC_CAPTURE_OK" in detail, f"generic root capture returns output and cleans files in {host}: " + detail.strip())
 
 
-def test_root_gmat_worker_capture_waits_only_for_the_direct_child() -> None:
-    runner = _read(ROOT / "cde2.ps1")
-    generic_capture = runner.split("function Invoke-Cde2PowerShellFile", 1)[1].split("function Get-WslRunnerArguments", 1)[0]
-    check("-RedirectStandardOutput $stdoutPath" in generic_capture and "-RedirectStandardError $stderrPath" in generic_capture, "generic WSL capture remains unchanged")
-    check("return Invoke-Cde2PowerShellFile -ScriptPath $runner -Arguments $arguments -Capture:$Capture" in runner, "WSL commands retain the generic capture path")
-
-    argument_source = "function ConvertTo-Cde2ProcessArgument" + runner.split("function ConvertTo-Cde2ProcessArgument", 1)[1].split("function Read-Cde2SharedLog", 1)[0]
-    gmat_arguments_source = "function Get-GmatWorkerArguments" + runner.split("function Get-GmatWorkerArguments", 1)[1].split("function Invoke-GmatWorker", 1)[0]
-    capture_source = "function Invoke-GmatWorker" + runner.split("function Invoke-GmatWorker", 1)[1].split("function ConvertFrom-Cde2LastJsonLine", 1)[0]
-    capture_branch = capture_source.split("if ($Capture)", 1)[1].rsplit("\n    $arguments = Get-GmatWorkerArguments", 1)[0]
-    for value in (
-        'Join-Path $script:LocalCde2Root "temp\\process-capture"',
-        "Start-Process", "-ResultFile $resultPath", "$process.WaitForExit()",
-        "$process.HasExited", "$process.ExitCode", "$process.Dispose()",
-        "Remove-Item -LiteralPath $resultPath -Force -ErrorAction Stop",
-    ):
-        check(value in capture_branch, f"root GMAT capture contains {value}")
-    check("-RedirectStandardOutput" not in capture_branch and "-RedirectStandardError" not in capture_branch, "root GMAT capture attaches no managed redirection to the process tree")
-    check("Invoke-Cde2PowerShellFile" not in capture_branch, "root GMAT capture does not use generic redirected capture")
-    check("token" not in capture_branch.casefold() and "token" not in gmat_arguments_source.casefold(), "root GMAT result plumbing does not add a token to argv or output")
-    check('[string]$ResultFile = ""' in gmat_arguments_source and '@("-ResultFile", $ResultFile)' in gmat_arguments_source, "root GMAT arguments expose the bounded result-file channel")
-    check("return Invoke-Cde2PowerShellFile -ScriptPath $worker -Arguments $arguments" in capture_source, "non-capture root GMAT execution remains direct and unchanged")
-
-    if _powershell_executable() is None:
-        return
-    with tempfile.TemporaryDirectory(prefix="cde2-root-gmat-capture-") as temporary:
-        root = Path(temporary)
-        fake_worker = root / "tools" / "gmat" / "gmat_worker.ps1"
-        fake_worker.parent.mkdir(parents=True)
-        fake_worker.write_text("# existence sentinel for the root capture probe\n", encoding="utf-8")
-        grandchild = root / "fake grandchild.py"
-        grandchild.write_text(
-            "import time\n"
-            "time.sleep(12)\n"
-            "print('fake-grandchild-finished', flush=True)\n",
-            encoding="utf-8",
-        )
-        child = root / "fake child.py"
-        child.write_text(
-            "import json\n"
-            "import os\n"
-            "import subprocess\n"
-            "import sys\n"
-            "with open(os.environ['CDE2_FAKE_ARGV'], 'w', encoding='utf-8', newline='\\n') as audit:\n"
-            "    json.dump(sys.argv, audit)\n"
-            "grandchild = subprocess.Popen(\n"
-            "    [sys.executable, '-B', os.environ['CDE2_FAKE_GRANDCHILD']],\n"
-            "    stdout=sys.stdout,\n"
-            "    stderr=sys.stderr,\n"
-            "    close_fds=False,\n"
-            ")\n"
-            "result_index = sys.argv.index('-ResultFile') + 1\n"
-            "with open(sys.argv[result_index], 'w', encoding='utf-8', newline='\\n') as result:\n"
-            "    result.write(f'GRANDCHILD_PID={grandchild.pid}\\n')\n"
-            "    result.write('{\"action\":\"start\",\"ok\":true}\\n')\n"
-            "os._exit(0)\n",
-            encoding="utf-8",
-        )
-        probe = root / "root-capture-probe.ps1"
-        probe.write_text(
-            "param(\n"
-            "    [Parameter(Mandatory = $true)][string]$ProbeRoot,\n"
-            "    [Parameter(Mandatory = $true)][string]$FakeChild,\n"
-            "    [Parameter(Mandatory = $true)][string]$FakeGrandchild,\n"
-            "    [Parameter(Mandatory = $true)][string]$FakePython\n"
-            ")\n"
-            "Set-StrictMode -Version 3.0\n"
-            "$ErrorActionPreference = 'Stop'\n"
-            "$script:Cde2Root = $ProbeRoot\n"
-            "$script:LocalCde2Root = Join-Path $ProbeRoot 'CDE2'\n"
-            "$script:PowerShellExe = $FakePython\n"
-            "$script:FakeChild = $FakeChild\n"
-            "$GmatSource = ''\n"
-            "$Distro = ''\n"
-            "$WslUser = ''\n"
-            "$env:CDE2_FAKE_GRANDCHILD = $FakeGrandchild\n"
-            "$env:CDE2_FAKE_ARGV = Join-Path $ProbeRoot 'child-argv.json'\n"
-            "$env:CDE2_GMAT_BRIDGE_TOKEN = 'CDE2_SECRET_SENTINEL'\n"
-            + argument_source
-            + r'''
-function Get-ChildPowerShellArguments {
-    param([Parameter(Mandatory = $true)][string]$ScriptPath)
-    return @("-B", $script:FakeChild)
-}
-'''
-            + gmat_arguments_source
-            + capture_source
-            + r'''
-$watch = [Diagnostics.Stopwatch]::StartNew()
-$output = @(Invoke-GmatWorker -WorkerAction "start" -SourceDigest ("a" * 64) -Capture)
-$watch.Stop()
-$grandchildLine = @($output | Where-Object { ([string]$_).StartsWith("GRANDCHILD_PID=") })
-if ($grandchildLine.Count -ne 1) { throw "The fake child PID was not captured exactly once." }
-$grandchildProcessId = [int](([string]$grandchildLine[0]).Substring("GRANDCHILD_PID=".Length))
-try {
-    if ($watch.Elapsed.TotalSeconds -ge 6) {
-        throw "Capture waited $($watch.Elapsed.TotalSeconds) seconds for grandchild EOF."
-    }
-    if (-not (Get-Process -Id $grandchildProcessId -ErrorAction SilentlyContinue)) {
-        throw "The grandchild was not alive when the direct child capture returned."
-    }
-    $captureRoot = Join-Path $script:LocalCde2Root "temp\process-capture"
-    if ((Test-Path -LiteralPath $captureRoot) -and @(Get-ChildItem -LiteralPath $captureRoot -File).Count -ne 0) {
-        throw "Capture files were not cleaned precisely."
-    }
-    $argv = Get-Content -LiteralPath $env:CDE2_FAKE_ARGV -Raw -Encoding UTF8
-    if ($argv.Contains("CDE2_SECRET_SENTINEL")) { throw "The token leaked into child argv." }
-    if ((@($output) -join "`n").Contains("CDE2_SECRET_SENTINEL")) { throw "The token leaked into captured output." }
-    Write-Output "ROOT_DIRECT_CHILD_CAPTURE_OK elapsed=$($watch.Elapsed.TotalSeconds)"
-}
-finally {
-    Stop-Process -Id $grandchildProcessId -Force -ErrorAction SilentlyContinue
-}
-''',
-            encoding="utf-8",
-        )
-        for executable in _powershell_executables():
-            completed = _run_powershell(
-                probe,
-                str(root),
-                str(child),
-                str(grandchild),
-                sys.executable,
-                executable=executable,
-            )
-            detail = completed.stdout + completed.stderr
-            host = Path(executable).name
-            check(completed.returncode == 0, f"root GMAT capture returns before its inherited-handle grandchild in {host}: " + detail.strip())
-            check("ROOT_DIRECT_CHILD_CAPTURE_OK" in detail, f"root GMAT capture cleans its result and excludes token plumbing in {host}: " + detail.strip())
-
-
-def test_installed_worker_capture_waits_only_for_the_direct_child() -> None:
-    launcher = _read(ROOT / "tools" / "runtime" / "run.ps1")
-    worker = _read(ROOT / "tools" / "gmat" / "gmat_worker.ps1")
-    native_argument_source = "function ConvertTo-Cde2NativeArgument" + launcher.split("function ConvertTo-Cde2NativeArgument", 1)[1].split("function ConvertTo-Cde2EncodedArgument", 1)[0]
-    capture_source = "function Invoke-Cde2Worker" + launcher.split("function Invoke-Cde2Worker", 1)[1].split("function Get-Cde2WorkerLease", 1)[0]
-    capture_block = capture_source.split("if ($Capture)", 1)[1]
-    for value in (
-        'Join-Path $env:LOCALAPPDATA "CDE2\\temp\\process-capture"',
-        "Start-Process", "-ResultFile $resultPath", "$process.WaitForExit()",
-        "$process.HasExited", "$process.ExitCode", "$process.Dispose()",
-        "Remove-Item -LiteralPath $resultPath -Force -ErrorAction SilentlyContinue",
-    ):
-        check(value in capture_block, f"installed worker capture contains {value}")
-    check("@(& $command.Executable" not in capture_block, "installed worker capture does not wait on pipeline EOF")
-    check("-RedirectStandardOutput" not in capture_block and "-RedirectStandardError" not in capture_block, "installed worker capture attaches no managed redirection to the process tree")
-    check("token" not in capture_block.casefold(), "capture plumbing does not add a token to logs or argv")
-    check('& $command.Executable @($command.Arguments)' in capture_block, "non-capture worker execution remains direct and unchanged")
-    check('[string]$ResultFile = ""' in worker and "function Write-Cde2WorkerResult" in worker, "GMAT worker exposes a bounded result-file channel")
-    check('Join-Path $AppRoot "temp\\process-capture"' in worker, "GMAT worker confines result files to user-local temporary state")
-
-    if _powershell_executable() is None:
-        return
-    with tempfile.TemporaryDirectory(prefix="cde2-worker-capture-") as temporary:
-        root = Path(temporary)
-        grandchild = root / "fake grandchild.py"
-        grandchild.write_text(
-            "import time\n"
-            "time.sleep(12)\n"
-            "print('fake-grandchild-finished', flush=True)\n",
-            encoding="utf-8",
-        )
-        child = root / "fake child.py"
-        child.write_text(
-            "import os\n"
-            "import subprocess\n"
-            "import sys\n"
-            "grandchild = subprocess.Popen(\n"
-            "    [sys.executable, '-B', os.environ['CDE2_FAKE_GRANDCHILD']],\n"
-            "    stdout=sys.stdout,\n"
-            "    stderr=sys.stderr,\n"
-            "    close_fds=False,\n"
-            ")\n"
-            "result_index = sys.argv.index('-ResultFile') + 1\n"
-            "with open(sys.argv[result_index], 'w', encoding='utf-8', newline='\\n') as result:\n"
-            "    result.write(f'GRANDCHILD_PID={grandchild.pid}\\n')\n"
-            "    result.write('{\"action\":\"start\",\"ok\":true}\\n')\n"
-            "os._exit(0)\n",
-            encoding="utf-8",
-        )
-        probe = root / "capture-probe.ps1"
-        probe.write_text(
-            "param(\n"
-            "    [Parameter(Mandatory = $true)][string]$ProbeRoot,\n"
-            "    [Parameter(Mandatory = $true)][string]$FakeChild,\n"
-            "    [Parameter(Mandatory = $true)][string]$FakeGrandchild,\n"
-            "    [Parameter(Mandatory = $true)][string]$FakePython\n"
-            ")\n"
-            "Set-StrictMode -Version 3.0\n"
-            "$ErrorActionPreference = 'Stop'\n"
-            "$env:LOCALAPPDATA = $ProbeRoot\n"
-            "$env:CDE2_FAKE_GRANDCHILD = $FakeGrandchild\n"
-            "$script:FakeChild = $FakeChild\n"
-            "$script:FakePython = $FakePython\n"
-            + native_argument_source
-            + r'''
-function Get-Cde2WorkerArguments {
-    param(
-        [Parameter(Mandatory = $true)][string]$WorkerAction,
-        [string]$ResultFile = ""
-    )
-    $arguments = @("-B", $script:FakeChild)
-    if (-not [string]::IsNullOrWhiteSpace($ResultFile)) {
-        $arguments += @("-ResultFile", $ResultFile)
-    }
-    return [pscustomobject]@{
-        Executable = $script:FakePython
-        Arguments = $arguments
-    }
-}
-'''
-            + capture_source
-            + r'''
-$watch = [Diagnostics.Stopwatch]::StartNew()
-$output = @(Invoke-Cde2Worker -WorkerAction "start" -Capture)
-$watch.Stop()
-$grandchildLine = @($output | Where-Object { ([string]$_).StartsWith("GRANDCHILD_PID=") })
-if ($grandchildLine.Count -ne 1) { throw "The fake child PID was not captured exactly once." }
-$grandchildProcessId = [int](([string]$grandchildLine[0]).Substring("GRANDCHILD_PID=".Length))
-try {
-    if ($watch.Elapsed.TotalSeconds -ge 6) {
-        throw "Capture waited $($watch.Elapsed.TotalSeconds) seconds for grandchild EOF."
-    }
-    if (-not (Get-Process -Id $grandchildProcessId -ErrorAction SilentlyContinue)) {
-        throw "The grandchild was not alive when the direct child capture returned."
-    }
-    $captureRoot = Join-Path $env:LOCALAPPDATA "CDE2\temp\process-capture"
-    if ((Test-Path -LiteralPath $captureRoot) -and @(Get-ChildItem -LiteralPath $captureRoot -File).Count -ne 0) {
-        throw "Capture files were not cleaned precisely."
-    }
-    Write-Output "DIRECT_CHILD_CAPTURE_OK elapsed=$($watch.Elapsed.TotalSeconds)"
-}
-finally {
-    Stop-Process -Id $grandchildProcessId -Force -ErrorAction SilentlyContinue
-}
-''',
-            encoding="utf-8",
-        )
-        for executable in _powershell_executables():
-            completed = _run_powershell(
-                probe,
-                str(root),
-                str(child),
-                str(grandchild),
-                sys.executable,
-                executable=executable,
-            )
-            detail = completed.stdout + completed.stderr
-            host = Path(executable).name
-            check(completed.returncode == 0, f"installed capture returns before its inherited-handle grandchild in {host}: " + detail.strip())
-            check("DIRECT_CHILD_CAPTURE_OK" in detail, f"installed capture cleans files and preserves returned lines in {host}: " + detail.strip())
-
-
 def test_runner_propagates_native_failure() -> None:
     try:
         dev.run_checked([sys.executable, "-c", "raise SystemExit(7)"], root=ROOT, label="intentional failure")
@@ -1462,6 +1165,17 @@ def test_runner_propagates_native_failure() -> None:
         check(exc.returncode == 7, "build driver preserves native child failure status")
     else:
         raise AssertionError("build driver accepted an intentionally failed child")
+
+
+def test_native_maneuver_acceptance_is_required_without_windows_solver() -> None:
+    expected = {ROOT / "tests/unit/test_native_maneuvers.py", ROOT / "tests/integration/test_maneuver_runtime.py"}
+    check(expected <= set(dev._first_party_pytest_files(ROOT)), "full tests require native numerical and TCP maneuver acceptance")
+    check(all(path.is_file() for path in expected), "native maneuver acceptance files must be present")
+    root_runner = (ROOT / "cde2.ps1").read_text(encoding="utf-8")
+    installed_runner = (ROOT / "tools/runtime/run.ps1").read_text(encoding="utf-8")
+    check("gmat" not in (root_runner + installed_runner).casefold(), "build/start/test/package have no external solver dependency")
+    check(not (ROOT / "config/environments/conda-lock-win-64.txt").exists(), "native maneuvers do not require Windows Python")
+    check((ROOT / "examples/inputs/maneuver_earth_orbit.json").is_file(), "a physical maneuver input is shipped")
 
 
 def main() -> None:
@@ -1492,12 +1206,10 @@ def main() -> None:
         test_temp_and_ephemeris_roots_reach_the_installed_runtime,
         test_jolt_build_uses_first_party_consumer_and_third_party_engine,
         test_frontend_build_is_anchored_under_src_and_output_is_ephemeral,
-        test_windows_gmat_worker_is_external_immutable_and_release_gated,
         test_package_contract_uses_new_source_layout_and_external_output,
         test_root_generic_capture_preserves_exit_codes_across_powershell_hosts,
-        test_root_gmat_worker_capture_waits_only_for_the_direct_child,
-        test_installed_worker_capture_waits_only_for_the_direct_child,
         test_runner_propagates_native_failure,
+        test_native_maneuver_acceptance_is_required_without_windows_solver,
     )
     for test in tests:
         test()

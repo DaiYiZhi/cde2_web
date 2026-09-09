@@ -138,8 +138,8 @@ def test_release_zip_contains_classified_source_and_no_external_state(tmp_path: 
         "node_modules",
     }
     assert not {Path(path).parts[0] for path in paths} & forbidden_roots
-    assert "gmat" in verified["notes"]
-    assert "intentionally excluded" in verified["notes"]["gmat"]
+    assert "maneuvers" in verified["notes"]
+    assert "excluded" in verified["notes"]["maneuvers"]
 
 
 def _required_tar_paths() -> tuple[str, ...]:
@@ -285,3 +285,18 @@ def test_external_checksum_format(tmp_path: Path) -> None:
     expected = hashlib.sha256(b"archive").hexdigest()
     assert external["archiveSha256"] == expected
     assert checksum_path.read_text(encoding="ascii") == f"{expected}  {archive.name}\n"
+
+
+@pytest.mark.parametrize("failure", ["checksum", "head"])
+def test_windows_source_archive_is_verified_before_reading_payload(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: str) -> None:
+    source = tmp_path / "checkout"
+    source.mkdir()
+    archive = tmp_path / "source.tar"
+    archive.write_bytes(b"untrusted archive bytes")
+    monkeypatch.setenv("CDE2_RUNTIME_ROOT", str(tmp_path / "runtime"))
+    monkeypatch.setattr(package_source, "require_release_identity", lambda *args: _identity())
+    monkeypatch.setattr(package_source, "_run_git", lambda *args: "b" * 40)
+    monkeypatch.setattr(package_source, "_payload_from_tar", lambda *args: pytest.fail("unverified payload consumed"))
+    digest = "0" * 64 if failure == "checksum" else hashlib.sha256(archive.read_bytes()).hexdigest()
+    with pytest.raises(RuntimeError, match="checksum mismatch" if failure == "checksum" else "HEAD changed"):
+        package_source.create_release(source, tmp_path / "packages", source_tar=archive, source_tar_sha256=digest)

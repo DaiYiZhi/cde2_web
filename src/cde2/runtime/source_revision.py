@@ -1,8 +1,8 @@
 """Repository source-revision checks shared by WSL runtime clients.
 
-The Windows worker and WSL runtime must execute the same committed source for
-state-changing GMAT operations.  A revision therefore includes a ``-dirty``
-marker whenever tracked or untracked source differs from ``HEAD``.
+A revision includes a ``-dirty`` marker whenever tracked or untracked source
+differs from ``HEAD``. Managed shadows retain the Windows source authority and
+must reject stale or tampered synchronization metadata.
 """
 
 from __future__ import annotations

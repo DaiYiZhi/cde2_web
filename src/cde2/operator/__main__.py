@@ -24,7 +24,7 @@ def _operator_config_path() -> Path:
         if not path.is_absolute():
             path = PATHS.state_root / path
         return path.resolve(strict=False)
-    return PATHS.state_root / "operator" / "config-v3.wsl.json"
+    return PATHS.state_root / "operator" / "config-v4.wsl.json"
 
 
 def _operator_port(value: str) -> int:

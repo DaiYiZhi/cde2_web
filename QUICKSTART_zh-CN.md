@@ -6,7 +6,7 @@
 .\cde2.ps1 <command>
 ```
 
-本文假定机器环境已经安装完成。首次配置 Windows、WSL2、两个 Conda 环境、前端依赖和 GMAT R2026a 时，只使用 [Windows + WSL2 手工安装](docs/windows-wsl-install.md)；项目不提供顶层 `setup` 或 `install` 命令。
+本文假定机器环境已经安装完成。首次配置 Windows、WSL2、WSL Conda 环境和前端依赖 时，只使用 [Windows + WSL2 手工安装](docs/windows-wsl-install.md)；项目不提供顶层 `setup` 或 `install` 命令。
 
 ## 1. 先确认执行边界
 
@@ -20,7 +20,7 @@ CDE2 将源码、上游原始数据、可重建缓存、构建状态、可运行
 | 星历逻辑缓存 | `temp/ephemeris/{downloads,outputs,rails,tests}` | `.part`、生成的 JSON snapshot、REBOUND input、候选 Rail 和测试数据；可删除并重建；源码维护工具物理写入 `<SourceRoot>\temp\ephemeris`，installed runtime 默认写入 `<InstallRoot>\temp\ephemeris`；可用 `-TempRoot` 改变 installed cache 根 |
 | 正式采用的 Rail 本体 | `data/rails/` | streamer/Jolt 的长期 Rail 输入；installed runtime 默认物理位置为 `<InstallRoot>\data\rails`，只能由显式“采用生成 Rail”动作或用户明确导入，不能由转换动作直接覆盖 |
 | 用户持久数据 | `<InstallRoot>\data` | 用户主动保存的输入、项目数据、正式采用的 Rail 和研究结果；可用 `-DataRoot` 覆盖，不用于转换过程自动生成的候选缓存 |
-| GMAT 与 Windows worker | `%LOCALAPPDATA%\CDE2` | GMAT R2026a、worker Conda 环境、只读 worker、token、构建记录和运行日志 |
+| Windows 构建与启动记录 | `%LOCALAPPDATA%\CDE2` | 内容寻址构建记录、launcher 和运行日志 |
 | WSL checkout state | `${XDG_STATE_HOME:-$HOME/.local/state}/cde2_web/<source-path-hash>` | Linux 原生文件系统中的同步 workspace、缓存、测试状态和 Operator 配置 |
 | WSL 可运行 payload | `${XDG_DATA_HOME:-$HOME/.local/share}/cde2/installations/...` | `build` 生成的不可变 Linux runtime；不要直接编辑 |
 
@@ -51,7 +51,7 @@ Set-Location -LiteralPath "D:\Code\cde2_web"
 
 如果源码位于其他目录，只替换 `Set-Location` 的路径。`version` 应显示当前 Git commit、tag/untagged、clean/dirty 状态以及当前已安装 runtime；解压后的无 Git 源码包则显示内置 release 身份和 pristine/modified 状态。
 
-`doctor` 无需预先激活 Conda 环境。它检查 Windows、Git、WSL 发行版与用户、Linux/Windows Conda、项目依赖、GMAT、worker、token、当前构建、端口和关键路径；检查失败时先执行其给出的修复建议。机器依赖尚未安装时，回到[手工安装文档](docs/windows-wsl-install.md)，不要寻找或编写顶层安装脚本。
+`doctor` 无需预先激活 Conda 环境。它检查 Windows、Git、WSL 发行版与用户、WSL Conda、项目依赖、当前构建、端口和关键路径；检查失败时先执行其给出的修复建议。机器依赖尚未安装时，回到[手工安装文档](docs/windows-wsl-install.md)，不要寻找或编写顶层安装脚本。
 
 环境验收通过后，完整构建、测试并启动：
 
@@ -81,7 +81,7 @@ Set-Location -LiteralPath "D:\Code\cde2_web"
 .\cde2.ps1 test -Quick
 ```
 
-`build` 只做构建，不隐式运行测试。它在一次 WSL 进入和一次源码同步中完成 Python 编译检查、Vue/TypeScript 检查与 production build、对应配置的 JoltConsumer 构建、不可变 runtime payload 发布、当前运行输入对应的 GMAT worker 生成，以及跨 Windows/WSL 的构建清单写入。正常完成后 Git 工作树不应因构建而变化。
+`build` 只做构建，不隐式运行测试。它在一次 WSL 进入和一次源码同步中完成 Python 编译检查、Vue/TypeScript 检查与 production build、对应配置的 JoltConsumer 构建、不可变 runtime payload 发布、当前运行输入对应的 Windows launcher 安装，以及跨 Windows/WSL 的构建清单写入。正常完成后 Git 工作树不应因构建而变化。
 
 `test -Quick` 用于短反馈循环，覆盖 Python、协议和类型等快速检查，但不替代完整门禁。
 
@@ -94,7 +94,7 @@ Set-Location -LiteralPath "D:\Code\cde2_web"
 .\cde2.ps1 test -Config Release
 ```
 
-完整 `test` 必须实际运行 Python、前端/Playwright、真实 Jolt TCP e2e，以及 GMAT 鉴权、版本、future-prediction 和 finite-burn smoke。Jolt 或 GMAT 缺失、版本/摘要不匹配，或强制测试被跳过，均为失败。
+完整 `test` 必须实际运行 Python、前端/Playwright、真实 Jolt TCP e2e，以及 原生机动数值、燃料、运行中修改、预览进程隔离和重复执行验收。Jolt、机动测试或 Playwright 缺失、版本/摘要不匹配，或强制测试被跳过，均为失败。
 
 `test` 不会隐式重建。运行输入、依赖锁、构建工具、toolchain 或配置发生变化后，旧 runnable manifest 会被拒绝；仅修改文档或测试会更新 source provenance，但不会无意义地使相同 runtime payload 失效。需要刷新可运行安装时，唯一常规修复方式是使用相同 `-Config` 和 `-InstallRoot` 重新运行 `build`。
 
@@ -106,11 +106,10 @@ Set-Location -LiteralPath "D:\Code\cde2_web"
 
 `start` 只运行与当前可运行输入摘要完全匹配的已安装版本，并依次建立完整本地演示：
 
-1. 启动或复用通过鉴权、版本和摘要验证的 Windows GMAT R2026a bridge；
-2. 启动 WSL Operator；
-3. 启动 JoltConsumer listener 和独立 REBOUND binary producer；
-4. 启动 Dashboard listener 和默认 REBOUND JSONL stream；
-5. 所有组件通过 ready 检查后打印 URL 并打开 Dashboard。
+1. 启动 WSL Operator；
+2. 启动 JoltConsumer listener 和独立 REBOUND binary producer；
+3. 启动 Dashboard listener 和默认 REBOUND JSONL stream；
+4. 所有组件通过 ready 检查后打印 URL 并打开 Dashboard。
 
 默认端口如下，全部只绑定 `127.0.0.1`：
 
@@ -122,7 +121,6 @@ Set-Location -LiteralPath "D:\Code\cde2_web"
 | `7780` | JoltConsumer binary listener |
 | `8787` | Operator HTTP |
 | `8788` | Dashboard HTTP/WebSocket |
-| `8791` | GMAT bridge HTTP |
 
 不自动打开浏览器时使用：
 
@@ -136,9 +134,20 @@ Set-Location -LiteralPath "D:\Code\cde2_web"
 .\cde2.ps1 stop
 ```
 
-`stop` 是幂等操作，只停止 ownership 记录能够证明属于当前安装的进程；它不会强杀占用相同端口的未知进程。启动过程中任一步失败时，本次新建的组件会自动逆序回滚；被验证并复用的外部 GMAT bridge 不会被夺取生命周期。
+`stop` 是幂等操作，只停止 ownership 记录能够证明属于当前安装的进程；它不会强杀占用相同端口的未知进程。启动过程中任一步失败时，本次新建的组件会自动逆序回滚。
 
 > 当前功能边界：Jolt 是碰撞/接触事件的权威来源，但 Jolt 事件目前只进入 Jolt/Operator 日志，尚未回流 Dashboard 事件面板。Dashboard 上看不到 Jolt 事件不代表 binary 演示链未启动。
+
+### 试用原生机动
+
+在 Operator 的组件配置中，将 REBOUND input 设为
+`examples/inputs/maneuver_earth_orbit.json`，选择 IAS15、输入单位 auto，
+保存并启动用户工作流。默认完整演示仍使用无量纲 many-body 输入。
+Dashboard 机动面板中选择飞船，暂停并规划，导入
+`examples/maneuvers/earth_transfer.json`，预览后确认执行。
+运行中也可以预约未来时刻，并预览、确认剩余计划的修改。
+保存的方案位于 `<DataRoot>/maneuvers/`，重启或装载只恢复草稿。
+完整操作和 KSP 可视化节点扩展合同见[原生机动](docs/native-maneuvers.md)。
 
 ## 4. 公共命令合同
 
@@ -147,7 +156,7 @@ Set-Location -LiteralPath "D:\Code\cde2_web"
 | `doctor` | 完成环境、路径、安装、manifest 和端口检查；失败时输出修复方向 |
 | `build` | 构建并发布当前源码对应的不可变可运行版本；不测试、不修改源码 |
 | `test -Quick` | 对当前 build 执行快速开发验证；不作为 release gate |
-| `test` | 对当前 build 执行完整门禁；Jolt/GMAT/Playwright 不允许缺失或跳过 |
+| `test` | 对当前 build 执行完整门禁；Jolt/原生机动/Playwright 不允许缺失或跳过 |
 | `start` | 验证当前安装并以前台方式启动完整演示；全部 ready 后才打开浏览器 |
 | `stop` | 幂等停止当前安装拥有的组件，不处理归属不明的进程 |
 | `version` | 显示 Git 或源码 release 身份，以及当前 installed runtime |
@@ -169,7 +178,6 @@ Set-Location -LiteralPath "D:\Code\cde2_web"
 | `-TempRoot <windows-path>` | 指定 installed runtime 的 disposable cache 根；默认 `<InstallRoot>\temp`，星历缓存位于其 `ephemeris/` 子目录；不得位于源码目录内 |
 | `-EphemerisRoot <windows-path>` | 指定上游星历 authority 根；默认 `<SourceRoot>\third_party\ephemeris`，必须包含 tracked-compatible `kernels.manifest.json` 与 ignored `kernels/` |
 | `-Config <name>` | `Debug`、`Release` 或 `Distribution`；默认 `Release` |
-| `-GmatSource <path>` | 仅 `build/package`；显式选择首次导入用的 GMAT ZIP 或已解压目录，不是运行路径 |
 | `-Quick` | 仅 `test`；执行快速测试 |
 | `-NoBrowser` | 仅 `start`；完整启动但不打开浏览器 |
 
@@ -192,38 +200,24 @@ CDE2_INSTALL_ROOT
 CDE2_DATA_ROOT
 CDE2_TEMP_ROOT
 CDE2_EPHEMERIS_ROOT
-CDE2_GMAT_SOURCE
 CDE2_BUILD_CONFIG
 ```
 
-`CDE2_GMAT_SOURCE` 是可选的 Windows 用户级“首次导入来源”。只有受管 runtime
-尚不存在、当前动作是 `build/package` 且没有显式 `-GmatSource` 时才会读取；
-成功导入后始终从 `%LOCALAPPDATA%\CDE2\gmat\R2026a` 运行，后续
-`build/test/start` 无需再次传路径。永久配置并让当前 PowerShell 立即生效：
-
-```powershell
-$GmatImport = "D:\Installers\gmat-win-R2026a.zip" # 也可以是已解压的 R2026a 目录
-[Environment]::SetEnvironmentVariable("CDE2_GMAT_SOURCE", $GmatImport, "User")
-$env:CDE2_GMAT_SOURCE = $GmatImport
-```
-
-已有受管 runtime 总是先验证并复用。只有它不存在时，首次导入来源的优先级才是
-“显式 `-GmatSource` > `CDE2_GMAT_SOURCE` > manifest 固定的官方下载”。其他
-参数仍遵循“命令行参数 > 环境变量 > 自动发现或默认值”。不要把本机路径、
+参数遵循“命令行参数 > 环境变量 > 自动发现或默认值”。不要把本机路径、
 Conda prefix 或 secret 写入 Git。
 
 ## 6. 故障处理
 
 | 现象 | 处理 |
 |---|---|
-| `doctor` 报告 Conda、REBOUND/REBOUNDx、Node、Playwright 或 GMAT 缺失 | 按[手工安装文档](docs/windows-wsl-install.md)修复对应项目，然后重新运行 `doctor`；不要用 PyPI `rebound` 替代 vendored 安装 |
+| `doctor` 报告 Conda、REBOUND/REBOUNDx、Node 或 Playwright 缺失 | 按[手工安装文档](docs/windows-wsl-install.md)修复对应项目，然后重新运行 `doctor`；不要用 PyPI `rebound` 替代 vendored 安装 |
 | 报告 build manifest 缺失、stale、mixed 或配置不一致 | 使用相同 `-Config` 与 `-InstallRoot` 重新执行 `build`，再运行 `test/start` |
 | `build` 后 Git 工作树出现生成文件 | 不要提交这些文件；确认命令从 Windows 源码根执行并运行 `git status` 定位非标准写入 |
 | ephemeris kernel 缺失或 manifest 校验失败 | 重新执行受控 ephemeris 下载/校验；最终 raw 文件只能位于 `third_party/ephemeris/kernels/`，不要把 `.part` 或未校验文件当作输入 |
 | 星历转换输出写到 `data/` 或源码其他目录 | 将 JSON、REBOUND 和候选 Rail 输出恢复为逻辑 `temp/ephemeris/...`；installed runtime 会映射到 `<InstallRoot>\temp\ephemeris`。需要长期使用 Rail 时执行显式“采用生成 Rail”，由它原子提升到 DataRoot 的 `data/rails/`，不要把转换输出直接改到 `data/` |
 | `-StateRoot` 被拒绝，或 state 位于 `/mnt/<drive>` | 改用 WSL 原生绝对路径；不同 clone 应使用不同 state root |
-| GMAT health、R2026a 或 worker digest 验证失败 | 先 `stop`，运行 `doctor`，按安装文档验证 GMAT/worker；源码变化后重新 `build` |
-| `start` 报告 `7777`–`8791` 端口冲突 | 先运行 `stop`，再运行 `doctor` 查看具体 PID；无法证明归属时不要强制结束进程 |
+| 机动预览不可用或确认过期 | 使用有物理单位的输入和 IAS15；检查目标是否为动态飞船，并在暂停或未来时刻重新预览，见[原生机动](docs/native-maneuvers.md) |
+| `start` 报告 `7777`–`8788` 端口冲突 | 先运行 `stop`，再运行 `doctor` 查看具体 PID；无法证明归属时不要强制结束进程 |
 | `start` 在 ready 前失败 | 新建组件会自动回滚；查看终端输出和 `%LOCALAPPDATA%\CDE2\logs\runtime`，修复后重新启动 |
 | 浏览器没有自动打开，但 `start` 已 ready | 手工打开 `http://127.0.0.1:8788`；Operator 使用启动输出中的完整 token fragment URL |
 | Dashboard 没有显示 Jolt collision event | 这是当前已知边界；在 Operator/Jolt 日志确认事件，不要用 Dashboard 距离阈值代替 Jolt 权威 |
@@ -245,7 +239,7 @@ Conda prefix 或 secret 写入 Git。
 - 标准 Git checkout，且 Git 可见的 tracked/untracked 工作树均为空；按规范 ignored 的 raw kernel 与 `temp/ephemeris/` cache 可以保留；
 - HEAD 恰好位于一个 `vMAJOR.MINOR.PATCH` tag；
 - 使用 `Release` 配置；
-- GMAT、Jolt、前端和完整测试门禁均可通过。
+- 原生机动、Jolt、前端和完整测试门禁均可通过。
 
 执行：
 
@@ -270,6 +264,7 @@ Conda prefix 或 secret 写入 Git。
 |---|---|
 | 首次机器与依赖安装 | [docs/windows-wsl-install.md](docs/windows-wsl-install.md) |
 | 构建、manifest 与测试门禁 | [docs/build-test.md](docs/build-test.md) |
+| 原生机动与 KSP 节点接口 | [docs/native-maneuvers.md](docs/native-maneuvers.md) |
 | 完整演示、端口与数据协议 | [docs/runtime-protocol.md](docs/runtime-protocol.md) |
 | 星历 raw、manifest 与 cache 边界 | [third_party/ephemeris/README.md](third_party/ephemeris/README.md) |
 | 第一方星历 metadata | [resources/ephemeris/README.md](resources/ephemeris/README.md) |

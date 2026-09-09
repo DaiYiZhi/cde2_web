@@ -4,7 +4,7 @@
 Windows Git owns file discovery in a checkout. A source release without
 ``.git`` uses ``CDE2_RELEASE.json`` as its baseline and includes local source
 changes in the resulting digest. The digest algorithm is intentionally simple
-and shared by the WSL build manifest and the Windows GMAT worker.
+and shared by the WSL build manifest and the Windows installation record.
 """
 
 from __future__ import annotations
@@ -41,10 +41,7 @@ RUNTIME_INCLUDED_PREFIXES = (
     "config/environments/",
     "tools/build/",
     "tools/ephemeris/",
-    "tools/gmat/",
     "tools/runtime/",
-    "tools/wsl/token-sync.sh",
-    "third_party/gmat/",
 )
 RUNTIME_INCLUDED_FILES = {
     "pyproject.toml",

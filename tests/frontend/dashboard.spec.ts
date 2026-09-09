@@ -4,7 +4,9 @@ type JsonPacket = Record<string, unknown>;
 
 interface MockConnection {
   commands: JsonPacket[];
+  readonly connectionCount: number;
   send: (packet: JsonPacket) => void;
+  close: () => Promise<void>;
 }
 
 const SAMPLE_BODIES = [
@@ -98,9 +100,13 @@ function statePacket(
 
 async function openMockDashboard(page: Page): Promise<MockConnection> {
   const commands: JsonPacket[] = [];
+  let currentSocket!: WebSocketRoute;
+  let connectionCount = 0;
   let resolveSocket!: (socket: WebSocketRoute) => void;
   const socketPromise = new Promise<WebSocketRoute>((resolve) => { resolveSocket = resolve; });
   await page.routeWebSocket(/\/ws$/, (socket) => {
+    currentSocket = socket;
+    connectionCount += 1;
     socket.onMessage((message) => {
       const text = typeof message === "string" ? message : message.toString("utf8");
       commands.push(JSON.parse(text) as JsonPacket);
@@ -108,9 +114,14 @@ async function openMockDashboard(page: Page): Promise<MockConnection> {
     resolveSocket(socket);
   });
   await page.goto("/static/");
-  const socket = await socketPromise;
+  await socketPromise;
   await expect(page.getByTestId("dashboard-toolbar").locator(".status-pill")).toHaveText("connected");
-  return { commands, send: (packet) => socket.send(JSON.stringify(packet)) };
+  return {
+    commands,
+    get connectionCount() { return connectionCount; },
+    send: (packet) => currentSocket.send(JSON.stringify(packet)),
+    close: () => currentSocket.close({ code: 1001, reason: "test connection loss" }),
+  };
 }
 
 async function seedDashboard(page: Page, absoluteTime = true): Promise<MockConnection> {
@@ -378,38 +389,104 @@ test("desktop layout survives tablet round-trips and ignores legacy v2 coordinat
   await expect(page.locator(".grid-stack-item[gs-id='orbit']")).toHaveAttribute("gs-w", "8");
 });
 
-test("maneuver duration stays canonical and draft edits invalidate the preview", async ({ page }) => {
-  await page.setViewportSize({ width: 1440, height: 900 });
-  const mock = await seedDashboard(page);
+async function prepareNativeDraft(page: Page, mock: MockConnection): Promise<void> {
+  await page.setViewportSize({ width: 1440, height: 1000 });
   const panel = page.locator(".maneuver-panel");
-  const duration = panel.getByLabel("Duration s", { exact: true });
-  await expect(duration).toHaveValue("60");
-  await page.getByTestId("time-unit").selectOption("min");
-  const durationMinutes = panel.getByLabel("Duration min", { exact: true });
-  await expect(durationMinutes).toHaveValue("1");
+  mock.send({ ...initPacket(), stream_instance_id: "native-1", context_revision: 0,
+    maneuver_capabilities: { enabled: true, reason: "", scene_frame: "simulation_inertial", meters_per_unit: 1000, target_ids: [SAMPLE_BODIES[1].id] } });
+  await panel.getByLabel("目标飞船", { exact: true }).selectOption(SAMPLE_BODIES[1].id);
+  await panel.getByLabel("规划方式", { exact: true }).selectOption("scheduled");
+  await expect(panel.getByRole("button", { name: "预览 Preview", exact: true })).toBeEnabled();
+}
 
-  const preview = panel.getByRole("button", { name: "Preview", exact: true });
-  await expect(preview).toBeEnabled();
-  await preview.click();
-  await expect.poll(() => mock.commands.some((item) => item.command === "plan_finite_burn")).toBe(true);
-  const planCommand = [...mock.commands].reverse().find((item) => item.command === "plan_finite_burn");
-  expect(planCommand?.duration_s).toBe(60);
-  mock.send({
-    type: "maneuver_plan",
-    ok: true,
-    command: "plan_finite_burn",
-    source_index: 1,
-    body_id: SAMPLE_BODIES[1].id,
-    burn_id: "preview-1",
-    trail: { dt: 1, points: [[0, 0.01001, 0, 0], [1, 0.02, 0, 0]] },
-  });
-  const commit = panel.getByRole("button", { name: "Commit", exact: true });
-  await expect(commit).toBeEnabled();
-  await panel.getByLabel("Thrust N", { exact: true }).fill("1001");
-  await expect(commit).toBeDisabled();
-  await expect(panel.locator(".result-strip")).toContainText("preview stale");
+function nativeResult(request: JsonPacket, override: JsonPacket = {}): JsonPacket {
+  const plan = request.plan as { id: string; revision: number; body_id: string; segments: Array<{ id: string }> };
+  return { type: "maneuver_result", ok: true, command: request.command, request_id: request.request_id,
+    body_id: request.body_id, stream_instance_id: "native-1", context_revision: 0,
+    plan_id: plan?.id, revision: plan?.revision, preview_token: "preview-token",
+    preview: { time_s: 12.5, times_s: [12.5, 100], tracks_m: { [String(request.body_id)]: [[1, 2, 3], [10, 20, 30]] },
+      nodes: [], final_states: {}, crafts: [{ body_id: request.body_id, fuel_mass_kg: 95 }] }, ...override };
+}
+
+async function previewNative(page: Page, mock: MockConnection): Promise<JsonPacket> {
+  const panel = page.locator(".maneuver-panel");
+  const previous = mock.commands.filter((c) => c.command === "maneuver.preview").length;
+  await panel.getByRole("button", { name: "预览 Preview", exact: true }).click();
+  await expect.poll(() => mock.commands.filter((c) => c.command === "maneuver.preview").length).toBe(previous + 1);
+  return [...mock.commands].reverse().find((c) => c.command === "maneuver.preview")!;
+}
+
+test("native maneuver drafts keep seconds and invalidate confirmed preview on edit", async ({ page }) => {
+  const mock = await seedDashboard(page);
+  await prepareNativeDraft(page, mock);
+  const panel = page.locator(".maneuver-panel");
+  await page.getByTestId("time-unit").selectOption("min");
+  await expect(panel.getByLabel("持续时间 s", { exact: true })).toHaveValue("60");
+  const request = await previewNative(page, mock);
+  expect((request.plan as { segments: Array<{ duration_s: number }> }).segments[0]?.duration_s).toBe(60);
+  mock.send(nativeResult(request));
+  const confirm = panel.getByRole("button", { name: "确认 执行", exact: true });
+  await expect(confirm).toBeEnabled();
+  const before = await workerProbeX(page);
+  await panel.getByLabel("持续时间 s", { exact: true }).fill("90");
+  await expect(confirm).toBeDisabled();
+  expect(await workerProbeX(page)).toBe(before);
 });
 
+test("native preview ignores wrong requests and targets and recovers from commit rejection", async ({ page }) => {
+  const mock = await seedDashboard(page);
+  await prepareNativeDraft(page, mock);
+  const panel = page.locator(".maneuver-panel");
+  const request = await previewNative(page, mock);
+  const confirm = panel.getByRole("button", { name: "确认 执行", exact: true });
+  mock.send(nativeResult(request, { request_id: "other-request" }));
+  mock.send(nativeResult(request, { body_id: "other-ship" }));
+  await expect(confirm).toBeDisabled();
+  mock.send(nativeResult(request));
+  await expect(confirm).toBeEnabled();
+  await confirm.click();
+  await expect.poll(() => mock.commands.some((c) => c.command === "maneuver.commit")).toBe(true);
+  const commit = mock.commands.find((c) => c.command === "maneuver.commit")!;
+  expect(commit.preview_token).toBe("preview-token");
+  mock.send(nativeResult(commit, { ok: false, code: "preview_expired", error: "effective time passed" }));
+  await expect(panel.getByRole("alert")).toContainText("effective time passed");
+  await expect(panel.getByRole("button", { name: "预览 Preview", exact: true })).toBeEnabled();
+});
+
+test("native pending commit disconnect never resubmits and requires fresh preview", async ({ page }) => {
+  const mock = await seedDashboard(page);
+  await prepareNativeDraft(page, mock);
+  const panel = page.locator(".maneuver-panel");
+  const request = await previewNative(page, mock);
+  mock.send(nativeResult(request));
+  const confirm = panel.getByRole("button", { name: "确认 执行", exact: true });
+  await expect(confirm).toBeEnabled();
+  await confirm.click();
+  await expect.poll(() => mock.commands.filter((c) => c.command === "maneuver.commit").length).toBe(1);
+  await mock.close();
+  await expect.poll(() => mock.connectionCount).toBe(2);
+  await prepareNativeDraft(page, mock);
+  await expect(confirm).toBeDisabled();
+  expect(mock.commands.filter((c) => c.command === "maneuver.commit")).toHaveLength(1);
+});
+
+test("native panel supports multiple burn nodes, direction curves and safe import errors", async ({ page }) => {
+  const mock = await seedDashboard(page);
+  await prepareNativeDraft(page, mock);
+  const panel = page.locator(".maneuver-panel");
+  await panel.getByRole("button", { name: "＋脉冲", exact: true }).click();
+  await expect(panel.getByLabel("Δv m/s", { exact: true })).toBeVisible();
+  await panel.getByRole("button", { name: "＋燃烧段", exact: true }).click();
+  await panel.getByLabel("方向控制", { exact: true }).selectOption("curve");
+  await panel.getByLabel("坐标轴", { exact: true }).selectOption("RTN");
+  await panel.getByLabel("参考天体", { exact: true }).selectOption("Sun");
+  const request = await previewNative(page, mock);
+  expect((request.plan as { segments: unknown[] }).segments).toHaveLength(3);
+  mock.send(nativeResult(request, { ok: false, error: "reference axes are undefined" }));
+  await panel.locator("input[type=file]").setInputFiles({ name: "invalid.json", mimeType: "application/json", buffer: Buffer.from('{"schema":"cde2.maneuver-plan.v1","segments":[null]}') });
+  await expect(panel.getByRole("alert")).toContainText("Error");
+  await expect(panel.getByLabel("当前机动段", { exact: true }).locator("option")).toHaveCount(3);
+});
 test("create body numeric input keeps its value and focus while live frames arrive", async ({ page }, testInfo) => {
   await page.setViewportSize({ width: 1440, height: 900 });
   const mock = await seedDashboard(page);
@@ -524,4 +601,71 @@ async function openPopoutHarness(browser: Browser): Promise<void> {
 test("popout receives focus, projection, and camera state through the existing channel", async ({ browser }) => {
   test.setTimeout(60_000);
   await openPopoutHarness(browser);
+});
+
+test("KSP editor port preserves node identity and cancels gestures without runtime mutation", async ({ page }) => {
+  const mock = await seedDashboard(page);
+  await prepareNativeDraft(page, mock);
+  const commandsBefore = mock.commands.length;
+  const result = await page.evaluate(async () => {
+    const modulePath = "/static/src/stores/maneuvers.ts";
+    const { useManeuversStore } = await import(modulePath);
+    const store = useManeuversStore();
+    const editor = store.editor;
+    const original = editor.snapshot();
+    let notifications = 0;
+    const unsubscribe = editor.subscribe(() => notifications++);
+    editor.beginGesture();
+    const canceledId = editor.addNode(original.effectiveTimeS + 200, "impulse");
+    editor.setNodeDeltaV(canceledId, { radial: -3, prograde: 4, normal: 12 }, "Sun");
+    editor.cancelGesture();
+    const canceled = editor.snapshot();
+    editor.beginGesture();
+    const id = editor.addNode(original.effectiveTimeS + 300, "impulse");
+    editor.setNodeTime(id, original.effectiveTimeS + 240);
+    editor.setNodeDeltaV(id, { radial: -3, prograde: 4, normal: 12 }, "Sun");
+    editor.endGesture();
+    const saved = editor.snapshot();
+    saved.plan.name = "consumer-local-copy";
+    const current = editor.snapshot();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    unsubscribe();
+    return { original, canceled, current, id, notifications };
+  });
+  expect(result.canceled.plan).toEqual(result.original.plan);
+  expect(result.canceled.selectedSegmentId).toBe(result.original.selectedSegmentId);
+  const node = result.current.plan.segments.find((s: { id: string }) => s.id === result.id)!;
+  expect(node.start_s).toBe(240);
+  expect(node.delta_v_m_s).toBe(13);
+  expect(node.direction.frame).toBe("RTN");
+  expect(node.direction.vector).toEqual([-3 / 13, 4 / 13, 12 / 13]);
+  expect(result.current.selectedSegmentId).toBe(result.id);
+  expect(result.current.plan.name).not.toBe("consumer-local-copy");
+  expect(result.current.canConfirm).toBe(false);
+  expect(result.notifications).toBeGreaterThan(1);
+  expect(mock.commands.length).toBe(commandsBefore);
+});
+
+test("native authoritative revision survives repeated older init metadata", async ({ page }) => {
+  const mock = await seedDashboard(page);
+  await prepareNativeDraft(page, mock);
+  mock.send({ type: "maneuver_state", stream_instance_id: "native-1", context_revision: 1, time_s: 12.5, crafts: [] });
+  mock.send(statePacket(20, { x: 321 }));
+  await expect.poll(() => workerProbeX(page)).toBe(321);
+  const request = await previewNative(page, mock);
+  mock.send(nativeResult(request, { context_revision: 1 }));
+  const confirm = page.locator(".maneuver-panel").getByRole("button", { name: "确认 执行", exact: true });
+  await expect(confirm).toBeEnabled();
+  mock.send(statePacket(21, { x: 654 }));
+  await expect.poll(() => workerProbeX(page)).toBe(654);
+  await expect(confirm).toBeEnabled();
+  await confirm.click();
+  await expect.poll(() => mock.commands.filter((c) => c.command === "maneuver.commit").length).toBe(1);
+  mock.send({ type: "maneuver_state", stream_instance_id: "native-1", context_revision: 2, time_s: 21,
+    crafts: [{ body_id: request.body_id, dry_mass_kg: 850, fuel_mass_kg: 99, thrust_n: 0,
+      status: "completed", plan: request.plan, start_time_s: 0, pending_revision: 2, error: "" }] });
+  const abort = page.locator(".maneuver-panel").getByRole("button", { name: "终止机动", exact: true });
+  await expect(abort).toBeVisible();
+  await abort.click();
+  await expect.poll(() => mock.commands.some((c) => c.command === "maneuver.abort")).toBe(true);
 });

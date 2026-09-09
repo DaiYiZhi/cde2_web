@@ -19,8 +19,7 @@ WSL interop only for read-only identity, status, and tracked-file discovery.
 Old `/home/...` and OneDrive checkouts are frozen rollback copies, not alternate
 workspaces.
 
-Windows owns source editing, Git, browser launch, and the dedicated GMAT
-worker. The selected WSL2 distribution owns Linux Python/Node/CMake/Ninja,
+Windows owns source editing, Git, browser launch, and the runtime launcher. The selected WSL2 distribution owns Linux Python/Node/CMake/Ninja,
 dependency installation, native compilation, tests, and runtime processes.
 
 Do not run project Python, `pip`, `npm`, `npx`, CMake, native binaries, or test
@@ -80,19 +79,18 @@ immutable runnable version outside the checkout. Do not recreate a tracked
 
 | Path | Ownership |
 |---|---|
-| `src/cde2/` | First-party Python packages: Dashboard, Operator, streams, runtime helpers, and GMAT bridge |
+| `src/cde2/` | First-party Python packages: Dashboard, Operator, streams, runtime helpers, and native maneuvers |
 | `src/frontend/` | First-party Vue 3/TypeScript/Pinia/Three.js frontend |
 | `src/native/jolt_consumer/` | First-party native Jolt consumer integration |
 | `third_party/jolt/` | Vendored Jolt Physics source and license |
 | `third_party/rebound/` | Vendored REBOUND source and license |
 | `third_party/reboundx/` | Vendored REBOUNDx source and license |
-| `third_party/gmat/` | GMAT release metadata only; no GMAT binary |
 | `third_party/ephemeris/` | Tracked upstream kernel manifest/documentation plus ignored, manifest-verified, read-only local raw kernels |
 | `tests/` | Unit, integration, contract, native, Windows, and frontend tests |
 | `examples/` | Tracked, reusable inputs and replays |
 | `resources/` | Tracked first-party reference data and metadata only, including ephemeris body constants; never upstream kernel binaries or caches |
 | `config/environments/` | Maintainable Conda YAML specifications and exact platform locks |
-| `tools/` | Build, WSL, runtime, GMAT, release, ephemeris, benchmark, and scenario tooling |
+| `tools/` | Build, WSL, runtime, release, ephemeris, benchmark, and scenario tooling |
 | `temp/` | Ignored, disposable local scratch; ephemeris caches use `temp/ephemeris/` logically |
 | `docs/` | Detailed documentation and explicitly historical records |
 
@@ -165,44 +163,45 @@ place install/data/temp roots inside the checkout. `-EphemerisRoot` or
 `CDE2_EPHEMERIS_ROOT` may select another local Windows ephemeris authority;
 its manifest and kernel rules remain unchanged.
 
-GMAT is separate from both source and the general runtime installation:
+Native maneuvers live in `src/cde2/maneuvers/` and run in WSL with the vendored
+REBOUND IAS15 integrator. The module owns thrust, propellant, direction frames,
+event boundaries, preview isolation and plan revisions; it must not implement
+a second orbital integrator. Dynamic spacecraft use physical dry/fuel mass
+separate from their REBOUND test-particle gravitational mass. Kinematic rails
+cannot maneuver. Units must come from metadata or explicit input units, never
+from display scaling.
 
-```text
-%LOCALAPPDATA%\CDE2\gmat\R2026a
-%LOCALAPPDATA%\CDE2\envs\gmat-worker
-%LOCALAPPDATA%\CDE2\workers\<runtime-digest>
-%LOCALAPPDATA%\CDE2\config\gmat-bridge.token
-```
+Portable plans belong under `<DataRoot>/maneuvers/`. Saving or loading a plan
+does not arm it. Execution requires a fresh preview and explicit confirmation.
+Live revisions take effect at a confirmed future boundary; already consumed
+fuel and executed history remain immutable. Preserve the renderer-independent
+`ManeuverEditorPort` and stable node IDs for future KSP-style visual handles.
 
-`-GmatSource` and the optional Windows user environment variable
-`CDE2_GMAT_SOURCE` identify a bootstrap ZIP/extracted directory only. The
-explicit parameter wins; the environment preference is consulted only when a
-managed runtime is absent. Neither may relocate execution to a mutable
-external tree or bypass version, archive integrity, required-file, Python 3.11
-binding, core-DLL, startup-file, staging, or atomic-promotion checks. Once
-installed, all public commands use the managed R2026a runtime above, and a
-moved/deleted bootstrap source must not invalidate it.
-
-Never store machine paths, downloaded GMAT content, workers, environments, or
-secrets in Git.
+GMAT is no longer a runtime, build, test, packaging, or environment dependency.
+Do not reinstall or invoke it through CDE2. Preserve old machine-local GMAT
+installations, workers and credentials as rollback state; do not delete them
+automatically. Never store machine paths, environments, or secrets in Git.
 
 ## Build and test rules
 
 Daily validation is `doctor`, `build`, then `test`. A high-level command must
 perform only one initial source sync. `build` compiles/checks Python, performs
 strict frontend checks and a production build, builds Release JoltConsumer,
-assembles and verifies an immutable Linux payload, builds the matching Windows
-GMAT worker, and records content-addressed manifests. It does not run tests or
+assembles and verifies an immutable Linux payload, installs the matching Windows
+launcher, and records content-addressed manifests. It does not run tests or
 modify source files.
 
-WSL and Windows Conda environments must come from the exact locks in
+The WSL Conda environment must come from the exact Linux lock in
 `config/environments/`. Install vendored REBOUND and then REBOUNDx in two
 separate operations; REBOUNDx depends on the already installed REBOUND headers.
 Do not install PyPI `rebound` and do not merge the two packages into one pip
 transaction.
 
 `test` requires a current matching build and is the full gate. Missing or
-skipped Jolt TCP e2e, Playwright, or authenticated GMAT R2026a smoke is failure.
+skipped Jolt TCP e2e, Playwright, or native maneuver acceptance is failure.
+Native acceptance includes real REBOUND/Rail TCP execution, preview/live
+numerical agreement, live revision boundaries, fuel accounting, prediction
+process crash isolation, and 100 repeated preview/commit/execution cycles.
 `test -Quick` is an edit-loop check, never a release gate. If source, toolchain,
 configuration, or runtime inputs change, rebuild; never copy an artifact from
 another clone or edit a manifest.
@@ -236,7 +235,7 @@ from a Git checkout whose worktree is completely clean, including no untracked
 files, and whose HEAD has exactly one `vMAJOR.MINOR.PATCH` SemVer tag. It must
 use the same Release build and full `test` implementation, verify deterministic
 archive contents and extraction in a fresh path/state, and fail rather than
-relax any missing native, Playwright, or GMAT gate. An extracted Gitless source
+relax any missing native, Playwright, or maneuver gate. An extracted Gitless source
 release may run `doctor/build/test/start/stop/version`, but it may not create
 another package.
 
@@ -250,24 +249,18 @@ checkout, and packaging never uploads or publishes it remotely.
 ## Runtime architecture and safety
 
 `start` runs the installed immutable version, not mutable source. It starts the
-authenticated Windows GMAT bridge, WSL Operator, Dashboard + REBOUND JSONL
+WSL Operator, Dashboard + REBOUND JSONL
 chain, and a separate REBOUND binary + Jolt chain. All listeners remain on
 `127.0.0.1`. Unknown port owners cause a hard failure; do not switch to
 `0.0.0.0` or kill an unverified process. `Ctrl+C` and `stop` may stop only
-components proven to belong to the current run. A compatible pre-existing GMAT
-bridge may be reused without taking ownership.
+components proven to belong to the current run.
 
 Readiness is all-or-nothing: do not open the Dashboard or report success until
-GMAT authentication/version/runtime identity, Operator, Dashboard, JSONL
+installation identity, Operator, Dashboard, JSONL
 stream, Jolt listener/client, and binary producer have passed their checks. On
 partial failure, roll back only processes created by that invocation, in
 reverse order. Preserve the recorded run ID/PID ownership evidence; never use
-port number alone as authority to terminate a process, and never stop a reused
-external GMAT bridge.
-
-The GMAT token travels to WSL through stdin and is stored at
-`~/.config/cde2/gmat-bridge.token` with mode `0600`. It must never appear in
-argv, URLs, logs, manifests, packages, or tests.
+port number alone as authority to terminate a process.
 
 REBOUND is the orbital integrator. Jolt is the authority for physical
 contact/collision events. Dashboard code must not infer production collision
@@ -276,14 +269,14 @@ callbacks. The current binary Jolt demo logs authoritative events; routing
 those events into the Dashboard is explicitly future work.
 
 Keep high-rate protocol `time`/`t` fields as relative seconds. Optional absolute
-time belongs in stream-level `time_basis` metadata with GMAT
+time belongs in stream-level `time_basis` metadata with
 `UTCGregorian`. Keep large SPICE/rail bodies kinematic; use REBOUND, Jolt, or a
 dedicated flight-dynamics backend for dynamic entities. A committed maneuver
 must reach the runtime authority and return through streamed state; a
 frontend-only offset is only a preview.
 
 Operator state belongs under the installed runtime state root, using
-`operator/config-v3.wsl.json`. Older v1/v2 files are migration inputs only and
+`operator/config-v4.wsl.json`. Older v1/v2/v3 files are migration inputs only and
 must remain preserved/read-only during migration.
 
 ## Git and scope boundaries

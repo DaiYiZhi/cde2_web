@@ -24,7 +24,6 @@ FINAL_STATES = frozenset(("stopped", "succeeded", "failed"))
 SLOTS = (
     "dashboard", "streamer", "jolt", "jolt_streamer", "jolt_build",
     "spice_download", "spice_list", "ephemeris_convert",
-    "gmat_download", "gmat_gui", "gmat_console", "gmat_batch",
 )
 CONFLICTS = {
     "jolt": frozenset(("jolt_build",)),
@@ -32,10 +31,6 @@ CONFLICTS = {
     "spice_download": frozenset(("spice_list", "ephemeris_convert")),
     "spice_list": frozenset(("spice_download", "ephemeris_convert")),
     "ephemeris_convert": frozenset(("spice_download", "spice_list")),
-    "gmat_download": frozenset(("gmat_gui", "gmat_console", "gmat_batch")),
-    "gmat_gui": frozenset(("gmat_download", "gmat_console", "gmat_batch")),
-    "gmat_console": frozenset(("gmat_download", "gmat_gui", "gmat_batch")),
-    "gmat_batch": frozenset(("gmat_download", "gmat_gui", "gmat_console")),
 }
 
 
@@ -231,9 +226,6 @@ class ProcessSupervisor:
             }
         result["ephemeris"] = self._aggregate_snapshot(
             "ephemeris", ("ephemeris_convert", "spice_download", "spice_list")
-        )
-        result["gmat"] = self._aggregate_snapshot(
-            "gmat", ("gmat_batch", "gmat_console", "gmat_gui", "gmat_download")
         )
         return result
 
@@ -634,13 +626,6 @@ class ProcessSupervisor:
                     "ephemeris", ("ephemeris_convert", "spice_download", "spice_list")
                 )
             )
-        elif record.slot in ("gmat_download", "gmat_gui", "gmat_console", "gmat_batch"):
-            await self.events.publish(
-                "process", self._aggregate_snapshot(
-                    "gmat", ("gmat_batch", "gmat_console", "gmat_gui", "gmat_download")
-                )
-            )
-
     def _aggregate_snapshot(self, key: str, slots: tuple[str, ...]) -> dict[str, Any]:
         records = [self._records[slot] for slot in slots if slot in self._records]
         active = next((record for record in records if record.state in ACTIVE_STATES), None)

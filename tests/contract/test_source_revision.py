@@ -1,4 +1,4 @@
-"""Source authority and finite-burn compatibility regression tests."""
+"""Source authority and synchronized workspace regression tests."""
 
 from __future__ import annotations
 
@@ -12,8 +12,6 @@ from types import SimpleNamespace
 import pytest
 
 from cde2.runtime import source_revision as source_revision_module
-from cde2.gmat_bridge.client import BridgeClientError
-from cde2.gmat_bridge.runtime import RuntimeGmatBridgeClient, default_token_file
 from cde2.runtime.source_revision import (
     RUNTIME_ROOT_ENV,
     SOURCE_ROOT_ENV,
@@ -228,51 +226,3 @@ def test_runtime_snapshot_rejects_a_different_valid_manifest_generation(
     monkeypatch.setenv(SOURCE_REVISION_ENV, first_commit)
 
     assert git_source_revision(runtime_root) == f"{first_commit}-unknown-status"
-
-
-def test_default_token_file_obeys_absolute_xdg_and_rejects_relative_xdg(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.setenv("XDG_CONFIG_HOME", "/tmp/cde2-xdg")
-    assert default_token_file() == Path("/tmp/cde2-xdg/cde2/gmat-bridge.token")
-    monkeypatch.setenv("XDG_CONFIG_HOME", "relative-config")
-    assert default_token_file() == Path.home() / ".config" / "cde2" / "gmat-bridge.token"
-
-
-def test_finite_burn_requires_clean_matching_source(tmp_path: Path) -> None:
-    root, commit = _repository(tmp_path)
-    client = RuntimeGmatBridgeClient(base_url="http://127.0.0.1:8791", token="x" * 32)
-    client.source_root = root
-    client.health = lambda: SimpleNamespace(ready=True)  # type: ignore[method-assign]
-
-    def version(source: str = commit, runtime: str = "R2026a") -> SimpleNamespace:
-        return SimpleNamespace(
-            protocol_version="1",
-            gmat_release=runtime,
-            source_revision=source,
-            capabilities=("health", "version", "future_prediction", "finite_burn"),
-        )
-
-    client.version = version  # type: ignore[method-assign]
-    client.require_finite_burn_ready()
-
-    client.version = lambda: version(f"{commit}-dirty")  # type: ignore[method-assign]
-    with pytest.raises(BridgeClientError) as captured:
-        client.require_finite_burn_ready()
-    assert captured.value.code == "worker_source_dirty"
-    assert captured.value.status == 409
-
-    client.version = lambda: version("different-clean-commit")  # type: ignore[method-assign]
-    with pytest.raises(BridgeClientError) as captured:
-        client.require_finite_burn_ready()
-    assert captured.value.code == "source_revision_mismatch"
-
-    client.version = lambda: version(commit)  # type: ignore[method-assign]
-    (root / "runtime.py").write_text("VALUE = 2\n", encoding="utf-8")
-    with pytest.raises(BridgeClientError) as captured:
-        client.require_finite_burn_ready()
-    assert captured.value.code == "local_source_dirty"
-
-
-if __name__ == "__main__":
-    raise SystemExit(pytest.main([__file__, "-q"]))

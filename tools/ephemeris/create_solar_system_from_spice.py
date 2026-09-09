@@ -354,6 +354,8 @@ def write_rebound_input(path: Path, args: argparse.Namespace, et_start: float, s
         "source_schema": SNAPSHOT_SCHEMA,
         "source": source_metadata(args),
         "epoch": normalize_epoch(args.epoch),
+        "frame": args.frame,
+        "observer": args.observer,
         "units": {"position": "cm", "velocity": "cm/s", "mass": "kg", "radius": "cm"},
         "G": G_CM3_KG_S2,
         "integrator": sim.integrator,

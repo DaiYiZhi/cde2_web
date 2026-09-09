@@ -100,73 +100,23 @@ def test_streamer_create_packets_carry_time_basis_only_on_init() -> None:
     check(rebound_create["time_basis"] == basis, "REBOUND create_bodies includes time_basis")
 
 
-def test_rebound_gmat_future_uses_derived_epoch() -> None:
-    print("\n-- test_rebound_gmat_future_uses_derived_epoch --")
 
-    class Particle:
-        def __init__(self, x, y, z, vx, vy, vz, m=1.0):
-            self.x = x
-            self.y = y
-            self.z = z
-            self.vx = vx
-            self.vy = vy
-            self.vz = vz
-            self.m = m
-            self.r = 1.0
+def test_native_future_keeps_relative_seconds_with_optional_epoch() -> None:
+    import rebound
+    from cde2.maneuvers.dynamics import FlightDynamics
+    from cde2.maneuvers.model import Units
+    from cde2.maneuvers.preview import calculate
 
-    class Sim:
-        def __init__(self):
-            self.t = 5.0
-            self.particles = [
-                Particle(0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 5.0),
-                Particle(1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0),
-            ]
-
-        def copy(self):
-            clone = Sim()
-            clone.t = self.t
-            return clone
-
-        def integrate(self, t):
-            self.t = t
-
-    seen_epochs = []
-    previous = rebound_to_jolt.bridge_client_from_args
-
-    class FakeBridgeClient:
-        def predict_point_mass_relative(self, states, horizon, samples, **kwargs):
-            seen_epochs.append(kwargs.get("epoch"))
-            return {state.source_index: [(0.0, 0.0, 0.0) for _ in range(samples)] for state in states}
-
-    rebound_to_jolt.bridge_client_from_args = lambda args: FakeBridgeClient()
-    try:
-        args = argparse.Namespace(
-            future_horizon=10.0,
-            future_samples=3,
-            future_max_points=100,
-            include_static_source=True,
-            future_gmat_units="km",
-            _input_metadata_units={"position": "km"},
-            future_gmat_central_index=0,
-            future_gmat_central_body="Earth",
-            future_gmat_coordinate_system="",
-            future_gmat_dir="",
-            future_gmat_accuracy=1.0e-10,
-            future_gmat_epoch="01 Jan 2026 00:00:00.000",
-            future_gmat_groups="probe",
-            position_scale=1.0,
-            _body_metadata=[
-                {"body_id": "earth", "display_name": "Earth", "tags": {"group": "planet"}},
-                {"body_id": "probe_1", "display_name": "Probe", "tags": {"group": "probe"}},
-            ],
-            _time_basis=time_basis_from_epoch("21 May 2026 00:00:00.000"),
-        )
-        packet = rebound_to_jolt.gmat_future_trails_packet(Sim(), args)
-        check(packet["source"] == "gmat", "GMAT future packet is produced")
-        check(seen_epochs == ["21 May 2026 00:00:05.000"], "GMAT future uses time_basis plus current t")
-    finally:
-        rebound_to_jolt.bridge_client_from_args = previous
-
+    sim = rebound.Simulation()
+    sim.G = 0
+    sim.integrator = "ias15"
+    sim.add(m=0, x=1, vy=2)
+    sim.t = 5
+    flight = FlightDynamics(sim, Units(1000), {"probe": 0})
+    flight.register("probe", 0)
+    packet = calculate(flight.snapshot(), {"horizon_s": 10, "samples": 3})
+    check(packet["times_s"] == [5, 10, 15], "native prediction keeps relative seconds")
+    check(packet["tracks_m"]["probe"][-1] == [1000, 20000, 0], "native prediction exports SI positions")
 
 def main() -> None:
     print("=" * 60)
@@ -177,7 +127,7 @@ def main() -> None:
     test_relative_offset()
     test_metadata_fallback_and_protocol_forwarding()
     test_streamer_create_packets_carry_time_basis_only_on_init()
-    test_rebound_gmat_future_uses_derived_epoch()
+    test_native_future_keeps_relative_seconds_with_optional_epoch()
     print("\nAll time basis tests passed.")
 
 

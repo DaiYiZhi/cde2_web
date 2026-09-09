@@ -17,8 +17,7 @@ Build first, then start from the Windows source root:
 .\cde2.ps1 start
 ```
 
-`start` verifies the selected immutable installation and its matching GMAT
-worker. It stays in the foreground so `Ctrl+C` can stop components created by
+`start` verifies the selected immutable installation and its Windows launcher. It stays in the foreground so `Ctrl+C` can stop components created by
 this run. To suppress browser launch:
 
 ```powershell
@@ -64,11 +63,7 @@ data, including formally adopted Rail inputs under logical `data/rails/`.
 
 ## Startup sequence and readiness
 
-The Windows launcher first starts or reuses a compatible authenticated GMAT
-bridge. Compatibility requires GMAT R2026a and the exact runtime digest. A
-reused bridge remains externally owned and is not stopped by CDE2.
-
-The installed WSL runtime then starts the loopback Operator and invokes
+The Windows launcher starts the installed WSL runtime, which starts the loopback Operator and invokes
 `workflow.startDemo`. The Operator performs fixed-port admission before
 starting anything, then starts and verifies components in this order:
 
@@ -80,8 +75,7 @@ starting anything, then starts and verifies components in this order:
    `127.0.0.1:7777`, and control port `127.0.0.1:7778`.
 
 The workflow is ready only after the Dashboard HTTP server, both control
-listeners, both stream connections, the Jolt client connection, and the GMAT
-bridge have been verified. The Windows launcher then opens the Dashboard and
+listeners, both stream connections, and the Jolt client connection have been verified. The Windows launcher then opens the Dashboard and
 prints both URLs.
 
 If any step fails, only processes created by that workflow are rolled back, in
@@ -99,7 +93,6 @@ checks.
 | `127.0.0.1:7780` | JoltConsumer stream listener | CDE2 binary frames |
 | `http://127.0.0.1:8787` | Operator UI/API | HTTP/WebSocket |
 | `http://127.0.0.1:8788` | Dashboard UI/stream | HTTP/WebSocket |
-| `http://127.0.0.1:8791/api/gmat/v1` | GMAT bridge | authenticated HTTP/JSON |
 
 Every endpoint is loopback-only.
 
@@ -135,13 +128,13 @@ failure.
 
 ## Operator configuration and path semantics
 
-The active schema is v3. Its mutable default is:
+The active schema is v4. Its mutable default is:
 
 ```text
-<per-checkout WSL state>/installed-runtime/operator/config-v3.wsl.json
+<per-checkout WSL state>/installed-runtime/operator/config-v4.wsl.json
 ```
 
-The Operator persists configuration atomically. Existing v1/v2 files may be
+The Operator persists configuration atomically. Existing v1/v2/v3 files may be
 read once as migration sources; they are retained and never modified or
 deleted. Browser local storage contains UI preferences, not process commands or
 runtime authority.
@@ -188,9 +181,29 @@ WebSocket payloads. A committed maneuver must reach the runtime that owns the
 dynamic entity, update authoritative state/velocity, and return in subsequent
 streamed state. Frontend-only offsets are previews.
 
-Maneuver frames are introduced in this order: inertial, selected-body-relative,
-then RTN (radial/tangential/normal). Kinematic SPICE rail bodies do not accept
-maneuvers.
+Native maneuvers execute in vendored REBOUND IAS15 for both physical REBOUND
+scenes and dynamic Rail overlays. Kinematic SPICE/Rail bodies cannot maneuver.
+Physical units come from input metadata or explicit `streamer.inputUnits`;
+display scaling never determines force or propellant units.
+
+Plans contain stable segment/node IDs, impulses and finite burns, linear
+thrust curves, and spherical direction curves. Direction modes include RTN/VNB
+relative to a selected body, an inertial vector, and a fixed inertial target
+point. The native module owns event boundaries and physical dry/fuel mass.
+
+A preview runs in an isolated, bounded process using an authoritative
+snapshot. Confirmation refers to its opaque token and exact plan revision.
+Running revisions specify a future effective time; the previous plan keeps
+executing until that boundary. Expired or stale confirmations are rejected.
+Already spent fuel and executed history cannot be rewritten.
+
+On disconnect, the Dashboard discards local previews and pending requests.
+Reconnection queries authoritative state and never automatically resubmits a
+commit. Saving/loading a plan never arms it. Operator v4 migrates v1–v3 files
+read-only and translates an explicit old `future.gmatUnits` to `inputUnits`.
+
+The protocol, persistence and renderer-independent KSP-style node interface
+are specified in [native-maneuvers.md](native-maneuvers.md).
 
 ## JSONL stream protocol
 
@@ -240,16 +253,16 @@ High-rate frames retain relative time:
 
 Do not replace `t`/`time` with Unix timestamps or ISO 8601 strings. Absolute
 time is optional, low-frequency stream metadata in `time_basis`; CDE2-owned
-GMAT epochs use `UTCGregorian` in `epoch_utcgregorian`.
+epochs use `UTCGregorian` in `epoch_utcgregorian`.
 
 ### Future trails
 
-`future_trails` retains one browser packet shape whether generated from a
-copied REBOUND simulation or the GMAT bridge. GMAT prediction is appropriate
-only for eligible dynamic entities with known physical units and a clear
-central body. Large planetary and satellite bodies should remain on SPICE
-ephemeris rails. Future calculations remain asynchronous and bounded by
-`future_max_points`.
+Physical `future_trails` use the same native IAS15 snapshot model as maneuver
+preview and include confirmed future burns and revisions. Prediction runs
+asynchronously in a disposable process, bounded by `future_max_points`.
+Unitless demonstration scenes retain ordinary copied-REBOUND future trails.
+Large planetary and satellite Rail bodies remain kinematic and are sampled
+from their validated rail instead of receiving maneuvers.
 
 ### Replay fixtures
 
@@ -298,19 +311,13 @@ are fallback/debug modes. See
 [resources/ephemeris/README.md](../resources/ephemeris/README.md) for data
 preparation.
 
-## GMAT bridge boundary
+## Prediction process boundary
 
-Only the dedicated Windows worker imports `gmatpy` or executes GMAT. The WSL
-runtime calls the authenticated loopback bridge for health/version, future
-prediction, and finite burns. The required runtime is fixed to R2026a.
-
-The Windows token is readable only by the current user. It is copied through
-stdin to the selected WSL user's `~/.config/cde2/gmat-bridge.token` with mode
-`0600`. Never put it in argv, a URL, logs, configuration payloads, manifests,
-packages, screenshots, or test fixtures.
-
-For manual batch studies, see [gmat_parallel.md](gmat_parallel.md). Batch
-`GmatConsole.exe` execution is not an Operator/bridge action.
+Only the authoritative streamer accepts a committed maneuver. Prediction
+processes receive immutable snapshots, have bounded sampling and a timeout,
+and cannot mutate live spacecraft or plan storage. A failed or crashed preview
+returns a structured error; its owned process is reaped and the streamer
+continues. See [native-maneuvers.md](native-maneuvers.md).
 
 ## Maintainer diagnostics
 
@@ -383,7 +390,9 @@ Follow the two sequential vendored installation steps in
 [windows-wsl-install.md](windows-wsl-install.md). Do not install PyPI
 `rebound`.
 
-### GMAT requests fail
+### Native maneuver requests fail
 
-Run root `doctor` and check R2026a, worker/runtime digest, authenticated health,
-Windows token ACL, and WSL mode `0600`. Never print the token while diagnosing.
+Check `maneuver_capabilities.reason`, physical input units, IAS15 selection,
+the dynamic target, scene frame, available fuel and time coverage. An expired
+preview needs a later effective time or paused planning. A crashed/timed-out
+preview can be requested again; it does not require restarting the streamer.

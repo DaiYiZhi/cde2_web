@@ -2,8 +2,8 @@
 
 CDE2 Web is the Windows + WSL2 workspace for the CDE2 browser dashboard and
 local orbital/physics runtime. It combines a Vue 3/Three.js dashboard, REBOUND
-propagation, a native Jolt collision pipeline, and an authenticated NASA GMAT
-R2026a Windows worker.
+propagation, a native Jolt collision pipeline, and native maneuver planning
+and execution powered by vendored REBOUND IAS15.
 
 ## Operating model
 
@@ -36,17 +36,17 @@ Run the following commands from the repository root in Windows PowerShell:
 
 | Command | Contract |
 |---|---|
-| `doctor` | Reports Windows, WSL, Conda, dependency, GMAT, installation, and port readiness; it remains usable before the project environments exist. |
-| `build` | Checks and compiles first-party code, builds Release JoltConsumer and the matching GMAT worker, then installs an immutable runnable version. It does not run tests or modify tracked source. |
+| `doctor` | Reports Windows, WSL, Conda, dependency, installation, and port readiness; it remains usable before the project environments exist. |
+| `build` | Checks and compiles first-party code, builds Release JoltConsumer and the native maneuver runtime, then installs an immutable runnable version. It does not run tests or modify tracked source. |
 | `test` | Requires a current matching build and runs the complete release gate. `test -Quick` is only the shorter edit-loop check. |
-| `start` | Starts the installed GMAT, Operator, Dashboard, REBOUND JSONL, and independent Jolt binary demo chains, waits for readiness, and remains in the foreground for owned-process cleanup. |
+| `start` | Starts the installed Operator, Dashboard, REBOUND JSONL, and independent Jolt binary demo chains, waits for readiness, and remains in the foreground for owned-process cleanup. |
 | `stop` | Idempotently stops only processes proven to belong to this checkout/run; unknown port owners are never killed. |
 | `package` | From a clean checkout at one exact SemVer tag, rebuilds and tests before creating a deterministic local source release. It does not publish remotely. |
 
-An existing GMAT ZIP or extracted directory is only a first-import source.
-After validation, CDE2 runs the managed copy under
-`%LOCALAPPDATA%\CDE2\gmat\R2026a`; routine commands do not require the path
-again.
+Native maneuvers support impulses, shaped finite burns, orbital reference
+frames, future revisions and portable plans. The renderer-independent node
+editor API supports later KSP-style orbital handles. See
+[native maneuvers](docs/native-maneuvers.md) for the physical Earth-orbit example.
 
 See the [Chinese quick start](QUICKSTART_zh-CN.md) for daily operation and the
 [Windows + WSL2 installation guide](docs/windows-wsl-install.md) for machine
@@ -56,15 +56,15 @@ and dependency provisioning.
 
 | Path | Ownership |
 |---|---|
-| `src/cde2/` | First-party Python Dashboard, Operator, streams, runtime helpers, and GMAT bridge |
+| `src/cde2/` | First-party Python Dashboard, Operator, streams, runtime helpers, and native maneuvers |
 | `src/frontend/` | First-party Vue 3, TypeScript, Pinia, and Three.js frontend |
 | `src/native/` | First-party native integration code, including JoltConsumer |
-| `third_party/` | Vendored REBOUND, REBOUNDx, and Jolt source; GMAT release metadata; upstream ephemeris authority |
+| `third_party/` | Vendored REBOUND, REBOUNDx, and Jolt source; upstream ephemeris authority |
 | `tests/` | Unit, integration, contract, native, Windows, and frontend tests |
 | `examples/` | Tracked, reusable inputs and replay fixtures |
 | `resources/` | Tracked first-party reference data and metadata |
 | `config/` | Reproducible environment specifications and exact platform locks |
-| `tools/` | Build, WSL, runtime, GMAT, release, ephemeris, and scenario tooling |
+| `tools/` | Build, WSL, runtime, release, ephemeris, and scenario tooling |
 | `temp/` | Ignored, disposable downloads, generated data, logs, and caches |
 | `docs/` | Detailed installation, build/test, runtime, release, and architecture documentation |
 

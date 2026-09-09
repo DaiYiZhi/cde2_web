@@ -66,7 +66,6 @@ TEMP_EXCLUDED_DIRECTORIES = frozenset((
     "bin",
     "build",
     "ephemeris-tests",
-    "gmat-maneuver",
     "logs",
     "package-stage",
     "operator",
@@ -95,6 +94,8 @@ NATIVE_SOURCE_SUFFIXES = frozenset((
 MUTABLE_RUNTIME_SEEDS = (
     Path("temp/operator/config-v1.json"),
     Path("temp/operator/config-v2.wsl.json"),
+    Path("temp/operator/config-v3.wsl.json"),
+    Path("temp/operator/config-v4.wsl.json"),
 )
 LEGACY_OPERATOR_MIGRATION_MARKER = "legacy-operator-config-migration-v1.json"
 INSTALLED_OPERATOR_MIGRATION_MARKER = "operator/source-config-migration-v1.json"
@@ -106,27 +107,19 @@ QUICK_TESTS = (
     "tests/unit/test_runtime_timing.py",
     "tests/contract/test_maneuver_protocol.py",
     "tests/integration/test_maneuver_runtime.py",
-    "tests/windows/test_gmat_runtime_setup.py",
+    "tests/unit/test_native_maneuvers.py",
     "tests/unit/test_rebound_ephemeris.py",
     "tests/contract/test_source_revision.py",
 )
 DISCOVERED_TEST_PATTERNS = (
     "tests/contract/test_operator_*.py",
     "tests/integration/test_operator_*.py",
-    "tests/contract/test_gmat_bridge_*.py",
-    "tests/integration/test_gmat_bridge_*.py",
 )
 FIRST_PARTY_PYTEST_EXCLUSIONS = frozenset((
     # command_check already runs this script in the same high-level command.
     "test_build_configuration.py",
     # This is an explicit no-skip native executable gate below.
     "test_e2e_tcp.py",
-    # The Windows worker action runs the distribution/security suite under the
-    # exact locked Python 3.11 environment used to build immutable workers.
-    "test_gmat_distribution.py",
-    # WSL must never import gmatpy. The Windows worker action runs this file
-    # against R2026a and then performs authenticated bridge smoke tests.
-    "test_gmat_maneuver.py",
 ))
 
 
@@ -792,14 +785,16 @@ def _seed_installed_operator_config_once(root: Path, source_root: Path) -> None:
     marker = state / INSTALLED_OPERATOR_MIGRATION_MARKER
     if marker.exists():
         return
-    target = state / "operator" / "config-v2.wsl.json"
-    source = root / "temp" / "operator" / "config-v2.wsl.json"
+    names = ("config-v4.wsl.json", "config-v3.wsl.json", "config-v2.wsl.json", "config-v1.json")
+    source = next((root / "temp/operator" / name for name in names
+                   if (root / "temp/operator" / name).is_file()), root / "temp/operator" / names[0])
+    target = state / "operator" / source.name
     outcome = "source-config-not-found"
     copied_from = ""
     if state.is_symlink() or target.parent.is_symlink():
         raise DevError(f"installed runtime state may not be a symbolic link: {state}")
     target.parent.mkdir(parents=True, exist_ok=True)
-    if target.exists():
+    if any((target.parent / name).exists() for name in names):
         outcome = "destination-already-exists"
     elif source.is_file() and not source.is_symlink():
         _atomic_copy_source(source, target)
@@ -1096,7 +1091,7 @@ def build_jolt(root: Path, config: str, jobs: int | None = None) -> Path:
 
 def _first_party_python_sources(root: Path) -> list[Path]:
     sources = list((root / "src" / "cde2").rglob("*.py"))
-    for tool_root in (root / "tools" / "build", root / "tools" / "runtime", root / "tools" / "gmat", root / "tools" / "release"):
+    for tool_root in (root / "tools" / "build", root / "tools" / "runtime", root / "tools" / "release"):
         if tool_root.is_dir():
             sources.extend(tool_root.rglob("*.py"))
     return sorted(set(path.resolve() for path in sources if path.is_file()))
@@ -2151,10 +2146,17 @@ def _parser() -> argparse.ArgumentParser:
     doctor_parser = commands.add_parser("doctor", help="Validate the activated WSL Conda development environment.")
     doctor_parser.add_argument("--profile", choices=("wsl",), default="wsl")
 
-    commands.add_parser(
+    digest_parser = commands.add_parser(
         "source-digest",
         help="Print the portable source-content digest without preparing the WSL runtime.",
     )
+
+    digest_parser.add_argument("--kind", choices=("source", "runtime"), default="source")
+    package_parser = commands.add_parser("package-source", help="Package a verified Windows Git archive.")
+    package_parser.add_argument("--version", required=True)
+    package_parser.add_argument("--package-root", type=Path, required=True)
+    package_parser.add_argument("--source-tar", type=Path, required=True)
+    package_parser.add_argument("--source-tar-sha256", required=True)
 
     commands.add_parser(
         "bootstrap-python",
@@ -2186,7 +2188,7 @@ def _parser() -> argparse.ArgumentParser:
         action="store_true",
         help=(
             "Run compile/type and selected portable Python/protocol checks; "
-            "omit Playwright, native Jolt, and Windows GMAT release gates."
+            "omit Playwright, native Jolt, and native maneuver release gates."
         ),
     )
     test_mode.add_argument("--full", action="store_true", help="Also require and run native JoltConsumer end-to-end validation.")
@@ -2243,8 +2245,17 @@ def main(argv: Sequence[str] | None = None) -> int:
         if args.command == "doctor":
             return doctor(source_root, args.profile)
         if args.command == "source-digest":
-            digest = str(_portable_source_identity(source_root)["contentDigest"])
+            identity = _portable_runtime_identity(source_root) if args.kind == "runtime" else _portable_source_identity(source_root)
+            digest = str(identity["contentDigest"])
             print(f"[build] source-digest: {digest}", flush=True)
+            return 0
+        if args.command == "package-source":
+            from tools.release.package_source import create_release
+            for artifact in create_release(
+                source_root, args.package_root, args.version,
+                source_tar=args.source_tar, source_tar_sha256=args.source_tar_sha256,
+            ):
+                print(f"[package] wrote {artifact}", flush=True)
             return 0
         prepared = prepare_wsl_workspace(source_root)
         root = prepared.root

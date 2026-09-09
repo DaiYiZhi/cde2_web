@@ -1,5 +1,5 @@
 import { defineStore } from "pinia";
-import { getBootstrap, getGmatBridgeService, normalizeProcess, normalizeProcesses, OperatorApiError, sendAction } from "../transport";
+import { getBootstrap, normalizeProcess, normalizeProcesses, OperatorApiError, sendAction } from "../transport";
 import {
   DEFAULT_OPERATOR_CAPABILITIES,
   DEFAULT_OPERATOR_PLATFORM,
@@ -7,7 +7,6 @@ import {
   type ActionResponse,
   type Availability,
   type EventEnvelope,
-  type GmatBridgeStatus,
   type OperatorAction,
   type OperatorCapabilities,
   type OperatorPlatform,
@@ -16,31 +15,8 @@ import {
 } from "../types";
 import { useOperatorConfigStore } from "./config";
 
-const GMAT_BRIDGE_ACTIONS = new Set<OperatorAction>(["gmat.startConsole", "gmat.startBatch"]);
-const GMAT_BRIDGE_ERROR_CODES = new Set([
-  "gmat_bridge_offline", "gmat_bridge_timeout", "gmat_bridge_incompatible", "gmat_bridge_auth_failed",
-]);
-
 function capabilityFor(capabilities: OperatorCapabilities, action: OperatorAction): Availability {
   return capabilities.actions[action] || { available: true };
-}
-
-function serviceCheckedAt(status: GmatBridgeStatus): number | null {
-  if (!status.checkedAt) return null;
-  const value = Date.parse(status.checkedAt);
-  return Number.isFinite(value) ? value : null;
-}
-
-function isStaleServiceStatus(current: GmatBridgeStatus, incoming: GmatBridgeStatus): boolean {
-  const currentCheckedAt = serviceCheckedAt(current);
-  const incomingCheckedAt = serviceCheckedAt(incoming);
-  return currentCheckedAt !== null && incomingCheckedAt !== null && incomingCheckedAt < currentCheckedAt;
-}
-
-function isGmatBridgeReady(status: GmatBridgeStatus): boolean {
-  // A degraded service is diagnostic-only even if an older backend happened
-  // to forward health.ready=true alongside a version/source mismatch.
-  return status.state === "online" && status.ready === true;
 }
 
 export const useOperatorRuntimeStore = defineStore("operatorRuntime", {
@@ -61,7 +37,7 @@ export const useOperatorRuntimeStore = defineStore("operatorRuntime", {
       actions: {},
     } as OperatorCapabilities,
     capabilitiesAdvertised: false,
-    services: { gmatBridge: { ...UNKNOWN_OPERATOR_SERVICES.gmatBridge } } as OperatorServices,
+    services: structuredClone(UNKNOWN_OPERATOR_SERVICES) as OperatorServices,
     servicesAdvertised: false,
     serviceRefreshing: false,
   }),
@@ -76,12 +52,7 @@ export const useOperatorRuntimeStore = defineStore("operatorRuntime", {
     actionAvailability: (state) => (action: OperatorAction): Availability => capabilityFor(state.capabilities, action),
     actionAvailable: (state) => (action: OperatorAction): boolean => capabilityFor(state.capabilities, action).available,
     actionReason: (state) => (action: OperatorAction): string => capabilityFor(state.capabilities, action).reason || "此操作在当前运行环境中不可用。",
-    canExecute: (state) => (action: OperatorAction): boolean => {
-      if (!capabilityFor(state.capabilities, action).available) return false;
-      if (!state.servicesAdvertised || !GMAT_BRIDGE_ACTIONS.has(action)) return true;
-      return isGmatBridgeReady(state.services.gmatBridge);
-    },
-    gmatBridgeReady: (state) => !state.servicesAdvertised || isGmatBridgeReady(state.services.gmatBridge),
+    canExecute: (state) => (action: OperatorAction): boolean => capabilityFor(state.capabilities, action).available,
   },
   actions: {
     setProcesses(source: ProcessSnapshot[] | Record<string, ProcessSnapshot> | undefined) {
@@ -106,30 +77,7 @@ export const useOperatorRuntimeStore = defineStore("operatorRuntime", {
       }
     },
     applyServices(source: Partial<OperatorServices>) {
-      if (source.gmatBridge && !isStaleServiceStatus(this.services.gmatBridge, source.gmatBridge)) {
-        // HTTP action/config responses and WebSocket service events can finish
-        // out of order. checkedAt is assigned by the Operator probe, so never
-        // let an older response roll back a newer observed bridge state.
-        this.services.gmatBridge = { ...UNKNOWN_OPERATOR_SERVICES.gmatBridge, ...source.gmatBridge };
-        this.servicesAdvertised = true;
-      }
-    },
-    applyGmatBridgeStatus(status: GmatBridgeStatus) {
-      this.applyServices({ gmatBridge: status });
-    },
-    async refreshGmatService(options: { silent?: boolean } = {}) {
-      if (this.serviceRefreshing) return null;
-      this.serviceRefreshing = true;
-      try {
-        const data = await getGmatBridgeService();
-        this.applyEnvironment(data);
-        return data;
-      } catch (error) {
-        if (!options.silent) this.error = error instanceof Error ? error.message : String(error);
-        return null;
-      } finally {
-        this.serviceRefreshing = false;
-      }
+      if (source.maneuvers) this.services.maneuvers = source.maneuvers;
     },
     async saveConfig() {
       const config = useOperatorConfigStore();
@@ -168,7 +116,7 @@ export const useOperatorRuntimeStore = defineStore("operatorRuntime", {
     },
     async execute(action: OperatorAction, options: { runId?: string; params?: Record<string, unknown> } = {}): Promise<ActionResponse | null> {
       const safetyActions = new Set<OperatorAction>([
-        "process.stopDashboard", "process.stopStreamer", "process.stopJolt", "process.stopJoltStreamer", "process.stopJoltBuild", "ephemeris.stop", "gmat.stop",
+        "process.stopDashboard", "process.stopStreamer", "process.stopJolt", "process.stopJoltStreamer", "process.stopJoltBuild", "ephemeris.stop",
         "system.stopAll", "system.shutdown",
       ]);
       const isSafetyAction = safetyActions.has(action);
@@ -178,14 +126,10 @@ export const useOperatorRuntimeStore = defineStore("operatorRuntime", {
         this.error = availability.reason || "此操作在当前运行环境中不可用。";
         return null;
       }
-      if (this.servicesAdvertised && GMAT_BRIDGE_ACTIONS.has(action) && !isGmatBridgeReady(this.services.gmatBridge)) {
-        this.error = this.services.gmatBridge.message || "Windows GMAT bridge 当前离线，请先重新检测。";
-        return null;
-      }
       const config = useOperatorConfigStore();
       const safeAgainstInvalidDraft = new Set<OperatorAction>([
-        "process.stopDashboard", "process.stopStreamer", "process.stopJolt", "process.stopJoltStreamer", "process.stopJoltBuild", "ephemeris.stop", "gmat.stop",
-        "system.stopAll", "system.shutdown", "system.openDashboard", "gmat.validate", "gmat.openFolder", "gmat.openBatchOutput",
+        "process.stopDashboard", "process.stopStreamer", "process.stopJolt", "process.stopJoltStreamer", "process.stopJoltBuild", "ephemeris.stop",
+        "system.stopAll", "system.shutdown", "system.openDashboard",
       ]);
       if (config.dirty && !safeAgainstInvalidDraft.has(action)) {
         const saved = await this.saveConfig();
@@ -200,7 +144,7 @@ export const useOperatorRuntimeStore = defineStore("operatorRuntime", {
           "process.stopDashboard": "dashboard", "process.stopStreamer": "streamer", "process.stopJolt": "jolt",
           "process.stopJoltStreamer": "jolt_streamer",
           "process.stopJoltBuild": "jolt_build",
-          "ephemeris.stop": "ephemeris", "gmat.stop": "gmat",
+          "ephemeris.stop": "ephemeris",
         };
         const runId = options.runId || (stopSlots[action] ? this.process(stopSlots[action]!)?.runId : undefined);
         if (stopSlots[action] && !runId) {
@@ -221,12 +165,7 @@ export const useOperatorRuntimeStore = defineStore("operatorRuntime", {
             message?: string;
             suggestedPort?: number;
             path?: string;
-            service?: { key?: string; status?: GmatBridgeStatus };
           };
-          if (payload.service?.key === "gmatBridge" && payload.service.status) this.applyGmatBridgeStatus(payload.service.status);
-          else if (payload.code && GMAT_BRIDGE_ERROR_CODES.has(payload.code)) {
-            this.applyGmatBridgeStatus({ state: "offline", ready: false, code: payload.code, message: payload.message || error.message });
-          }
           if (error.status === 409 && (payload.code === "revision_conflict" || payload.code === "preview_conflict")) {
             this.error = "配置或命令预览已变化，请重新载入后重试。";
           } else if (error.status === 409 && payload.code === "port_in_use" && payload.suggestedPort) {
@@ -284,8 +223,6 @@ export const useOperatorRuntimeStore = defineStore("operatorRuntime", {
         else this.processes.push(item);
       } else if (event.type === "message") {
         this.message = String(payload.message || "");
-      } else if (event.type === "service" && payload.key === "gmatBridge" && payload.status) {
-        this.applyGmatBridgeStatus(payload.status as GmatBridgeStatus);
       }
     },
   },

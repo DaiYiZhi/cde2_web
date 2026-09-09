@@ -10,7 +10,6 @@ separate from CDE2 first-party code under `src/` and first-party metadata under
 | Jolt Physics | Vendored source in `jolt/` | `jolt/Build/CMakeLists.txt` (`5.5.1`) | `jolt/LICENSE` and component notices |
 | REBOUND | Vendored source in `rebound/` | `rebound/version.txt` (`4.6.0`) | `rebound/LICENSE` |
 | REBOUNDx | Vendored source in `reboundx/` | `reboundx/setup.py` (`4.6.1`) | `reboundx/LICENSE` |
-| NASA GMAT | Distribution metadata only in `gmat/` | `gmat/R2026a.manifest.json` | Upstream GMAT distribution and release materials |
 | NAIF/JPL ephemeris | Tracked manifest/documentation in `ephemeris/`; ignored local raw files in `ephemeris/kernels/` | `ephemeris/kernels.manifest.json` | Manifest entries and `ephemeris/README.md` |
 
 The CDE2-specific Jolt consumer is first-party integration code and lives in

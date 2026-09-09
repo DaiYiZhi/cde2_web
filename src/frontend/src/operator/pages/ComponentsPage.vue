@@ -32,7 +32,7 @@
     <SectionCard title="Trajectory Streamer" description="REBOUND 动态积分，或读取 data/rails 下的标准 ephemeris Rail，输出 JSONL。">
       <div class="op-form-grid">
         <TextField v-model="draft.streamer.source" label="Source" path="streamer.source" :options="[{ value: 'rebound', label: 'REBOUND input' }, { value: 'rails', label: 'CDE2TRK1 标准 Rail' }]" />
-        <PathField v-if="draft.streamer.source === 'rebound'" v-model="draft.streamer.inputPath" label="REBOUND input" path="streamer.inputPath" :filters="[{ name: 'REBOUND input', patterns: ['*.bin'] }]" />
+        <PathField v-if="draft.streamer.source === 'rebound'" v-model="draft.streamer.inputPath" label="REBOUND input" path="streamer.inputPath" :filters="[{ name: 'REBOUND input', patterns: ['*.bin', '*.json'] }]" />
         <PathField v-else v-model="draft.streamer.railsPath" label="标准 Rail 输入（data/rails）" path="streamer.railsPath" :filters="[{ name: 'CDE2 rails', patterns: ['*.trk'] }]" />
       </div>
 
@@ -67,23 +67,14 @@
       </div>
 
       <section class="op-advanced op-advanced--nested">
-        <button type="button" class="op-advanced__toggle" :aria-expanded="Boolean(ui.advanced.future)" @click="ui.toggleAdvanced('future')"><span><strong>Future trail prediction</strong><small>异步预测 horizon、采样上限与 GMAT backend</small></span><b>{{ ui.advanced.future ? "−" : "+" }}</b></button>
+        <button type="button" class="op-advanced__toggle" :aria-expanded="Boolean(ui.advanced.future)" @click="ui.toggleAdvanced('future')"><span><strong>Future trail prediction</strong><small>原生轨道预测时长与采样上限</small></span><b>{{ ui.advanced.future ? "−" : "+" }}</b></button>
         <div v-if="ui.advanced.future" class="op-advanced__body op-form-grid op-form-grid--three">
+          <TextField v-model="draft.streamer.inputUnits" label="Input units" path="streamer.inputUnits" :options="['auto', 'cm', 'm', 'km']" />
           <TextField v-model="draft.streamer.future.horizon" label="Future horizon" path="streamer.future.horizon" numeric />
           <TextField v-model="draft.streamer.future.samples" label="Future samples" path="streamer.future.samples" numeric />
           <TextField v-model="draft.streamer.future.every" label="Future every" path="streamer.future.every" numeric />
           <TextField v-model="draft.streamer.future.maxPoints" label="Future max points" path="streamer.future.maxPoints" numeric />
           <TextField v-model="draft.streamer.future.workers" label="Future workers" path="streamer.future.workers" numeric />
-          <TextField v-if="draft.streamer.source === 'rebound'" v-model="draft.streamer.future.backend" label="Future backend" path="streamer.future.backend" :options="['native', 'gmat', 'auto']" />
-          <div v-if="draft.streamer.source === 'rebound' && draft.streamer.future.backend !== 'native' && runtime.servicesAdvertised && !runtime.gmatBridgeReady" class="op-notice op-notice--warning op-field--wide" data-testid="gmat-future-fallback" role="status">
-            <strong>GMAT bridge 当前不可用</strong><span>{{ runtime.services.gmatBridge.message || "Future trail 将按运行时策略降级到 native backend；恢复 bridge 后可再次选择 GMAT。" }}</span>
-          </div>
-          <template v-if="draft.streamer.source === 'rebound' && draft.streamer.future.backend !== 'native'">
-            <TextField v-model="draft.streamer.future.gmatCentralBody" label="GMAT central body" path="streamer.future.gmatCentralBody" />
-            <TextField v-model="draft.streamer.future.gmatCentralIndex" label="Central body index" path="streamer.future.gmatCentralIndex" numeric />
-            <TextField v-model="draft.streamer.future.gmatUnits" label="GMAT units" path="streamer.future.gmatUnits" :options="['auto', 'cm', 'm', 'km']" />
-            <TagListField v-model="draft.streamer.future.gmatGroups" label="Eligible metadata groups" path="streamer.future.gmatGroups" />
-          </template>
         </div>
       </section>
 

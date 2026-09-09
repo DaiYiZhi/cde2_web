@@ -65,7 +65,6 @@ export const GROUP_LABELS: Record<string, string> = {
 };
 
 export const MANEUVER_GROUPS = new Set(["ship", "probe", "debris"]);
-export const GMAT_CENTRAL_BODIES = ["Earth", "Luna", "Mars", "Sun", "Jupiter", "Saturn"];
 export const FUTURE_HORIZON_MAX = 31_536_000;
 export const FUTURE_SAMPLES_MAX = 8_192;
 export const FUTURE_REFRESH_MIN = 60;

@@ -2,7 +2,7 @@
 
 CDE2 Web 是 CDE2 浏览器 Dashboard 与本地轨道/物理运行时的 Windows +
 WSL2 开发工作区。项目包含 Vue 3/Three.js 可视化界面、REBOUND 轨道传播、
-Jolt 原生碰撞链，以及经过鉴权的 NASA GMAT R2026a Windows worker。
+Jolt 原生碰撞链，以及基于 vendored REBOUND IAS15 的原生机动规划与执行。
 
 ## 运行模型
 
@@ -33,16 +33,16 @@ Jolt 原生碰撞链，以及经过鉴权的 NASA GMAT R2026a Windows worker。
 
 | 命令 | 合同 |
 |---|---|
-| `doctor` | 检查并报告 Windows、WSL、Conda、依赖、GMAT、安装记录和端口状态；即使项目环境尚未创建也能运行。 |
-| `build` | 检查并编译第一方代码，构建 Release JoltConsumer 和匹配的 GMAT worker，再安装不可变可运行版本；不运行测试，也不修改 tracked source。 |
+| `doctor` | 检查并报告 Windows、WSL、Conda、依赖、安装记录和端口状态；即使项目环境尚未创建也能运行。 |
+| `build` | 检查并编译第一方代码，构建 Release JoltConsumer 和原生机动运行时，再安装不可变可运行版本；不运行测试，也不修改 tracked source。 |
 | `test` | 要求存在与当前源码匹配的 build，并执行完整 release gate；`test -Quick` 仅用于编辑循环中的快速检查。 |
-| `start` | 启动已安装的 GMAT、Operator、Dashboard、REBOUND JSONL 链和独立 Jolt binary 演示链，等待全部就绪，并保持前台以清理本次拥有的进程。 |
+| `start` | 启动已安装的 Operator、Dashboard、REBOUND JSONL 链和独立 Jolt binary 演示链，等待全部就绪，并保持前台以清理本次拥有的进程。 |
 | `stop` | 幂等停止能够证明属于当前 checkout/run 的进程；不会强杀未知端口占用者。 |
 | `package` | 仅在干净且精确位于一个 SemVer tag 的 checkout 上重新构建、测试，并生成确定性的本地源码 release；不会上传远端。 |
 
-已有 GMAT ZIP 或解压目录只作为首次导入来源。校验完成后，CDE2 始终从
-`%LOCALAPPDATA%\CDE2\gmat\R2026a` 的受管副本运行；日常命令不需要再次指定
-原始路径。
+原生机动支持多段脉冲、连续推力与方向曲线、未来时刻修改和方案保存，
+并提供可接入 KSP 式轨道手柄的节点编辑接口。地球轨道示例与操作说明见
+[原生机动](docs/native-maneuvers.md)。
 
 日常操作请阅读[快速开始](QUICKSTART_zh-CN.md)，机器和依赖准备请阅读
 [Windows + WSL2 手工安装](docs/windows-wsl-install.md)。
@@ -51,15 +51,15 @@ Jolt 原生碰撞链，以及经过鉴权的 NASA GMAT R2026a Windows worker。
 
 | 路径 | 归属 |
 |---|---|
-| `src/cde2/` | 第一方 Python Dashboard、Operator、数据流、运行时辅助代码和 GMAT bridge |
+| `src/cde2/` | 第一方 Python Dashboard、Operator、数据流、运行时辅助代码和 原生机动 |
 | `src/frontend/` | 第一方 Vue 3、TypeScript、Pinia 和 Three.js 前端 |
 | `src/native/` | 第一方原生集成代码，包括 JoltConsumer |
-| `third_party/` | vendored REBOUND、REBOUNDx 和 Jolt 源码，GMAT release 元数据及上游星历 authority |
+| `third_party/` | vendored REBOUND、REBOUNDx 和 Jolt 源码，上游星历 authority |
 | `tests/` | 单元、集成、合同、原生、Windows 和前端测试 |
 | `examples/` | 受版本控制、可复用的输入与回放 fixture |
 | `resources/` | 受版本控制的第一方参考数据和元数据 |
 | `config/` | 可复现的环境规格与精确平台 lock |
-| `tools/` | 构建、WSL、运行时、GMAT、发布、星历和场景工具 |
+| `tools/` | 构建、WSL、运行时、发布、星历和场景工具 |
 | `temp/` | ignored、可丢弃的下载、生成数据、日志和缓存 |
 | `docs/` | 详细安装、构建测试、运行、发布和架构文档 |
 

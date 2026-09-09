@@ -20,6 +20,8 @@ from weakref import WeakSet
 from aiohttp import WSCloseCode, WSMsgType, web
 
 from cde2.runtime.paths import runtime_paths
+from cde2.maneuvers.model import ManeuverError, parse_plan
+from cde2.maneuvers.storage import PlanStore
 
 from cde2.operator.controller import OperatorController, OperatorError
 from cde2.operator.events import EventHub
@@ -86,7 +88,9 @@ def create_operator_app(
     app.router.add_post(f"{API_ROOT}/preview", _preview)
     app.router.add_put(f"{API_ROOT}/config", _update_config)
     app.router.add_post(f"{API_ROOT}/actions", _actions)
-    app.router.add_get(f"{API_ROOT}/services/gmat-bridge", _gmat_bridge_service)
+    app.router.add_get(f"{API_ROOT}/maneuvers/plans", _maneuver_plans)
+    app.router.add_get(f"{API_ROOT}/maneuvers/plans/{{plan_id}}", _maneuver_plans)
+    app.router.add_put(f"{API_ROOT}/maneuvers/plans/{{plan_id}}", _maneuver_plans)
     app.router.add_post(f"{API_ROOT}/files/pick", _pick_files)
     app.router.add_get(f"{API_ROOT}/logs", _logs)
     app.router.add_get(f"{API_ROOT}/events", _events)
@@ -199,8 +203,24 @@ async def _actions(request: web.Request) -> web.Response:
     return _json(await request.app[CONTROLLER_KEY].action(body))
 
 
-async def _gmat_bridge_service(request: web.Request) -> web.Response:
-    return _json(await request.app[CONTROLLER_KEY].gmat_service_status(force=True))
+async def _maneuver_plans(request: web.Request) -> web.Response:
+    """Portable plan files only; execution requires a fresh streamer preview."""
+    store = PlanStore(runtime_paths().data_root)
+    plan_id = request.match_info.get("plan_id")
+    try:
+        if request.method == "PUT":
+            plan = parse_plan(await _json_body(request))
+            if plan.id != plan_id:
+                raise ManeuverError("plan_id_mismatch", "URL and plan IDs differ")
+            return _json({"saved": await asyncio.to_thread(store.save, plan)})
+        if plan_id:
+            plan = await asyncio.to_thread(store.load, plan_id)
+            return _json({"plan": plan.to_dict()})
+        return _json({"plans": await asyncio.to_thread(store.list)})
+    except FileNotFoundError:
+        return _json_error(404, "plan_missing", "Plan file not found")
+    except (ValueError, OSError) as exc:
+        return _json_error(422, getattr(exc, "code", "invalid_plan"), str(exc))
 
 
 async def _pick_files(request: web.Request) -> web.Response:
@@ -567,16 +587,6 @@ async def _serve_operator(
                     file=sys.stderr,
                 )
                 return 1
-            gmat_status = await controller._refresh_gmat_service(
-                publish=True, force=True
-            )
-            if not gmat_status.get("ready"):
-                print(
-                    "[operator] complete demo failed (gmat_not_ready): "
-                    + str(gmat_status.get("message") or "GMAT bridge is not ready"),
-                    file=sys.stderr,
-                )
-                return 1
             print(f"[operator] {result.get('message', 'complete demo is ready')}")
         if open_browser and os.name == "nt":
             await asyncio.to_thread(webbrowser.open, url)
@@ -751,10 +761,6 @@ def _existing_operator_status(
         if identity.get("rootFingerprint") != expected_fingerprint:
             raise ValueError("listening Operator belongs to a different project root")
         processes = bootstrap.get("processes")
-        service_payload = _operator_request(
-            f"{base_url}/services/gmat-bridge", token=token, timeout=timeout
-        )
-        services = service_payload.get("services")
         ready_slots = ("jolt", "jolt_streamer", "dashboard", "streamer")
         process_states = {
             slot: (
@@ -766,8 +772,7 @@ def _existing_operator_status(
         }
         process_ready = all(state == "ready" for state in process_states.values())
         process_idle = all(state in FINAL_STATES for state in process_states.values())
-        gmat = services.get("gmatBridge") if isinstance(services, dict) else None
-        complete_ready = bool(process_ready and isinstance(gmat, dict) and gmat.get("ready"))
+        complete_ready = bool(process_ready)
         previews = bootstrap.get("previews")
         return {
             "completeReady": complete_ready,

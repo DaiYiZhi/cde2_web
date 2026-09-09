@@ -5,13 +5,12 @@ from __future__ import annotations
 import dataclasses
 import math
 import os
-from urllib.parse import urlsplit
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Any, Iterable, Mapping
 
 
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
 
 EPHEMERIS_KERNEL_ROOT = "third_party/ephemeris/kernels"
 EPHEMERIS_KERNEL_FILENAMES: Mapping[str, str] = {
@@ -52,33 +51,6 @@ def _default_jolt_executable(config: str | None = None) -> str:
     return f"bin/JoltConsumer{suffix}"
 
 
-def _default_gmat_token_file() -> str:
-    configured = os.environ.get("XDG_CONFIG_HOME", "").strip()
-    home = os.environ.get("HOME", "").strip()
-    if os.name == "nt" and not home.startswith("/"):
-        # Windows hosts only construct/validate the WSL profile; they never
-        # open this path.  The selected WSL process resolves its real HOME.
-        user = os.environ.get("CDE2_WSL_USER", "").strip() or "user"
-        return str(PurePosixPath("/home") / user / ".config" / "cde2" / "gmat-bridge.token")
-    if configured.startswith("/"):
-        return str(PurePosixPath(configured) / "cde2" / "gmat-bridge.token")
-    if not configured and home.startswith("/"):
-        return str(PurePosixPath(home) / ".config" / "cde2" / "gmat-bridge.token")
-    if configured and not Path(configured).expanduser().is_absolute() and home.startswith("/"):
-        return str(PurePosixPath(home) / ".config" / "cde2" / "gmat-bridge.token")
-    if configured:
-        base = Path(configured).expanduser()
-    elif home:
-        base = Path(home).expanduser() / ".config"
-    else:
-        base = Path.home() / ".config"
-    # XDG_CONFIG_HOME is required to be absolute.  Ignore a relative value so
-    # an inherited shell setting cannot make the secret path checkout-relative.
-    if configured and not (base.is_absolute() or configured.startswith("/")):
-        base = (Path(home).expanduser() if home else Path.home()) / ".config"
-    return str(base / "cde2" / "gmat-bridge.token")
-
-
 @dataclass(frozen=True, slots=True)
 class ValidationIssue:
     path: str
@@ -117,15 +89,12 @@ class FutureConfig:
     max_points: int = 24000
     workers: int = 1
     backend: str = "native"
-    gmat_central_body: str = "Earth"
-    gmat_central_index: int = -1
-    gmat_units: str = "auto"
-    gmat_groups: tuple[str, ...] = ("ship", "probe", "debris")
 
 
 @dataclass(frozen=True, slots=True)
 class StreamerConfig:
     source: str = "rebound"
+    input_units: str = "auto"
     input_path: str = "examples/inputs/many_body_100.bin"
     rails_path: str = "data/rails/solar_system_de440.trk"
     snapshot: int = -1
@@ -192,18 +161,6 @@ class EphemerisConfig:
 
 
 @dataclass(frozen=True, slots=True)
-class GmatConfig:
-    mode: str = "bridge"
-    bridge_url: str = "http://127.0.0.1:8791"
-    token_file: str = field(default_factory=_default_gmat_token_file)
-    health_timeout_s: float = 2.0
-    future_timeout_s: float = 120.0
-    finite_burn_timeout_s: float = 180.0
-    future_fallback: str = "native"
-    expected_version: str = "R2026a"
-
-
-@dataclass(frozen=True, slots=True)
 class OperatorConfig:
     runtime_profile: str = "wsl"
     runtime: RuntimeConfig = field(default_factory=RuntimeConfig)
@@ -211,7 +168,6 @@ class OperatorConfig:
     streamer: StreamerConfig = field(default_factory=StreamerConfig)
     jolt: JoltConfig = field(default_factory=JoltConfig)
     ephemeris: EphemerisConfig = field(default_factory=EphemerisConfig)
-    gmat: GmatConfig = field(default_factory=GmatConfig)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -235,6 +191,7 @@ class OperatorConfig:
             "streamer": {
                 "source": self.streamer.source,
                 "inputPath": self.streamer.input_path,
+                "inputUnits": self.streamer.input_units,
                 "railsPath": self.streamer.rails_path,
                 "snapshot": str(self.streamer.snapshot),
                 "integrator": self.streamer.integrator,
@@ -249,10 +206,6 @@ class OperatorConfig:
                     "maxPoints": str(self.streamer.future.max_points),
                     "workers": str(self.streamer.future.workers),
                     "backend": self.streamer.future.backend,
-                    "gmatCentralBody": self.streamer.future.gmat_central_body,
-                    "gmatCentralIndex": str(self.streamer.future.gmat_central_index),
-                    "gmatUnits": self.streamer.future.gmat_units,
-                    "gmatGroups": list(self.streamer.future.gmat_groups),
                 },
                 "dynamicBackend": self.streamer.dynamic_backend,
                 "positionScale": _json_number(self.streamer.position_scale),
@@ -305,16 +258,6 @@ class OperatorConfig:
                 "railsUnits": self.ephemeris.rails_units,
                 "moveToCom": self.ephemeris.move_to_com,
             },
-            "gmat": {
-                "mode": self.gmat.mode,
-                "bridgeUrl": self.gmat.bridge_url,
-                "tokenFile": self.gmat.token_file,
-                "healthTimeoutS": _json_number(self.gmat.health_timeout_s),
-                "futureTimeoutS": _json_number(self.gmat.future_timeout_s),
-                "finiteBurnTimeoutS": _json_number(self.gmat.finite_burn_timeout_s),
-                "futureFallback": self.gmat.future_fallback,
-                "expectedVersion": self.gmat.expected_version,
-            },
         }
 
 
@@ -332,7 +275,6 @@ def default_config(root: Path) -> OperatorConfig:
             EphemerisConfig(),
             bsp_paths=tuple(ephemeris_kernel_path(key) for key in DEFAULT_EPHEMERIS_BSP_KEYS),
         ),
-        gmat=GmatConfig(),
     )
 
 
@@ -472,8 +414,6 @@ def parse_config(value: Any, root: Path) -> tuple[OperatorConfig, tuple[Validati
         future = {}
     jolt = r.section("jolt")
     ephemeris = r.section("ephemeris")
-    gmat = r.section("gmat")
-    gmat_mode = r.choice(gmat, "mode", defaults.gmat.mode, "gmat.mode", ("bridge", "disabled"))
 
     cfg = OperatorConfig(
         runtime_profile=r.choice(
@@ -501,6 +441,7 @@ def parse_config(value: Any, root: Path) -> tuple[OperatorConfig, tuple[Validati
         ),
         streamer=StreamerConfig(
             source=r.choice(streamer, "source", defaults.streamer.source, "streamer.source", ("rebound", "rails")),
+            input_units=r.choice(streamer, "inputUnits", defaults.streamer.input_units, "streamer.inputUnits", ("auto", "cm", "m", "km")),
             input_path=r.text(streamer, "inputPath", defaults.streamer.input_path, "streamer.inputPath"),
             rails_path=r.text(streamer, "railsPath", defaults.streamer.rails_path, "streamer.railsPath"),
             snapshot=r.integer(streamer, "snapshot", defaults.streamer.snapshot, "streamer.snapshot"),
@@ -515,11 +456,7 @@ def parse_config(value: Any, root: Path) -> tuple[OperatorConfig, tuple[Validati
                 every=r.number(future, "every", defaults.streamer.future.every, "streamer.future.every", positive=True),
                 max_points=r.integer(future, "maxPoints", defaults.streamer.future.max_points, "streamer.future.maxPoints", minimum=0),
                 workers=r.integer(future, "workers", defaults.streamer.future.workers, "streamer.future.workers", minimum=1),
-                backend=r.choice(future, "backend", defaults.streamer.future.backend, "streamer.future.backend", ("native", "gmat", "auto")),
-                gmat_central_body=r.text(future, "gmatCentralBody", defaults.streamer.future.gmat_central_body, "streamer.future.gmatCentralBody", required=True),
-                gmat_central_index=r.integer(future, "gmatCentralIndex", defaults.streamer.future.gmat_central_index, "streamer.future.gmatCentralIndex"),
-                gmat_units=r.choice(future, "gmatUnits", defaults.streamer.future.gmat_units, "streamer.future.gmatUnits", ("auto", "cm", "m", "km")),
-                gmat_groups=r.texts(future, "gmatGroups", defaults.streamer.future.gmat_groups, "streamer.future.gmatGroups"),
+                backend=r.choice(future, "backend", defaults.streamer.future.backend, "streamer.future.backend", ("native",)),
             ),
             dynamic_backend=r.choice(streamer, "dynamicBackend", defaults.streamer.dynamic_backend, "streamer.dynamicBackend", ("rebound", "rk4", "constant")),
             position_scale=r.number(streamer, "positionScale", defaults.streamer.position_scale, "streamer.positionScale"),
@@ -572,34 +509,6 @@ def parse_config(value: Any, root: Path) -> tuple[OperatorConfig, tuple[Validati
             rails_units=r.choice(ephemeris, "railsUnits", defaults.ephemeris.rails_units, "ephemeris.railsUnits", ("cm", "m", "km")),
             move_to_com=r.boolean(ephemeris, "moveToCom", defaults.ephemeris.move_to_com, "ephemeris.moveToCom"),
         ),
-        gmat=GmatConfig(
-            mode=gmat_mode,
-            bridge_url=r.text(
-                gmat,
-                "bridgeUrl",
-                defaults.gmat.bridge_url,
-                "gmat.bridgeUrl",
-                required=gmat_mode == "bridge",
-            ),
-            token_file=r.text(
-                gmat,
-                "tokenFile",
-                defaults.gmat.token_file,
-                "gmat.tokenFile",
-                required=gmat_mode == "bridge",
-            ),
-            health_timeout_s=r.number(gmat, "healthTimeoutS", defaults.gmat.health_timeout_s, "gmat.healthTimeoutS", positive=True),
-            future_timeout_s=r.number(gmat, "futureTimeoutS", defaults.gmat.future_timeout_s, "gmat.futureTimeoutS", positive=True),
-            finite_burn_timeout_s=r.number(gmat, "finiteBurnTimeoutS", defaults.gmat.finite_burn_timeout_s, "gmat.finiteBurnTimeoutS", positive=True),
-            future_fallback=r.choice(gmat, "futureFallback", defaults.gmat.future_fallback, "gmat.futureFallback", ("native", "disabled")),
-            expected_version=r.text(
-                gmat,
-                "expectedVersion",
-                defaults.gmat.expected_version,
-                "gmat.expectedVersion",
-                required=gmat_mode == "bridge",
-            ),
-        ),
     )
 
     if cfg.dashboard.source == "listen" and not cfg.dashboard.listen_host:
@@ -645,8 +554,6 @@ def parse_config(value: Any, root: Path) -> tuple[OperatorConfig, tuple[Validati
             "ephemeris.reboundOutputPath": cfg.ephemeris.rebound_output_path,
             "ephemeris.railsOutputPath": cfg.ephemeris.rails_output_path,
         }
-        if cfg.gmat.mode == "bridge":
-            wsl_paths["gmat.tokenFile"] = cfg.gmat.token_file
         wsl_paths.update(
             {f"ephemeris.bspPaths[{index}]": value for index, value in enumerate(cfg.ephemeris.bsp_paths)}
         )
@@ -657,12 +564,6 @@ def parse_config(value: Any, root: Path) -> tuple[OperatorConfig, tuple[Validati
         r.issue("ephemeris.reboundOutputPath", "required", "REBOUND output path is required")
     if cfg.ephemeris.write_rails and not cfg.ephemeris.rails_output_path:
         r.issue("ephemeris.railsOutputPath", "required", "rails output path is required")
-    if cfg.gmat.mode == "bridge" and not _valid_loopback_http_url(cfg.gmat.bridge_url):
-        r.issue(
-            "gmat.bridgeUrl",
-            "loopback_url",
-            "gmat.bridgeUrl must be an http:// loopback URL with an explicit port",
-        )
     return cfg, tuple(r.issues)
 
 
@@ -684,25 +585,6 @@ def _is_loopback_host(value: str) -> bool:
 def _is_loopback_endpoint(value: str) -> bool:
     host, separator, _ = value.rpartition(":")
     return bool(separator and _is_loopback_host(host))
-
-
-def _valid_loopback_http_url(value: str) -> bool:
-    try:
-        parsed = urlsplit(value)
-        port = parsed.port
-    except ValueError:
-        return False
-    return (
-        parsed.scheme == "http"
-        and (parsed.hostname or "").lower() in {"127.0.0.1", "localhost", "::1"}
-        and port is not None
-        and 0 < port < 65536
-        and parsed.username is None
-        and parsed.password is None
-        and parsed.path in ("", "/")
-        and not parsed.query
-        and not parsed.fragment
-    )
 
 
 def _is_windows_style_path(value: str) -> bool:
@@ -730,7 +612,7 @@ def portable_path(value: str, root: Path) -> str:
 
 def portable_config(config: OperatorConfig, root: Path) -> OperatorConfig:
     """Normalize all path-bearing fields for durable config persistence."""
-    s, j, e, g, d = config.streamer, config.jolt, config.ephemeris, config.gmat, config.dashboard
+    s, j, e, d = config.streamer, config.jolt, config.ephemeris, config.dashboard
     return dataclasses.replace(
         config,
         dashboard=dataclasses.replace(d, replay_path=portable_path(d.replay_path, root)),
@@ -752,9 +634,6 @@ def portable_config(config: OperatorConfig, root: Path) -> OperatorConfig:
             rebound_output_path=portable_path(e.rebound_output_path, root),
             rails_output_path=portable_path(e.rails_output_path, root),
         ),
-        # The GMAT token is an external WSL-user secret, never app-root data.
-        # Preserve its POSIX path verbatim when normalizing durable config.
-        gmat=g,
     )
 
 

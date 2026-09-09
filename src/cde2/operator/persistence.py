@@ -32,14 +32,15 @@ class StoredConfig:
 class ConfigStore:
     def __init__(self, root: Path, path: Path | None = None) -> None:
         self.root = root.resolve()
-        self.path = (path or self.root / "temp/operator/config-v3.wsl.json").resolve()
+        self.path = (path or self.root / "temp/operator/config-v4.wsl.json").resolve()
         if path is None:
             candidates = (
+                self.root / "temp/operator/config-v3.wsl.json",
                 self.root / "temp/operator/config-v2.wsl.json",
                 self.root / "temp/operator/config-v1.json",
             )
-        elif self.path.name == "config-v3.wsl.json":
-            candidates = (self.path.with_name("config-v2.wsl.json"),)
+        elif self.path.name == "config-v4.wsl.json":
+            candidates = tuple(self.path.with_name(name) for name in ("config-v3.wsl.json", "config-v2.wsl.json", "config-v1.json"))
         else:
             candidates = ()
         self.legacy_paths = tuple(dict.fromkeys(candidates))
@@ -111,13 +112,13 @@ class ConfigStore:
                 return StoredConfig(default_config(self.root), 0, _utc_now(), f"{exc}; moved to {backup}")
 
     def _migrate_legacy(self) -> StoredConfig | None:
-        """Read the first usable v1/v2 config without modifying legacy state."""
+        """Read the first usable v1/v2/v3 config without modifying legacy state."""
         path = next((candidate for candidate in self.legacy_paths if candidate.is_file()), None)
         if path is None:
             return None
         try:
             payload: Any = json.loads(path.read_text(encoding="utf-8"))
-            if not isinstance(payload, dict) or payload.get("schemaVersion") not in (1, 2):
+            if not isinstance(payload, dict) or payload.get("schemaVersion") not in (1, 2, 3):
                 return None
             legacy = payload.get("config")
             if not isinstance(legacy, dict):
@@ -159,8 +160,6 @@ class ConfigStore:
                     legacy_streamer.get("future"),
                     {
                         "horizon", "samples", "every", "maxPoints", "workers",
-                        "backend", "gmatCentralBody", "gmatCentralIndex", "gmatUnits",
-                        "gmatGroups",
                     },
                 )
             _merge_known(
@@ -186,17 +185,18 @@ class ConfigStore:
                     },
                 )
 
-            legacy_gmat = legacy.get("gmat")
-            expected_version = defaults.gmat.expected_version
-            if isinstance(legacy_gmat, dict):
-                candidate = legacy_gmat.get("expectedVersion", legacy_gmat.get("version"))
-                if isinstance(candidate, str) and candidate.strip():
-                    expected_version = candidate.strip()
-            migrated["gmat"] = {
-                **defaults.to_dict()["gmat"],
-                "expectedVersion": expected_version,
-            }
-
+            if payload["schemaVersion"] == 3:
+                # v3 is already WSL-native. Preserve user-selected paths/settings.
+                for section, template in migrated.items():
+                    if isinstance(template, dict) and isinstance(legacy.get(section), dict):
+                        _merge_known(template, legacy[section], set(template) - {"future"})
+                old_future = legacy.get("streamer", {}).get("future", {})
+                _merge_known(migrated["streamer"]["future"], old_future,
+                             {"horizon", "samples", "every", "maxPoints", "workers"})
+            old_future = legacy.get("streamer", {}).get("future", {})
+            if isinstance(old_future, dict) and old_future.get("gmatUnits") in {"cm", "m", "km"}:
+                migrated["streamer"]["inputUnits"] = old_future["gmatUnits"]
+            migrated["streamer"]["future"]["backend"] = "native"
             config, issues = parse_config(migrated, self.root)
             if issues:
                 joined = "; ".join(f"{issue.path}: {issue.message}" for issue in issues[:5])
@@ -204,8 +204,11 @@ class ConfigStore:
             revision = payload.get("revision", 0)
             if not isinstance(revision, int) or isinstance(revision, bool) or revision < 0:
                 revision = 0
+            config = portable_config(config, self.root)
+            for migrate_layout in (_migrate_ephemeris_kernel_layout, _migrate_generated_output_layout):
+                config, _ = migrate_layout(config, self.root)
             return StoredConfig(
-                portable_config(config, self.root),
+                config,
                 revision,
                 _utc_now(),
                 f"migrated read-only schema v{payload.get('schemaVersion')} config from {path} "

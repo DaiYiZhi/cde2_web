@@ -31,7 +31,7 @@
 一次 `build` 只进行一次 source identity 读取和一次 Windows source → WSL
 native shadow 同步；随后在同一个已准备的 shadow 中完成：
 
-1. 编译检查 `src/cde2/` 以及 `tools/build`、`tools/runtime`、`tools/gmat`、
+1. 编译检查 `src/cde2/` 以及 `tools/build`、`tools/runtime`、
    `tools/release` 中的 first-party Python；
 2. 在 `src/frontend/` 执行 strict Vue/TypeScript 检查；
 3. 构建隔离的 production frontend；
@@ -39,8 +39,7 @@ native shadow 同步；随后在同一个已准备的 shadow 中完成：
 5. 对 frontend、Jolt、toolchain 与 runtime inputs 计算 SHA-256；
 6. 把 first-party runtime、frontend、Jolt、examples、resources 以及按顺序
    安装的 vendored REBOUND/REBOUNDx 组装为只读 WSL payload；
-7. 从同一 runtime digest 生成只读 Windows GMAT worker；
-8. 安装 Windows launcher/selection records，并写 WSL 与 Windows manifests。
+7. 安装 Windows launcher/selection records，并写 WSL 与 Windows manifests。
 
 `build` 不执行测试、不 bootstrap 缺失依赖、不修改 tracked source，也不生成
 或读取 tracked `static/`。仓库没有 `build -UpdateStatic`；production frontend
@@ -52,7 +51,7 @@ tracked ephemeris kernel manifest、上游 attribution 和第一方 body metadat
 source sync、runtime digest 或 immutable payload。它们也不会因为一次普通
 `build` 被下载、复制或改写。
 
-缺少 Conda、vendored Python package、frontend dependency、Chromium 或 GMAT
+缺少 Conda、vendored Python package、frontend dependency、Chromium
 时，回到 [windows-wsl-install.md](windows-wsl-install.md) 修复安装，而不是在
 build 中临时安装替代版本。
 
@@ -64,7 +63,7 @@ CDE2 区分三个摘要：
 |---|---|
 | source content digest | 完整 source/release provenance；涵盖当前 checkout 的受控 source 内容 |
 | runtime input digest | 只涵盖会改变 runnable payload 的源码、配置、vendored runtime 与构建工具 |
-| runtime digest | runtime input digest + build configuration + toolchain fingerprint；作为 immutable payload/worker 的内容地址 |
+| runtime digest | runtime input digest + build configuration + toolchain fingerprint；作为 immutable payload/launcher 的内容地址 |
 
 因此，仅修改不参与运行的说明文档会改变 source provenance，但不应迫使完全
 相同的 runtime payload 获得新地址；任何 runtime input、lock、配置、构建工具
@@ -103,7 +102,7 @@ ${XDG_STATE_HOME:-$HOME/.local/state}/cde2_web/<source-path-hash>/
   sync.lock                          synchronization lock
   playwright/                        Chromium cache
   installed-runtime/
-    operator/config-v3.wsl.json      mutable Operator configuration
+    operator/config-v4.wsl.json      mutable Operator configuration
     runs/ and logs/                  owned runtime state
 ```
 
@@ -129,7 +128,7 @@ ${XDG_DATA_HOME:-$HOME/.local/share}/cde2/installations/
 `CDE2_WSL_INSTALL_ROOT` 可供隔离验证覆盖此根。已存在的同 digest payload 只会
 在完整 manifest/hash 验证后复用，绝不会就地覆盖。
 
-### Windows installation 与 GMAT sidecar
+### Windows installation
 
 默认 Windows install root 是 clone 的 sibling `cde2_runtime`；当前工作站为：
 
@@ -163,23 +162,14 @@ host-binding digest，不会静默复用另一套主机绑定。
 `<TempRoot>\ephemeris\...`，始终不随 `DataRoot` 改变。Windows source 维护工具
 则把相同逻辑 cache 写到 ignored `<SourceRoot>\temp\ephemeris\...`。
 
-GMAT sidecar 保持在：
-
-```text
-%LOCALAPPDATA%\CDE2\workers\<runtime-digest>\worker-manifest.json
-%LOCALAPPDATA%\CDE2\builds\<runtime-digest>\<host-binding-digest>\build-manifest.json
-%LOCALAPPDATA%\CDE2\gmat\R2026a
-%LOCALAPPDATA%\CDE2\envs\gmat-worker
-```
-
-`-GmatSource` 和 `CDE2_GMAT_SOURCE` 只选择首次导入或恢复使用的本地 ZIP/目录；
-它们不重定位 GMAT，也不是运行时输入路径。worker manifest 始终绑定经过完整
-校验的 managed runtime `%LOCALAPPDATA%\CDE2\gmat\R2026a`。来源路径不写入
-源码、build manifest 或 release；受管 runtime 已存在时优先验证并复用，即使
-原始 ZIP/目录后来被移动也不影响日常命令。
+Windows 构建记录位于
+`%LOCALAPPDATA%\CDE2\builds\<runtime-digest>\<host-binding-digest>\build-manifest.json`。
+主机绑定与安装 manifest 使用 `cde2.windows-host-binding.v2` 和
+`cde2.windows-installation.v2`，跨平台构建记录使用
+`cde2.orchestrator-build.v3`。旧记录保留，重新 build 产生新的兼容安装。
 
 WSL/Windows manifests 记录 runtime/source identity、配置、工具版本、artifact
-路径及 SHA-256、immutable installation 和 GMAT worker manifest。任何缺失、
+路径及 SHA-256、immutable installation 和 Windows launcher manifest。任何缺失、
 额外或被修改的 payload 文件都会使验证失败。
 
 ephemeris raw/cache 不属于 immutable installation 文件集合。raw kernel 的
@@ -195,8 +185,7 @@ artifact，也不能通过手工编辑 build manifest 绕过。
 ```
 
 `test` 不隐式重建。它先计算当前 runtime inputs，检查 `current.json`、Windows
-orchestrator manifest、WSL build manifest、immutable installation、GMAT
-worker 和各 artifact hash。stale、mixed、不同配置或被篡改的产物都会失败，
+orchestrator manifest、WSL build manifest、immutable installation、Windows launcher 和各 artifact hash。stale、mixed、不同配置或被篡改的产物都会失败，
 统一修复命令是：
 
 ```powershell
@@ -209,13 +198,13 @@ worker 和各 artifact hash。stale、mixed、不同配置或被篡改的产物�
 - Vue/TypeScript strict check；
 - Playwright Operator/Dashboard tests；
 - 真实 Release `JoltConsumer` TCP e2e；
-- authenticated GMAT bridge health/version；
-- GMAT minimal future prediction 与 finite-burn smoke；
+- 原生机动 REBOUND/Rail 真实 TCP 预览、确认、执行和运行中修改；
+- 地球轨道一小时预览/执行误差 < 0.1 m、< 1e-4 m/s，解析燃料核算；
+- 预览进程崩溃隔离、过期确认拒绝、100 次重复预览/提交/执行；
 - Operator 完整 demo、stop 与 partial-failure rollback 行为。
 
-Jolt executable 缺失、native e2e 被 skip、GMAT 不可用、版本不是 R2026a、
-worker/runtime digest 不匹配、authentication 失败或 Playwright 缺失均是 gate
-失败。
+Jolt executable 缺失、native e2e 或机动验收被 skip、runtime identity
+不匹配或 Playwright 缺失均是 gate 失败。
 
 ### Quick edit-loop check
 
@@ -224,7 +213,7 @@ worker/runtime digest 不匹配、authentication 失败或 Playwright 缺失均�
 ```
 
 Quick 仍要求当前 matching build，但只执行 Python compile、协议、选定的
-portable tests 和 frontend typecheck。它不启动 Windows GMAT gate，也不替代
+portable tests 和 frontend typecheck。它不替代
 Jolt TCP e2e、完整 Playwright 或 release gate。
 
 ## Build manifest freshness
@@ -258,7 +247,7 @@ Playwright 和 Git guard。`tools/build/dev.py` 才负责 source identity、同�
 - 临时文件 + atomic replacement；
 - symlink parent/leaf 防护；
 - shadow tamper detection；
-- Operator v3 用户配置的独立持久状态；
+- Operator v4 用户配置的独立持久状态；
 - Windows source、WSL shadow/state 互不包含检查。
 
 Linux Git 始终被拒绝；runner 只允许 read-only Windows `git.exe` interop。
@@ -285,7 +274,6 @@ CDE2_INSTALL_ROOT
 CDE2_DATA_ROOT
 CDE2_TEMP_ROOT
 CDE2_EPHEMERIS_ROOT
-CDE2_GMAT_SOURCE
 CDE2_BUILD_CONFIG
 ```
 

@@ -1,2 +1,1 @@
-"""Tests for the Windows-only GMAT worker and distribution."""
-
+"""Windows-specific launcher and workstation contract tests."""
