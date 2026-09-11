@@ -43,6 +43,7 @@ export interface ManeuverNode {
   basis_rtn: [Vector3, Vector3, Vector3] | null;
   reference_body_id: string;
   delta_v_m_s: number;
+  reference_states?: Record<string, { position_m: Vector3; velocity_m_s: Vector3 }>;
   duration_s: number;
   editable: { time: boolean; delta_v: boolean; direction: boolean };
 }
@@ -53,6 +54,16 @@ export interface ManeuverPreview {
   nodes: ManeuverNode[];
   final_states: Record<string, [Vector3, Vector3]>;
   crafts: CraftManeuverState[];
+  velocities_m_s?: Record<string, Vector3[]>;
+}
+export interface ManeuverReference {
+  time_s: number;
+  times_s: number[];
+  tracks_m: Record<string, Vector3[]>;
+  velocities_m_s: Record<string, Vector3[]>;
+  reference_body_id: string;
+  view_reference_body_id: string;
+  before_segment_id: string;
 }
 export interface CraftManeuverState {
   body_id: string;
@@ -72,6 +83,7 @@ export interface ManeuverCapabilities {
   scene_frame: string;
   meters_per_unit: number | null;
   target_ids: string[];
+  reference_query?: boolean;
 }
 export interface ManeuverEditorSnapshot {
   schema: "cde2.maneuver-editor.v1";
@@ -102,4 +114,59 @@ export interface ManeuverEditorPort {
   preview(): void;
   confirm(): void;
   abort(): void;
+}
+
+export interface ManeuverInteractionSnapshot extends ManeuverEditorSnapshot {
+  version: number;
+  online: boolean;
+  gestureOwner: string;
+  visual: boolean;
+  mode: "paused" | "scheduled";
+  replaceActive: boolean;
+  referenceBodyId: string;
+  viewReferenceBodyId: string;
+  reference: ManeuverReference | null;
+  referenceFresh: boolean;
+  displayPreview: ManeuverPreview | null;
+  previewStale: boolean;
+  canPreview: boolean;
+  planningReady: boolean;
+  busy: boolean;
+  awaitingPause: boolean;
+  runtimeTime: number;
+  instanceId: string;
+  contextRevision: number;
+  capabilities: ManeuverCapabilities;
+  bodies: Array<{ id: string; label: string }>;
+  targets: Array<{ id: string; label: string }>;
+  currentCraft: CraftManeuverState | null;
+  active: boolean;
+  samples: number;
+  horizon: number;
+  metersToRaw: number;
+  notice: string;
+  savedPlans: Array<{ id: string; name: string; revision: number }>;
+}
+export type ManeuverEditCommand =
+  | { op: "begin" | "end" | "cancel" | "preview" | "confirm" | "abort" | "pause" | "remaining" | "save" | "list" | "focus" | "convert" }
+  | { op: "select" | "remove" | "load"; id: string }
+  | { op: "add"; time: number; kind: "burn" | "impulse" }
+  | { op: "time"; id: string; time: number }
+  | { op: "delta"; id: string; value: Vector3; reference: string }
+  | { op: "segment"; id: string; patch: Partial<ManeuverSegment> }
+  | { op: "settings"; patch: Partial<{ name: string; body: string; reference: string; mode: "paused" | "scheduled"; effective: number; samples: number; horizon: number }> }
+  | { op: "visual"; enabled: boolean }
+  | { op: "new"; empty?: boolean }
+  | { op: "import"; plan: unknown };
+/** Async UI facade. An ACK means applied/dispatched by the owning window,
+ * not accepted by the flight runtime. Tokens never leave that owner. */
+export interface ManeuverInteractionPort {
+  windowId: string;
+  snapshot(): ManeuverInteractionSnapshot;
+  subscribe(listener: (snapshot: ManeuverInteractionSnapshot) => void): () => void;
+  execute(command: ManeuverEditCommand): Promise<unknown>;
+  beginGesture(): Promise<void>;
+  endGesture(): Promise<void>;
+  cancelGesture(): Promise<void>;
+  addNode(time: number, kind: "burn" | "impulse"): Promise<string>;
 }

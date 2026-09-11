@@ -1,11 +1,14 @@
 <template>
   <header class="dashboard-toolbar" data-testid="dashboard-toolbar">
+    <div class="toolbar-brand-lane">
+      <div class="dashboard-brand"><span class="brand-orbit" aria-hidden="true"></span><h1>CDE2</h1><span class="development-badge">INDEV</span><span class="mission-label">MISSION CONTROL</span></div>
+      <span class="workspace-description">Development workspace · 开发工作台</span>
+    </div>
     <div class="toolbar-lane status-lane">
-      <h1>CDE2</h1>
-      <span class="mission-label">MISSION CONTROL</span>
       <span class="status-pill" :data-state="stream.status">{{ stream.status }}</span>
-      <span class="telemetry-readout" :title="simTimeLabel">{{ simTimeLabel }}</span>
-      <span class="telemetry-readout">{{ bodyInfoLabel }}</span>
+      <span class="sim-time-readout" :title="simTimeLabel"><span>{{ relativeTimeLabel }}</span><small>{{ absoluteTimeLabel }}</small></span>
+      <span class="telemetry-readout body-info-readout" :title="bodyInfoLabel">{{ bodyInfoLabel }}</span>
+      <span class="telemetry-readout timing-readout" :title="runtimeTimingLabel">{{ runtimeTimingLabel }}</span>
       <label class="compact-control">
         <span>Dist</span>
         <select data-testid="distance-unit" :value="workspace.distanceUnit" @change="changeDistanceUnit">
@@ -45,9 +48,8 @@
             @keydown.enter="runtime.sendRuntimeTiming"
           />
         </label>
-        <button type="button" :class="{ active: runtime.paused }" @click="runtime.togglePaused">{{ runtime.paused ? "Resume" : "Pause" }}</button>
+        <button class="primary" type="button" :class="{ active: runtime.paused }" @click="runtime.togglePaused">{{ runtime.paused ? "Resume" : "Pause" }}</button>
         <button type="button" @click="runtime.sendRuntimeTiming">Apply</button>
-        <span class="telemetry-readout">{{ runtimeTimingLabel }}</span>
       </div>
 
       <div class="command-group step-group">
@@ -60,13 +62,13 @@
           <input v-model.trim="runtime.seekInput" type="text" placeholder="1h / t=3600 / UTCG" @input="runtime.refreshSeekPreview" @keydown.enter="runtime.jumpRuntime">
         </label>
         <button type="button" @click="runtime.jumpRuntime">Go</button>
-        <span v-if="seekPreviewLabel" class="telemetry-readout" :class="{ error: runtime.seekPreview.error }">{{ seekPreviewLabel }}</span>
       </div>
 
       <label class="compact-control search-control">
         <span>Find</span>
         <input v-model.trim="workspace.filterText" type="search" placeholder="Filter bodies">
       </label>
+      <span class="seek-feedback" :class="{ error: runtime.seekPreview.error }" :title="seekPreviewLabel" aria-live="polite">{{ seekPreviewLabel || 'Timing controls → runtime' }}</span>
     </div>
   </header>
 </template>
@@ -96,6 +98,14 @@ const simTimeLabel = computed(() => {
   const relative = `t = ${formatNumber(workspace.rawTimeToDisplay(raw), 4)} ${workspace.timeUnit}`;
   const absolute = workspace.utcGregorianAt(raw);
   return absolute ? `${absolute} UTCG | ${relative}` : relative;
+});
+const relativeTimeLabel = computed(() => {
+  const raw = stream.tableFrame.simTime;
+  return Number.isFinite(raw) ? `t = ${formatNumber(workspace.rawTimeToDisplay(raw), 4)} ${workspace.timeUnit}` : "t = --";
+});
+const absoluteTimeLabel = computed(() => {
+  const absolute = workspace.utcGregorianAt(stream.tableFrame.simTime);
+  return absolute ? `${absolute} UTCG` : "Relative time · no absolute epoch";
 });
 
 const bodyInfoLabel = computed(() => `${stream.catalog.length} bodies | G=${formatNumber(stream.tableFrame.G, 4)} | ${workspace.distanceUnit}/${workspace.timeUnit}`);

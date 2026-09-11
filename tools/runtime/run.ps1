@@ -267,6 +267,7 @@ function Invoke-Cde2InstalledStart {
             -RedirectStandardError $stderrPath `
             -WindowStyle Hidden `
             -PassThru
+        $null = $process.Handle
         $deadline = [DateTime]::UtcNow.AddMinutes(3)
         $ready = $false
         while ($true) {
@@ -289,11 +290,13 @@ function Invoke-Cde2InstalledStart {
             }
             Start-Sleep -Milliseconds 250
         }
-        $process.Refresh()
-        if ($process.ExitCode -ne 0) {
+        $process.WaitForExit()
+        $exitCode = $process.ExitCode
+        if ($null -eq $exitCode) { throw "The installed WSL runtime exited without an available exit code." }
+        if ($exitCode -ne 0) {
             $detail = (Read-Cde2Log -Path $stderrPath).Trim()
             if ([string]::IsNullOrWhiteSpace($detail)) { $detail = "no stderr detail" }
-            throw "The installed WSL runtime exited with code $($process.ExitCode): $detail"
+            throw "The installed WSL runtime exited with code ${exitCode}: $detail"
         }
         if (-not $ready) { throw "The installed WSL runtime exited before reporting readiness." }
         $removeLogs = $true
@@ -313,6 +316,7 @@ function Invoke-Cde2InstalledStart {
         else {
             Write-Warning "Runtime logs were retained for diagnosis: $stdoutPath ; $stderrPath"
         }
+        if ($process) { $process.Dispose() }
     }
 }
 

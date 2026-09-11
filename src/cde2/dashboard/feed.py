@@ -38,6 +38,7 @@ class StreamCommandChannel:
         allowed_fields = (
             "request_id", "stream_instance_id", "plan", "plan_id", "preview_token",
             "effective_time_s", "replace_active", "horizon_s",
+            "reference_body_id", "view_reference_body_id", "before_segment_id",
             "future_horizon",
             "future_samples",
             "future_every",

@@ -10,6 +10,7 @@ import os
 import signal
 import socket
 import struct
+import subprocess
 import sys
 import threading
 import time
@@ -41,6 +42,7 @@ from cde2.operator.controller import (
 )
 from cde2.operator.events import EventHub
 from cde2.operator.models import default_config
+from cde2.operator.persistence import ConfigStore
 from cde2.operator.supervisor import ProcessSupervisor, RunConflict, SupervisorError
 from tests._support import REPO_ROOT
 
@@ -1471,6 +1473,122 @@ def test_authenticated_stop_removes_dead_valid_sidecar_idempotently(tmp_path: Pa
     assert stop_operator(root, expected_port=port, config_path=config_path) == 0
     assert not state_path.exists()
     assert stop_operator(root, expected_port=port, config_path=config_path) == 0
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+def test_build_upgrade_authenticates_same_state_owner_and_rejects_copied_sidecars(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, legacy: bool,
+) -> None:
+    async def scenario() -> None:
+        old_root, new_root = tmp_path / "old-build", tmp_path / "new-build"
+        old_root.mkdir()
+        new_root.mkdir()
+        config_path = tmp_path / "persistent/operator/config-v4.wsl.json"
+        token = "upgrade-test-token"
+        app = create_operator_app(old_root, config_path=config_path, token=token)
+        if legacy:
+            app[INSTANCE_KEY].pop("ownerFingerprint")
+            monkeypatch.setattr(operator_app, "_legacy_instance_owns_config",
+                                lambda state, store: store.path == config_path)
+        client = TestClient(TestServer(app))
+        await client.start_server()
+        port = client.server.port
+        state_path = config_path.with_name("operator-instance-v1.json")
+        state = {"schemaVersion": 1, "instanceId": app[INSTANCE_KEY]["id"],
+                 "rootFingerprint": app[INSTANCE_KEY]["rootFingerprint"], "port": port,
+                 "pid": os.getpid(), "processStartTicks": operator_app._process_start_ticks(os.getpid()),
+                 "token": token, "runId": "a" * 32, "sourceDigest": "old-build", "buildConfig": "Release"}
+        if not legacy:
+            state["ownerFingerprint"] = app[INSTANCE_KEY]["ownerFingerprint"]
+        _write_instance_state(state_path, state)
+        try:
+            status = await asyncio.to_thread(operator_app._existing_operator_status, new_root,
+                                            expected_port=port, config_path=config_path,
+                                            expected_source_digest="new-build", expected_build_config="Release")
+            assert status["compatible"] is False
+            assert status["instanceId"] == state["instanceId"]
+            assert not app[SHUTDOWN_KEY].is_set()
+            copied_config = tmp_path / "other-project/operator/config-v4.wsl.json"
+            copied_state = copied_config.with_name("operator-instance-v1.json")
+            _write_instance_state(copied_state, state)
+            assert await asyncio.to_thread(stop_operator, new_root, config_path=copied_config) == 1
+            assert copied_state.exists()
+            assert not app[SHUTDOWN_KEY].is_set()
+            assert await asyncio.to_thread(stop_operator, new_root, config_path=config_path,
+                                           expected_instance_id="replaced-instance") == 1
+            assert not app[SHUTDOWN_KEY].is_set()
+
+            async def release() -> None:
+                await asyncio.wait_for(app[SHUTDOWN_KEY].wait(), timeout=2)
+                state_path.unlink()
+
+            cleanup = asyncio.create_task(release())
+            try:
+                assert await asyncio.to_thread(stop_operator, new_root, config_path=config_path,
+                                               expected_run_id=state["runId"],
+                                               expected_instance_id=state["instanceId"], timeout=2) == 0
+                await cleanup
+            finally:
+                cleanup.cancel()
+                await asyncio.gather(cleanup, return_exceptions=True)
+            assert not state_path.exists()
+            assert await asyncio.to_thread(stop_operator, new_root, config_path=config_path) == 0
+        finally:
+            state_path.unlink(missing_ok=True)
+            await client.close()
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("configured", ["", "operator/custom.json", "absolute"])
+def test_legacy_upgrade_requires_actual_process_birth_and_config_location(tmp_path: Path, configured: str) -> None:
+    state_root = tmp_path / "state with spaces"
+    old_root = tmp_path / "old-payload"
+    old_root.mkdir()
+    if configured == "absolute":
+        configured = str(tmp_path / "external-config/config.json")
+    config_path = Path(configured) if configured else Path("operator/config-v4.wsl.json")
+    if not config_path.is_absolute():
+        config_path = state_root / config_path
+    env = dict(os.environ, CDE2_APP_ROOT=str(old_root), CDE2_STATE_ROOT=str(state_root),
+               CDE2_OPERATOR_CONFIG=configured)
+    child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"], env=env)
+    try:
+        state = {"pid": child.pid, "processStartTicks": operator_app._process_start_ticks(child.pid),
+                 "rootFingerprint": _root_fingerprint(old_root)}
+        store = ConfigStore(tmp_path / "new-payload", config_path)
+        assert operator_app._legacy_instance_owns_config(state, store)
+        assert not operator_app._legacy_instance_owns_config(state, ConfigStore(store.root, tmp_path / "other/config.json"))
+        assert not operator_app._legacy_instance_owns_config({**state, "processStartTicks": -1}, store)
+        assert not operator_app._legacy_instance_owns_config({**state, "rootFingerprint": "wrong-root"}, store)
+    finally:
+        child.terminate()
+        child.wait(timeout=5)
+
+
+@pytest.mark.parametrize("stop_result", [0, 1])
+def test_start_upgrades_exact_authenticated_old_instance_before_launching(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, stop_result: int,
+) -> None:
+    calls = []
+    old = {"compatible": False, "instanceId": "old-instance", "runId": "a" * 32}
+    monkeypatch.setattr(operator_app, "_existing_operator_status", lambda *args, **kwargs: old)
+
+    def stop(*args, **kwargs):
+        assert kwargs["expected_instance_id"] == old["instanceId"]
+        assert kwargs["expected_run_id"] == old["runId"]
+        calls.append("stop")
+        return stop_result
+
+    async def serve(*args, **kwargs):
+        calls.append("start")
+        assert kwargs["run_id"] == "b" * 32
+        return 0
+
+    monkeypatch.setattr(operator_app, "stop_operator", stop)
+    monkeypatch.setattr(operator_app, "_serve_operator", serve)
+    assert operator_app.run_operator(tmp_path, start_demo=True, open_browser=False, run_id="b" * 32) == stop_result
+    assert calls == (["stop", "start"] if stop_result == 0 else ["stop"])
 
 
 def test_stop_all_reports_unstopped_process_and_shutdown_closes_admission(tmp_path: Path) -> None:

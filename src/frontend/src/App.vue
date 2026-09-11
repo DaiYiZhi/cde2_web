@@ -2,7 +2,7 @@
   <div class="dashboard-shell" :class="{ 'viewer-shell': workspace.isViewerWindow }">
     <DashboardToolbar v-if="!workspace.isViewerWindow" />
 
-    <main class="dashboard-main">
+    <main ref="mainElement" class="dashboard-main">
       <OrbitPanel
         v-if="workspace.isViewerWindow"
         class="viewer-only-panel"
@@ -73,6 +73,7 @@ import { PANEL_MANIFEST } from "./domain/dashboard";
 import { useEventsStore } from "./stores/events";
 import { useRuntimeStore } from "./stores/runtime";
 import { useStreamStore } from "./stores/stream";
+import { useManeuverInteractionStore } from "./stores/maneuverInteraction";
 import { useWorkspaceStore } from "./stores/workspace";
 import type { PanelDefinition, PanelLayoutNode, TabletPanelGroup } from "./types/dashboard";
 import BodyTablePanel from "./components/BodyTablePanel.vue";
@@ -81,10 +82,12 @@ import EnergyPanel from "./components/EnergyPanel.vue";
 import EventsPanel from "./components/EventsPanel.vue";
 import ManeuverPanel from "./components/ManeuverPanel.vue";
 import OrbitPanel from "./components/OrbitPanel.vue";
+import ObjectListPanel from "./components/ObjectListPanel.vue";
 import SpawnPanel from "./components/SpawnPanel.vue";
 import TrajectoryPanel from "./components/TrajectoryPanel.vue";
 
 const stream = useStreamStore();
+const maneuverInteraction = useManeuverInteractionStore();
 const workspace = useWorkspaceStore();
 const runtime = useRuntimeStore();
 const events = useEventsStore();
@@ -95,6 +98,7 @@ const componentMap: Record<string, Component> = {
   EventsPanel,
   ManeuverPanel,
   OrbitPanel,
+  ObjectListPanel,
   SpawnPanel,
   TrajectoryPanel,
 };
@@ -106,6 +110,7 @@ const tabletGroups: Array<{ id: TabletPanelGroup; label: string }> = [
 ];
 
 const gridElement = ref<HTMLElement | null>(null);
+const mainElement = ref<HTMLElement | null>(null);
 const drawer = ref<HTMLDialogElement | null>(null);
 const desktop = ref(window.matchMedia("(min-width: 1024px)").matches);
 const drawerOpen = ref(false);
@@ -114,6 +119,11 @@ const activeGroup = ref<TabletPanelGroup>("data");
 let mediaQuery: MediaQueryList | null = null;
 let grid: GridStack | null = null;
 let layoutSaveTimer: number | null = null;
+let workspaceResize: ResizeObserver | null = null;
+
+function gridCellHeight(): number {
+  return Math.max(36, Math.floor(((mainElement.value?.clientHeight || 760) - 12) / 18));
+}
 
 workspace.restore();
 
@@ -167,8 +177,8 @@ async function initializeGrid(): Promise<void> {
   if (!gridElement.value) return;
   grid = markRaw(GridStack.init({
     column: 12,
-    cellHeight: 62,
-    margin: 6,
+    cellHeight: gridCellHeight(),
+    margin: 5,
     float: true,
     animate: !window.matchMedia("(prefers-reduced-motion: reduce)").matches,
     handle: ".panel-header",
@@ -240,14 +250,18 @@ onMounted(() => {
   stream.connect();
   mediaQuery = window.matchMedia("(min-width: 1024px)");
   mediaQuery.addEventListener("change", handleViewportChange);
+  workspaceResize = new ResizeObserver(() => { grid?.cellHeight(gridCellHeight()); });
+  if (mainElement.value) workspaceResize.observe(mainElement.value);
   void initializeGrid();
 });
 
 onBeforeUnmount(() => {
   if (layoutSaveTimer != null) window.clearTimeout(layoutSaveTimer);
   mediaQuery?.removeEventListener("change", handleViewportChange);
+  workspaceResize?.disconnect();
   destroyGrid(false);
   workspace.dispose();
+  maneuverInteraction.dispose();
   stream.dispose();
 });
 </script>

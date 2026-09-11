@@ -13,6 +13,27 @@ from .dynamics import FlightDynamics
 from .model import ManeuverError, parse_plan
 
 
+def reference_plan(request: dict[str, Any]) -> dict | None:
+    """Private prediction plan: execute the prefix, then coast. Never persisted."""
+    raw = copy.deepcopy(request.get("plan"))
+    if not raw:
+        return None
+    before = request.get("before_segment_id")
+    if before:
+        segments = raw.get("segments", [])
+        index = next((i for i, segment in enumerate(segments) if segment.get("id") == before), None)
+        if index is None:
+            raise ManeuverError("invalid_node", "The reference node no longer exists")
+        raw["segments"] = segments[:index]
+    if not raw.get("segments"):
+        # Keep the plan identity and revision so schedule() preserves the old
+        # execution up to a replacement boundary, including its consumed fuel.
+        raw["segments"] = [{"id": "reference-coast", "kind": "impulse", "start_s": 0,
+                            "duration_s": 0, "isp_s": 300, "delta_v_m_s": 0,
+                            "direction": {"mode": "vector", "vector": [1, 0, 0]}}]
+    return raw
+
+
 def restore(snapshot: dict[str, Any]) -> tuple[FlightDynamics, Any]:
     import rebound
     table = None
@@ -56,7 +77,9 @@ def calculate(snapshot: dict[str, Any], request: dict[str, Any]) -> dict[str, An
     flight, table = restore(snapshot)
     try:
         initial_t = float(flight.sim.t)
-        plan = parse_plan(request["plan"]) if request.get("plan") else None
+        reference = request.get("command") == "maneuver.reference"
+        raw = reference_plan(request) if reference else request.get("plan")
+        plan = parse_plan(raw) if raw else None
         start = float(request.get("effective_time_s", initial_t))
         if plan:
             flight.schedule(plan, start, replace=bool(request.get("replace_active")))
@@ -64,17 +87,30 @@ def calculate(snapshot: dict[str, Any], request: dict[str, Any]) -> dict[str, An
         end = max(initial_t+horizon, start+plan.duration_s if plan else initial_t)
         end = min(end, float(request.get("end_time_s", end)))
         samples = max(2, min(8192, int(request.get("samples", 256))))
-        tracks = {body_id: [] for body_id in snapshot.get("render_indices", flight.body_indices)}
+        required = request.get("required_body_ids", [])
+        flight.node_reference_ids = required
+        body_ids = required if reference else list(dict.fromkeys([*snapshot.get("render_indices", flight.body_indices), *required]))
+        tracks = {body_id: [] for body_id in body_ids}
+        velocities: dict[str, list] = {body_id: [] for body_id in required}
         times = [initial_t+(end-initial_t)*i/(samples-1) for i in range(samples)]
         for t in times:
             flight.advance(t)
             for body_id, points in tracks.items():
-                points.append(list(flight.state(body_id, t)[0]))
+                position, velocity = flight.state(body_id, t)
+                points.append(list(position))
+                if body_id in velocities:
+                    velocities[body_id].append(list(velocity))
         if plan:
             execution = flight.executions[plan.body_id]
             if execution.status == "failed":
                 raise ManeuverError("prediction_failed", execution.error)
+        if reference:
+            return {"time_s": initial_t, "times_s": times, "tracks_m": tracks,
+                    "velocities_m_s": velocities, "reference_body_id": request.get("reference_body_id", ""),
+                    "view_reference_body_id": request.get("view_reference_body_id", ""),
+                    "before_segment_id": request.get("before_segment_id", "")}
         return {"time_s": initial_t, "times_s": times, "tracks_m": tracks,
+                "velocities_m_s": velocities,
                 "nodes": flight.nodes, "final_states": {body_id: flight.state(body_id, end) for body_id in flight.crafts},
                 "crafts": flight.status()}
     finally:
@@ -84,7 +120,8 @@ def calculate(snapshot: dict[str, Any], request: dict[str, Any]) -> dict[str, An
 
 def _child(connection: Any, snapshot: dict[str, Any], request: dict[str, Any]) -> None:
     try:
-        connection.send({"ok": True, "preview": calculate(snapshot, request)})
+        key = "reference" if request.get("command") == "maneuver.reference" else "preview"
+        connection.send({"ok": True, key: calculate(snapshot, request)})
     except Exception as exc:
         connection.send({"ok": False, "code": getattr(exc, "code", "prediction_failed"), "error": str(exc)})
     finally:

@@ -75,6 +75,7 @@ def create_operator_app(
     app[INSTANCE_KEY] = {
         "id": secrets.token_urlsafe(24),
         "rootFingerprint": _root_fingerprint(root),
+        "ownerFingerprint": _owner_fingerprint(controller.store),
     }
     app[PICKER_KEY] = (
         NativeFilePicker(root)
@@ -413,6 +414,15 @@ def run_operator(
         except (OSError, ValueError, json.JSONDecodeError, urllib.error.URLError) as exc:
             print(f"[operator] refusing to reuse an unverified Operator: {exc}", file=sys.stderr)
             return 1
+        if existing is not None and existing.get("compatible") is False:
+            print("[operator] upgrading the authenticated Operator for this state directory")
+            if stop_operator(
+                root, expected_port=port, config_path=config_path, timeout=30.0,
+                expected_run_id=existing.get("runId") or "",
+                expected_instance_id=existing["instanceId"],
+            ) != 0:
+                return 1
+            existing = None
         if existing is not None:
             resumed = False
             if not existing["completeReady"]:
@@ -531,6 +541,7 @@ async def _serve_operator(
                 "schemaVersion": 1,
                 "instanceId": app[INSTANCE_KEY]["id"],
                 "rootFingerprint": app[INSTANCE_KEY]["rootFingerprint"],
+                "ownerFingerprint": app[INSTANCE_KEY]["ownerFingerprint"],
                 "port": actual_port,
                 "pid": os.getpid(),
                 "processStartTicks": _process_start_ticks(os.getpid()),
@@ -612,6 +623,7 @@ def stop_operator(
     config_path: Path | None = None,
     timeout: float = 15.0,
     expected_run_id: str = "",
+    expected_instance_id: str = "",
 ) -> int:
     """Authenticate and stop only the Operator instance owned by this root."""
     root = root.resolve()
@@ -635,11 +647,11 @@ def stop_operator(
             raise ValueError("instance state has no authentication token")
         if not isinstance(instance_id, str) or not instance_id:
             raise ValueError("instance state has no instance id")
-        expected_fingerprint = _root_fingerprint(root)
-        if fingerprint != expected_fingerprint:
-            raise ValueError("instance state belongs to a different project root")
+        _validate_instance_owner(state, store)
         if expected_run_id and run_id != expected_run_id:
             raise ValueError("instance state belongs to a different start run")
+        if expected_instance_id and instance_id != expected_instance_id:
+            raise ValueError("the Operator instance changed before shutdown")
         state_identity_validated = True
 
         base_url = f"http://127.0.0.1:{port}{API_ROOT}"
@@ -651,7 +663,9 @@ def stop_operator(
             raise ValueError("listening service did not return an Operator identity")
         if (
             identity.get("id") != instance_id
-            or identity.get("rootFingerprint") != expected_fingerprint
+            or identity.get("rootFingerprint") != fingerprint
+            or (state.get("ownerFingerprint") is not None
+                and identity.get("ownerFingerprint") != state["ownerFingerprint"])
         ):
             raise ValueError("listening service is not this project's Operator instance")
         response = _operator_request(
@@ -730,7 +744,8 @@ def _existing_operator_status(
     """Return an authenticated compatible demo, or ``None`` after safe stale cleanup."""
 
     root = root.resolve()
-    state_path = _instance_state_path(ConfigStore(root, config_path))
+    store = ConfigStore(root, config_path)
+    state_path = _instance_state_path(store)
     try:
         state = _read_instance_state(state_path)
     except FileNotFoundError:
@@ -746,20 +761,20 @@ def _existing_operator_status(
             raise ValueError("instance state has no authentication token")
         if not isinstance(instance_id, str) or not instance_id:
             raise ValueError("instance state has no instance id")
-        expected_fingerprint = _root_fingerprint(root)
-        if fingerprint != expected_fingerprint:
-            raise ValueError("instance state belongs to a different project root")
-        if state.get("sourceDigest") != expected_source_digest:
-            raise ValueError("existing Operator source digest does not match the current build")
-        if state.get("buildConfig") != expected_build_config:
-            raise ValueError("existing Operator build configuration does not match")
+        _validate_instance_owner(state, store)
         base_url = f"http://127.0.0.1:{port}{API_ROOT}"
         bootstrap = _operator_request(f"{base_url}/bootstrap", token=token, timeout=timeout)
         identity = bootstrap.get("operatorInstance")
         if not isinstance(identity, dict) or identity.get("id") != instance_id:
             raise ValueError("listening service is not the persisted Operator instance")
-        if identity.get("rootFingerprint") != expected_fingerprint:
+        if identity.get("rootFingerprint") != fingerprint or (
+            state.get("ownerFingerprint") is not None
+            and identity.get("ownerFingerprint") != state["ownerFingerprint"]
+        ):
             raise ValueError("listening Operator belongs to a different project root")
+        compatible = (fingerprint == _root_fingerprint(root)
+                      and state.get("sourceDigest") == expected_source_digest
+                      and state.get("buildConfig") == expected_build_config)
         processes = bootstrap.get("processes")
         ready_slots = ("jolt", "jolt_streamer", "dashboard", "streamer")
         process_states = {
@@ -775,6 +790,7 @@ def _existing_operator_status(
         complete_ready = bool(process_ready)
         previews = bootstrap.get("previews")
         return {
+            "compatible": compatible,
             "completeReady": complete_ready,
             "demoIdle": process_idle,
             "processStates": process_states,
@@ -783,7 +799,7 @@ def _existing_operator_status(
             "url": f"http://127.0.0.1:{port}/#token={token}",
             "runId": state.get("runId"),
             "instanceId": instance_id,
-            "rootFingerprint": expected_fingerprint,
+            "rootFingerprint": fingerprint,
             "port": port,
             "token": token,
         }
@@ -1008,6 +1024,50 @@ def _state_process_matches(state: dict[str, Any]) -> bool:
 def _root_fingerprint(root: Path) -> str:
     normalized = os.path.normcase(str(root.resolve()))
     return hashlib.sha256(normalized.encode("utf-8")).hexdigest()
+
+
+def _owner_fingerprint(store: ConfigStore) -> str:
+    """Bind ownership to persistent state, independently of an immutable build path."""
+    return _root_fingerprint(store.path.parent)
+
+
+def _legacy_instance_owns_config(state: dict[str, Any], store: ConfigStore) -> bool:
+    """Prove the state location of a live pre-ownerFingerprint Linux Operator.
+
+    A copied sidecar or an arbitrary old installation path is not ownership
+    evidence. Require the recorded process birth time and its actual runtime
+    environment, then authenticate the endpoint separately before any stop.
+    """
+    if os.name == "nt" or not _state_process_matches(state):
+        return False
+    try:
+        values = Path(f"/proc/{state['pid']}/environ").read_bytes().split(b"\0")
+        keys = {b"CDE2_STATE_ROOT", b"CDE2_APP_ROOT", b"CDE2_OPERATOR_CONFIG"}
+        environment = {key.decode(): value.decode() for entry in values
+                       for key, separator, value in [entry.partition(b"=")] if separator and key in keys}
+        state_root = Path(environment["CDE2_STATE_ROOT"])
+        app_root = Path(environment["CDE2_APP_ROOT"])
+        if not state_root.is_absolute() or not app_root.is_absolute():
+            return False
+        configured = environment.get("CDE2_OPERATOR_CONFIG", "").strip()
+        config = Path(configured) if configured else Path("operator/config-v4.wsl.json")
+        if not config.is_absolute():
+            config = state_root / config
+        return (config.resolve() == store.path and _root_fingerprint(app_root) == state.get("rootFingerprint")
+                and _state_process_matches(state))
+    except (OSError, KeyError, ValueError, UnicodeError):
+        return False
+
+
+def _validate_instance_owner(state: dict[str, Any], store: ConfigStore) -> None:
+    owner = state.get("ownerFingerprint")
+    if owner is not None:
+        if owner == _owner_fingerprint(store):
+            return
+    elif (state.get("rootFingerprint") == _root_fingerprint(store.root)
+          or _legacy_instance_owns_config(state, store)):
+        return
+    raise ValueError("instance state belongs to a different project or state directory")
 
 
 def _resolve_static_root(root: Path) -> Path:

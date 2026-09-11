@@ -1,0 +1,21 @@
+:root {
+  color-scheme: light;
+  --cde-font-sans: Inter, "Segoe UI Variable", "Segoe UI", "PingFang SC", "Microsoft YaHei", ui-sans-serif, system-ui, sans-serif;
+  --cde-font-mono: "SFMono-Regular", Consolas, "Liberation Mono", monospace;
+  --cde-bg: #f3f5f9;
+  --cde-surface: #ffffff;
+  --cde-surface-soft: #f5f7fb;
+  --cde-surface-raised: #eaf0f8;
+  --cde-text: #243147;
+  --cde-muted: #617087;
+  --cde-line: #d5dfeb;
+  --cde-line-soft: #e7edf4;
+  --cde-accent: #326cdb;
+  --cde-accent-strong: #275bbe;
+  --cde-green: #19794d;
+  --cde-yellow: #966414;
+  --cde-red: #bd3a43;
+  --cde-glass: rgb(255 255 255 / 78%);
+  --cde-shadow-panel: 0 3px 14px rgb(39 62 98 / 4%), 0 1px 2px rgb(39 62 98 / 3%);
+  --cde-shadow-glass: inset 0 1px 0 rgb(255 255 255 / 95%), 0 7px 24px rgb(39 62 98 / 7%);
+}

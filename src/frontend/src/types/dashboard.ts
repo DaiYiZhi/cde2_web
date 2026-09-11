@@ -131,6 +131,7 @@ export interface TrailSegment {
 }
 
 export interface ViewerFrame {
+  focusOrigin?: [number, number, number];
   version: number;
   simTime: number;
   G: number;
@@ -255,7 +256,7 @@ export interface PanelLayoutNode {
 export type TabletPanelGroup = "data" | "trajectory" | "control" | "events";
 
 export interface PanelDefinition {
-  id: "orbit" | "trajectory" | "maneuver" | "bodies" | "spawn" | "events" | "energy";
+  id: "objects" | "orbit" | "trajectory" | "maneuver" | "bodies" | "spawn" | "events" | "energy";
   title: string;
   component: string;
   group: TabletPanelGroup | "primary";

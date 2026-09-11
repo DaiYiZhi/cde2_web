@@ -79,7 +79,7 @@ export function resizeSegment(segment: ManeuverSegment, duration: number): void 
 }
 
 /** A revision describes only what will execute after its effective boundary. */
-export function remainingPlan(plan: ManeuverPlan, oldStart: number, effectiveTime: number): ManeuverPlan {
+export function remainingPlan(plan: ManeuverPlan, oldStart: number, effectiveTime: number, allowEmpty = false): ManeuverPlan {
   const result = clonePlan(plan);
   result.revision += 1;
   const elapsed = effectiveTime - oldStart;
@@ -105,7 +105,7 @@ export function remainingPlan(plan: ManeuverPlan, oldStart: number, effectiveTim
       segment.duration_s -= cut;
     }
   }
-  if (!result.segments.length) result.segments = [newSegment()];
+  if (!result.segments.length && !allowEmpty) result.segments = [newSegment()];
   return result;
 }
 

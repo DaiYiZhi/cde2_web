@@ -1,3 +1,5 @@
+import { toSceneAxes } from "../domain/viewCoordinates";
+
 type AnyRecord = Record<string, any>;
 type TrailPoint = AnyRecord;
 type Trail = TrailPoint[] & { _lastSampleT?: number | null };
@@ -1334,9 +1336,10 @@ function computeFitExtent() {
 }
 
 function writeVec(out: any, offset: any, point: any, scale: any) {
-  out[offset] = point.x * scale;
-  out[offset + 1] = point.z * scale;
-  out[offset + 2] = -point.y * scale;
+  const value = toSceneAxes([point.x,point.y,point.z]);
+  out[offset] = value[0] * scale;
+  out[offset + 1] = value[1] * scale;
+  out[offset + 2] = value[2] * scale;
 }
 
 function buildLineArray(points: any, transform: any, scale: any) {
@@ -1439,6 +1442,7 @@ function buildViewerFrame() {
   }
 
   const frame = {
+    focusOrigin: [focusCenterPoint().x, focusCenterPoint().y, focusCenterPoint().z],
     version: state.version,
     simTime: state.simTime,
     G: state.G,

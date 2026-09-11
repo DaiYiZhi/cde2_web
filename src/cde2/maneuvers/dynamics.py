@@ -52,6 +52,7 @@ class FlightDynamics:
         self.replacements: dict[str, tuple[float, Plan]] = {}
         self.events: list[dict[str, Any]] = []
         self.nodes: list[dict[str, Any]] = []
+        self.node_reference_ids: list[str] = []  # Optional prediction-only event samples.
         self.history: list[dict[str, Any]] = []
         self._forces: dict[str, Segment] = {}
         self._force_errors: dict[str, str] = {}
@@ -153,6 +154,9 @@ class FlightDynamics:
                            "revision": execution.plan.revision, "body_id": execution.plan.body_id, "time_s": t,
                            "kind": segment.kind, "position_m": position, "velocity_m_s": velocity,
                            "direction_inertial": direction, "basis_rtn": rtn, "reference_body_id": ref,
+                           "reference_states": {body_id: {"position_m": state[0], "velocity_m_s": state[1]}
+                                                for body_id in self.node_reference_ids
+                                                for state in [self.state(body_id, t)]},
                            "delta_v_m_s": segment.delta_v_m_s, "duration_s": segment.duration_s,
                            "editable": {"time": True, "delta_v": segment.kind == "impulse", "direction": True}})
         execution.observed.add(segment.id)

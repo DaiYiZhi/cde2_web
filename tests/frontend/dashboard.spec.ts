@@ -365,16 +365,23 @@ test("trajectory draft survives responsive remounts and drawer tab changes", asy
   await expect(horizonInput(page.locator(".trajectory-panel"))).toHaveValue("12345");
 });
 
-test("desktop layout survives tablet round-trips and ignores legacy v2 coordinates", async ({ page }) => {
+test("desktop workbench keeps every panel open and survives tablet round-trips", async ({ page }) => {
   await page.addInitScript(() => {
     localStorage.setItem("cde2.panelLayout.v2", JSON.stringify([{ id: "orbit", x: 9, y: 30, w: 2, h: 2 }]));
   });
   await page.setViewportSize({ width: 1440, height: 900 });
   await seedDashboard(page);
+  const panelIds = ["objects", "orbit", "bodies", "trajectory", "maneuver", "spawn", "energy", "events"];
+  await expect(page.locator(".grid-stack-item")).toHaveCount(panelIds.length);
+  for (const id of panelIds) {
+    const panel = page.locator(`.grid-stack-item[gs-id='${id}']`);
+    await expect(panel.locator(".panel-header").first()).toBeInViewport();
+    await expect(panel.locator(".panel").first()).toBeVisible();
+  }
   const orbit = page.locator(".grid-stack-item[gs-id='orbit']");
   await expect(orbit).toHaveCount(1);
-  await expect(orbit).toHaveAttribute("gs-x", "0");
-  await expect(orbit).toHaveAttribute("gs-w", "8");
+  await expect(orbit).toHaveAttribute("gs-x", "2");
+  await expect(orbit).toHaveAttribute("gs-w", "6");
   await expect(orbit).toHaveAttribute("gs-h", "8");
 
   await page.setViewportSize({ width: 1023, height: 768 });
@@ -383,10 +390,119 @@ test("desktop layout survives tablet round-trips and ignores legacy v2 coordinat
   expect(savedLayout).not.toBeNull();
   await page.setViewportSize({ width: 1440, height: 900 });
   await expect(orbit).toBeVisible();
-  await expect(orbit).toHaveAttribute("gs-w", "8");
+  await expect(orbit).toHaveAttribute("gs-w", "6");
   expect(await page.evaluate(() => localStorage.getItem("cde2.panelLayout.v3"))).toBe(savedLayout);
   await page.reload();
-  await expect(page.locator(".grid-stack-item[gs-id='orbit']")).toHaveAttribute("gs-w", "8");
+  await expect(page.locator(".grid-stack-item[gs-id='orbit']")).toHaveAttribute("gs-w", "6");
+});
+
+test("the previous default v3 layout upgrades to the resident workbench", async ({ page }) => {
+  await page.addInitScript(() => {
+    localStorage.setItem("cde2.panelLayout.v3", JSON.stringify([
+      { id: "orbit", x: 0, y: 0, w: 8, h: 8 },
+      { id: "trajectory", x: 8, y: 0, w: 4, h: 4 },
+      { id: "maneuver", x: 8, y: 4, w: 4, h: 4 },
+      { id: "bodies", x: 0, y: 8, w: 8, h: 7 },
+      { id: "spawn", x: 8, y: 8, w: 4, h: 5 },
+      { id: "events", x: 8, y: 13, w: 4, h: 3 },
+      { id: "energy", x: 0, y: 15, w: 8, h: 3 },
+    ]));
+  });
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await seedDashboard(page);
+  const orbit = page.locator(".grid-stack-item[gs-id='orbit']");
+  await expect(orbit).toHaveAttribute("gs-x", "2");
+  await expect(orbit).toHaveAttribute("gs-w", "6");
+  await expect(page.locator(".grid-stack-item[gs-id='objects']")).toBeVisible();
+  const saved = await page.evaluate(() => JSON.parse(localStorage.getItem("cde2.panelLayout.v3") || "[]") as Array<{ id: string; w: number }>);
+  expect(saved).toHaveLength(8);
+  expect(saved.find((panel) => panel.id === "orbit")?.w).toBe(6);
+});
+
+test("custom v3 panel coordinates survive migration, reload and responsive changes until reset", async ({ page }) => {
+  const customLayout = [
+    { id: "orbit", x: 0, y: 0, w: 7, h: 8 },
+    { id: "trajectory", x: 8, y: 0, w: 4, h: 4 },
+    { id: "maneuver", x: 8, y: 4, w: 4, h: 4 },
+    { id: "bodies", x: 0, y: 8, w: 8, h: 7 },
+    { id: "spawn", x: 8, y: 8, w: 4, h: 5 },
+    { id: "events", x: 8, y: 13, w: 4, h: 3 },
+    { id: "energy", x: 0, y: 15, w: 8, h: 3 },
+  ].sort((left, right) => left.id.localeCompare(right.id));
+  await page.addInitScript((layout) => {
+    if (sessionStorage.getItem("cde2.playwright.layout-seeded")) return;
+    localStorage.setItem("cde2.panelLayout.v3", JSON.stringify(layout));
+    sessionStorage.setItem("cde2.playwright.layout-seeded", "1");
+  }, customLayout);
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await seedDashboard(page);
+  const currentLegacyLayout = () => page.locator(".grid-stack-item:not([gs-id='objects'])").evaluateAll((panels) => panels.map((panel) => ({
+    id: panel.getAttribute("gs-id") || "",
+    x: Number(panel.getAttribute("gs-x")),
+    y: Number(panel.getAttribute("gs-y")),
+    w: Number(panel.getAttribute("gs-w")),
+    h: Number(panel.getAttribute("gs-h")),
+  })).sort((left, right) => left.id.localeCompare(right.id)));
+  await expect.poll(currentLegacyLayout).toEqual(customLayout);
+  const orbit = page.locator(".grid-stack-item[gs-id='orbit']");
+  const objects = page.locator(".grid-stack-item[gs-id='objects']");
+  await expect(objects).toBeVisible();
+  await expect(objects).toHaveAttribute("gs-y", "18");
+  await page.setViewportSize({ width: 1023, height: 768 });
+  await expect(page.locator(".tablet-tools")).toBeVisible();
+  const savedLayout = await page.evaluate(() => localStorage.getItem("cde2.panelLayout.v3"));
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await expect.poll(currentLegacyLayout).toEqual(customLayout);
+  await page.reload();
+  await expect.poll(currentLegacyLayout).toEqual(customLayout);
+  await expect(objects).toHaveAttribute("gs-y", "18");
+  expect(await page.evaluate(() => localStorage.getItem("cde2.panelLayout.v3"))).toBe(savedLayout);
+
+  await page.getByRole("button", { name: "Layout", exact: true }).click();
+  await expect(orbit).toHaveAttribute("gs-w", "6");
+  await page.reload();
+  await expect(orbit).toHaveAttribute("gs-w", "6");
+});
+
+test("object navigation shares focus and reference with the table without editing a maneuver draft", async ({ page }) => {
+  const mock = await seedDashboard(page);
+  await prepareNativeDraft(page, mock);
+  const objects = page.getByTestId("object-list-panel");
+  const probe = objects.getByRole("button", { name: `Focus ${SAMPLE_BODIES[1].id}`, exact: true });
+  const sun = objects.getByRole("button", { name: "Focus Sun", exact: true });
+  const probeRow = page.locator("tr.body-row").filter({ hasText: "Probe-Alpha" });
+  const sunRow = page.locator("tr.body-row").filter({ hasText: "Sun" });
+  const maneuver = page.locator(".maneuver-panel");
+  const duration = maneuver.getByLabel("持续时间 s", { exact: true });
+  await duration.fill("93");
+  await expect(objects.getByRole("button", { name: "Set reference", exact: true })).toBeDisabled();
+  await expect(objects.getByRole("button", { name: "Inertial", exact: true })).toBeDisabled();
+  // Connection setup requests read-only maneuver status before navigation.
+  // Wait for that request so it cannot arrive after the command baseline.
+  await expect.poll(() => mock.commands.some((command) => command.command === "maneuver.status")).toBe(true);
+  const maneuverCommands = () => mock.commands.filter((command) => String(command.command).startsWith("maneuver."));
+  const commandsBeforeNavigation = maneuverCommands();
+
+  await probe.click();
+  await expect(probe).toHaveAttribute("aria-pressed", "true");
+  await expect(probeRow).toHaveClass(/is-focused/);
+  await objects.getByRole("button", { name: "Set reference", exact: true }).click();
+  await expect(probeRow).toHaveClass(/is-reference/);
+  await expect(probe).toContainText("REF");
+
+  await sunRow.click({ button: "right" });
+  await page.getByRole("button", { name: "聚焦视角", exact: true }).click();
+  await expect(sun).toHaveAttribute("aria-pressed", "true");
+  await expect(probe).toHaveAttribute("aria-pressed", "false");
+  await expect(sunRow).toHaveClass(/is-focused/);
+  await expect(probeRow).toHaveClass(/is-reference/);
+  await objects.getByRole("button", { name: "Inertial", exact: true }).click();
+  await expect(probeRow).not.toHaveClass(/is-reference/);
+  await expect(probe).not.toContainText("REF");
+  await expect(sun).toHaveAttribute("aria-pressed", "true");
+  await expect(maneuver.getByLabel("目标飞船", { exact: true })).toHaveValue(SAMPLE_BODIES[1].id);
+  await expect(duration).toHaveValue("93");
+  expect(maneuverCommands()).toEqual(commandsBeforeNavigation);
 });
 
 async function prepareNativeDraft(page: Page, mock: MockConnection): Promise<void> {

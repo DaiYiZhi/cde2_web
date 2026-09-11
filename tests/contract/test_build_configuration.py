@@ -1080,6 +1080,11 @@ def test_package_contract_uses_new_source_layout_and_external_output() -> None:
 
 def test_root_generic_capture_preserves_exit_codes_across_powershell_hosts() -> None:
     runner = _read(ROOT / "cde2.ps1")
+    installed = _read(ROOT / "tools/runtime/run.ps1")
+    for value in ("$process.Handle", "$process.WaitForExit()", "$null -eq $exitCode", "$process.Dispose()"):
+        check(value in installed, f"installed launcher preserves child exit status with {value}")
+    check(installed.index("$process.Handle") < installed.index("$process.WaitForExit()"),
+          "installed launcher retains the child handle before waiting")
     native_argument_source = "function ConvertTo-Cde2ProcessArgument" + runner.split("function ConvertTo-Cde2ProcessArgument", 1)[1].split("function Read-Cde2SharedLog", 1)[0]
     child_arguments_source = "function Get-ChildPowerShellArguments" + runner.split("function Get-ChildPowerShellArguments", 1)[1].split("function Invoke-Cde2PowerShellFile", 1)[0]
     capture_source = "function Invoke-Cde2PowerShellFile" + runner.split("function Invoke-Cde2PowerShellFile", 1)[1].split("function Get-WslRunnerArguments", 1)[0]

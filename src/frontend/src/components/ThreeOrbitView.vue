@@ -1,16 +1,23 @@
 <template>
   <div ref="root" class="three-viewer" data-testid="three-viewer">
-    <div class="orbit-hud">{{ hudText }}</div>
+    <div class="orbit-hud" :title="hudText">
+      <span v-for="(item, index) in hudItems" :key="index">{{ item }}</span>
+    </div>
   </div>
 </template>
 
 <script setup lang="ts">
-import { nextTick, onBeforeUnmount, onMounted, ref, watch } from "vue";
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import * as THREE from "three";
 import { OrbitControls } from "three/addons/controls/OrbitControls.js";
+import { createManeuverOverlay } from "../domain/maneuverOverlay";
+import { toSceneAxes, fromSceneAxes } from "../domain/viewCoordinates";
+import type { ManeuverInteractionPort } from "../types/maneuvers";
+import { ORBIT_VISUAL_THEME } from "../domain/visualTheme";
 import type { CameraState, Projection, TrailSegment, ViewerFrame, VisualMetadata } from "../types/dashboard";
 
 interface Props {
+  maneuverPort?: ManeuverInteractionPort;
   viewerFrame?: ViewerFrame | null;
   futureHorizon?: number;
   futureSamples?: number;
@@ -42,16 +49,20 @@ const props = withDefaults(defineProps<Props>(), {
   controlsEnabled: true,
 });
 const emit = defineEmits<{
+  (event: "maneuver-error", error: string): void;
   (event: "ready"): void;
   (event: "camera-change", state: CameraState): void;
 }>();
 
 const root = ref<HTMLDivElement | null>(null);
 const hudText = ref("");
+const hudItems = computed(() => hudText.value.split(" | ").filter(Boolean));
 let renderer: THREE.WebGLRenderer | null = null;
 let scene: THREE.Scene | null = null;
 let camera: THREE.OrthographicCamera | null = null;
 let controls: OrbitControls | null = null;
+let maneuverOverlay: ReturnType<typeof createManeuverOverlay> | null = null;
+let maneuverDragging = false;
 let animationId = 0;
 let resizeObserver: ResizeObserver | null = null;
 let contentGroup: THREE.Group | null = null;
@@ -87,7 +98,7 @@ const AXIS_VECTORS: Record<string, THREE.Vector3> = {
 };
 
 function colorForGroup(group: string): string {
-  return props.colors[group] || props.colors.unknown || "#8b949e";
+  return props.colors[group] || props.colors.unknown || ORBIT_VISUAL_THEME.unknown;
 }
 
 function getMaterial(kind: "mesh" | "preview" | "line" | "maneuver", group: string, opacity = 1): THREE.MeshBasicMaterial | THREE.LineBasicMaterial {
@@ -95,7 +106,7 @@ function getMaterial(kind: "mesh" | "preview" | "line" | "maneuver", group: stri
   const cached = materialCache.get(key);
   if (cached) return cached;
   const params: THREE.MeshBasicMaterialParameters = {
-    color: new THREE.Color(kind === "maneuver" ? "#ffd166" : colorForGroup(group)),
+    color: new THREE.Color(kind === "maneuver" ? ORBIT_VISUAL_THEME.maneuver : colorForGroup(group)),
     transparent: opacity < 1,
     opacity,
     depthWrite: kind !== "preview",
@@ -137,7 +148,7 @@ function localForwardAxis(visual: VisualMetadata | null): THREE.Vector3 {
 function ensureBodyMesh(key: string, group: string, visual: VisualMetadata | null, preview = false): THREE.Mesh {
   const map = preview ? previewMeshes : bodyMeshes;
   const kind = preview ? "preview" : "mesh";
-  const material = getMaterial(kind, group, preview ? 0.36 : 1) as THREE.MeshBasicMaterial;
+  const material = getMaterial(kind, group, preview ? 0.46 : 1) as THREE.MeshBasicMaterial;
   const geometry = getGeometry(visual);
   let mesh = map.get(key);
   if (!mesh) {
@@ -299,8 +310,9 @@ function drawGrid(): void {
   const step = niceGridStep(Math.max(visible.width, visible.height) / 8);
   const radius = Math.hypot(visible.width, visible.height) / 2 + step * 2;
   const scale = Math.max(frameScale, 1.0e-30);
-  const centerX = (currentProjection === "yz" ? controls.target.y : controls.target.x) / scale;
-  const centerY = (currentProjection === "xy" ? controls.target.y : controls.target.z) / scale;
+  const target = fromSceneAxes([controls.target.x,controls.target.y,controls.target.z]);
+  const centerX = (currentProjection === "yz" ? target[1] : target[0]) / scale;
+  const centerY = (currentProjection === "xy" ? target[1] : target[2]) / scale;
   const startX = Math.floor((centerX - radius) / step);
   const endX = Math.ceil((centerX + radius) / step);
   const startY = Math.floor((centerY - radius) / step);
@@ -309,18 +321,17 @@ function drawGrid(): void {
   if (nextSignature === gridSignature) return;
   gridSignature = nextSignature;
   disposeGroupChildren(gridGroup);
-  const material = new THREE.LineBasicMaterial({ color: 0x8b949e, transparent: true, opacity: 0.18 });
-  const axisColors = { x: 0xf85149, y: 0x3fb950, z: 0x58a6ff } as const;
+  const material = new THREE.LineBasicMaterial({ color: ORBIT_VISUAL_THEME.grid, transparent: true, opacity: 0.24 });
+  const axisColors = ORBIT_VISUAL_THEME.axes;
   const projectionAxes = currentProjection === "xy" ? ["x", "y"] as const
     : currentProjection === "yz" ? ["y", "z"] as const
       : ["x", "z"] as const;
-  const firstAxis = new THREE.LineBasicMaterial({ color: axisColors[projectionAxes[0]], transparent: true, opacity: 0.8 });
-  const secondAxis = new THREE.LineBasicMaterial({ color: axisColors[projectionAxes[1]], transparent: true, opacity: 0.8 });
+  const firstAxis = new THREE.LineBasicMaterial({ color: axisColors[projectionAxes[0]], transparent: true, opacity: 0.5 });
+  const secondAxis = new THREE.LineBasicMaterial({ color: axisColors[projectionAxes[1]], transparent: true, opacity: 0.5 });
   if (root.value) root.value.dataset.gridAxes = projectionAxes.join("");
   const toScene = (x: number, y: number): THREE.Vector3 => {
-    if (currentProjection === "xy") return new THREE.Vector3(x * frameScale, y * frameScale, 0);
-    if (currentProjection === "yz") return new THREE.Vector3(0, x * frameScale, y * frameScale);
-    return new THREE.Vector3(x * frameScale, 0, y * frameScale);
+    const point: [number,number,number] = currentProjection === "xy" ? [x,y,0] : currentProjection === "yz" ? [0,x,y] : [x,0,y];
+    return new THREE.Vector3(...toSceneAxes(point)).multiplyScalar(frameScale);
   };
   const addLine = (start: THREE.Vector3, end: THREE.Vector3, lineMaterial: THREE.LineBasicMaterial = material): void => {
     gridGroup?.add(new THREE.Line(new THREE.BufferGeometry().setFromPoints([start, end]), lineMaterial));
@@ -405,8 +416,8 @@ function applyFrame(frame: ViewerFrame | null, force = false): void {
   frameScale = Math.max(1.0e-30, Number(frame.scale) || 1);
   updateMeshes(frame, false);
   updateMeshes(frame, true);
-  updateLineMap(historyLines, frame.historySegments, 0.46);
-  updateLineMap(futureLines, frame.futureSegments, 0.78);
+  updateLineMap(historyLines, frame.historySegments, 0.5);
+  updateLineMap(futureLines, frame.futureSegments, 0.84);
   updateLineMap(maneuverLines, frame.maneuverSegments, 0.95, true);
   scheduleGridRedraw();
   updateHud();
@@ -433,7 +444,8 @@ function resize(): void {
 
 function animate(): void {
   animationId = requestAnimationFrame(animate);
-  controls?.update();
+  if (!maneuverDragging) controls?.update();
+  maneuverOverlay?.draw();
   if (renderer && scene && camera) renderer.render(scene, camera);
 }
 
@@ -459,14 +471,14 @@ function setProjection(projection: Projection, shouldEmit = true): void {
     currentProjection = projection;
     if (root.value) root.value.dataset.projection = projection;
     if (projection === "xz") {
-      camera.position.set(0, 12, 0.0001);
-      camera.up.set(0, 0, 1);
-    } else if (projection === "yz") {
-      camera.position.set(12, 0, 0.0001);
-      camera.up.set(0, 0, 1);
-    } else {
       camera.position.set(0, 0.0001, 12);
       camera.up.set(0, 1, 0);
+    } else if (projection === "yz") {
+      camera.position.set(12, 0, 0.0001);
+      camera.up.set(0, 1, 0);
+    } else {
+      camera.position.set(0, 12, 0.0001);
+      camera.up.set(0, 0, -1);
     }
     camera.zoom = 1.15;
     camera.updateProjectionMatrix();
@@ -482,7 +494,7 @@ function setProjection(projection: Projection, shouldEmit = true): void {
 }
 
 function updateControlState(): void {
-  const enabled = props.controlsEnabled && !props.overlayActive;
+  const enabled = props.controlsEnabled && !props.overlayActive && !maneuverDragging;
   if (controls) controls.enabled = enabled;
   if (root.value) root.value.dataset.controlsEnabled = String(enabled);
 }
@@ -493,7 +505,7 @@ onMounted(async () => {
   await nextTick();
   if (!root.value) return;
   scene = new THREE.Scene();
-  scene.background = new THREE.Color(0x05080d);
+  scene.background = new THREE.Color(ORBIT_VISUAL_THEME.background);
   contentGroup = new THREE.Group();
   gridGroup = new THREE.Group();
   scene.add(gridGroup, contentGroup);
@@ -515,6 +527,9 @@ onMounted(async () => {
     emitCameraChange(false);
   });
   updateControlState();
+  if (props.maneuverPort) maneuverOverlay = createManeuverOverlay(root.value, renderer.domElement, camera, scene,
+    () => props.viewerFrame, props.maneuverPort, (active) => { maneuverDragging = active; updateControlState(); },
+    (error) => emit("maneuver-error", error));
   renderer.domElement.addEventListener("webglcontextlost", (event) => event.preventDefault());
   renderer.domElement.addEventListener("webglcontextrestored", () => {
     lastAppliedFrame = null;
@@ -535,6 +550,7 @@ onMounted(async () => {
 });
 
 onBeforeUnmount(() => {
+  maneuverOverlay?.dispose();
   if (animationId) cancelAnimationFrame(animationId);
   if (gridRedrawTimer != null) window.clearTimeout(gridRedrawTimer);
   if (cameraEmitTimer != null) window.clearTimeout(cameraEmitTimer);
@@ -561,5 +577,46 @@ watch(() => props.viewerFrame, (frame) => applyFrame(frame));
 watch(() => [props.distanceUnit, props.timeUnit, props.futureHorizon, props.futureSamples, props.futureAvailableHorizon, props.futureDt], updateHud);
 watch(() => props.cameraState, applyCameraState);
 watch(() => props.projection, (projection) => setProjection(projection));
-watch(() => [props.controlsEnabled, props.overlayActive], updateControlState);
+watch(() => [props.controlsEnabled, props.overlayActive], () => {
+  if (!props.controlsEnabled || props.overlayActive) maneuverOverlay?.cancel();
+  updateControlState();
+});
 </script>
+
+<style scoped>
+.orbit-hud {
+  display: flex;
+  flex-wrap: wrap;
+  right: 10px;
+  bottom: 10px;
+  gap: 2px 0;
+  max-width: calc(100% - 20px);
+  padding: 6px 9px;
+  border: 1px solid rgb(255 255 255 / 92%);
+  border-radius: 10px;
+  background: rgb(255 255 255 / 84%);
+  box-shadow: 0 2px 10px rgb(66 87 123 / 7%), inset 0 1px 0 #fff;
+  backdrop-filter: blur(14px) saturate(1.2);
+  color: #596981;
+  font-size: 10px;
+  line-height: 1.5;
+  text-overflow: clip;
+  white-space: normal;
+}
+
+.orbit-hud span {
+  max-width: 100%;
+  margin-right: 8px;
+  padding-right: 8px;
+  overflow: hidden;
+  border-right: 1px solid rgb(132 151 181 / 22%);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.orbit-hud span:last-child {
+  margin-right: 0;
+  padding-right: 0;
+  border-right: 0;
+}
+</style>

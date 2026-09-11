@@ -34,6 +34,106 @@ def flight(length=1):
     return result
 
 
+def reference_flight():
+    runtime = flight()
+    runtime.sim.add(m=0, vx=2)
+    runtime.body_indices["reference"] = 1
+    return runtime
+
+
+def test_reference_excludes_selected_node_and_suffix_without_mutating_snapshot():
+    runtime = reference_flight()
+    raw = definition(kind="impulse")
+    raw["segments"][0]["start_s"] = 10
+    second = copy.deepcopy(raw["segments"][0])
+    second.update(id="node2", start_s=30, delta_v_m_s=1e9)
+    raw["segments"].append(second)
+    snapshot = runtime.snapshot()
+    request = {"command": "maneuver.reference", "plan": raw, "before_segment_id": "node2",
+               "effective_time_s": 0, "horizon_s": 40, "samples": 41,
+               "required_body_ids": ["ship", "reference"], "reference_body_id": "reference"}
+    result = calculate(snapshot, request)
+    prefix = copy.deepcopy(raw)
+    prefix["segments"] = prefix["segments"][:1]
+    expected = calculate(snapshot, {**request, "command": "maneuver.preview", "plan": prefix})
+    assert result["tracks_m"] == expected["tracks_m"]
+    assert result["velocities_m_s"] == expected["velocities_m_s"]
+    assert "nodes" not in result and "crafts" not in result
+    assert runtime.sim.t == 0 and runtime.crafts["ship"].fuel_mass_kg == 100
+    assert not runtime.executions
+    raw["segments"][1]["start_s"] = 35
+    raw["segments"][1]["direction"] = {"mode": "frame", "frame": "RTN", "reference_body_id": "missing", "vector": [0, 1, 0]}
+    assert calculate(snapshot, request) == result
+
+
+def test_reference_empty_prefix_is_coast_and_does_not_expose_placeholder():
+    runtime = reference_flight()
+    request = {"command": "maneuver.reference", "plan": definition(kind="impulse"), "before_segment_id": "node1",
+               "effective_time_s": 10, "horizon_s": 40, "samples": 9, "required_body_ids": ["ship", "reference"]}
+    result = calculate(runtime.snapshot(), request)
+    coast = calculate(runtime.snapshot(), {**request, "plan": None})
+    assert result["tracks_m"] == coast["tracks_m"]
+    assert result["velocities_m_s"] == coast["velocities_m_s"]
+    assert "reference-coast" not in repr(result)
+
+
+def test_reference_revision_retains_old_burn_until_future_boundary():
+    runtime = reference_flight()
+    original = parse_plan(definition(duration=100))
+    runtime.schedule(original, 0)
+    runtime.advance(10)
+    before = runtime.status()
+    request = {"command": "maneuver.reference", "plan": definition(kind="impulse", revision=2), "before_segment_id": "node1",
+               "effective_time_s": 30, "replace_active": True, "horizon_s": 40, "samples": 5,
+               "required_body_ids": ["ship", "reference"]}
+    result = calculate(runtime.snapshot(), request)
+    expected_vx = 300*G0*math.log(950/(950-3000/(300*G0)))
+    assert result["velocities_m_s"]["ship"][-1][0] == pytest.approx(expected_vx, abs=1e-8)
+    assert runtime.sim.t == 10 and runtime.status() == before
+    assert not runtime.replacements
+    request["plan"]["segments"] = []
+    request["before_segment_id"] = ""
+    assert calculate(runtime.snapshot(), request)["tracks_m"] == result["tracks_m"]
+
+
+def test_preview_inertial_node_contains_exact_pre_impulse_reference_state():
+    runtime = reference_flight()
+    raw = definition(kind="impulse")
+    raw["segments"][0]["start_s"] = 13.7
+    result = calculate(runtime.snapshot(), {"plan": raw, "effective_time_s": 0,
+                       "required_body_ids": ["ship", "reference"], "horizon_s": 40, "samples": 3})
+    node = result["nodes"][0]
+    assert node["time_s"] == 13.7
+    assert node["velocity_m_s"] == pytest.approx([0, 1, 0])
+    assert node["reference_states"]["reference"]["position_m"] == pytest.approx([27.4, 0, 0])
+    assert node["reference_states"]["reference"]["velocity_m_s"] == pytest.approx([2, 0, 0])
+    assert result["velocities_m_s"]["ship"][1][0] == pytest.approx(20)
+
+
+def test_reference_query_queues_behind_preview_and_never_issues_token():
+    runtime = reference_flight()
+    service = ManeuverService(lambda: runtime, end_time=100)
+    preview = {"command": "maneuver.preview", "request_id": "preview", "stream_instance_id": service.instance_id,
+               "body_id": "ship", "plan": definition(kind="impulse"), "effective_time_s": 10, "horizon_s": 40, "samples": 5}
+    reference = {**preview, "command": "maneuver.reference", "request_id": "reference", "plan": None, "reference_body_id": "reference"}
+    try:
+        assert service.handle(preview, 0)["queued"]
+        job = service.pending[0]
+        assert service.handle(reference, 0)["queued"]
+        assert service.pending[0] is job and not job.closed
+        result = wait_result(service)
+        assert result["ok"] and result["command"] == "maneuver.preview"
+        tokens = dict(service.previews)
+        result = wait_result(service)
+        assert result["ok"] and result["command"] == "maneuver.reference"
+        assert "preview_token" not in result and "reference" in result
+        assert service.previews == tokens and service.context_revision == 0
+        assert service.handle(reference, 0) == result
+        assert not runtime.executions and runtime.crafts["ship"].fuel_mass_kg == 100
+    finally:
+        service.close()
+
+
 def wait_result(service):
     deadline = time.monotonic()+30
     while time.monotonic() < deadline:

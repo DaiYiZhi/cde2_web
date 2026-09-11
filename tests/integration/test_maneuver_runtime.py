@@ -14,6 +14,7 @@ from contextlib import contextmanager
 from pathlib import Path
 
 import pytest
+from cde2.dashboard.feed import StreamCommandChannel, dispatch_packet
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -27,8 +28,8 @@ def plan(frame, revision=1):
 
 
 @contextmanager
-def streamer(tmp_path, backend):
-    input_path = ROOT / "examples/inputs/maneuver_earth_orbit.json"
+def streamer(tmp_path, backend, *, command_channel=None, broadcast=None, input_path=None):
+    input_path = input_path or ROOT / "examples/inputs/maneuver_earth_orbit.json"
     if backend == "rails":
         input_path = tmp_path / "earth.trk"
         header = {"frame_count": 2, "body_count": 1, "sample_dt_seconds": 10000, "duration_seconds": 10000,
@@ -50,19 +51,24 @@ def streamer(tmp_path, backend):
             args.append("--include-static-source")
         process = subprocess.Popen(args, cwd=ROOT, env=env, stdout=subprocess.DEVNULL, stderr=stderr)
         connection = None
+        channel = command_channel or StreamCommandChannel()
         try:
             connection, _ = server.accept()
+            channel.attach(connection)
             def reader():
                 try:
                     with connection.makefile("rb") as stream:
                         for line in stream:
-                            packets.put(json.loads(line))
+                            packet = json.loads(line)
+                            if broadcast is not None:
+                                dispatch_packet(packet, broadcast)
+                            packets.put(packet)
                 except (OSError, ValueError):
                     pass
             thread = threading.Thread(target=reader, daemon=True)
             thread.start()
             def send(command, **fields):
-                connection.sendall((json.dumps({"type": "command", "command": command, **fields})+"\n").encode())
+                assert channel.send({"type": "command", "target": "streamer", "command": command, **fields})
             def receive(predicate, timeout=25):
                 deadline = time.monotonic()+timeout
                 while time.monotonic() < deadline:
@@ -81,6 +87,7 @@ def streamer(tmp_path, backend):
                 process.terminate()
             process.wait(timeout=10)
             if connection is not None:
+                channel.detach(connection)
                 connection.close()
 
 
@@ -103,9 +110,28 @@ def test_preview_commit_updates_authoritative_stream_while_paused(tmp_path, back
         state = command("maneuver.status")["state"]
         now = state["time_s"]
         raw = plan(initial["maneuver_capabilities"]["scene_frame"])
-        result = command("maneuver.preview", plan=raw, effective_time_s=now, horizon_s=60, samples=31)
+        coast = command("maneuver.reference", plan=None, reference_body_id="earth", view_reference_body_id="earth",
+                        effective_time_s=now, horizon_s=60, samples=31)
+        assert coast["ok"], coast
+        assert "preview_token" not in coast
+        reference = command("maneuver.reference", plan=raw, before_segment_id="burn-node", reference_body_id="earth",
+                            view_reference_body_id="earth", effective_time_s=now, horizon_s=60, samples=31)
+        assert reference["ok"], reference
+        assert "preview_token" not in reference
+        assert reference["reference"]["before_segment_id"] == "burn-node"
+        assert reference["reference"]["view_reference_body_id"] == "earth"
+        assert reference["reference"]["times_s"] == coast["reference"]["times_s"]
+        for body_id, positions in reference["reference"]["tracks_m"].items():
+            for actual, expected in zip(positions, coast["reference"]["tracks_m"][body_id], strict=True):
+                assert actual == pytest.approx(expected, rel=0, abs=1e-7)
+        assert set(reference["reference"]["velocities_m_s"]) == {"ship", "earth"}
+        assert command("maneuver.status")["state"]["crafts"] == state["crafts"]
+        result = command("maneuver.preview", plan=raw, effective_time_s=now, horizon_s=60, samples=31,
+                         reference_body_id="earth", view_reference_body_id="earth")
         assert result["ok"], result
         assert result["preview"]["nodes"][0]["node_id"] == "burn-node"
+        assert set(result["preview"]["velocities_m_s"]) == {"ship", "earth"}
+        assert "earth" in result["preview"]["nodes"][0]["reference_states"]
         final = result["preview"]["final_states"]["ship"]
         confirmed = command("maneuver.commit", preview_token=result["preview_token"])
         assert confirmed["ok"], confirmed

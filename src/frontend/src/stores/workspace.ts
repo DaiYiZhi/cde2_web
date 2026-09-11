@@ -7,6 +7,7 @@ import {
   FUTURE_MAX_POINTS_DEFAULT,
   FUTURE_REFRESH_MIN,
   FUTURE_SAMPLES_MAX,
+  LEGACY_DEFAULT_PANEL_LAYOUT,
   PANEL_LAYOUT_STORAGE_KEY,
   PANEL_MANIFEST,
   SYNC_CHANNEL_NAME,
@@ -33,6 +34,7 @@ import type {
   WorkerConfig,
 } from "../types/dashboard";
 import { isRecord, plainClone, sameBodyIndex } from "../types/dashboard";
+import { maneuverOwnerId, maneuverSessionId } from "../domain/maneuverSession";
 
 const SYNC_THROTTLE_MS = 80;
 const SNAPSHOT_WAIT_MS = 1_500;
@@ -344,7 +346,11 @@ export const useWorkspaceStore = defineStore("workspace", () => {
   function normalizeLayout(value: unknown): PanelLayoutNode[] {
     if (!Array.isArray(value)) return defaultLayout();
     const byId = new Map(value.filter(isRecord).map((entry) => [String(entry.id), entry]));
-    return defaultLayout().map((fallback) => {
+    if (value.length === LEGACY_DEFAULT_PANEL_LAYOUT.length && LEGACY_DEFAULT_PANEL_LAYOUT.every((node) => {
+      const saved = byId.get(node.id);
+      return saved && (["x", "y", "w", "h"] as const).every((key) => Number(saved[key]) === node[key]);
+    })) return defaultLayout();
+    const normalized = defaultLayout().filter((node) => byId.has(node.id)).map((fallback) => {
       const saved = byId.get(fallback.id);
       if (!saved) return fallback;
       return {
@@ -355,6 +361,16 @@ export const useWorkspaceStore = defineStore("workspace", () => {
         h: Math.max(1, Math.round(finiteNumber(saved.h, fallback.h))),
       };
     });
+    if (!normalized.length) return defaultLayout();
+    // Append newly introduced panels below saved ones so GridStack cannot move
+    // a user's custom tiles to resolve an overlap with a new default position.
+    let bottom = Math.max(...normalized.map((node) => node.y + node.h));
+    for (const fallback of defaultLayout()) {
+      if (byId.has(fallback.id)) continue;
+      normalized.push({ ...fallback, y: bottom });
+      bottom += fallback.h;
+    }
+    return normalized;
   }
 
   function setPanelLayout(value: unknown): void {
@@ -536,6 +552,8 @@ export const useWorkspaceStore = defineStore("workspace", () => {
   function openPopout(): void {
     const url = new URL(window.location.href);
     url.searchParams.set("viewer", "1");
+    url.searchParams.set("maneuverOwner", maneuverOwnerId);
+    url.searchParams.set("maneuverSession", maneuverSessionId);
     url.searchParams.set("v", String(Date.now()));
     window.open(url.toString(), "cde2_orbit_viewer", "popup=yes,width=1100,height=760");
   }

@@ -12,7 +12,7 @@ from typing import Any, Callable
 from cde2.runtime.paths import runtime_paths
 from .dynamics import FlightDynamics
 from .model import ManeuverError, identifier, number, parse_plan
-from .preview import PredictionJob
+from .preview import PredictionJob, reference_plan
 from .storage import PlanStore
 
 
@@ -28,6 +28,7 @@ class ManeuverService:
         self.previews: OrderedDict[str, dict] = OrderedDict()
         self.results: OrderedDict[str, tuple[str, dict]] = OrderedDict()
         self.pending: tuple[PredictionJob, dict, int] | None = None
+        self.waiting_reference: tuple[dict, dict, dict, int] | None = None
         self.store = PlanStore(runtime_paths().data_root)
         self.now = 0.0
         self.outbox: list[dict] = []
@@ -41,6 +42,7 @@ class ManeuverService:
                                           "scene_frame": flight.units.frame if flight else "simulation_inertial",
                                           "meters_per_unit": flight.units.meters_per_unit if flight else None,
                                           "target_ids": list(flight.crafts) if flight else [],
+                                          "reference_query": True,
                                           "direction_modes": ["frame", "vector", "target", "curve"],
                                           "orbital_frames": ["RTN", "VNB"], "visual_nodes_schema": "cde2.maneuver-nodes.v1"}}
 
@@ -105,23 +107,47 @@ class ManeuverService:
         flight = self.get_flight()
         if flight is None:
             raise ManeuverError(self.unavailable, "Physical input units and an IAS15 dynamic backend are required")
-        if name == "maneuver.preview":
-            plan = parse_plan(command.get("plan"))
-            if command.get("body_id") != plan.body_id:
+        if name in {"maneuver.preview", "maneuver.reference"}:
+            reference = name == "maneuver.reference"
+            raw = reference_plan(command) if reference else command.get("plan")
+            plan = parse_plan(raw) if raw is not None else None
+            if plan is None and not reference:
+                raise ManeuverError("invalid_plan", "A preview requires a plan")
+            if command.get("body_id") not in flight.crafts:
+                raise ManeuverError("ineligible_target", "Only dynamic spacecraft accept reference queries")
+            if plan and command.get("body_id") != plan.body_id:
                 raise ManeuverError("target_mismatch", "Command and plan targets differ")
             effective = number(command.get("effective_time_s"), "effective_time_s", minimum=now)
-            if effective + plan.duration_s > self.end_time:
+            if effective + (plan.duration_s if plan else 0) > self.end_time:
                 raise ManeuverError("time_coverage", "The complete plan exceeds the available simulation/rail interval")
             horizon = number(command.get("horizon_s", 3600), "horizon_s", minimum=0)
             samples = number(command.get("samples", 256), "samples", minimum=2)
             if samples > 8192 or samples != int(samples):
                 raise ManeuverError("invalid_request", "Samples must be an integer between 2 and 8192")
-            flight.validate(plan, now)
+            if plan:
+                flight.validate(plan, now)
+            required = list(dict.fromkeys(filter(None, [command.get("body_id"), command.get("reference_body_id"), command.get("view_reference_body_id")])))
+            for body_id in required:
+                identifier(body_id, "required_body_id")
+                flight.state(body_id, now)
+            if reference and (not command.get("reference_body_id") or command.get("reference_body_id") == command.get("body_id")):
+                raise ManeuverError("invalid_reference", "Select a reference body other than the spacecraft")
             snapshot = self.snapshot()
-            if samples * len(snapshot.get("render_indices", flight.body_indices)) > 262144:
+            count = len(required) if reference else len(set(snapshot.get("render_indices", flight.body_indices)) | set(required))
+            if samples * count > 262144:
                 raise ManeuverError("preview_too_large", "Reduce samples; a preview supports at most 262144 body positions")
-            request = {**copy.deepcopy(command), "plan": plan.to_dict(), "effective_time_s": effective,
-                       "horizon_s": horizon, "samples": int(samples), "end_time_s": self.end_time}
+            request = {**copy.deepcopy(command), "effective_time_s": effective,
+                       "required_body_ids": required, "horizon_s": horizon, "samples": int(samples), "end_time_s": self.end_time}
+            if not reference and plan:
+                request["plan"] = plan.to_dict()
+            if reference and self.pending:
+                if self.waiting_reference:
+                    _, _, previous, _ = self.waiting_reference
+                    packet = self._packet(previous, ok=False, code="preview_superseded", error="A newer reference replaced this query")
+                    self.outbox.append(packet)
+                    self.results[previous["request_id"]] = (json.dumps(previous, sort_keys=True, allow_nan=False), packet)
+                self.waiting_reference = (snapshot, request, copy.deepcopy(command), self.context_revision)
+                return self._packet(command, queued=True)
             if self.pending:
                 previous_job, previous, _ = self.pending
                 previous_job.close()
@@ -165,7 +191,7 @@ class ManeuverService:
                 if context != self.context_revision:
                     completed = {"ok": False, "code": "stale_preview", "error": "Scene or control context changed during preview"}
                 packet = self._packet(command, **completed)
-                if completed["ok"]:
+                if completed["ok"] and command["command"] == "maneuver.preview":
                     token = uuid.uuid4().hex
                     self.previews[token] = {"command": copy.deepcopy(command), "context_revision": context}
                     while len(self.previews) > 32:
@@ -173,6 +199,15 @@ class ManeuverService:
                     packet.update(preview_token=token, effective_time_s=command["effective_time_s"],
                                   plan_id=command["plan"]["id"], revision=command["plan"]["revision"])
                 self.results[command["request_id"]] = (json.dumps(command, sort_keys=True, allow_nan=False), copy.deepcopy(packet))
+                result.append(packet)
+        if not self.pending and self.waiting_reference:
+            snapshot, request, command, context = self.waiting_reference
+            self.waiting_reference = None
+            if context == self.context_revision:
+                self.pending = (PredictionJob(snapshot, request), command, context)
+            else:
+                packet = self._packet(command, ok=False, code="stale_preview", error="Reference context changed")
+                self.results[command["request_id"]] = (json.dumps(command, sort_keys=True, allow_nan=False), packet)
                 result.append(packet)
         flight = self.get_flight()
         if flight and flight.events:
@@ -183,6 +218,7 @@ class ManeuverService:
         return result
 
     def close(self) -> None:
+        self.waiting_reference = None
         if self.pending:
             self.pending[0].close()
             self.pending = None

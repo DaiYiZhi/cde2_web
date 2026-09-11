@@ -35,6 +35,16 @@ configuration changes require a new `build`; changes limited to documentation
 or tests update source provenance but may reuse the same immutable payload.
 `start` never runs mutable source or silently rebuilds a stale payload.
 
+Operator ownership follows its persistent state directory across immutable
+builds. If `start` finds an older build owned by that directory, it authenticates
+the exact instance, requests a graceful shutdown, waits for it to release its
+state, and then starts the selected build. `stop` can likewise stop that owned
+older build. A current compatible instance is still reused without restarting.
+Legacy instance records additionally require proof from the recorded process
+start time and its actual WSL state/configuration paths when the build path has
+changed. A different state directory, mismatched instance or unverified port
+owner is rejected; deleting the ownership record is not an upgrade procedure.
+
 ## Installed runtime model
 
 A build produces three deliberately separate locations:
