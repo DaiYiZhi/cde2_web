@@ -26,8 +26,8 @@ WSL XDG data installation
 Windows 还负责浏览器和安装版 launcher。原生机动与隔离的预览进程由 WSL
 运行，使用同一个 vendored REBOUND IAS15 环境。
 
-公共工具支持任意本地 Windows 盘符，以及包含空格或 Unicode 的路径。当前
-维护工作站使用 `D:\Code\cde2_web`，这不是 runner 的硬编码要求。
+公共工具支持任意本地 Windows 盘符，以及包含空格或 Unicode 的路径。
+Windows 相对路径参数以源码根为基准，默认安装目录为 `..\cde2_runtime`。
 
 ## 禁止的共享方式
 
@@ -64,8 +64,9 @@ hash 根据规范化 Windows source path 计算，使不同 clone 不会争用 s
 用户配置。同步器在路径拼写不同时核验文件系统中的实际目录身份；仅有
 忽略大小写后的字符串相同不足以复用 state。不同目录（包括大小写敏感
 文件系统上仅名称大小写不同的目录）仍会被拒绝，无法核验旧目录时也不会
-合并。此规则同样适用于 source snapshot、构建清单和旧 Operator 配置种子的
-归属校验；构建的其余输入、摘要和工具链校验保持严格匹配。
+合并。此规则同样适用于 source snapshot 和旧 Operator 配置种子的归属校验。
+运行输入身份只包含实际文件内容，不包含源码路径或 Git 提交状态；构建输入、
+摘要和工具链校验保持严格匹配。
 
 主要内容：
 
@@ -114,10 +115,10 @@ SPICE raw、`temp/ephemeris/` cache、GMAT、token 或 Git metadata。
 ## Windows installation and data
 
 根 `build` 同时发布一个轻量 Windows selection/launcher 层。默认是 source
-clone 的 sibling `cde2_runtime`；当前工作站为：
+clone 的 sibling `cde2_runtime`，相对源码根目录为：
 
 ```text
-D:\Code\cde2_runtime\
+..\cde2_runtime\
   cde2-runtime.ps1
   current.json
   installations\<Config>\<runtime-digest>\<host-binding-digest>\

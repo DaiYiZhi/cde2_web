@@ -14,8 +14,8 @@ CDE2 将源码、上游原始数据、可重建缓存、构建状态、可运行
 
 | 类别 | 默认位置 | 规则 |
 |---|---|---|
-| Windows 源码 | 当前 Git checkout，例如 `D:\Code\cde2_web` | 唯一可编辑源码和 Git 权威；支持其他本地盘符、空格和 Unicode 路径 |
-| Windows 可运行安装 | 源码同级的 `cde2_runtime`；当前工作站为 `D:\Code\cde2_runtime` | `build` 发布不可变、按摘要寻址的运行版本；可用 `-InstallRoot` 覆盖 |
+| Windows 源码 | 当前 Git checkout | 唯一可编辑源码和 Git 权威；支持本地盘符、空格和 Unicode 路径 |
+| Windows 可运行安装 | 相对源码根目录的 `..\cde2_runtime` | `build` 发布不可变、按摘要寻址的运行版本；可用 `-InstallRoot` 覆盖 |
 | 上游星历原始数据 | `<SourceRoot>\third_party\ephemeris\kernels` | 只允许 manifest 校验通过的本机只读 BSP/TLS 等；ignored，不进入 Git、build payload 或源码包；高级场景可用 `-EphemerisRoot` 选择同结构的本地根 |
 | 星历逻辑缓存 | `temp/ephemeris/{downloads,outputs,rails,tests}` | `.part`、生成的 JSON snapshot、REBOUND input、候选 Rail 和测试数据；可删除并重建；源码维护工具物理写入 `<SourceRoot>\temp\ephemeris`，installed runtime 默认写入 `<InstallRoot>\temp\ephemeris`；可用 `-TempRoot` 改变 installed cache 根 |
 | 正式采用的 Rail 本体 | `data/rails/` | streamer/Jolt 的长期 Rail 输入；installed runtime 默认物理位置为 `<InstallRoot>\data\rails`，只能由显式“采用生成 Rail”动作或用户明确导入，不能由转换动作直接覆盖 |
@@ -44,12 +44,11 @@ CDE2 将源码、上游原始数据、可重建缓存、构建状态、可运行
 在 Windows PowerShell 中进入实际源码根目录：
 
 ```powershell
-Set-Location -LiteralPath "D:\Code\cde2_web"
 .\cde2.ps1 version
 .\cde2.ps1 doctor
 ```
 
-如果源码位于其他目录，只替换 `Set-Location` 的路径。`version` 应显示当前 Git commit、tag/untagged、clean/dirty 状态以及当前已安装 runtime；解压后的无 Git 源码包则显示内置 release 身份和 pristine/modified 状态。
+这些命令从实际源码根目录执行，不要求固定盘符或目录名。`version` 应显示当前 Git commit、tag/untagged、clean/dirty 状态以及当前已安装 runtime；解压后的无 Git 源码包则显示内置 release 身份和 pristine/modified 状态。
 
 `doctor` 无需预先激活 Conda 环境。它检查 Windows、Git、WSL 发行版与用户、WSL Conda、项目依赖、当前构建、端口和关键路径；检查失败时先执行其给出的修复建议。机器依赖尚未安装时，回到[手工安装文档](docs/windows-wsl-install.md)，不要寻找或编写顶层安装脚本。
 
@@ -97,6 +96,9 @@ Set-Location -LiteralPath "D:\Code\cde2_web"
 完整 `test` 必须实际运行 Python、前端/Playwright、真实 Jolt TCP e2e，以及 原生机动数值、燃料、运行中修改、预览进程隔离和重复执行验收。Jolt、机动测试或 Playwright 缺失、版本/摘要不匹配，或强制测试被跳过，均为失败。
 
 `test` 不会隐式重建。运行输入、依赖锁、构建工具、toolchain 或配置发生变化后，旧 runnable manifest 会被拒绝；仅修改文档或测试会更新 source provenance，但不会无意义地使相同 runtime payload 失效。需要刷新可运行安装时，唯一常规修复方式是使用相同 `-Config` 和 `-InstallRoot` 重新运行 `build`。
+
+构建后提交相同源码、增加 Git tag 或仅改变 clean/dirty 状态，不会使运行输入
+过期。构建时的提交记录会保留用于追溯，启动资格由实际运行输入决定。
 
 ### 运行演示
 
@@ -181,12 +183,13 @@ Dashboard 机动面板中选择飞船，暂停并规划，导入
 | `-Quick` | 仅 `test`；执行快速测试 |
 | `-NoBrowser` | 仅 `start`；完整启动但不打开浏览器 |
 
-例如，将安装与用户持久数据放到另一个本地目录：
+Windows 路径参数支持相对路径，统一相对于源码根目录解析，与调用终端的
+当前目录无关。默认安装位置为 `..\cde2_runtime`；例如：
 
 ```powershell
-.\cde2.ps1 build -InstallRoot "E:\CDE2 Runtime" -DataRoot "E:\CDE2 Data"
-.\cde2.ps1 test  -InstallRoot "E:\CDE2 Runtime" -DataRoot "E:\CDE2 Data"
-.\cde2.ps1 start -InstallRoot "E:\CDE2 Runtime" -DataRoot "E:\CDE2 Data"
+.\cde2.ps1 build -InstallRoot "..\cde2_runtime" -DataRoot "..\cde2_runtime\data"
+.\cde2.ps1 test  -InstallRoot "..\cde2_runtime" -DataRoot "..\cde2_runtime\data"
+.\cde2.ps1 start -InstallRoot "..\cde2_runtime" -DataRoot "..\cde2_runtime\data"
 ```
 
 同一运行工作流中的 `build/test/start/stop` 应保持相同的 `-InstallRoot`、`-DataRoot`、`-TempRoot`、`-EphemerisRoot` 和 `-Config`；`version` 也要使用相同路径参数才能显示对应安装。`package` 固定使用 `Release`，并将结果发布到所选 `InstallRoot`。常用环境变量为：
@@ -230,7 +233,7 @@ Conda prefix 或 secret 写入 Git。
 
 1. 只修改 `src/`、`tests/`、`tools/`、`config/`、`examples/`、`resources/`、`docs/` 和明确受版本控制的第三方源码或 metadata。
 2. `third_party/ephemeris/kernels/` 是 ignored 的本机上游 raw store，不是可编辑或可提交源码；`resources/ephemeris/` 只保存第一方 metadata。
-3. 不提交 `temp/`、`D:\Code\cde2_runtime`、WSL state、`%LOCALAPPDATA%\CDE2`、raw kernel、下载缓存、Conda 环境、日志、token 或 native 构建树。
+3. 不提交 `temp/`、`..\cde2_runtime`、WSL state、`%LOCALAPPDATA%\CDE2`、raw kernel、下载缓存、Conda 环境、日志、token 或 native 构建树。
 4. 编辑循环执行 `build` 与 `test -Quick`；合并前执行 Release `build` 与完整 `test`。
 5. 交接时附上 `cde2.ps1 version`、测试结果和必要的故障日志，不把某台机器的绝对路径写入配置。
 
@@ -256,7 +259,7 @@ Conda prefix 或 secret 写入 Git。
 <InstallRoot>\packages\CDE2-Source-vX.Y.Z.sha256
 ```
 
-在当前默认路径下即为 `D:\Code\cde2_runtime\packages`。`package` 会复用同一套 Release build 与完整 test、生成确定性源码 ZIP，并在带空格的新临时路径和全新 state 中完成解包验证；它不会上传远端、创建 GitHub Release、生成 Docker/OCI 镜像或 Windows 安装器。无 Git 的解压源码可以执行 `doctor/build/test/start/version`，但不能再次 `package`。完整规则见 [本地源码发布](docs/source-release.md)。
+默认相对源码根目录为 `..\cde2_runtime\packages`。`package` 会复用同一套 Release build 与完整 test、生成确定性源码 ZIP，并在带空格的新临时路径和全新 state 中完成解包验证；它不会上传远端、创建 GitHub Release、生成 Docker/OCI 镜像或 Windows 安装器。无 Git 的解压源码可以执行 `doctor/build/test/start/version`，但不能再次 `package`。完整规则见 [本地源码发布](docs/source-release.md)。
 
 ## 8. 进一步阅读
 

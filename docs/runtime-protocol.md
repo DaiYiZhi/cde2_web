@@ -62,8 +62,8 @@ Windows sibling cde2_runtime
 ```
 
 On the current workstation, the default Windows root is
-`D:\Code\cde2_runtime`. The installed dispatcher is
-`D:\Code\cde2_runtime\cde2-runtime.ps1`; root `cde2.ps1` validates source/build
+`..\cde2_runtime` relative to the source checkout. The installed dispatcher is
+`<InstallRoot>\cde2-runtime.ps1`; root `cde2.ps1` validates source/build
 freshness before delegating to it. Mutable Operator state remains in native WSL
 per-checkout state, not inside the immutable payload. Installed-runtime
 ephemeris cache is also outside the payload, physically under

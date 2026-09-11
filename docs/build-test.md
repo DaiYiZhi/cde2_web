@@ -69,6 +69,11 @@ CDE2 区分三个摘要：
 相同的 runtime payload 获得新地址；任何 runtime input、lock、配置、构建工具
 或 toolchain 变化都会生成新的 runtime digest。
 
+运行输入身份使用 `cde2.runtime-input-identity.v2`，只记录运行文件内容摘要、
+文件数，以及需要时返回的仓库相对文件清单。Git commit、tag、clean/dirty、
+完整 source digest 与源码绝对路径保留在 source provenance 中，不参与运行
+输入是否过期的判断。因此构建后提交相同内容，仍可直接 `test/start`。
+
 本机 raw kernel 不以绝对路径或 mtime 进入上述摘要。需要消费 kernel 的
 ephemeris 动作必须先按 tracked manifest 验证文件，并为派生 cache 记录实际
 kernel SHA-256、`body_constants.json` SHA-256、转换参数、tool version 与输出
@@ -130,10 +135,10 @@ ${XDG_DATA_HOME:-$HOME/.local/share}/cde2/installations/
 
 ### Windows installation
 
-默认 Windows install root 是 clone 的 sibling `cde2_runtime`；当前工作站为：
+默认 Windows install root 相对于源码根目录为 `..\cde2_runtime`：
 
 ```text
-D:\Code\cde2_runtime\
+..\cde2_runtime\
   cde2-runtime.ps1
   current.json
   installations\<Config>\<runtime-digest>\<host-binding-digest>\
@@ -171,6 +176,13 @@ Windows 构建记录位于
 WSL/Windows manifests 记录 runtime/source identity、配置、工具版本、artifact
 路径及 SHA-256、immutable installation 和 Windows launcher manifest。任何缺失、
 额外或被修改的 payload 文件都会使验证失败。
+
+WSL build manifest 使用 schemaVersion 3：artifact 路径相对于 shadow 根，
+`runtime.installation` 为相对于所选 WSL install root 的 `<Config>/<digest>`，
+`runtime.manifest` 为安装内的 `runtime-manifest.json`。校验拒绝绝对 artifact
+路径和逃逸安装根的路径。Windows 根入口的相对路径参数统一以源码根解析。
+跨 Windows/WSL 进程启动所需的主机记录和日志会显示解析后的绝对位置；这些
+位置由参数、环境变量和系统目录发现，不是源码中的固定机器路径。
 
 ephemeris raw/cache 不属于 immutable installation 文件集合。raw kernel 的
 校验结果与 cache provenance 属于对应 ephemeris 操作记录，不能伪装成 build
@@ -257,7 +269,7 @@ Linux Git 始终被拒绝；runner 只允许 read-only Windows `git.exe` interop
 ```powershell
 .\cde2.ps1 build -Distro Debian -WslUser alice `
   -StateRoot /home/alice/.local/state/cde2-lab `
-  -InstallRoot "D:\Code\CDE2 Runtime" `
+  -InstallRoot "..\CDE2 Runtime" `
   -DataRoot "D:\CDE2 Data" `
   -Config Release
 ```

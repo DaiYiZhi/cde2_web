@@ -27,6 +27,15 @@ $script:PowerShellExe = (Get-Process -Id $PID -ErrorAction Stop).Path
 $script:LocalCde2Root = Join-Path $env:LOCALAPPDATA "CDE2"
 $script:DoctorFailures = 0
 
+function Resolve-Cde2WindowsRoot {
+    param([Parameter(Mandatory = $true)][string]$Value)
+
+    if (-not [IO.Path]::IsPathRooted($Value)) {
+        $Value = Join-Path $script:Cde2Root $Value
+    }
+    return [IO.Path]::GetFullPath($Value)
+}
+
 function Test-Cde2WindowsPathContains {
     param(
         [Parameter(Mandatory = $true)][string]$Root,
@@ -57,28 +66,28 @@ if (-not $PSBoundParameters.ContainsKey("InstallRoot")) {
 if ([string]::IsNullOrWhiteSpace($InstallRoot)) {
     $InstallRoot = Join-Path (Split-Path -Parent $script:Cde2Root) "cde2_runtime"
 }
-$InstallRoot = [IO.Path]::GetFullPath($InstallRoot)
+$InstallRoot = Resolve-Cde2WindowsRoot -Value $InstallRoot
 if (-not $PSBoundParameters.ContainsKey("DataRoot")) {
     $DataRoot = [string]$env:CDE2_DATA_ROOT
 }
 if ([string]::IsNullOrWhiteSpace($DataRoot)) {
     $DataRoot = Join-Path $InstallRoot "data"
 }
-$DataRoot = [IO.Path]::GetFullPath($DataRoot)
+$DataRoot = Resolve-Cde2WindowsRoot -Value $DataRoot
 if (-not $PSBoundParameters.ContainsKey("TempRoot")) {
     $TempRoot = [string]$env:CDE2_TEMP_ROOT
 }
 if ([string]::IsNullOrWhiteSpace($TempRoot)) {
     $TempRoot = Join-Path $InstallRoot "temp"
 }
-$TempRoot = [IO.Path]::GetFullPath($TempRoot)
+$TempRoot = Resolve-Cde2WindowsRoot -Value $TempRoot
 if (-not $PSBoundParameters.ContainsKey("EphemerisRoot")) {
     $EphemerisRoot = [string]$env:CDE2_EPHEMERIS_ROOT
 }
 if ([string]::IsNullOrWhiteSpace($EphemerisRoot)) {
     $EphemerisRoot = Join-Path $script:Cde2Root "third_party\ephemeris"
 }
-$EphemerisRoot = [IO.Path]::GetFullPath($EphemerisRoot)
+$EphemerisRoot = Resolve-Cde2WindowsRoot -Value $EphemerisRoot
 if ($EphemerisRoot.StartsWith("\\")) {
     throw "CDE2 EphemerisRoot must be on a local Windows drive: $EphemerisRoot"
 }

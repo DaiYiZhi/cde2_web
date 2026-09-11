@@ -49,7 +49,7 @@ SOURCE_REVISION_ENV = "CDE2_SOURCE_REVISION_SNAPSHOT"
 SHARED_WINDOWS_FILESYSTEMS = frozenset(("9p", "drvfs", "fuseblk"))
 WINDOWS_LOCAL_PATH = re.compile(r"^[A-Za-z]:[\\/]")
 RELEASE_IDENTITY_FILE = "CDE2_RELEASE.json"
-BUILD_MANIFEST_SCHEMA = 2
+BUILD_MANIFEST_SCHEMA = 3
 SOURCE_EXCLUDED_DIRECTORIES = frozenset((
     ".claude",
     ".codex",
@@ -238,20 +238,6 @@ def _same_source_root(first: Path, second: Path) -> bool:
         return first == second or first.samefile(second)
     except (OSError, ValueError, RuntimeError):
         return False
-
-
-def _same_runtime_input_identity(recorded: object, current: dict[str, object]) -> bool:
-    if recorded == current:
-        return True
-    if not isinstance(recorded, dict):
-        return False
-    recorded_root, current_root = recorded.get("root"), current.get("root")
-    if not isinstance(recorded_root, str) or not isinstance(current_root, str):
-        return False
-    if not _same_source_root(Path(recorded_root), Path(current_root)):
-        return False
-    # Only path spelling may differ; retain every digest and provenance check.
-    return {**recorded, "root": current_root} == current
 
 
 def _is_relative_to(path: Path, parent: Path) -> bool:
@@ -1388,8 +1374,8 @@ def command_build(
             "identity": runtime_identity,
             "inputDigest": runtime_input_digest,
             "digest": runtime_digest,
-            "installation": str(runtime_installation),
-            "manifest": str(runtime_manifest),
+            "installation": runtime_installation.relative_to(wsl_install_root()).as_posix(),
+            "manifest": runtime_manifest.name,
             "manifestSha256": _sha256(runtime_manifest),
         },
         "artifacts": {
@@ -1428,6 +1414,8 @@ def mark_build_verified(manifest_path: Path, mode: str) -> None:
 def _manifest_artifact_path(root: Path, value: object, subject: str) -> Path:
     if not isinstance(value, str) or not value:
         raise DevError(f"build manifest {subject} path is missing")
+    if Path(value).is_absolute():
+        raise DevError(f"build manifest {subject} path must be relative: {value}")
     path = (root / value).resolve()
     if not _is_relative_to(path, root.resolve()):
         raise DevError(f"build manifest {subject} path escapes the runtime root: {value}")
@@ -1485,7 +1473,7 @@ def verify_build(
     if not isinstance(runtime, dict):
         raise DevError(f"build manifest runtime section is invalid: {manifest_path}")
     if (
-        not _same_runtime_input_identity(runtime.get("identity"), runtime_identity)
+        runtime.get("identity") != runtime_identity
         or runtime.get("inputDigest") != runtime_input_digest
     ):
         raise DevError(f"build manifest runtime inputs are stale: {manifest_path}")
@@ -1510,9 +1498,11 @@ def verify_build(
             raise DevError(f"Jolt artifact hash/path does not match build manifest: {jolt_path}")
 
     installation_value = runtime.get("installation")
-    if not isinstance(installation_value, str) or not installation_value:
-        raise DevError(f"build manifest runtime installation is missing: {manifest_path}")
-    runtime_installation = Path(installation_value).resolve()
+    if installation_value != f"{config}/{runtime_digest}":
+        raise DevError("build manifest runtime installation must be relative to the selected install root")
+    if runtime.get("manifest") != "runtime-manifest.json":
+        raise DevError("build manifest runtime manifest must be relative to the installation")
+    runtime_installation = wsl_install_root() / installation_value
     with _timed_phase("runtime-payload-integrity"):
         try:
             from tools.runtime.install_payload import verify_manifest

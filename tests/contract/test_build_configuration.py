@@ -622,8 +622,8 @@ def test_build_manifest_rejects_stale_tampered_and_escaping_artifacts() -> None:
         source_root.mkdir()
         portable = {"schema": "cde2.source-identity.v1", "kind": "test", "contentDigest": "a" * 64}
         runtime_identity = {
-            "schema": "cde2.runtime-input-identity.v1", "kind": "test",
-            "contentDigest": "b" * 64, "root": str(source_root),
+            "schema": "cde2.runtime-input-identity.v2",
+            "contentDigest": "b" * 64, "fileCount": 2,
         }
         inventory = {"python": {"version": "3.11", "executable": sys.executable}}
         toolchain = dev._toolchain_fingerprint(inventory)
@@ -635,7 +635,7 @@ def test_build_manifest_rejects_stale_tampered_and_escaping_artifacts() -> None:
         (frontend / "index.html").write_text("frontend\n", encoding="utf-8")
         jolt.parent.mkdir(parents=True)
         jolt.write_bytes(b"jolt")
-        installation = base / "installations" / runtime_digest
+        installation = base / "installations" / "Release" / runtime_digest
         installation.mkdir(parents=True)
         (installation / "runtime-manifest.json").write_text("{}\n", encoding="utf-8")
         manifest = artifact_root / "build-manifest.json"
@@ -645,7 +645,8 @@ def test_build_manifest_rejects_stale_tampered_and_escaping_artifacts() -> None:
             "config": "Release", "artifactVersion": runtime_digest[:16], "tools": inventory,
             "runtime": {
                 "identity": runtime_identity, "inputDigest": "b" * 64,
-                "digest": runtime_digest, "installation": str(installation),
+                "digest": runtime_digest, "installation": f"Release/{runtime_digest}",
+                "manifest": "runtime-manifest.json",
             },
             "artifacts": {
                 "frontend": dev._directory_artifact(frontend, runtime_root),
@@ -657,10 +658,12 @@ def test_build_manifest_rejects_stale_tampered_and_escaping_artifacts() -> None:
         old_runtime_identity = dev._portable_runtime_identity
         old_inventory = dev._tool_inventory
         old_verify = install_payload.verify_manifest
+        old_install_root = dev.wsl_install_root
         try:
             dev._synchronized_source_identity = lambda _source, _runtime: portable
             dev._portable_runtime_identity = lambda _root, include_files=False: runtime_identity
             dev._tool_inventory = lambda: inventory
+            dev.wsl_install_root = lambda: base / "installations"
 
             def fake_verify(path: Path, digest: str) -> dict[str, str]:
                 if path != installation or digest != runtime_digest:
@@ -669,24 +672,18 @@ def test_build_manifest_rejects_stale_tampered_and_escaping_artifacts() -> None:
 
             install_payload.verify_manifest = fake_verify
             check(dev.verify_build(runtime_root, source_root, "Release") == manifest, "matching content-addressed build manifest is accepted")
-            equivalent_identity = {**runtime_identity, "root": str(source_root) + "/."}
-            payload["runtime"]["identity"] = equivalent_identity
-            manifest.write_text(json.dumps(payload), encoding="utf-8")
-            check(dev.verify_build(runtime_root, source_root, "Release") == manifest, "another spelling of the same source root reuses the build")
-            other_root = base / "other-source"
-            other_root.mkdir()
             for invalid_identity in (
-                {**equivalent_identity, "root": str(other_root)},
-                {**equivalent_identity, "contentDigest": "c" * 64},
+                {**runtime_identity, "fileCount": 3},
+                {**runtime_identity, "contentDigest": "c" * 64},
             ):
                 payload["runtime"]["identity"] = invalid_identity
                 manifest.write_text(json.dumps(payload), encoding="utf-8")
                 try:
                     dev.verify_build(runtime_root, source_root, "Release")
                 except dev.DevError:
-                    check(True, "a different source directory or changed inputs cannot reuse the build")
+                    check(True, "changed runtime input metadata cannot reuse the build")
                 else:
-                    raise AssertionError("build accepted another source root or changed runtime inputs")
+                    raise AssertionError("build accepted changed runtime inputs")
             payload["runtime"]["identity"] = runtime_identity
             manifest.write_text(json.dumps(payload), encoding="utf-8")
             jolt.write_bytes(b"tampered")
@@ -710,6 +707,7 @@ def test_build_manifest_rejects_stale_tampered_and_escaping_artifacts() -> None:
             dev._portable_runtime_identity = old_runtime_identity
             dev._tool_inventory = old_inventory
             install_payload.verify_manifest = old_verify
+            dev.wsl_install_root = old_install_root
 
 
 def test_immutable_runtime_manifest_is_complete_and_tamper_evident() -> None:

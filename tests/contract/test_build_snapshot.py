@@ -8,6 +8,7 @@ import pytest
 
 from tools.build import dev, source_digest
 from tools.release import package_source
+from tools.runtime import install_payload
 
 
 def _release_snapshot(root: Path, content: bytes = b"trusted-code\n") -> tuple[Path, dict[str, object]]:
@@ -143,14 +144,7 @@ def test_case_alias_reuses_shadow_and_snapshot_without_losing_mutable_state(
     assert alias.resolve() != source_root.resolve()
     assert alias.samefile(source_root)
     runtime_identity = source_digest.runtime_identity_from_source(snapshot)
-    recorded_identity = {**runtime_identity, "root": str(alias)}
-    assert dev._same_runtime_input_identity(recorded_identity, runtime_identity)
-    assert not dev._same_runtime_input_identity(
-        {**recorded_identity, "contentDigest": "c" * 64}, runtime_identity,
-    )
-    assert not dev._same_runtime_input_identity(
-        {**recorded_identity, "rootHash": "different-root"}, runtime_identity,
-    )
+    assert source_digest.runtime_identity_from_source({**snapshot, "root": str(alias)}) == runtime_identity
     manifest_path = state_root / "source-manifest.json"
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
     manifest["source"] = str(alias)
@@ -211,9 +205,8 @@ def test_distinct_case_sensitive_roots_cannot_share_shadow_or_snapshot(tmp_path:
     _other, other_snapshot = _release_snapshot(other_root)
     assert snapshot["contentDigest"] == other_snapshot["contentDigest"]
     assert not source_root.samefile(other_root)
-    runtime_identity = source_digest.runtime_identity_from_source(snapshot)
-    assert not dev._same_runtime_input_identity(
-        {**runtime_identity, "root": str(other_root)}, runtime_identity,
+    assert source_digest.runtime_identity_from_source(snapshot) == source_digest.runtime_identity_from_source(
+        other_snapshot
     )
     state = tmp_path / "state"
     workspace = dev.sync_wsl_workspace(
@@ -256,3 +249,97 @@ def test_unverifiable_source_root_cannot_reuse_shadow(
     with pytest.raises(dev.DevError, match="different source root"):
         dev.sync_wsl_workspace(source_root, state, source_identity=snapshot, _lock_held=True)
     assert manifest_path.read_bytes() == original_manifest
+
+
+@pytest.fixture
+def built_runtime(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    source_root = tmp_path / "source with spaces 源码"
+    source_root.mkdir()
+    _source, snapshot = _release_snapshot(source_root)
+    snapshot.update(kind="git", commit="a" * 40, dirty=True, tags=[])
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "xdg"))
+    monkeypatch.setenv(dev.WSL_STATE_ENV, str(tmp_path / "state"))
+    monkeypatch.setenv("CDE2_WSL_INSTALL_ROOT", str(tmp_path / "installations"))
+    monkeypatch.setenv(dev.SOURCE_REVISION_ENV, "a" * 40 + "-dirty")
+    workspace = dev.sync_wsl_workspace(
+        source_root, source_identity=snapshot, _lock_held=True,
+    )
+    monkeypatch.setattr(dev, "compile_python", lambda *_args: None)
+    monkeypatch.setattr(dev, "frontend_check", lambda *_args: None)
+    monkeypatch.setattr(dev, "_tool_inventory", lambda: {"python": {"version": "fixture"}})
+
+    def frontend(_root: Path, destination: Path) -> None:
+        destination.mkdir(parents=True)
+        (destination / "index.html").write_text("frontend", encoding="utf-8")
+
+    binary = tmp_path / "JoltConsumer"
+    binary.write_bytes(b"native fixture")
+    monkeypatch.setattr(dev, "build_frontend", frontend)
+    monkeypatch.setattr(dev, "build_jolt", lambda *_args: binary)
+
+    def assemble(**kwargs: object) -> Path:
+        installation = Path(kwargs["destination_root"]) / str(kwargs["configuration"]) / str(kwargs["runtime_digest"])
+        installation.mkdir(parents=True)
+        (installation / "payload.txt").write_text("immutable fixture", encoding="utf-8")
+        install_payload.write_json_atomic(installation / "runtime-manifest.json", {
+            "schema": install_payload.SCHEMA,
+            "runtimeDigest": kwargs["runtime_digest"],
+            "files": install_payload.payload_files(installation),
+        })
+        return installation
+
+    # Keep snapshot, sync, manifest creation and verification real. Replace
+    # only the expensive compilers/package assembly with tiny payloads.
+    monkeypatch.setattr(install_payload, "assemble", assemble)
+    manifest = dev.command_build(workspace, source_root, "Release", source_identity=snapshot)
+    return source_root, workspace, manifest, snapshot
+
+
+def test_build_remains_current_after_committing_identical_source(built_runtime) -> None:
+    source_root, workspace, manifest, snapshot = built_runtime
+    original_manifest = manifest.read_bytes()
+    current = {**snapshot, "commit": "b" * 40, "dirty": False, "tags": ["v1.2.3"]}
+
+    assert dev.verify_build(workspace, source_root, "Release", source_identity=current) == manifest
+    assert manifest.read_bytes() == original_manifest
+    payload = json.loads(original_manifest)
+    assert payload["source"]["portableIdentity"]["dirty"] is True
+    assert payload["runtime"]["identity"] == source_digest.runtime_identity_from_source(current)
+    assert set(payload["runtime"]["identity"]) == {"schema", "contentDigest", "fileCount"}
+
+
+def test_docs_and_tests_changes_preserve_existing_runtime_build(built_runtime) -> None:
+    source_root, workspace, manifest, snapshot = built_runtime
+    for relative in ("docs/guide.md", "tests/unit/test_example.py"):
+        path = source_root / relative
+        path.parent.mkdir(parents=True)
+        path.write_text("updated source provenance\n", encoding="utf-8")
+    current = source_digest.source_identity(source_root, include_files=True)
+    assert current["contentDigest"] != snapshot["contentDigest"]
+    dev.sync_wsl_workspace(source_root, source_identity=current, _lock_held=True)
+    assert dev.verify_build(workspace, source_root, "Release", source_identity=current) == manifest
+
+
+def test_actual_runtime_source_change_requires_another_build(built_runtime) -> None:
+    source_root, workspace, _manifest, _snapshot = built_runtime
+    (source_root / "src/cde2/runtime.py").write_text("changed runtime\n", encoding="utf-8")
+    current = source_digest.source_identity(source_root, include_files=True)
+    dev.sync_wsl_workspace(source_root, source_identity=current, _lock_held=True)
+    with pytest.raises(dev.DevError, match="no build manifest matches"):
+        dev.verify_build(workspace, source_root, "Release", source_identity=current)
+
+
+def test_build_manifest_uses_relative_artifact_and_installation_paths(built_runtime) -> None:
+    source_root, workspace, manifest, snapshot = built_runtime
+    payload = json.loads(manifest.read_text(encoding="utf-8"))
+    runtime = payload["runtime"]
+    assert runtime["installation"] == "Release/" + runtime["digest"]
+    assert runtime["manifest"] == "runtime-manifest.json"
+    assert all(not Path(record["path"]).is_absolute() for record in payload["artifacts"].values())
+    assert dev.verify_build(workspace, source_root, "Release", source_identity=snapshot) == manifest
+
+    for invalid in (str(dev.wsl_install_root() / runtime["installation"]), "../another-installation"):
+        runtime["installation"] = invalid
+        manifest.write_text(json.dumps(payload), encoding="utf-8")
+        with pytest.raises(dev.DevError, match="relative to the selected install root"):
+            dev.verify_build(workspace, source_root, "Release", source_identity=snapshot)

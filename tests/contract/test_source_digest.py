@@ -107,7 +107,7 @@ def test_runtime_identity_includes_new_runtime_layout_but_not_docs_or_tests(tmp_
 
     (tmp_path / "README.md").write_text("revised overview\n", encoding="utf-8")
     assert source_digest.source_identity(tmp_path)["contentDigest"] != source_before
-    assert source_digest.runtime_identity(tmp_path)["contentDigest"] == runtime_before["contentDigest"]
+    assert source_digest.runtime_identity(tmp_path, include_files=True) == runtime_before
 
     (tmp_path / "src" / "cde2" / "runtime" / "core.py").write_text("VALUE = 2\n", encoding="utf-8")
     after_first_party = source_digest.runtime_identity(tmp_path)["contentDigest"]
@@ -163,10 +163,30 @@ def test_runtime_identity_from_snapshot_preserves_the_byte_contract(tmp_path: Pa
     assert derived["files"] == expected_records
 
 
+def test_committing_a_deleted_file_does_not_change_runtime_inputs(tmp_path: Path) -> None:
+    files = [
+        package_source.PayloadFile("src/cde2/runtime/core.py", 0o644, b"VALUE = 1\n"),
+        package_source.PayloadFile("src/cde2/runtime/obsolete.py", 0o644, b"OLD = 1\n"),
+    ]
+    _write_release(tmp_path, files)
+    before = source_digest.runtime_identity(tmp_path, include_files=True)
+    (tmp_path / files[1].path).unlink()
+    pending = source_digest.source_identity(tmp_path, include_files=True)
+    assert any(record["size"] == -1 for record in pending["files"])
+    uncommitted = source_digest.runtime_identity_from_source(pending, include_files=True)
+
+    # Committing a deletion removes the missing record from Git's file list.
+    committed = {**pending, "files": [record for record in pending["files"] if record["size"] != -1]}
+    assert source_digest.runtime_identity_from_source(committed, include_files=True) == uncommitted
+    assert uncommitted["contentDigest"] != before["contentDigest"]
+    assert [record["path"] for record in uncommitted["files"]] == [files[0].path]
+
+
 def test_gitless_release_ignores_all_external_and_generated_roots(tmp_path: Path) -> None:
     item = package_source.PayloadFile("src/cde2/__init__.py", 0o644, b"\n")
     _write_release(tmp_path, [item])
     baseline = source_digest.source_identity(tmp_path)["contentDigest"]
+    runtime_baseline = source_digest.runtime_identity(tmp_path)
 
     generated = {
         "data/ephemeris/local.bsp": b"kernel",
@@ -184,9 +204,9 @@ def test_gitless_release_ignores_all_external_and_generated_roots(tmp_path: Path
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_bytes(data)
     assert source_digest.source_identity(tmp_path)["contentDigest"] == baseline
-    assert source_digest.runtime_identity(tmp_path)["sourceContentDigest"] == baseline
+    assert source_digest.runtime_identity(tmp_path) == runtime_baseline
 
     raw_kernel = tmp_path / "third_party" / "ephemeris" / "kernels" / "local.bsp"
     raw_kernel.write_bytes(b"changed machine-local bytes")
     assert source_digest.source_identity(tmp_path)["contentDigest"] == baseline
-    assert source_digest.runtime_identity(tmp_path)["sourceContentDigest"] == baseline
+    assert source_digest.runtime_identity(tmp_path) == runtime_baseline

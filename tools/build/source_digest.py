@@ -271,7 +271,11 @@ def runtime_identity_from_source(
     source: dict[str, object],
     include_files: bool = False,
 ) -> dict[str, object]:
-    """Derive runtime inputs from one already hashed source snapshot."""
+    """Derive location- and Git-independent inputs from a source snapshot.
+
+    Source provenance remains in source_identity(). Only relative file names
+    and their content hashes decide whether an existing runtime is current.
+    """
 
     source_files = source.get("files")
     if not isinstance(source_files, list):
@@ -284,23 +288,15 @@ def runtime_identity_from_source(
         if name in RUNTIME_INCLUDED_FILES or any(name.startswith(prefix) for prefix in RUNTIME_INCLUDED_PREFIXES):
             selected.append(record)
     digest, records = _digest_records(selected)
+    # Git reports a deleted tracked file until its deletion is committed.
+    # Keep that marker in source provenance, but never in runnable inputs.
+    if any(record["size"] == -1 for record in records):
+        digest, records = _digest_records(record for record in records if record["size"] != -1)
     payload: dict[str, object] = {
-        "schema": "cde2.runtime-input-identity.v1",
-        "kind": source["kind"],
-        "root": source["root"],
-        "rootHash": source["rootHash"],
+        "schema": "cde2.runtime-input-identity.v2",
         "contentDigest": digest,
-        "sourceContentDigest": source["contentDigest"],
-        "commit": source.get("commit"),
         "fileCount": len(records),
     }
-    if source["kind"] == "git":
-        payload["dirty"] = source.get("dirty")
-        payload["tags"] = source.get("tags", [])
-    else:
-        payload["tag"] = source.get("tag")
-        payload["version"] = source.get("version")
-        payload["modified"] = source.get("modified")
     if include_files:
         payload["files"] = records
     return payload
