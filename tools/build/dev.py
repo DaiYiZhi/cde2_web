@@ -226,6 +226,34 @@ def wsl_workspace_root(source_root: Path | None = None) -> Path:
     return wsl_state_root(source_root) / "workspace"
 
 
+def _same_source_root(first: Path, second: Path) -> bool:
+    """Recognize an existing directory through Windows/DrvFS case aliases."""
+
+    try:
+        first = first.resolve()
+        second = second.resolve()
+        # Linux resolve() preserves the caller's casing on DrvFS. Ask the
+        # filesystem before accepting another spelling; casefold() alone
+        # would also merge distinct roots on a case-sensitive filesystem.
+        return first == second or first.samefile(second)
+    except (OSError, ValueError, RuntimeError):
+        return False
+
+
+def _same_runtime_input_identity(recorded: object, current: dict[str, object]) -> bool:
+    if recorded == current:
+        return True
+    if not isinstance(recorded, dict):
+        return False
+    recorded_root, current_root = recorded.get("root"), current.get("root")
+    if not isinstance(recorded_root, str) or not isinstance(current_root, str):
+        return False
+    if not _same_source_root(Path(recorded_root), Path(current_root)):
+        return False
+    # Only path spelling may differ; retain every digest and provenance check.
+    return {**recorded, "root": current_root} == current
+
+
 def _is_relative_to(path: Path, parent: Path) -> bool:
     try:
         path.relative_to(parent)
@@ -265,7 +293,7 @@ def _source_snapshot_records(
         raise DevError("portable source identity has no valid content digest")
     identity_root = identity.get("root")
     if identity.get("kind") in {"git", "release"} and (
-        not isinstance(identity_root, str) or Path(identity_root).resolve() != root
+        not isinstance(identity_root, str) or not _same_source_root(Path(identity_root), root)
     ):
         raise DevError("portable source identity belongs to a different source root")
     records = identity.get("files")
@@ -746,7 +774,7 @@ def _migrate_legacy_operator_config_once(
         legacy_config = legacy_root / "workspace" / "temp" / "operator" / "config-v2.wsl.json"
         try:
             old_source, _old_files, _old_revision = _read_sync_manifest(legacy_manifest)
-            source_matches = bool(old_source) and Path(old_source).resolve() == source_root.resolve()
+            source_matches = bool(old_source) and _same_source_root(Path(old_source), source_root)
         except (DevError, OSError):
             source_matches = False
             outcome = "legacy-manifest-invalid"
@@ -869,7 +897,7 @@ def sync_wsl_workspace(
     _migrate_legacy_operator_config_once(source_root, state_root, workspace)
     manifest_path = state_root / "source-manifest.json"
     old_source, old_files, old_revision = _read_sync_manifest(manifest_path)
-    if old_source and old_source != str(source_root):
+    if old_source and not _same_source_root(Path(old_source), source_root):
         raise DevError(
             f"the WSL shadow belongs to a different source root: {old_source}; "
             f"refusing to merge it with {source_root}"
@@ -1456,7 +1484,10 @@ def verify_build(
     runtime = payload.get("runtime")
     if not isinstance(runtime, dict):
         raise DevError(f"build manifest runtime section is invalid: {manifest_path}")
-    if runtime.get("identity") != runtime_identity or runtime.get("inputDigest") != runtime_input_digest:
+    if (
+        not _same_runtime_input_identity(runtime.get("identity"), runtime_identity)
+        or runtime.get("inputDigest") != runtime_input_digest
+    ):
         raise DevError(f"build manifest runtime inputs are stale: {manifest_path}")
     if runtime.get("digest") != runtime_digest:
         raise DevError(f"build manifest runtime digest is stale: {manifest_path}")

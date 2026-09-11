@@ -60,6 +60,13 @@ hash 根据规范化 Windows source path 计算，使不同 clone 不会争用 s
 `CDE2_WSL_STATE_ROOT` 覆盖；目标必须是绝对 native WSL path，不能位于
 `/mnt/<drive>`，也不能与 source 互为父子目录。
 
+同一个 Windows 目录使用不同大小写进入时，仍复用原来的 shadow、缓存和
+用户配置。同步器在路径拼写不同时核验文件系统中的实际目录身份；仅有
+忽略大小写后的字符串相同不足以复用 state。不同目录（包括大小写敏感
+文件系统上仅名称大小写不同的目录）仍会被拒绝，无法核验旧目录时也不会
+合并。此规则同样适用于 source snapshot、构建清单和旧 Operator 配置种子的
+归属校验；构建的其余输入、摘要和工具链校验保持严格匹配。
+
 主要内容：
 
 ```text

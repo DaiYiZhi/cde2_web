@@ -621,7 +621,10 @@ def test_build_manifest_rejects_stale_tampered_and_escaping_artifacts() -> None:
         runtime_root.mkdir()
         source_root.mkdir()
         portable = {"schema": "cde2.source-identity.v1", "kind": "test", "contentDigest": "a" * 64}
-        runtime_identity = {"schema": "cde2.runtime-input-identity.v1", "kind": "test", "contentDigest": "b" * 64}
+        runtime_identity = {
+            "schema": "cde2.runtime-input-identity.v1", "kind": "test",
+            "contentDigest": "b" * 64, "root": str(source_root),
+        }
         inventory = {"python": {"version": "3.11", "executable": sys.executable}}
         toolchain = dev._toolchain_fingerprint(inventory)
         runtime_digest = dev._runtime_digest("b" * 64, "Release", toolchain)
@@ -666,6 +669,26 @@ def test_build_manifest_rejects_stale_tampered_and_escaping_artifacts() -> None:
 
             install_payload.verify_manifest = fake_verify
             check(dev.verify_build(runtime_root, source_root, "Release") == manifest, "matching content-addressed build manifest is accepted")
+            equivalent_identity = {**runtime_identity, "root": str(source_root) + "/."}
+            payload["runtime"]["identity"] = equivalent_identity
+            manifest.write_text(json.dumps(payload), encoding="utf-8")
+            check(dev.verify_build(runtime_root, source_root, "Release") == manifest, "another spelling of the same source root reuses the build")
+            other_root = base / "other-source"
+            other_root.mkdir()
+            for invalid_identity in (
+                {**equivalent_identity, "root": str(other_root)},
+                {**equivalent_identity, "contentDigest": "c" * 64},
+            ):
+                payload["runtime"]["identity"] = invalid_identity
+                manifest.write_text(json.dumps(payload), encoding="utf-8")
+                try:
+                    dev.verify_build(runtime_root, source_root, "Release")
+                except dev.DevError:
+                    check(True, "a different source directory or changed inputs cannot reuse the build")
+                else:
+                    raise AssertionError("build accepted another source root or changed runtime inputs")
+            payload["runtime"]["identity"] = runtime_identity
+            manifest.write_text(json.dumps(payload), encoding="utf-8")
             jolt.write_bytes(b"tampered")
             try:
                 dev.verify_build(runtime_root, source_root, "Release")
