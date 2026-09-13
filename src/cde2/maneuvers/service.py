@@ -5,6 +5,7 @@ from __future__ import annotations
 import copy
 import json
 import math
+import time
 import uuid
 from collections import OrderedDict
 from typing import Any, Callable
@@ -12,7 +13,7 @@ from typing import Any, Callable
 from cde2.runtime.paths import runtime_paths
 from .dynamics import FlightDynamics
 from .model import ManeuverError, identifier, number, parse_plan
-from .preview import PredictionJob, reference_plan
+from .preview import PredictionJob, PredictionWorker, reference_plan, snapshot_identity
 from .storage import PlanStore
 
 
@@ -27,7 +28,11 @@ class ManeuverService:
         self.context_revision = 0
         self.previews: OrderedDict[str, dict] = OrderedDict()
         self.results: OrderedDict[str, tuple[str, dict]] = OrderedDict()
+        self.result_sizes: dict[str, int] = {}
+        self.result_bytes = 0
         self.pending: tuple[PredictionJob, dict, int] | None = None
+        self.worker: PredictionWorker | None = None
+        self.waiting_preview: tuple[dict, dict, dict, int] | None = None
         self.waiting_reference: tuple[dict, dict, dict, int] | None = None
         self.store = PlanStore(runtime_paths().data_root)
         self.now = 0.0
@@ -43,6 +48,7 @@ class ManeuverService:
                                           "meters_per_unit": flight.units.meters_per_unit if flight else None,
                                           "target_ids": list(flight.crafts) if flight else [],
                                           "reference_query": True,
+                                          "interactive_preview": True,
                                           "direction_modes": ["frame", "vector", "target", "curve"],
                                           "orbital_frames": ["RTN", "VNB"], "visual_nodes_schema": "cde2.maneuver-nodes.v1"}}
 
@@ -55,12 +61,35 @@ class ManeuverService:
         return {"type": "maneuver_result", "schema": "cde2.maneuver-result.v1", "ok": True,
                 "request_id": command.get("request_id"), "command": command.get("command"),
                 "body_id": command.get("body_id"), "stream_instance_id": self.instance_id,
-                "context_revision": self.context_revision, "time_s": float(flight.sim.t) if flight else self.now, **values}
+                "context_revision": self.context_revision, "time_s": float(flight.sim.t) if flight else self.now,
+                **({"purpose": command.get("purpose", "confirm"), "edit_revision": command.get("edit_revision", 0)}
+                   if command.get("command") == "maneuver.preview" else {}), **values}
 
     def state_packet(self) -> dict:
         flight = self.get_flight()
         return {"type": "maneuver_state", "schema": "cde2.maneuver-state.v1", **self.capabilities(),
                 "time_s": float(flight.sim.t) if flight else self.now, "crafts": flight.status() if flight else []}
+
+    def _remember(self, command: dict, packet: dict) -> None:
+        request_id = command["request_id"]
+        signature = json.dumps(command, sort_keys=True, allow_nan=False)
+        # Bound resident output as well as request count. The estimate includes
+        # Python list/float overhead, without serializing a second large payload
+        # on the authoritative loop. Eviction retains existing bounded replay
+        # semantics; committed flight state remains the execution authority.
+        size = len(signature.encode("utf-8"))+2048
+        for field in ("preview", "reference"):
+            value = packet.get(field, {})
+            for tracks in (value.get("tracks_m", {}), value.get("velocities_m_s", {})):
+                size += sum(len(points)*192 for points in tracks.values())
+            size += len(value.get("nodes", []))*4096
+        self.result_bytes -= self.result_sizes.get(request_id, 0)
+        self.results[request_id] = (signature, copy.deepcopy(packet))
+        self.result_sizes[request_id] = size
+        self.result_bytes += size
+        while len(self.results) > 4096 or (self.result_bytes > 32*1024*1024 and len(self.results) > 1):
+            removed, _ = self.results.popitem(last=False)
+            self.result_bytes -= self.result_sizes.pop(removed)
 
     def snapshot(self) -> dict:
         flight = self.get_flight()
@@ -96,9 +125,7 @@ class ManeuverService:
                 result = self._packet(command, plan=self.store.load(str(command.get("plan_id", ""))).to_dict())
             else:
                 result = self._flight_command(command, name, now)
-            self.results[str(request_id)] = (signature, copy.deepcopy(result))
-            while len(self.results) > 4096:
-                self.results.popitem(last=False)
+            self._remember(command, result)
             return result
         except (ManeuverError, OSError, ValueError, KeyError, TypeError) as exc:
             return self._packet(command, ok=False, code=getattr(exc, "code", "invalid_request"), error=str(exc))
@@ -107,8 +134,42 @@ class ManeuverService:
         flight = self.get_flight()
         if flight is None:
             raise ManeuverError(self.unavailable, "Physical input units and an IAS15 dynamic backend are required")
+        if name == "maneuver.cancel_preview":
+            prediction_id = identifier(command.get("prediction_request_id"), "prediction_request_id")
+            cancelled = False
+            if self.pending and self.pending[1]["request_id"] == prediction_id:
+                job, previous, _ = self.pending
+                if command.get("body_id") != previous.get("body_id"):
+                    raise ManeuverError("target_mismatch", "Prediction belongs to a different spacecraft")
+                job.close()
+                self.pending = None
+                packet = self._packet(previous, ok=False, code="preview_superseded", error="Prediction cancelled after an edit",
+                                      snapshot_id=job.request["snapshot_id"])
+                self.outbox.append(packet)
+                self._remember(previous, packet)
+                cancelled = True
+            for slot in ("waiting_preview", "waiting_reference"):
+                waiting = getattr(self, slot)
+                if waiting and waiting[2]["request_id"] == prediction_id:
+                    _, request, previous, _ = waiting
+                    if command.get("body_id") != previous.get("body_id"):
+                        raise ManeuverError("target_mismatch", "Prediction belongs to a different spacecraft")
+                    setattr(self, slot, None)
+                    packet = self._packet(previous, ok=False, code="preview_superseded", error="Queued prediction cancelled after an edit",
+                                          snapshot_id=request["snapshot_id"])
+                    self.outbox.append(packet)
+                    self._remember(previous, packet)
+                    cancelled = True
+            return self._packet(command, cancelled=cancelled)
         if name in {"maneuver.preview", "maneuver.reference"}:
             reference = name == "maneuver.reference"
+            purpose = command.get("purpose", "confirm")
+            if purpose not in {"interactive", "confirm"}:
+                raise ManeuverError("invalid_request", "Preview purpose must be interactive or confirm")
+            edit_revision = number(command.get("edit_revision", 0), "edit_revision", minimum=0)
+            if edit_revision != int(edit_revision):
+                raise ManeuverError("invalid_request", "Edit revision must be a non-negative integer")
+            interactive = purpose == "interactive" and not reference
             raw = reference_plan(command) if reference else command.get("plan")
             plan = parse_plan(raw) if raw is not None else None
             if plan is None and not reference:
@@ -126,18 +187,31 @@ class ManeuverService:
                 raise ManeuverError("invalid_request", "Samples must be an integer between 2 and 8192")
             if plan:
                 flight.validate(plan, now)
+                selected = command.get("selected_node_id", command.get("selected_segment_id"))
+                if selected and not any(segment.id == selected for segment in plan.segments):
+                    raise ManeuverError("invalid_node", "The selected preview node no longer exists")
             required = list(dict.fromkeys(filter(None, [command.get("body_id"), command.get("reference_body_id"), command.get("view_reference_body_id")])))
+            if interactive and plan:
+                required = list(dict.fromkeys([*required, *(segment.direction.reference_body_id
+                    for segment in plan.segments if segment.direction.reference_body_id)]))
             for body_id in required:
                 identifier(body_id, "required_body_id")
                 flight.state(body_id, now)
             if reference and (not command.get("reference_body_id") or command.get("reference_body_id") == command.get("body_id")):
                 raise ManeuverError("invalid_reference", "Select a reference body other than the spacecraft")
             snapshot = self.snapshot()
-            count = len(required) if reference else len(set(snapshot.get("render_indices", flight.body_indices)) | set(required))
+            if interactive:
+                horizon, samples = min(300, horizon), min(64, samples)
+            count = len(required) if reference or interactive else len(set(snapshot.get("render_indices", flight.body_indices)) | set(required))
             if samples * count > 262144:
                 raise ManeuverError("preview_too_large", "Reduce samples; a preview supports at most 262144 body positions")
             request = {**copy.deepcopy(command), "effective_time_s": effective,
-                       "required_body_ids": required, "horizon_s": horizon, "samples": int(samples), "end_time_s": self.end_time}
+                       "required_body_ids": required, "horizon_s": horizon, "samples": int(samples), "end_time_s": self.end_time,
+                       "purpose": purpose, "edit_revision": int(edit_revision), "_queued_at": time.monotonic(),
+                       "_progress_enabled": "purpose" in command,
+                       "snapshot_id": snapshot_identity(snapshot, self.instance_id, self.context_revision)}
+            if interactive:
+                request["work_budget_ms"] = number(command.get("work_budget_ms", 150), "work_budget_ms", minimum=1)
             if not reference and plan:
                 request["plan"] = plan.to_dict()
             if reference and self.pending:
@@ -145,17 +219,21 @@ class ManeuverService:
                     _, _, previous, _ = self.waiting_reference
                     packet = self._packet(previous, ok=False, code="preview_superseded", error="A newer reference replaced this query")
                     self.outbox.append(packet)
-                    self.results[previous["request_id"]] = (json.dumps(previous, sort_keys=True, allow_nan=False), packet)
+                    self._remember(previous, packet)
                 self.waiting_reference = (snapshot, request, copy.deepcopy(command), self.context_revision)
-                return self._packet(command, queued=True)
+                return self._packet(command, queued=True, snapshot_id=request["snapshot_id"])
             if self.pending:
-                previous_job, previous, _ = self.pending
-                previous_job.close()
-                old_result = self._packet(previous, ok=False, code="preview_superseded", error="A newer preview replaced this request")
-                self.outbox.append(old_result)
-                self.results[previous["request_id"]] = (json.dumps(previous, sort_keys=True, allow_nan=False), old_result)
-            self.pending = (PredictionJob(snapshot, request), copy.deepcopy(command), self.context_revision)
-            return self._packet(command, queued=True)
+                # Finish the active bounded job so continuous edits cannot
+                # starve every visible result. Retain only the latest waiter.
+                if self.waiting_preview:
+                    _, _, previous, _ = self.waiting_preview
+                    old_result = self._packet(previous, ok=False, code="preview_superseded", error="A newer preview replaced this queued request")
+                    self.outbox.append(old_result)
+                    self._remember(previous, old_result)
+                self.waiting_preview = (snapshot, request, copy.deepcopy(command), self.context_revision)
+            else:
+                self._start_prediction(snapshot, request, copy.deepcopy(command), self.context_revision)
+            return self._packet(command, queued=True, snapshot_id=request["snapshot_id"])
         if name in {"maneuver.commit", "maneuver.update"}:
             token = str(command.get("preview_token", ""))
             preview = self.previews.get(token)
@@ -181,33 +259,55 @@ class ManeuverService:
             return self._packet(command, state=self.state_packet())
         raise ManeuverError("unsupported_command", f"Unsupported maneuver command {name}")
 
+    def _start_prediction(self, snapshot: dict, request: dict, command: dict, context: int) -> None:
+        if self.worker is not None and not self.worker.closed and (
+                self.worker.mailbox.error is not None or not self.worker.process.is_alive()):
+            self.worker.close()
+        if self.worker is None or self.worker.closed:
+            self.worker = PredictionWorker()
+        job = self.worker.submit(snapshot, request)
+        job.request = request
+        self.pending = (job, command, context)
+
     def poll(self) -> list[dict]:
         result, self.outbox = self.outbox, []
         if self.pending:
             job, command, context = self.pending
             completed = job.poll()
             if completed is not None:
-                self.pending = None
+                progress = bool(completed.get("progress"))
+                if not progress:
+                    self.pending = None
                 if context != self.context_revision:
                     completed = {"ok": False, "code": "stale_preview", "error": "Scene or control context changed during preview"}
-                packet = self._packet(command, **completed)
-                if completed["ok"] and command["command"] == "maneuver.preview":
+                    job.close()
+                    self.pending = None
+                    progress = False
+                packet = self._packet(command, snapshot_id=job.request["snapshot_id"], **completed)
+                if (completed["ok"] and not progress and command["command"] == "maneuver.preview"
+                        and job.request["purpose"] == "confirm" and completed["preview"].get("complete")):
                     token = uuid.uuid4().hex
                     self.previews[token] = {"command": copy.deepcopy(command), "context_revision": context}
                     while len(self.previews) > 32:
                         self.previews.popitem(last=False)
                     packet.update(preview_token=token, effective_time_s=command["effective_time_s"],
                                   plan_id=command["plan"]["id"], revision=command["plan"]["revision"])
-                self.results[command["request_id"]] = (json.dumps(command, sort_keys=True, allow_nan=False), copy.deepcopy(packet))
+                if not progress:
+                    self._remember(command, packet)
                 result.append(packet)
-        if not self.pending and self.waiting_reference:
-            snapshot, request, command, context = self.waiting_reference
-            self.waiting_reference = None
+        if not self.pending and (self.waiting_preview or self.waiting_reference):
+            if self.waiting_preview:
+                snapshot, request, command, context = self.waiting_preview
+                self.waiting_preview = None
+            else:
+                assert self.waiting_reference is not None
+                snapshot, request, command, context = self.waiting_reference
+                self.waiting_reference = None
             if context == self.context_revision:
-                self.pending = (PredictionJob(snapshot, request), command, context)
+                self._start_prediction(snapshot, request, command, context)
             else:
                 packet = self._packet(command, ok=False, code="stale_preview", error="Reference context changed")
-                self.results[command["request_id"]] = (json.dumps(command, sort_keys=True, allow_nan=False), packet)
+                self._remember(command, packet)
                 result.append(packet)
         flight = self.get_flight()
         if flight and flight.events:
@@ -217,8 +317,11 @@ class ManeuverService:
             result.append(self.state_packet())
         return result
 
-    def close(self) -> None:
+    def close(self, *, wait: bool = False) -> None:
         self.waiting_reference = None
+        self.waiting_preview = None
         if self.pending:
             self.pending[0].close()
             self.pending = None
+        if self.worker is not None:
+            self.worker.close(wait=wait)

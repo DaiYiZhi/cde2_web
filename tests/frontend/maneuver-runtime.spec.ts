@@ -39,11 +39,19 @@ for (const backend of ["rebound", "rails"]) {
     try {
       const url = await ready;
       const commands: Packet[] = [], results: Packet[] = [];
+      const requestTimes = new Map<string, number>();
+      const responseTimes = new Map<string, number>();
       page.on("websocket", socket => {
         if (!socket.url().endsWith("/ws")) return;
-        socket.on("framesent", frame => commands.push(JSON.parse(String(frame.payload))));
+        socket.on("framesent", frame => {
+          const packet = JSON.parse(String(frame.payload)); commands.push(packet);
+          if (packet.request_id) requestTimes.set(packet.request_id, performance.now());
+        });
         socket.on("framereceived", frame => {
-          if (typeof frame.payload === "string") results.push(JSON.parse(frame.payload));
+          if (typeof frame.payload === "string") {
+            const packet = JSON.parse(frame.payload); results.push(packet);
+            if (packet.preview && !responseTimes.has(packet.request_id)) responseTimes.set(packet.request_id, performance.now());
+          }
         });
       });
       await page.setViewportSize({ width: 1600, height: 1100 });
@@ -73,9 +81,35 @@ for (const backend of ["rebound", "rails"]) {
       await page.mouse.move(x, y);
       await page.mouse.down();
       await expect.poll(async () => Boolean((await snapshot(page)).gestureOwner)).toBe(true);
-      await page.mouse.move(x + dx / length * 20, y + dy / length * 20, { steps: 4 });
+      const visiblePaths = new Set<string>();
+      const firstInteractive = commands.length;
+      const dragStarted = performance.now();
+      // Keep input active longer than the former 250 ms debounce. A successful
+      // prediction after mouseup alone does not establish interactive feedback.
+      for (let step = 1; step <= 60; step++) {
+        const distance = 20 * step / 60;
+        await page.mouse.move(x + dx / length * distance, y + dy / length * distance);
+        await page.waitForTimeout(84);
+        const during = await snapshot(page);
+        expect(during.gestureOwner).toBeTruthy();
+        expect(during.canConfirm).toBe(false);
+        // Sampling must not wait for the first prediction: input must keep
+        // arriving while the worker is preparing its initial result.
+        const path = await page.evaluate(() => document.querySelector('[data-testid="maneuver-candidate-track"]')?.getAttribute("d"));
+        if (path && during.displayPreview?.purpose === "interactive") visiblePaths.add(path);
+      }
+      expect(performance.now() - dragStarted).toBeGreaterThanOrEqual(5000);
+      expect(visiblePaths.size, "candidate path must change repeatedly before releasing the handle").toBeGreaterThanOrEqual(3);
+      const interactiveCommands = commands.slice(firstInteractive).filter(p => p.command === "maneuver.preview" && p.purpose === "interactive");
+      expect(interactiveCommands.length).toBeGreaterThanOrEqual(3);
+      expect(results.filter(p => p.purpose === "interactive").every(p => !p.preview_token)).toBe(true);
+      await expect(card.getByTestId("maneuver-prediction-coverage")).toContainText("已预测至 t=");
+      await expect(card.locator(".node-card-title")).toContainText("局部预览");
+      await page.screenshot({ path: testInfo.outputPath("real-maneuver-during-drag.png") });
+      const releaseTime = performance.now();
       await page.mouse.up();
       await expect.poll(async () => (await snapshot(page)).canConfirm, { timeout: 15_000 }).toBe(true);
+      const completeAfterReleaseMs = performance.now() - releaseTime;
       const state = await snapshot(page);
       expect(state.selectedSegmentId).toBe(id);
       expect(state.plan.segments[0].delta_v_m_s).toBeCloseTo(20, 3);
@@ -87,7 +121,21 @@ for (const backend of ["rebound", "rails"]) {
       await card.getByRole("button", { name: "确认执行", exact: true }).click();
       await expect.poll(() => results.some(p => p.command === "maneuver.commit" && p.ok && !p.queued)).toBe(true);
       expect(commands.filter(p => p.command === "maneuver.commit")).toHaveLength(1);
-      expect(results.filter(p => p.type === "maneuver_result" && p.ok === false)).toEqual([]);
+      expect(results.filter(p => p.type === "maneuver_result" && p.ok === false && p.code !== "preview_superseded")).toEqual([]);
+      const renderMeasurements = await page.evaluate(() => Object.fromEntries([
+        "cde2.maneuver.input-to-render", "cde2.maneuver.prediction-input-to-render",
+      ].map(name => [name, performance.getEntriesByName(name).map(entry => entry.duration)])));
+      await testInfo.attach("interactive-performance.json", { contentType: "application/json", body: JSON.stringify({
+        backend, dragMs: releaseTime - dragStarted, visiblePathVersions: visiblePaths.size,
+        interactiveRequests: interactiveCommands.length, completeAfterReleaseMs,
+        renderMeasurements,
+        interactiveRequestToFirstResultMs: interactiveCommands.filter(p => responseTimes.has(p.request_id))
+          .map(p => responseTimes.get(p.request_id)! - requestTimes.get(p.request_id)!),
+        predictions: results.filter(p => p.command === "maneuver.preview" && p.ok && !p.queued).map(p => ({
+          purpose: p.purpose, editRevision: p.edit_revision, progress: Boolean(p.progress),
+          coverageEndS: p.preview?.coverage_end_s, timingsMs: p.timings_ms ?? p.preview?.timings_ms,
+        })),
+      }, null, 2) });
       await page.screenshot({ path: testInfo.outputPath("real-maneuver-confirmed.png") });
     } finally {
       helper.stdin.end();

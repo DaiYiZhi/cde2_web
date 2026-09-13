@@ -1,6 +1,6 @@
 <template>
   <aside class="maneuver-node-card" data-testid="maneuver-node-card" aria-label="轨道机动编辑器">
-    <div class="node-card-title"><strong>机动节点 · RTN</strong><span>{{ m.previewStale ? '待更新' : '预览就绪' }}</span></div>
+    <div class="node-card-title"><strong>机动节点 · RTN</strong><span>{{ predictionLabel }}</span></div>
     <fieldset :disabled="locked" @focusin="focus" @focusout="blur" @keydown="key">
       <label>飞船<select aria-label="节点目标飞船" :value="m.plan.body_id" @change="settings({body:value($event)})"><option value="">选择动态飞船</option><option v-for="body in m.targets" :key="body.id" :value="body.id">{{ body.label }}</option></select></label>
       <label>参考天体<select aria-label="节点参考天体" :value="m.referenceBodyId" @change="settings({reference:value($event)})"><option value="">选择参考天体</option><option v-for="body in m.bodies.filter(b=>b.id!==m.plan.body_id)" :key="body.id" :value="body.id">{{ body.label }}</option></select></label>
@@ -23,7 +23,8 @@
       </fieldset>
       <p v-else class="muted">在未来轨道上悬停查看时刻，点击放置零 Δv 节点。</p>
       <p class="muted">R 径向 · T 顺轨切向 · N 法向<br>拖动中心改时刻 · Shift 精调 · Esc 取消</p>
-      <div v-if="fuel!=null">{{ m.previewStale?'上次预测':'预测' }}剩余燃料 {{ fuel.toFixed(3) }} kg</div>
+      <div v-if="predictionCoverage" class="muted" data-testid="maneuver-prediction-coverage">{{ predictionCoverage }}</div>
+      <div v-if="fuel!=null">该时刻剩余燃料 {{ fuel.toFixed(3) }} kg</div>
       <div class="node-card-buttons"><button type="button" :disabled="!m.canPreview" @click="run({op:'preview'})">更新预览</button><button class="primary" type="button" :disabled="!m.canConfirm" @click="run({op:'confirm'})">确认{{ m.replaceActive?'修改':'执行' }}</button></div>
     </fieldset>
     <div class="muted" role="status">{{ m.awaitingPause?'等待暂停确认…':m.gestureOwner?editingLocation+'正在编辑':m.busy?'正在计算预测…':m.notice }}</div>
@@ -40,7 +41,7 @@ import NumericInput from "./NumericInput.vue";
 import NativeManeuverPanel from "./NativeManeuverPanel.vue";
 import { ORBIT_VISUAL_THEME } from "../domain/visualTheme";
 import type { ManeuverEditCommand,Vector3 } from "../types/maneuvers";
-const {interaction,locked,editingLocation,run,focus,blur,key}=useManeuverUi();
+const {interaction,locked,editingLocation,predictionLabel,predictionCoverage,run,focus,blur,key}=useManeuverUi();
 const advanced=ref(false),m=computed(()=>interaction.state);
 const s=computed(()=>m.value.plan.segments.find(segment=>segment.id===m.value.selectedSegmentId));
 const isRtn=computed(()=>s.value?.direction.mode==='frame'&&s.value.direction.frame==='RTN');

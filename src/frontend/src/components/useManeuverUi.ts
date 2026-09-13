@@ -13,6 +13,18 @@ export function useManeuverUi() {
   let suppressBlurWrite = false;
   const locked = computed(() => !interaction.state.online || !!interaction.state.gestureOwner && (!editing.value || interaction.state.gestureOwner !== interaction.port.windowId));
   const editingLocation = computed(() => interaction.state.gestureOwner === maneuverOwnerId ? "主窗口" : "Popout");
+  const predictionLabel = computed(() => {
+    const state = interaction.state, preview = state.displayPreview;
+    if (!preview) return "等待预览";
+    if (preview.purpose === "interactive") return "局部预览 · 更新中";
+    if (preview.complete === false) return "完整预览计算中";
+    return state.previewStale ? "上次预览 · 待更新" : "完整预览就绪";
+  });
+  const predictionCoverage = computed(() => {
+    const preview = interaction.state.displayPreview;
+    const end = preview?.coverage_end_s ?? preview?.times_s.at(-1);
+    return end == null ? "" : `已预测至 t=${end.toFixed(1)} s`;
+  });
   async function run(command: ManeuverEditCommand): Promise<unknown> {
     if (suppressBlurWrite && ["settings","segment","time","delta"].includes(command.op)) return;
     const granted = acquisition;
@@ -42,5 +54,5 @@ export function useManeuverUi() {
   const windowBlur = () => cancel();
   window.addEventListener("blur", windowBlur);
   onBeforeUnmount(() => { window.removeEventListener("blur", windowBlur); cancel(); });
-  return {interaction,locked,editingLocation,run,focus,blur,key};
+  return {interaction,locked,editingLocation,predictionLabel,predictionCoverage,run,focus,blur,key};
 }

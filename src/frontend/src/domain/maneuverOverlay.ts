@@ -1,6 +1,8 @@
 import * as THREE from "three";
 import { basisAt, nodeBasis, sample, subtract } from "./maneuverGeometry";
 import { createManeuverGizmos } from "./maneuverGizmos";
+import { createManeuverProjectionCache, pickManeuverProjection } from "./maneuverProjection";
+import { createFrameCoalescer } from "./frameCoalescer";
 import { toSceneAxes } from "./viewCoordinates";
 import { ORBIT_VISUAL_THEME } from "./visualTheme";
 import type { ViewerFrame } from "../types/dashboard";
@@ -9,10 +11,11 @@ import type { ManeuverInteractionPort, ManeuverInteractionSnapshot, ManeuverEdit
 type Track = ManeuverPreview | ManeuverReference;
 type Hit = {time:number; distance:number; x:number; y:number};
 type Handle = {id:string; axis:number; sign:number; dx:number; dy:number};
+type PointerInput = {pointer:number; x:number; y:number; shift:boolean; canvas:boolean; inputAt:number};
 type Anchor = {point:Vector3; basis:[Vector3,Vector3,Vector3]|null; data:Track; frame:ViewerFrame; referencePoint?:Vector3};
 type Drag = {pointer:number; x:number; y:number; id:string; axis:number; sign:number; dx:number; dy:number; value:Vector3; time:number;
   reference:string; data:ManeuverReference|null; state:ManeuverInteractionSnapshot; frame:ViewerFrame; canceled:boolean;
-  anchor:Anchor; granted:boolean; desired:ManeuverEditCommand|null; writing:Promise<void>|null};
+  anchor:Anchor; granted:boolean; desired:ManeuverEditCommand|null; desiredAt:number; writing:Promise<void>|null};
 const NS = "http://www.w3.org/2000/svg";
 const colors = [ORBIT_VISUAL_THEME.axes.x,ORBIT_VISUAL_THEME.axes.y,ORBIT_VISUAL_THEME.axes.z];
 function element<K extends keyof SVGElementTagNameMap>(tag:K, attrs:Record<string,string|number> = {}): SVGElementTagNameMap[K] {
@@ -50,12 +53,18 @@ export function createManeuverOverlay(root:HTMLElement, canvas:HTMLCanvasElement
   Object.assign(choices.style,{position:"absolute",zIndex:"6",display:"none"});
   root.append(svg,hint,choices);
   const gizmos = createManeuverGizmos(scene,camera);
-  let state = port.snapshot(), drag:Drag|null = null, down:{pointer:number;x:number;y:number;hits:Hit[]}|null = null;
+  const renderPort = port.readonlyState || port, projectionCache = createManeuverProjectionCache();
+  let state = renderPort.snapshot(), drag:Drag|null = null, down:{pointer:number;x:number;y:number;hits:Hit[]}|null = null;
   let handles = new Map<string,Handle>(), anchors = new Map<string,Anchor>(), disposed = false, finishing = false;
   let transformKey = "", originKey = "", width = 1, height = 1;
   let dirty = true, output: SVGElement = svg;
-  const unsubscribe = port.subscribe((next) => {
+  let renderedInputAt: number | null = null, inputMeasurements = 0;
+  let predictedInputAt: number | null = null, predictionMeasurements = 0;
+  const pointerFrames = createFrameCoalescer<PointerInput>(processPointer);
+  const unsubscribe = renderPort.subscribe((next) => {
     const changed = state.instanceId !== next.instanceId || state.contextRevision !== next.contextRevision || state.plan.body_id !== next.plan.body_id;
+    if (next.displayPreview && next.displayPreview !== state.displayPreview && next.predictionFeedback?.inputToResultMs != null)
+      predictedInputAt = performance.now() - next.predictionFeedback.inputToResultMs;
     state = next; dirty = true;
     if (changed || !next.online || !next.visual || next.gestureOwner && next.gestureOwner !== port.windowId) cancel();
   });
@@ -73,44 +82,17 @@ export function createManeuverOverlay(root:HTMLElement, canvas:HTMLCanvasElement
     if (![position.x,position.y,position.z].every(Number.isFinite) || position.z < -1 || position.z > 1) return null;
     return {x:(position.x+1)*width/2,y:(1-position.y)*height/2,world};
   }
-  function trackPoints(data:Track,frame:ViewerFrame,stateAt=state): Array<{time:number;x:number;y:number}|null> {
-    const times = new Float64Array(data.times_s);
-    return (data.tracks_m[stateAt.plan.body_id] || []).map((p,i) => {
-      const point = project(p,times[i]!,data,frame,stateAt); return point ? {time:times[i]!,x:point.x,y:point.y} : null;
-    });
+  function projectedTrack(data:Track,frame:ViewerFrame,stateAt=state) {
+    return projectionCache.get(data,frame,camera,stateAt.plan.body_id,stateAt.viewReferenceBodyId,stateAt.metersToRaw,width,height);
   }
   function pick(data:Track|null,frame:ViewerFrame,x:number,y:number,minimum:number,maximum=Infinity,stateAt=state): Hit[] {
     if (!data) return [];
-    const points = trackPoints(data,frame,stateAt), hits:Array<Hit & {index:number}> = [];
-    for (let i=1;i<points.length;i++) {
-      const a=points[i-1],b=points[i];
-      if (!a || !b || b.time<minimum || a.time>maximum) continue;
-      const dx=b.x-a.x,dy=b.y-a.y,length=dx*dx+dy*dy;
-      if (length<1e-10) continue;
-      let f=Math.max(0,Math.min(1,((x-a.x)*dx+(y-a.y)*dy)/length));
-      const rawTime=a.time+(b.time-a.time)*f, time=Math.max(minimum,Math.min(maximum,rawTime));
-      f=(time-a.time)/(b.time-a.time || 1);
-      const px=a.x+f*dx,py=a.y+f*dy,distance=Math.hypot(x-px,y-py);
-      if (distance<=10 && time>=minimum && time<=maximum) hits.push({time,distance,x:px,y:py,index:i});
-    }
-    // Pick local distance minima along the polyline, rather than many nearby
-    // vertices of the same branch near a projected turning point.
-    const minima=hits.filter((hit,i)=>{
-      const a=hits[i-1],b=hits[i+1];
-      return (!a || a.index!==hit.index-1 || a.distance>=hit.distance-1e-7)
-        && (!b || b.index!==hit.index+1 || b.distance>=hit.distance-1e-7);
-    });
-    return minima.sort((a,b)=>a.distance-b.distance).filter((hit,i,list)=>!list.slice(0,i).some((h)=>Math.abs(h.time-hit.time)<Math.max(1e-6,(data.times_s[1]!-data.times_s[0]!)*1.5)));
+    return pickManeuverProjection(projectedTrack(data,frame,stateAt),x,y,minimum,maximum,(data.times_s[1] || 0)-(data.times_s[0] || 0));
   }
-  function addTrack(data:Track|null,frame:ViewerFrame,color:string,dashed:boolean,stale:boolean): void {
+  function addTrack(data:Track|null,frame:ViewerFrame,color:string,dashed:boolean,stale:boolean,minimum=Math.max(state.runtimeTime,state.effectiveTimeS),tail=false): void {
     if (!data) return;
-    const points=trackPoints(data,frame);
-    let path="", pen=false;
-    for (const p of points) {
-      if (!p || p.time<Math.max(state.runtimeTime,state.effectiveTimeS)) { pen=false; continue; }
-      path+=(pen?" L ":" M ")+p.x.toFixed(2)+" "+p.y.toFixed(2); pen=true;
-    }
-    const line=element("path",{d:path,fill:"none",stroke:color,"stroke-width":dashed?1.5:2.5,opacity:stale?0.38:0.95,"data-testid":dashed?"maneuver-reference-track":"maneuver-candidate-track"});
+    const path=projectedTrack(data,frame).path(minimum);
+    const line=element("path",{d:path,fill:"none",stroke:color,"stroke-width":dashed?1.5:2.5,opacity:tail?0.2:stale?0.38:0.95,"data-testid":tail?"maneuver-previous-tail":dashed?"maneuver-reference-track":"maneuver-candidate-track"});
     if (dashed || stale) line.setAttribute("stroke-dasharray",dashed?"5 5":"3 4");
     output.append(line);
   }
@@ -129,20 +111,37 @@ export function createManeuverOverlay(root:HTMLElement, canvas:HTMLCanvasElement
     svg.setAttribute("viewBox","0 0 "+width+" "+height);
     output=element("g"); handles=new Map(); anchors=new Map(); gizmos.begin(width,height,true);
     addTrack(state.reference,frame,"#7c899c",true,!state.referenceFresh);
+    if (state.previousDisplayPreview && state.displayPreview) {
+      const coverageEnd=state.displayPreview.times_s.at(-1);
+      if (coverageEnd !== undefined) addTrack(state.previousDisplayPreview,frame,ORBIT_VISUAL_THEME.maneuver,false,true,
+        Math.max(state.runtimeTime,state.effectiveTimeS,coverageEnd),true);
+    }
     addTrack(state.displayPreview,frame,ORBIT_VISUAL_THEME.maneuver,false,state.previewStale);
     for (const [index,segment] of state.plan.segments.entries()) {
       const time=state.effectiveTimeS+segment.start_s;
       let data:Track|null=state.displayPreview, point:Vector3|null=null;
-      const node=state.nodes.find((n)=>n.segment_id===segment.id);
-      if (node && Math.abs(node.time_s-time)<1e-7) point=node.position_m;
-      if ((!node || state.previewStale || Math.abs(node.time_s-time)>=1e-7) && segment.id===state.selectedSegmentId && state.referenceFresh && state.reference) {
-        data=state.reference; point=sample(data.times_s,data.tracks_m[state.plan.body_id],time);
+      let node=state.nodes.find((n)=>n.segment_id===segment.id && Math.abs(n.time_s-time)<1e-7);
+      let nodeStale=state.previewStale;
+      if (!node && state.previousDisplayPreview) {
+        const previous=state.previousDisplayPreview.nodes.find((n)=>n.segment_id===segment.id && n.plan_id===state.plan.id
+          && n.revision===state.plan.revision && Math.abs(n.time_s-time)<1e-7);
+        if (previous) { node=previous;data=state.previousDisplayPreview;nodeStale=true; }
+      }
+      if (node) point=node.position_m;
+      // Exact node reference states remain valid together with that node even
+      // when the newly displayed local track starts after this earlier event.
+      let referencePoint=node?.reference_states?.[state.viewReferenceBodyId]?.position_m;
+      let basis=node ? nodeBasis(node,segment.direction.reference_body_id) : null;
+      if ((!node || state.previewStale) && segment.id===state.selectedSegmentId && state.referenceFresh && state.reference) {
+        const referencePosition=sample(state.reference.times_s,state.reference.tracks_m[state.plan.body_id],time);
+        if (referencePosition) {
+          data=state.reference;point=referencePosition;referencePoint=undefined;
+          basis=basisAt(state.reference,state.plan.body_id,segment.direction.reference_body_id,time);
+        }
       }
       if (!point && data) point=sample(data.times_s,data.tracks_m[state.plan.body_id],time);
       const currentDrag = drag?.id===segment.id ? drag : null;
-      let referencePoint = !state.previewStale && node ? node.reference_states?.[state.viewReferenceBodyId]?.position_m : undefined;
-      let basis=(!state.previewStale && node ? nodeBasis(node,segment.direction.reference_body_id) : null)
-        || state.reference && basisAt(state.reference,state.plan.body_id,segment.direction.reference_body_id,time);
+      basis ||= state.reference && basisAt(state.reference,state.plan.body_id,segment.direction.reference_body_id,time);
       if (currentDrag) {
         referencePoint=currentDrag.axis<0 ? undefined : currentDrag.anchor.referencePoint;
         data=currentDrag.axis<0 ? currentDrag.data : currentDrag.anchor.data;
@@ -154,10 +153,10 @@ export function createManeuverOverlay(root:HTMLElement, canvas:HTMLCanvasElement
       const position=project(point,time,data,drawingFrame,currentDrag?.state || state,referencePoint); if (!position) continue;
       anchors.set(segment.id,{point,basis,data,frame:drawingFrame,referencePoint});
       const selected=segment.id===state.selectedSegmentId;
-      gizmos.place(segment.id,{nodeId:segment.id},position.world,position.x,position.y,String(index+1),ORBIT_VISUAL_THEME.maneuver,true,selected,state.previewStale);
+      gizmos.place(segment.id,{nodeId:segment.id},position.world,position.x,position.y,String(index+1),ORBIT_VISUAL_THEME.maneuver,true,selected,nodeStale);
       const group=element("g",{"data-node-id":segment.id,class:"maneuver-node",role:"button",tabindex:0,"aria-label":"机动节点 "+(index+1),opacity:0});
       group.style.pointerEvents="all"; group.style.cursor="grab";
-      group.append(element("circle",{cx:position.x,cy:position.y,r:selected?10:8,fill:selected?ORBIT_VISUAL_THEME.maneuver:"#ffffff",stroke:ORBIT_VISUAL_THEME.maneuver,"stroke-width":2,opacity:state.previewStale?0.7:1}));
+      group.append(element("circle",{cx:position.x,cy:position.y,r:selected?10:8,fill:selected?ORBIT_VISUAL_THEME.maneuver:"#ffffff",stroke:ORBIT_VISUAL_THEME.maneuver,"stroke-width":2,opacity:nodeStale?0.7:1}));
       const label=element("text",{x:position.x,y:position.y+4,"text-anchor":"middle","font-size":11,fill:selected?"#fff":"#805025"});
       label.textContent=String(index+1); group.append(label); output.append(group);
       if (!selected || segment.kind!=="impulse" || segment.direction.mode!=="frame" || segment.direction.frame!=="RTN" || !permitted() || !state.referenceFresh) continue;
@@ -189,13 +188,28 @@ export function createManeuverOverlay(root:HTMLElement, canvas:HTMLCanvasElement
     }
     gizmos.end();
     reconcile(svg,output);
+    if (renderedInputAt !== null) {
+      // This measures input delivery through applied edit and visible geometry
+      // submission, not GPU scanout. Bound retained diagnostic entries.
+      if (++inputMeasurements > 512) { performance.clearMeasures("cde2.maneuver.input-to-render"); inputMeasurements = 1; }
+      performance.measure("cde2.maneuver.input-to-render",{start:renderedInputAt,end:performance.now()});
+      renderedInputAt = null;
+    }
+    if (predictedInputAt !== null) {
+      if (++predictionMeasurements > 512) { performance.clearMeasures("cde2.maneuver.prediction-input-to-render"); predictionMeasurements = 1; }
+      performance.measure("cde2.maneuver.prediction-input-to-render",{start:Math.max(0,predictedInputAt),end:performance.now()});
+      predictedInputAt = null;
+    }
   }
   function coordinates(event:PointerEvent): {x:number;y:number} { const rect=root.getBoundingClientRect(); return {x:event.clientX-rect.left,y:event.clientY-rect.top}; }
   function consume(event:Event): void { event.preventDefault();event.stopImmediatePropagation(); }
   function release(pointer:number): void { if (root.hasPointerCapture(pointer)) root.releasePointerCapture(pointer);setDragging(false); }
   async function write(d:Drag): Promise<void> {
     if (d.writing) return d.writing;
-    d.writing=(async () => { while (d.desired && !d.canceled && d.granted) { const command=d.desired;d.desired=null;await port.execute(command); } })();
+    d.writing=(async () => { while (d.desired && !d.canceled && d.granted) {
+      const command=d.desired, inputAt=d.desiredAt;d.desired=null;await port.execute(command);
+      if (!d.canceled) { renderedInputAt=inputAt;dirty=true; }
+    } })();
     try { await d.writing; } finally { d.writing=null; }
   }
   async function create(time:number): Promise<void> {
@@ -203,6 +217,8 @@ export function createManeuverOverlay(root:HTMLElement, canvas:HTMLCanvasElement
     try { await port.addNode(time,"impulse"); } catch (cause) { report(String(cause)); }
   }
   function cancel(): void {
+    pointerFrames.clear();
+    renderedInputAt = null;
     choices.style.display="none"; hint.style.display="none";
     if (down) { const pointer=down.pointer;down=null;release(pointer); }
     const d=drag; if (!d) return; d.canceled=true;drag=null;release(d.pointer);
@@ -218,6 +234,7 @@ export function createManeuverOverlay(root:HTMLElement, canvas:HTMLCanvasElement
     if (event.button!==0 || finishing || !permitted()) return;
     const target=event.target as Element;
     if (target!==canvas && !svg.contains(target)) return;
+    pointerFrames.clear();
     const frame=getFrame();if (!frame) return;
     const point=coordinates(event),hit=gizmos.pick(point.x,point.y);
     const handle=hit?.handleId?handles.get(hit.handleId):null;
@@ -230,7 +247,7 @@ export function createManeuverOverlay(root:HTMLElement, canvas:HTMLCanvasElement
       if (!segment || segment.kind!=="impulse" || !state.referenceFresh || !state.reference || !anchor) return;
       const d:Drag={pointer:event.pointerId,...point,id,axis:handle?.axis??-1,sign:handle?.sign??1,dx:handle?.dx??0,dy:handle?.dy??0,
         value:segment.direction.vector.map((x)=>x*segment.delta_v_m_s) as Vector3,time:state.effectiveTimeS+segment.start_s,
-        reference:segment.direction.reference_body_id,data:state.reference,state:state,frame:frame,anchor,canceled:false,granted:false,desired:null,writing:null};
+        reference:segment.direction.reference_body_id,data:state.reference,state:state,frame:frame,anchor,canceled:false,granted:false,desired:null,desiredAt:0,writing:null};
       drag=d;root.setPointerCapture(event.pointerId);setDragging(true);
       void port.beginGesture().then(async()=>{d.granted=true;if(d.canceled) await port.cancelGesture();else await write(d);}).catch((cause)=>{report(String(cause));cancel();});
       return;
@@ -240,11 +257,16 @@ export function createManeuverOverlay(root:HTMLElement, canvas:HTMLCanvasElement
     if (hits.length) { consume(event);down={pointer:event.pointerId,...point,hits};root.setPointerCapture(event.pointerId);setDragging(true); }
   }
   function pointermove(event:PointerEvent): void {
-    const point=coordinates(event),frame=getFrame();
-    if (drag && drag.pointer===event.pointerId) {
-      consume(event);const d=drag;
+    if (drag?.pointer===event.pointerId || down) consume(event);
+    if (down) return;
+    pointerFrames.push({...coordinates(event),pointer:event.pointerId,shift:event.shiftKey,canvas:event.target===canvas,inputAt:performance.now()});
+  }
+  function processPointer(point:PointerInput): void {
+    const frame=getFrame();
+    if (drag && drag.pointer===point.pointer) {
+      const d=drag;
       if (d.axis>=0) {
-        const value=[...d.value] as Vector3;value[d.axis]=d.value[d.axis]!+((point.x-d.x)*d.dx+(point.y-d.y)*d.dy)*d.sign*(event.shiftKey?0.1:1);
+        const value=[...d.value] as Vector3;value[d.axis]=d.value[d.axis]!+((point.x-d.x)*d.dx+(point.y-d.y)*d.dy)*d.sign*(point.shift?0.1:1);
         d.desired={op:"delta",id:d.id,value,reference:d.reference};
       } else {
         const index=d.state.plan.segments.findIndex((s)=>s.id===d.id),previous=d.state.plan.segments[index-1],next=d.state.plan.segments[index+1];
@@ -253,17 +275,17 @@ export function createManeuverOverlay(root:HTMLElement, canvas:HTMLCanvasElement
         const hits=pick(d.data,d.frame,point.x,point.y,minimum,maximum,d.state);
         if (hits.length) { const nearest=hits.sort((a,b)=>Math.abs(a.time-d.time)-Math.abs(b.time-d.time))[0]!;d.time=nearest.time;d.desired={op:"time",id:d.id,time:d.time}; }
       }
+      if (d.desired) d.desiredAt=point.inputAt;
       if (d.granted) void write(d).catch((cause)=>{report(String(cause));cancel();});return;
     }
-    if (down) { consume(event);return; }
-    if (!frame || !permitted() || event.target!==canvas) { hint.style.display="none";return; }
+    if (!frame || !permitted() || !point.canvas) { hint.style.display="none";return; }
     const hover=pick(state.plan.segments.length?state.preview:state.referenceFresh?state.reference:null,frame,point.x,point.y,Math.max(state.runtimeTime,state.effectiveTimeS));
     hint.style.display=hover.length?"block":"none";
     hint.style.left=Math.min(width-160,point.x+12)+"px";hint.style.top=point.y+16+"px";
     hint.textContent=hover.length>1?"轨道重叠 · 点击选择时刻":hover[0]?"＋节点 · t="+hover[0].time.toFixed(3)+" s":"";
   }
   function pointerup(event:PointerEvent): void {
-    if (drag?.pointer===event.pointerId) { consume(event);void finish(drag);return; }
+    if (drag?.pointer===event.pointerId) { consume(event);pointerFrames.flush();void finish(drag);return; }
     const click=down;if (!click || click.pointer!==event.pointerId) return;
     consume(event);down=null;release(click.pointer);
     const point=coordinates(event);if (Math.hypot(point.x-click.x,point.y-click.y)>5) return;

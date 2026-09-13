@@ -48,6 +48,9 @@ export interface ManeuverNode {
   editable: { time: boolean; delta_v: boolean; direction: boolean };
 }
 export interface ManeuverPreview {
+  purpose?: ManeuverPredictionPurpose;
+  edit_revision?: number;
+  snapshot_id?: string;
   time_s: number;
   times_s: number[];
   tracks_m: Record<string, Vector3[]>;
@@ -55,6 +58,21 @@ export interface ManeuverPreview {
   final_states: Record<string, [Vector3, Vector3]>;
   crafts: CraftManeuverState[];
   velocities_m_s?: Record<string, Vector3[]>;
+  coverage_start_s?: number;
+  coverage_end_s?: number;
+  requested_end_s?: number;
+  complete?: boolean;
+  timings_ms?: Record<string, number>;
+}
+export type ManeuverPredictionPurpose = "interactive" | "confirm";
+export interface ManeuverPredictionFeedback {
+  purpose: ManeuverPredictionPurpose | null;
+  phase: "idle" | "queued" | "running" | "progress" | "ready";
+  desiredRevision: number;
+  displayedRevision: number;
+  gestureActive: boolean;
+  inputToResultMs: number | null;
+  requestLatencyMs: number | null;
 }
 export interface ManeuverReference {
   time_s: number;
@@ -128,6 +146,8 @@ export interface ManeuverInteractionSnapshot extends ManeuverEditorSnapshot {
   reference: ManeuverReference | null;
   referenceFresh: boolean;
   displayPreview: ManeuverPreview | null;
+  previousDisplayPreview?: ManeuverPreview | null;
+  predictionFeedback?: ManeuverPredictionFeedback;
   previewStale: boolean;
   canPreview: boolean;
   planningReady: boolean;
@@ -169,4 +189,10 @@ export interface ManeuverInteractionPort {
   endGesture(): Promise<void>;
   cancelGesture(): Promise<void>;
   addNode(time: number, kind: "burn" | "impulse"): Promise<string>;
+  /** Internal rendering only: large prediction arrays are shared immutable data.
+   * Consumers MUST NOT mutate these snapshots. Public snapshot/subscribe clone. */
+  readonlyState?: {
+    snapshot(): ManeuverInteractionSnapshot;
+    subscribe(listener: (snapshot: ManeuverInteractionSnapshot) => void): () => void;
+  };
 }

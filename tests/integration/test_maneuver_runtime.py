@@ -28,16 +28,21 @@ def plan(frame, revision=1):
 
 
 @contextmanager
-def streamer(tmp_path, backend, *, command_channel=None, broadcast=None, input_path=None):
+def streamer(tmp_path, backend, *, command_channel=None, broadcast=None, input_path=None, rail_body_count=1):
     input_path = input_path or ROOT / "examples/inputs/maneuver_earth_orbit.json"
     if backend == "rails":
         input_path = tmp_path / "earth.trk"
-        header = {"frame_count": 2, "body_count": 1, "sample_dt_seconds": 10000, "duration_seconds": 10000,
+        header = {"frame_count": 2, "body_count": rail_body_count, "sample_dt_seconds": 10000, "duration_seconds": 10000,
                   "frame": "Earth-centered demonstration inertial",
                   "units": {"position": "m", "velocity": "m/s", "mass": "kg", "time": "s"},
                   "bodies": [{"body_id": "earth", "mass_kg": 5.972168e24, "radius": 6371000, "group": "planet"}]}
+        states = [0.0] * 6
+        for index in range(1, rail_body_count):
+            header["bodies"].append({"body_id": f"source_{index}", "mass_kg": 1e22, "radius": 1e5, "group": "planet"})
+            states.extend([1e9 * index, 2e8 * index, 0, 0, 0, 0])
         encoded = json.dumps(header).encode()
-        input_path.write_bytes(b"CDE2TRK1" + struct.pack("<I", len(encoded)) + encoded + struct.pack("<12d", *([0.0]*12)))
+        input_path.write_bytes(b"CDE2TRK1" + struct.pack("<I", len(encoded)) + encoded
+                               + struct.pack(f"<{len(states) * 2}d", *(states * 2)))
     packets = queue.Queue()
     with socket.socket() as server, (tmp_path / "stderr.log").open("w+") as stderr:
         server.bind(("127.0.0.1", 0))
@@ -106,7 +111,7 @@ def test_preview_commit_updates_authoritative_stream_while_paused(tmp_path, back
         def command(name, **fields):
             request_id = uuid.uuid4().hex
             send(name, request_id=request_id, stream_instance_id=instance, body_id="ship", **fields)
-            return receive(lambda p: p.get("request_id") == request_id and not p.get("queued"))
+            return receive(lambda p: p.get("request_id") == request_id and not p.get("queued") and not p.get("progress"))
         state = command("maneuver.status")["state"]
         now = state["time_s"]
         raw = plan(initial["maneuver_capabilities"]["scene_frame"])
@@ -161,7 +166,7 @@ def test_running_revision_keeps_old_thrust_until_confirmed_future_boundary(tmp_p
         def command(name, **fields):
             request_id = uuid.uuid4().hex
             send(name, request_id=request_id, stream_instance_id=instance, body_id="ship", **fields)
-            return receive(lambda p: p.get("request_id") == request_id and not p.get("queued"))
+            return receive(lambda p: p.get("request_id") == request_id and not p.get("queued") and not p.get("progress"))
 
         now = command("maneuver.status")["state"]["time_s"]
         start = now + 60
@@ -194,6 +199,74 @@ def test_running_revision_keeps_old_thrust_until_confirmed_future_boundary(tmp_p
         craft = command("maneuver.status")["state"]["crafts"][0]
         assert craft["status"] == "completed" and craft["plan"]["revision"] == 2
         assert craft["fuel_mass_kg"] == pytest.approx(100-(100*(effective-start)+2000)/(300*9.80665), abs=1e-7)
+        assert process.poll() is None
+
+
+@pytest.mark.parametrize("backend,rail_body_count", [("rebound", 1), ("rails", 1), ("rails", 32)])
+def test_interactive_local_prediction_remains_isolated_before_full_confirmation(tmp_path, backend, rail_body_count):
+    with streamer(tmp_path, backend, rail_body_count=rail_body_count) as (send, receive, process):
+        initial = receive(lambda p: p["type"] == "create_bodies")
+        instance = initial["stream_instance_id"]
+        send("runtime_timing", paused=True)
+        receive(lambda p: p["type"] == "runtime_timing" and p.get("paused"))
+        if backend == "rails":
+            send("add_body", body_id="ship", group="ship", x=7000000, y=0, z=0, vx=0, vy=7546.053, vz=0)
+            receive(lambda p: p["type"] == "create_bodies" and "ship" in p["maneuver_capabilities"]["target_ids"])
+
+        def command(name, **fields):
+            request_id = uuid.uuid4().hex
+            send(name, request_id=request_id, stream_instance_id=instance, body_id="ship", **fields)
+            return receive(lambda p: p.get("request_id") == request_id and not p.get("queued") and not p.get("progress"))
+
+        before = command("maneuver.status")["state"]
+        now = before["time_s"]
+        raw = plan(initial["maneuver_capabilities"]["scene_frame"])
+        raw["segments"][0].update(start_s=10)
+        later = {**raw["segments"][0], "id": "later-burn", "start_s": 5000}
+        raw["segments"].append(later)
+        local_results = []
+        for _ in range(5):
+            local = command("maneuver.preview", purpose="interactive", edit_revision=7, selected_node_id="burn-node",
+                            plan=raw, effective_time_s=now, horizon_s=6000, samples=256,
+                            reference_body_id="earth", view_reference_body_id="earth")
+            assert local["ok"], local
+            assert "preview_token" not in local
+            assert local["edit_revision"] == 7 and local["snapshot_id"]
+            preview = local["preview"]
+            assert preview["coverage_end_s"] <= now + 310
+            assert preview["coverage_end_s"] < now + later["start_s"]
+            assert set(preview["tracks_m"]) == {"ship", "earth"}
+            assert not any(node["segment_id"] == "later-burn" for node in preview["nodes"])
+            assert command("maneuver.status")["state"] == before
+            local_results.append(preview)
+            # A cold worker can spend its cooperative budget restoring modules
+            # before reaching the node. Subsequent input resumes its cached
+            # prefix; even this partial response must remain token-free/isolated.
+            if any(node["segment_id"] == "burn-node" for node in preview["nodes"]):
+                break
+        (tmp_path / "interactive-results.json").write_text(json.dumps(local_results))
+        assert any(node["segment_id"] == "burn-node" for node in preview["nodes"]), local_results
+        if preview["complete"]:
+            assert preview["coverage_end_s"] == pytest.approx(now + 310)
+        assert not any(node["segment_id"] == "later-burn" for node in preview["nodes"])
+        after = command("maneuver.status")["state"]
+        assert after["time_s"] == now and after["crafts"] == before["crafts"]
+        rejected = command("maneuver.commit", preview_token=local.get("preview_token", ""))
+        assert not rejected["ok"] and rejected["code"] == "stale_preview"
+
+        complete = command("maneuver.preview", purpose="confirm", plan=raw, effective_time_s=now,
+                           horizon_s=5100, samples=128, reference_body_id="earth", view_reference_body_id="earth")
+        assert complete["ok"] and complete["preview_token"], complete
+        assert any(node["segment_id"] == "later-burn" for node in complete["preview"]["nodes"])
+        expected = complete["preview"]["final_states"]["ship"]
+        assert command("maneuver.commit", preview_token=complete["preview_token"])["ok"]
+        send("runtime_seek", target_time=now+5100, pause_after=True)
+        current = receive(lambda p: p["type"] == "snapshot" and p["time"] >= now+5100)
+        ship = next(body for body in current["bodies"] if body["body_id"] == "ship")
+        assert ship["position"] == pytest.approx(expected[0], abs=.1)
+        assert ship["linear_velocity"] == pytest.approx(expected[1], abs=1e-4)
+        craft = command("maneuver.status")["state"]["crafts"][0]
+        assert craft["fuel_mass_kg"] == pytest.approx(100-4000/(300*9.80665), abs=1e-7)
         assert process.poll() is None
 
 

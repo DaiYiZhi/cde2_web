@@ -1,0 +1,84 @@
+import * as THREE from "three";
+import { toSceneAxes } from "./viewCoordinates";
+import type { ViewerFrame } from "../types/dashboard";
+import type { ManeuverPreview, ManeuverReference, Vector3 } from "../types/maneuvers";
+
+type Track = ManeuverPreview | ManeuverReference;
+export type ProjectedManeuverPoint = { time: number; x: number; y: number };
+export type ManeuverTrackHit = ProjectedManeuverPoint & { distance: number };
+type Segment = { a: ProjectedManeuverPoint; b: ProjectedManeuverPoint; index: number; minX: number; maxX: number; minY: number; maxY: number };
+export interface ManeuverProjection {
+  points: Array<ProjectedManeuverPoint | null>;
+  segments: Segment[];
+  path(minimum: number, maximum?: number): string;
+}
+
+/** Identity is a prediction version; all other inputs describe its view transform. */
+export function createManeuverProjectionCache() {
+  const cache = new WeakMap<Track, Map<string, ManeuverProjection>>();
+  return {
+    get(data: Track, frame: ViewerFrame, camera: THREE.Camera, body: string, reference: string,
+      metersToRaw: number, width: number, height: number): ManeuverProjection {
+      const origin = frame.focusOrigin || [0, 0, 0];
+      const key = JSON.stringify([body, reference, frame.focusName, origin, frame.scale, metersToRaw, width, height,
+        camera.projectionMatrix.elements, camera.matrixWorld.elements]);
+      let versions = cache.get(data);
+      const cached = versions?.get(key);
+      if (cached) return cached;
+      const world = new THREE.Vector3();
+      const referencePoints = reference ? data.tracks_m[reference] : undefined;
+      const points = (data.tracks_m[body] || []).map((point, index): ProjectedManeuverPoint | null => {
+        const referencePoint = reference ? referencePoints?.[index] : [0, 0, 0];
+        const time = data.times_s[index];
+        if (!referencePoint || time === undefined) return null;
+        const relative = point.map((value, axis) => ((value - referencePoint[axis]!) * metersToRaw - origin[axis]!) * frame.scale) as Vector3;
+        world.set(...toSceneAxes(relative)).project(camera);
+        if (![world.x, world.y, world.z].every(Number.isFinite) || world.z < -1 || world.z > 1) return null;
+        return { time, x: (world.x + 1) * width / 2, y: (1 - world.y) * height / 2 };
+      });
+      const segments: Segment[] = [];
+      for (let index = 1; index < points.length; index++) {
+        const a = points[index - 1], b = points[index];
+        if (a && b) segments.push({ a, b, index, minX: Math.min(a.x, b.x), maxX: Math.max(a.x, b.x), minY: Math.min(a.y, b.y), maxY: Math.max(a.y, b.y) });
+      }
+      let pathMinimum = NaN, pathMaximum = NaN, pathValue = "";
+      const result: ManeuverProjection = { points, segments, path(minimum, maximum = Infinity) {
+        if (minimum === pathMinimum && maximum === pathMaximum) return pathValue;
+        let pen = false;
+        pathValue = ""; pathMinimum = minimum; pathMaximum = maximum;
+        for (const point of points) {
+          if (!point || point.time < minimum || point.time > maximum) { pen = false; continue; }
+          pathValue += (pen ? " L " : " M ") + point.x.toFixed(2) + " " + point.y.toFixed(2); pen = true;
+        }
+        return pathValue;
+      } };
+      if (!versions) { versions = new Map(); cache.set(data, versions); }
+      // A drag can retain its original frame while telemetry advances the view.
+      if (versions.size >= 2) versions.delete(versions.keys().next().value!);
+      versions.set(key, result);
+      return result;
+    },
+  };
+}
+
+export function pickManeuverProjection(projection: ManeuverProjection, x: number, y: number,
+  minimum: number, maximum = Infinity, sampleInterval = 0): ManeuverTrackHit[] {
+  const hits: Array<ManeuverTrackHit & { index: number }> = [];
+  for (const { a, b, index, minX, maxX, minY, maxY } of projection.segments) {
+    if (b.time < minimum || a.time > maximum || x < minX - 10 || x > maxX + 10 || y < minY - 10 || y > maxY + 10) continue;
+    const dx = b.x - a.x, dy = b.y - a.y, length = dx * dx + dy * dy;
+    if (length < 1e-10) continue;
+    let fraction = Math.max(0, Math.min(1, ((x - a.x) * dx + (y - a.y) * dy) / length));
+    const time = Math.max(minimum, Math.min(maximum, a.time + (b.time - a.time) * fraction));
+    fraction = (time - a.time) / (b.time - a.time || 1);
+    const px = a.x + fraction * dx, py = a.y + fraction * dy, distance = Math.hypot(x - px, y - py);
+    if (distance <= 10 && time >= minimum && time <= maximum) hits.push({ time, distance, x: px, y: py, index });
+  }
+  // Preserve distinct time branches at projected crossings and turning points.
+  return hits.filter((hit, index) => {
+    const a = hits[index - 1], b = hits[index + 1];
+    return (!a || a.index !== hit.index - 1 || a.distance >= hit.distance - 1e-7)
+      && (!b || b.index !== hit.index + 1 || b.distance >= hit.distance - 1e-7);
+  }).sort((a, b) => a.distance - b.distance).filter((hit, index, list) =>
+    !list.slice(0, index).some(previous => Math.abs(previous.time - hit.time) < Math.max(1e-6, sampleInterval * 1.5)));
+}

@@ -11,7 +11,7 @@ import rebound
 
 from cde2.maneuvers.dynamics import FlightDynamics
 from cde2.maneuvers.model import G0, ManeuverError, Units, orbital_basis, parse_plan
-from cde2.maneuvers.preview import PredictionJob, calculate
+from cde2.maneuvers.preview import PredictionCache, PredictionJob, _ResultMailbox, calculate, snapshot_identity
 from cde2.maneuvers.service import ManeuverService
 from cde2.maneuvers.storage import PlanStore
 
@@ -63,7 +63,8 @@ def test_reference_excludes_selected_node_and_suffix_without_mutating_snapshot()
     assert not runtime.executions
     raw["segments"][1]["start_s"] = 35
     raw["segments"][1]["direction"] = {"mode": "frame", "frame": "RTN", "reference_body_id": "missing", "vector": [0, 1, 0]}
-    assert calculate(snapshot, request) == result
+    repeated = calculate(snapshot, request)
+    assert {k: v for k, v in repeated.items() if k != "timings_ms"} == {k: v for k, v in result.items() if k != "timings_ms"}
 
 
 def test_reference_empty_prefix_is_coast_and_does_not_expose_placeholder():
@@ -138,10 +139,268 @@ def wait_result(service):
     deadline = time.monotonic()+30
     while time.monotonic() < deadline:
         for item in service.poll():
-            if item["type"] == "maneuver_result":
+            if item["type"] == "maneuver_result" and not item.get("progress"):
                 return item
         time.sleep(.01)
     pytest.fail("native preview did not finish")
+
+
+def test_interactive_is_local_bounded_and_preserves_event_samples_and_physics():
+    runtime = reference_flight()
+    runtime.sim.add(m=1, x=1e8)
+    runtime.body_indices["unrendered-gravity"] = 2
+    raw = definition(duration=20)
+    raw["segments"][0]["start_s"] = 10
+    later = copy.deepcopy(raw["segments"][0])
+    later.update(id="later", start_s=5000)
+    raw["segments"].append(later)
+    result = calculate(runtime.snapshot(), {"command": "maneuver.preview", "purpose": "interactive",
+        "plan": raw, "effective_time_s": 0, "selected_node_id": "node1", "horizon_s": 6000,
+        "samples": 8192, "required_body_ids": ["ship", "reference"], "work_budget_ms": 500})
+    assert result["purpose"] == "interactive" and result["complete"]
+    assert result["coverage_start_s"] == 10 and result["coverage_end_s"] == 310
+    assert len(result["times_s"]) <= 64 and 30 in result["times_s"]
+    assert set(result["tracks_m"]) == {"ship", "reference"}
+    assert [node["node_id"] for node in result["nodes"]] == ["node1"]
+    assert runtime.sim.N == 3 and runtime.sim.t == 0 and not runtime.executions
+    assert all(result["timings_ms"][name] >= 0 for name in ("restoration", "integration", "sampling", "queue", "total"))
+
+
+def test_interactive_one_ulp_horizon_preserves_endpoints_without_interior_samples():
+    runtime = flight()
+    initial_t = float(2**30)
+    runtime.sim.t = initial_t
+    end_t = math.nextafter(initial_t, math.inf)
+    result = calculate(runtime.snapshot(), {"command": "maneuver.preview", "purpose": "interactive",
+        "plan": definition(kind="impulse"), "effective_time_s": initial_t, "selected_node_id": "node1",
+        "horizon_s": end_t-initial_t, "samples": 64, "required_body_ids": ["ship"], "work_budget_ms": 500})
+    # Every nominal interior sample rounds onto one of the two endpoints.
+    assert result["times_s"] == [initial_t, end_t]
+    assert result["complete"] and result["coverage_end_s"] == end_t
+    assert len(result["tracks_m"]["ship"]) == 2
+    assert result["final_states"]["ship"][1] == pytest.approx([20, 1, 0])
+    assert runtime.sim.t == initial_t and not runtime.executions
+
+
+def test_interactive_prefix_reuse_matches_fresh_candidate_and_keys_fuel_and_prefix():
+    runtime = reference_flight()
+    raw = definition(kind="impulse")
+    raw["segments"][0]["start_s"] = 20
+    selected = copy.deepcopy(raw["segments"][0])
+    selected.update(id="edited", start_s=300, delta_v_m_s=5)
+    raw["segments"].append(selected)
+    request = {"command": "maneuver.preview", "purpose": "interactive", "plan": raw,
+               "effective_time_s": 0, "selected_node_id": "edited", "horizon_s": 60, "samples": 32,
+               "required_body_ids": ["ship", "reference"], "work_budget_ms": 500}
+    cache = PredictionCache()
+    try:
+        first = calculate(runtime.snapshot(), request, cache=cache)
+        assert not first["prefix_cache_hit"]
+        request["plan"]["segments"][1]["delta_v_m_s"] = 35
+        reused = calculate(runtime.snapshot(), request, cache=cache)
+        fresh = calculate(runtime.snapshot(), request)
+        assert reused["prefix_cache_hit"]
+        assert reused["final_states"]["ship"][0] == pytest.approx(fresh["final_states"]["ship"][0], abs=1e-6)
+        assert reused["final_states"]["ship"][1] == pytest.approx(fresh["final_states"]["ship"][1], abs=1e-8)
+        assert reused["crafts"][0]["fuel_mass_kg"] == pytest.approx(fresh["crafts"][0]["fuel_mass_kg"], abs=1e-10)
+        assert [node["node_id"] for node in reused["nodes"]] == ["node1", "edited"]
+        request["plan"]["segments"][0]["delta_v_m_s"] += 1
+        assert not calculate(runtime.snapshot(), request, cache=cache)["prefix_cache_hit"]
+        runtime.crafts["ship"].fuel_mass_kg -= 1
+        assert not calculate(runtime.snapshot(), request, cache=cache)["prefix_cache_hit"]
+        request["required_body_ids"] = ["ship"]
+        assert not calculate(runtime.snapshot(), request, cache=cache)["prefix_cache_hit"]
+    finally:
+        cache.close()
+
+
+def test_interactive_budget_returns_partial_cumulative_progress(monkeypatch):
+    from cde2.maneuvers import preview
+    runtime = flight()
+    clock = [0.0]
+    original = FlightDynamics.advance
+    def advance(self, target):
+        original(self, target)
+        clock[0] += .025
+    monkeypatch.setattr(FlightDynamics, "advance", advance)
+    monkeypatch.setattr(preview.time, "perf_counter", lambda: clock[0])
+    chunks = []
+    request = {"command": "maneuver.preview", "purpose": "interactive", "plan": definition(kind="impulse"),
+               "effective_time_s": 0, "horizon_s": 300, "samples": 64, "work_budget_ms": 100}
+    result = calculate(runtime.snapshot(), request, on_progress=chunks.append)
+    assert chunks and not result["complete"]
+    assert 2 <= len(chunks[0]["times_s"]) < len(result["times_s"]) < 64
+    assert result["coverage_end_s"] < result["requested_end_s"]
+    assert result["tracks_m"]["ship"][:len(chunks[0]["times_s"])] == chunks[0]["tracks_m"]["ship"]
+    assert runtime.sim.t == 0 and runtime.crafts["ship"].fuel_mass_kg == 100
+
+
+def test_snapshot_identity_covers_context_units_fuel_execution_and_state():
+    runtime = flight()
+    identity = snapshot_identity(runtime.snapshot(), "one", 2)
+    assert identity == snapshot_identity(runtime.snapshot(), "one", 2)
+    assert identity != snapshot_identity(runtime.snapshot(), "one", 3)
+    assert identity != snapshot_identity(runtime.snapshot(), "two", 2)
+    runtime.crafts["ship"].fuel_mass_kg -= 1
+    assert identity != snapshot_identity(runtime.snapshot(), "one", 2)
+    runtime.crafts["ship"].fuel_mass_kg += 1
+    runtime.schedule(parse_plan(definition()), 10)
+    assert identity != snapshot_identity(runtime.snapshot(), "one", 2)
+
+
+def test_interactive_latest_queue_finishes_active_and_never_issues_token():
+    runtime = flight()
+    service = ManeuverService(lambda: runtime, end_time=1000)
+    base = {"command": "maneuver.preview", "purpose": "interactive", "stream_instance_id": service.instance_id,
+            "body_id": "ship", "plan": definition(kind="impulse"), "effective_time_s": 10, "horizon_s": 100, "samples": 16}
+    try:
+        ack = service.handle({**base, "request_id": "first", "edit_revision": 1}, 0)
+        job = service.pending[0]
+        pid = job.process.pid
+        service.handle({**base, "request_id": "middle", "edit_revision": 2}, 0)
+        latest = {**base, "request_id": "latest", "edit_revision": 3}
+        assert service.handle(latest, 0)["snapshot_id"] == ack["snapshot_id"]
+        assert service.pending[0] is job and not job.closed
+        assert service.waiting_preview[2]["request_id"] == "latest"
+        packets = []
+        deadline = time.monotonic()+30
+        while time.monotonic() < deadline and not any(p.get("request_id") == "latest" and not p.get("progress") for p in packets):
+            packets.extend(service.poll())
+            time.sleep(.01)
+        final = {p["request_id"]: p for p in packets if p.get("type") == "maneuver_result" and not p.get("progress")}
+        assert final["first"]["ok"] and final["latest"]["ok"]
+        assert final["middle"]["code"] == "preview_superseded"
+        assert final["latest"]["edit_revision"] == 3
+        assert final["latest"]["snapshot_id"] == ack["snapshot_id"]
+        assert all("preview_token" not in packet for packet in packets)
+        assert not service.previews and service.worker.process.pid == pid
+        assert service.handle(latest, 0) == final["latest"]
+        assert runtime.sim.t == 0 and not runtime.executions
+    finally:
+        service.close(wait=True)
+
+
+def test_persistent_worker_crash_recovers_without_changing_authority():
+    runtime = flight()
+    service = ManeuverService(lambda: runtime, end_time=100)
+    request = {"command": "maneuver.preview", "request_id": "crash", "stream_instance_id": service.instance_id,
+               "body_id": "ship", "plan": definition(), "effective_time_s": 10, "horizon_s": 40, "samples": 16}
+    try:
+        assert service.handle(request, 0)["queued"]
+        worker = service.worker
+        worker.process.terminate()
+        worker.process.join(2)
+        assert not wait_result(service)["ok"]
+        assert runtime.sim.t == 0 and not runtime.executions
+        assert service.handle({**request, "request_id": "recovery"}, 0)["queued"]
+        result = wait_result(service)
+        assert result["ok"] and result["preview_token"]
+        assert service.worker is not worker
+    finally:
+        service.close(wait=True)
+
+
+def test_cancel_preview_only_matches_prediction_and_never_changes_flight():
+    runtime = flight()
+    service = ManeuverService(lambda: runtime, end_time=100)
+    preview = {"command": "maneuver.preview", "purpose": "confirm", "request_id": "prediction",
+               "stream_instance_id": service.instance_id, "body_id": "ship", "plan": definition(),
+               "effective_time_s": 10, "horizon_s": 40, "samples": 64}
+    cancel = {"command": "maneuver.cancel_preview", "stream_instance_id": service.instance_id,
+              "body_id": "ship", "prediction_request_id": "prediction"}
+    try:
+        assert service.handle(preview, 0)["queued"]
+        job = service.pending[0]
+        wrong = service.handle({**cancel, "request_id": "wrong-id", "prediction_request_id": "different"}, 0)
+        assert wrong["ok"] and not wrong["cancelled"] and service.pending[0] is job
+        wrong = service.handle({**cancel, "request_id": "wrong-body", "body_id": "other"}, 0)
+        assert wrong["code"] == "target_mismatch" and not job.closed
+        accepted = service.handle({**cancel, "request_id": "cancel"}, 0)
+        assert accepted["ok"] and accepted["cancelled"] and job.closed
+        terminal = wait_result(service)
+        assert terminal["request_id"] == "prediction" and terminal["code"] == "preview_superseded"
+        assert not runtime.executions and runtime.sim.t == 0 and not service.previews
+        assert service.handle({**preview, "request_id": "newer"}, 0)["queued"]
+        # An old cancellation retry cannot interrupt the newly running job.
+        assert service.handle({**cancel, "request_id": "cancel"}, 0) == accepted
+        result = wait_result(service)
+        assert result["request_id"] == "newer" and result["preview_token"]
+        token = result["preview_token"]
+        no_op = service.handle({**cancel, "request_id": "completed", "prediction_request_id": "newer"}, 0)
+        assert no_op["ok"] and not no_op["cancelled"] and token in service.previews
+    finally:
+        service.close(wait=True)
+
+
+def test_response_cache_bounds_large_visual_results():
+    runtime = flight()
+    service = ManeuverService(lambda: runtime, end_time=100)
+    packet = {"preview": {"tracks_m": {"ship": [[0, 0, 0]]*8192}}}
+    for i in range(40):
+        service._remember({"request_id": f"r{i}"}, packet)
+    assert len(service.results) < 40 and service.result_bytes <= 32*1024*1024
+    assert "r39" in service.results
+
+
+def test_worker_mailbox_coalesces_progress_without_losing_terminal_or_next_request():
+    import queue
+    import threading
+    incoming = queue.Queue()
+    received = threading.Event()
+    class Receiver:
+        def recv(self):
+            received.set()
+            value = incoming.get()
+            if value is None:
+                raise EOFError
+            return value
+    mailbox = _ResultMailbox(Receiver())
+    try:
+        assert received.wait(1)
+        # A reader blocked on the rest of a pipe frame cannot block polling.
+        started = time.monotonic()
+        assert mailbox.pop() is None
+        assert time.monotonic()-started < .1
+        for i in range(100):
+            incoming.put({"ok": True, "progress": True, "preview": {"sequence": i}})
+        incoming.put({"ok": True, "progress": False, "preview": {"request": "first"}})
+        deadline = time.monotonic()+2
+        while time.monotonic() < deadline:
+            with mailbox.lock:
+                ready = len(mailbox.messages) == 2
+            if ready:
+                break
+            time.sleep(.001)
+        assert mailbox.pop()["preview"]["sequence"] == 99
+        assert mailbox.pop()["preview"]["request"] == "first"
+        assert mailbox.pop() is None
+        incoming.put({"ok": True, "progress": False, "preview": {"request": "second"}})
+        result = None
+        deadline = time.monotonic()+2
+        while result is None and time.monotonic() < deadline:
+            result = mailbox.pop()
+            time.sleep(.001)
+        assert result["preview"]["request"] == "second"
+        # Even disposal of a large superseded payload under the reader lock
+        # cannot make the authoritative consumer wait for that lock.
+        with mailbox.lock:
+            assert mailbox.pop() is None
+    finally:
+        incoming.put(None)
+        mailbox.reader.join(2)
+    assert not mailbox.reader.is_alive()
+
+
+def test_prediction_deadline_wins_over_available_progress():
+    from types import SimpleNamespace
+    calls = []
+    worker = SimpleNamespace(mailbox=SimpleNamespace(pop=lambda: calls.append("read")),
+                             close=lambda: calls.append("close"))
+    job = PredictionJob.__new__(PredictionJob)
+    job.closed, job.worker, job.deadline, job.send_error = False, worker, time.monotonic()-1, None
+    result = job.poll()
+    assert result["code"] == "prediction_timeout" and not result["ok"]
+    assert calls == ["close"] and job.closed
 
 
 @pytest.mark.parametrize("length", [.01, 1, 1000])
@@ -365,10 +624,12 @@ def test_one_hundred_preview_commit_execute_cycles_leave_no_prediction_children(
             runtime.advance(now+1)
             assert runtime.executions["ship"].status == "completed"
             assert service.handle(command, now+1)["ok"]  # duplicate never reignites
-        assert not [p for p in multiprocessing.active_children() if p.name == "cde2-prediction"]
+        children = [p for p in multiprocessing.active_children() if p.name == "cde2-prediction"]
+        assert len(children) == 1 and children[0].pid == service.worker.process.pid
         assert runtime.crafts["ship"].fuel_mass_kg == pytest.approx(100-50/(300*G0), abs=1e-8)
     finally:
-        service.close()
+        service.close(wait=True)
+    assert not [p for p in multiprocessing.active_children() if p.name == "cde2-prediction"]
 
 
 def test_pending_revision_reserves_craft_after_old_burn_completes_until_aborted():

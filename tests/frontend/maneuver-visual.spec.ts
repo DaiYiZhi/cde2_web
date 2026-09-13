@@ -7,14 +7,14 @@ const capabilities={enabled:true,reference_query:true,reason:"",scene_frame:"sim
 const init={type:"init",units:{position:"m",velocity:"m/s"},G:6.6743e-11,position_scale:1,radius_scale:1,stream_instance_id:"visual-1",context_revision:0,maneuver_capabilities:capabilities,
   bodies:[{idx:0,id:"earth",body_id:"earth",m:5.97e24,r:1e6,tags:{group:"planet"}},{idx:1,id:"ship",body_id:"ship",m:950,r:10000,tags:{group:"ship",parent:"earth"}}]};
 const frame={type:"state",t:0,bodies:[{idx:0,x:0,y:0,z:0,vx:0,vy:0,vz:0},{idx:1,x:7e6,y:0,z:0,vx:0,vy:21000,vz:0}]};
-async function fixture(page:Page,context:ReturnType<Page["context"]>,options:{moving?:boolean;inclined?:boolean}={}) {
+async function fixture(page:Page,context:ReturnType<Page["context"]>,options:{moving?:boolean;inclined?:boolean;interactiveLocal?:boolean}={}) {
   const rotate=(v:number[])=>options.inclined?[v[0]!,v[1]!*Math.cos(.7)-v[2]!*Math.sin(.7),v[1]!*Math.sin(.7)+v[2]!*Math.cos(.7)]:v;
   const referencePoint=(t:number)=>options.moving?[1e12+1200*t,-2e12-600*t,3e12+300*t]:[0,0,0];
   const referenceVelocity=options.moving?[1200,-600,300]:[0,0,0];
   const shipPoint=(t:number)=>rotate(point(t)).map((x,i)=>x+referencePoint(t)[i]!);
   const shipVelocity=(t:number)=>rotate(velocity(t)).map((x,i)=>x+referenceVelocity[i]!);
-  const commands:Packet[]=[],queued:Array<(failure?:string)=>void>=[],sinks:Array<(value:string)=>void>=[];
-  let hold=false,epoch=0,now=0;
+  const commands:Packet[]=[],queued:Array<{id:string;body:string;send:(failure?:string)=>void;cancel:()=>void}>=[],sinks:Array<(value:string)=>void>=[];
+  let hold=false,holdFormal=false,epoch=0,now=0;
   await context.routeWebSocket(/\/ws$/,socket=>{
     sinks.push(value=>socket.send(value));
     socket.onMessage(raw=>{
@@ -23,16 +23,26 @@ async function fixture(page:Page,context:ReturnType<Page["context"]>,options:{mo
       const reply=(fields:Packet)=>socket.send(JSON.stringify({type:"maneuver_result",command:c.command,request_id:c.request_id,body_id:c.body_id,stream_instance_id:"visual-1",context_revision:epoch,ok:true,...fields}));
       if(c.command==="runtime_timing") socket.send(JSON.stringify({type:"runtime_timing",ok:true,paused:c.paused,time_scale:1,output_fps:30,dt_out:1/30}));
       if(c.command==="maneuver.status") reply({state});
+      if(c.command==="maneuver.cancel_preview") {
+        const index=queued.findIndex(request=>request.id===c.prediction_request_id&&request.body===c.body_id);
+        if(index>=0) queued.splice(index,1)[0]!.cancel();
+        reply({cancelled:index>=0});
+      }
       if(c.command==="maneuver.reference"||c.command==="maneuver.preview") {
-        const times=Array.from({length:129},(_,i)=>i*10),positions={ship:times.map(shipPoint),earth:times.map(referencePoint)},velocities={ship:times.map(shipVelocity),earth:times.map(()=>referenceVelocity)};
+        const local=options.interactiveLocal&&c.command==='maneuver.preview'&&c.purpose==='interactive';
+        const selected=local?c.plan.segments.find((s:Packet)=>s.id===c.selected_node_id):null;
+        const localStart=selected?c.effective_time_s+selected.start_s:0;
+        const times=Array.from({length:129},(_,i)=>local?localStart+i*300/128:i*10),positions={ship:times.map(shipPoint),earth:times.map(referencePoint)},velocities={ship:times.map(shipVelocity),earth:times.map(()=>referenceVelocity)};
         if(c.command==="maneuver.reference") reply({reference:{time_s:0,times_s:times,tracks_m:positions,velocities_m_s:velocities,reference_body_id:c.reference_body_id,view_reference_body_id:c.view_reference_body_id,before_segment_id:c.before_segment_id}});
         else {
-          const response={preview_token:"token-"+c.request_id,preview:{time_s:0,times_s:times,tracks_m:positions,velocities_m_s:velocities,nodes:c.plan.segments.map((s:Packet)=>{
+          const response={preview_token:"token-"+c.request_id,preview:{time_s:0,times_s:times,tracks_m:positions,velocities_m_s:velocities,nodes:c.plan.segments.filter((s:Packet)=>!local||c.effective_time_s+s.start_s<=times.at(-1)!).map((s:Packet)=>{
             const t=c.effective_time_s+s.start_s,a=t*.003,basis=[[Math.cos(a),Math.sin(a),0],[-Math.sin(a),Math.cos(a),0],[0,0,1]].map(rotate);
             const inertial=s.direction.mode==='frame' ? [0,1,2].map(i=>basis.reduce((sum,axis,j)=>sum+axis[i]!*s.direction.vector[j],0)) : s.direction.vector;
             return {node_id:s.id,segment_id:s.id,plan_id:c.plan.id,revision:c.plan.revision,body_id:"ship",time_s:t,kind:s.kind,position_m:shipPoint(t),velocity_m_s:shipVelocity(t),basis_rtn:s.direction.reference_body_id?basis:null,direction_inertial:inertial,reference_body_id:s.direction.reference_body_id,reference_states:{earth:{position_m:referencePoint(t),velocity_m_s:referenceVelocity}},delta_v_m_s:s.delta_v_m_s,duration_s:s.duration_s,editable:{time:true,delta_v:s.kind==="impulse",direction:true}};
           }),final_states:{},crafts:[{body_id:"ship",fuel_mass_kg:99}]}};
-          if(hold) queued.push(failure=>reply(failure?{ok:false,error:failure}:response));else reply(response);
+          if(hold||holdFormal&&c.purpose!=='interactive') queued.push({id:c.request_id,body:c.body_id,
+            send:failure=>reply(failure?{ok:false,error:failure}:response),
+            cancel:()=>reply({ok:false,code:'preview_superseded',error:'Prediction cancelled after an edit'})});else reply(response);
         }
       }
       if(c.command==="maneuver.commit") {epoch++;reply({state:{...state,context_revision:epoch}});}
@@ -53,7 +63,7 @@ async function fixture(page:Page,context:ReturnType<Page["context"]>,options:{mo
   await card.getByRole("button",{name:"新建节点计划",exact:true}).click();
   await expect.poll(async()=>(await snapshot(page)).referenceFresh).toBe(true);
   await expect(page.getByTestId("maneuver-reference-track")).toHaveAttribute("d",/M/);
-  return {commands,hold(value:boolean){hold=value;},queued:()=>queued.length,release(failure?:string){queued.splice(0).forEach(send=>send(failure));},
+  return {commands,hold(value:boolean){hold=value;},holdFormal(value:boolean){holdFormal=value;},queued:()=>queued.length,release(failure?:string){queued.splice(0).forEach(request=>request.send(failure));},
     advance(t:number){now=t;sinks.forEach(send=>send(JSON.stringify({...frame,t})));}};
 }
 async function snapshot(page:Page):Promise<Packet> {
@@ -177,10 +187,14 @@ test("three projections keep end-on handles separated with Shift precision and z
 
 test("superseded prediction failure cannot erase nodes or replace latest preview",async({page,context})=>{
   const mock=await fixture(page,context);await clickTrack(page);await expect.poll(async()=>(await snapshot(page)).canConfirm).toBe(true);
-  mock.hold(true);await dragAxis(page,'N',1,10);await expect.poll(mock.queued).toBe(1);
+  mock.hold(true);
+  await page.evaluate(async()=>{const path='/static/src/stores/maneuverInteraction.ts';await (await import(path)).useManeuverInteractionStore().port.execute({op:'preview'});});
+  await expect.poll(mock.queued).toBe(1);
+  await dragAxis(page,'N',1,10);await expect.poll(mock.queued).toBe(1);
   await dragAxis(page,'R',1,30);
-  expect(mock.queued()).toBe(1); // One process in flight, latest desired plan is queued locally.
-  mock.hold(false);mock.release('obsolete prediction failed');
+  await expect.poll(mock.queued).toBe(1); // Canceled formal work releases its slot before replacement.
+  expect(mock.commands.some(command=>command.command==='maneuver.cancel_preview')).toBe(true);
+  mock.hold(false);mock.release();
   await expect.poll(async()=>(await snapshot(page)).canConfirm).toBe(true);
   expect((await snapshot(page)).error).toBe('');
   expect((await snapshot(page)).plan.segments[0].delta_v_m_s).toBeCloseTo(Math.hypot(10,30),3);
@@ -288,4 +302,76 @@ test("lost popout gesture ACK releases the owner transaction without replay",asy
   await expect.poll(async()=>(await snapshot(page)).gestureOwner).toBe('');
   expect((await snapshot(page)).plan).toEqual(before);
   expect(mock.commands.filter(c=>c.command==='maneuver.commit')).toHaveLength(0);
+});
+
+test("popout heartbeats and edit acknowledgements reuse immutable predictions",async({page,context})=>{
+  await fixture(page,context);await clickTrack(page);await expect.poll(async()=>(await snapshot(page)).canConfirm).toBe(true);
+  const popupPromise=page.waitForEvent('popup');await page.getByRole('button',{name:'Popout',exact:true}).click();const popup=await popupPromise;
+  // The popup event precedes Vue mounting and Pinia installation. Match the
+  // other popout tests by waiting for its UI before importing a live store.
+  await expect(popup.getByTestId('maneuver-node-card')).toBeVisible();
+  await expect.poll(async()=>(await snapshot(popup)).canConfirm).toBe(true);
+  await page.evaluate(()=>{
+    const original=BroadcastChannel.prototype.postMessage;
+    (window as any).__maneuverMessages=[];
+    BroadcastChannel.prototype.postMessage=function(message){
+      (window as any).__maneuverMessages.push({kind:message.kind,hasPrediction:JSON.stringify(message).includes('tracks_m')});
+      original.call(this,message);
+    };
+  });
+  // Exercise actual owner/replica heartbeat traffic through two timer periods.
+  await page.waitForTimeout(4200);
+  const idle=await page.evaluate(()=>(window as any).__maneuverMessages as Array<{kind:string;hasPrediction:boolean}>);
+  expect(idle.length).toBeGreaterThan(0);expect(idle.every(message=>message.kind==='heartbeat'&&!message.hasPrediction)).toBe(true);
+  const isolation=await popup.evaluate(async()=>{
+    const path='/static/src/stores/maneuverInteraction.ts',port=(await import(path)).useManeuverInteractionStore().port;
+    const before=port.readonlyState.snapshot(),publicCopy=port.snapshot();
+    const original=before.displayPreview.tracks_m.ship[0][0];
+    publicCopy.displayPreview.tracks_m.ship[0][0]=original+1;
+    publicCopy.plan.name='external mutation';
+    await port.execute({op:'select',id:before.selectedSegmentId});
+    const after=port.readonlyState.snapshot();
+    return{same:before.displayPreview===after.displayPreview,
+      isolated:after.displayPreview.tracks_m.ship[0][0]===original&&after.plan.name!=='external mutation',
+      frozen:Object.isFrozen(after.displayPreview.tracks_m.ship[0])};
+  });
+  expect(isolation).toEqual({same:true,isolated:true,frozen:true});
+  const messages=await page.evaluate(()=>(window as any).__maneuverMessages as Array<{kind:string;hasPrediction:boolean}>);
+  expect(messages.some(message=>message.kind==='ack')).toBe(true);
+  expect(messages.every(message=>!message.hasPrediction)).toBe(true);
+});
+
+test("handle rendering records bounded input latency measurements",async({page,context})=>{
+  await fixture(page,context);await clickTrack(page);
+  await page.evaluate(()=>performance.clearMeasures('cde2.maneuver.input-to-render'));
+  await dragAxis(page,'N',1,20);
+  const durations=await page.evaluate(()=>performance.getEntriesByName('cde2.maneuver.input-to-render').map(entry=>entry.duration));
+  expect(durations.length).toBeGreaterThan(0);
+  expect(durations.every(duration=>Number.isFinite(duration)&&duration>=0)).toBe(true);
+});
+
+test("local interactive coverage preserves earlier and later nodes with a moving reference",async({page,context})=>{
+  const mock=await fixture(page,context,{moving:true,interactiveLocal:true});
+  for (const time of [300,700,1100]) {
+    await page.evaluate(async(time)=>{const path='/static/src/stores/maneuverInteraction.ts';await (await import(path)).useManeuverInteractionStore().port.addNode(time,'impulse');},time);
+    await expect.poll(async()=>(await snapshot(page)).canConfirm).toBe(true);
+  }
+  const middle=(await snapshot(page)).plan.segments[1].id;
+  await page.evaluate(async(id)=>{const path='/static/src/stores/maneuverInteraction.ts';await (await import(path)).useManeuverInteractionStore().port.execute({op:'select',id});},middle);
+  await expect.poll(async()=>(await snapshot(page)).canConfirm).toBe(true);
+  await expect(page.locator('.maneuver-node')).toHaveCount(3);
+  const positions=()=>page.locator('.maneuver-node').evaluateAll(nodes=>nodes.map(node=>({id:node.getAttribute('data-node-id'),
+    x:Number(node.querySelector('circle')!.getAttribute('cx')),y:Number(node.querySelector('circle')!.getAttribute('cy'))})));
+  const before=await positions();mock.holdFormal(true);
+  await page.evaluate(async(id)=>{const path='/static/src/stores/maneuverInteraction.ts',port=(await import(path)).useManeuverInteractionStore().port;
+    await port.beginGesture();await port.execute({op:'delta',id,value:[0,0,10],reference:'earth'});},middle);
+  await expect.poll(async()=>(await snapshot(page)).displayPreview?.purpose).toBe('interactive');
+  expect((await snapshot(page)).displayPreview.times_s[0]).toBe(700);
+  expect((await snapshot(page)).displayPreview.times_s.at(-1)).toBe(1000);
+  await expect(page.locator('.maneuver-node')).toHaveCount(3);
+  const after=await positions();expect(after.map(node=>node.id)).toEqual(before.map(node=>node.id));
+  for (const index of [0,2]) {expect(after[index]!.x).toBeCloseTo(before[index]!.x,5);expect(after[index]!.y).toBeCloseTo(before[index]!.y,5);}
+  await expect(page.getByTestId('maneuver-previous-tail')).toHaveAttribute('opacity','0.2');
+  mock.holdFormal(false);mock.release();
+  await page.evaluate(async()=>{const path='/static/src/stores/maneuverInteraction.ts';await (await import(path)).useManeuverInteractionStore().port.cancelGesture();});
 });

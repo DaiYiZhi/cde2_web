@@ -18,6 +18,8 @@ def test_visual_reference_fields_survive_dashboard_transport(command, plan, befo
         request = {"type": "command", "target": "streamer", "command": command,
                    "request_id": "visual-reference", "stream_instance_id": "runtime-1", "body_id": "probe_1",
                    "reference_body_id": "earth", "view_reference_body_id": "sun", "before_segment_id": before,
+                   "purpose": "interactive", "edit_revision": 12, "selected_node_id": "second",
+                   "selected_segment_id": "second", "work_budget_ms": 100,
                    "plan": plan, "effective_time_s": 12.5, "horizon_s": 3600, "samples": 256}
         assert channel.send(request)
         actual = json.loads(right.recv(8192))
@@ -50,6 +52,27 @@ def test_dispatch_forwards_authoritative_maneuver_packets():
     for packet in packets:
         assert not dispatch_packet(packet, seen.append)
     assert seen == packets
+
+
+def test_progress_metadata_and_cancel_prediction_survive_transport():
+    left, right = socket.socketpair()
+    try:
+        channel = StreamCommandChannel()
+        channel.attach(left)
+        request = {"type": "command", "target": "streamer", "command": "maneuver.cancel_preview",
+                   "request_id": "cancel-1", "prediction_request_id": "preview-1", "body_id": "ship",
+                   "stream_instance_id": "instance-1"}
+        assert channel.send(request)
+        assert json.loads(right.recv(8192)) == {key: value for key, value in request.items() if key != "target"}
+    finally:
+        left.close()
+        right.close()
+    seen = []
+    packet = {"type": "maneuver_result", "ok": True, "progress": True, "purpose": "interactive",
+              "request_id": "preview-1", "edit_revision": 7, "snapshot_id": "snapshot-1",
+              "preview": {"complete": False, "coverage_start_s": 10, "coverage_end_s": 60, "requested_end_s": 310}}
+    assert not dispatch_packet(packet, seen.append)
+    assert seen == [packet]
 
 if __name__ == "__main__":
     import pytest

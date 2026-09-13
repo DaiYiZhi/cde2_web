@@ -2,7 +2,7 @@ import { computed, ref, shallowRef, watch } from "vue";
 import { defineStore } from "pinia";
 import { clonePlan, importDraft, newPlan, newSegment, remainingPlan, unitVector } from "../domain/maneuvers";
 import { nodeBasis, dot } from "../domain/maneuverGeometry";
-import type { CraftManeuverState, ManeuverCapabilities, ManeuverEditorPort, ManeuverEditorSnapshot, ManeuverPlan, ManeuverPreview, ManeuverReference, ManeuverInteractionSnapshot, ManeuverEditCommand } from "../types/maneuvers";
+import type { CraftManeuverState, ManeuverCapabilities, ManeuverEditorPort, ManeuverEditorSnapshot, ManeuverPlan, ManeuverPreview, ManeuverReference, ManeuverInteractionSnapshot, ManeuverEditCommand, ManeuverPredictionPurpose, ManeuverPredictionFeedback } from "../types/maneuvers";
 import type { InboundPacket, UnknownRecord } from "../types/dashboard";
 import { isRecord, sameBodyIndex } from "../types/dashboard";
 import { useStreamStore } from "./stream";
@@ -29,26 +29,37 @@ export const useManeuversStore = defineStore("maneuvers", () => {
   const crafts = shallowRef<CraftManeuverState[]>([]);
   const preview = shallowRef<ManeuverPreview | null>(null);
   const displayPreview = shallowRef<ManeuverPreview | null>(null);
+  const previousDisplayPreview = shallowRef<ManeuverPreview | null>(null);
   const reference = shallowRef<ManeuverReference | null>(null);
   const referenceBodyId = ref("");
   const gestureActive = ref(false);
   const referenceSignature = ref("");
   const visual = ref(false);
   let previewTimer: number | null = null;
-  let wantPreview = false;
+  let settleTimer: number | null = null;
+  let desiredPurpose: ManeuverPredictionPurpose | null = null;
+  let generation = 0;
+  let editRevision = 0;
+  let lastInputAt = 0;
+  let lastPreviewSentAt = -Infinity;
+  let displayedRevision = -1;
+  let displayedCoverage = -Infinity;
+  let displayedRequestId = "";
+  const predictionFeedback = shallowRef<ManeuverPredictionFeedback>({ purpose: null, phase: "idle", desiredRevision: 0, displayedRevision: -1, gestureActive: false, inputToResultMs: null, requestLatencyMs: null });
   let authoredPlan = false;
   let failedReference = "";
   const token = ref("");
   const previewSignature = ref("");
   const savedPlans = ref<Array<{ id: string; name: string; revision: number }>>([]);
   const selectedSavedId = ref("");
-  const pending = new Map<string, { command: string; signature: string; bodyId: string; instance: string; context: number; timer: number }>();
-  let gesture: { plan: ManeuverPlan; selectedId: string; effective: number; reference: string; mode: "paused" | "scheduled"; replace: boolean; samples: number; horizon: number } | null = null;
+  const pending = new Map<string, { command: string; signature: string; bodyId: string; instance: string; context: number; timer: number;
+    purpose: ManeuverPredictionPurpose | null; revision: number; generation: number; selectedId: string; sentAt: number; inputAt: number; onTimeout: () => void; cancelRequested: boolean }>();
+  let gesture: { plan: ManeuverPlan; selectedId: string; effective: number; reference: string; mode: "paused" | "scheduled"; replace: boolean; samples: number; horizon: number; display: ManeuverPreview | null } | null = null;
   const selectedSegment = computed(() => draft.value.segments.find((s) => s.id === selectedSegmentId.value) || draft.value.segments[0]!);
   const currentCraft = computed(() => crafts.value.find((c) => c.body_id === draft.value.body_id));
   const targets = computed(() => stream.catalog.filter((body) => capabilities.value.target_ids.includes(body.bodyId || body.id)));
   const viewReferenceBodyId = computed(() => { const body = stream.catalog.find((b) => sameBodyIndex(b.idx, workspace.referenceBodyIdx)); return body ? body.bodyId || body.id : ""; });
-  const signature = computed(() => JSON.stringify([draft.value, effectiveTime.value, replaceActive.value, samples.value, horizon.value, referenceBodyId.value, viewReferenceBodyId.value]));
+  const signature = computed(() => JSON.stringify([draft.value, effectiveTime.value, mode.value, replaceActive.value, samples.value, horizon.value, referenceBodyId.value, viewReferenceBodyId.value]));
   const referenceKey = computed(() => {
     const index = draft.value.segments.findIndex((s) => s.id === selectedSegmentId.value);
     return JSON.stringify([instanceId.value, contextRevision.value, draft.value.id, draft.value.revision, draft.value.body_id,
@@ -64,15 +75,54 @@ export const useManeuversStore = defineStore("maneuvers", () => {
 
   function clearPreview(hard = true): void {
     preview.value = null; token.value = ""; previewSignature.value = "";
-    if (hard) { displayPreview.value = null; reference.value = null; referenceSignature.value = ""; failedReference = ""; stream.setManeuverPreview(null); }
+    if (hard) { displayPreview.value = null; previousDisplayPreview.value = null; reference.value = null; referenceSignature.value = ""; failedReference = ""; stream.setManeuverPreview(null); }
+  }
+  function feedback(patch: Partial<ManeuverPredictionFeedback> = {}): void {
+    predictionFeedback.value = { ...predictionFeedback.value, desiredRevision: editRevision, displayedRevision, gestureActive: gestureActive.value, ...patch };
+  }
+  function stopScheduling(): void {
+    desiredPurpose = null;
+    if (previewTimer != null) window.clearTimeout(previewTimer);
+    if (settleTimer != null) window.clearTimeout(settleTimer);
+    previewTimer = settleTimer = null;
   }
   function queuePreview(immediate = false): void {
     if (!visual.value) return;
-    wantPreview = false;
-    if (previewTimer != null) window.clearTimeout(previewTimer);
-    previewTimer = window.setTimeout(() => { previewTimer = null; wantPreview = !!draft.value.segments.length; pump(); }, immediate ? 0 : 250);
+    desiredPurpose = gestureActive.value && !immediate ? "interactive" : "confirm";
+    feedback({ purpose: desiredPurpose, phase: "queued" });
+    if (settleTimer != null) window.clearTimeout(settleTimer);
+    settleTimer = null;
+    if (immediate) {
+      if (previewTimer != null) window.clearTimeout(previewTimer);
+      previewTimer = null;
+      queueMicrotask(pump);
+      return;
+    }
+    if (gestureActive.value) {
+      // Throttle against the previous dispatch. Repeated input must never push
+      // this deadline forward, including while an older prediction is running.
+      if (previewTimer == null) previewTimer = window.setTimeout(() => { previewTimer = null; pump(); }, Math.max(0, lastPreviewSentAt + 100 - performance.now()));
+    }
+    settleTimer = window.setTimeout(() => {
+      settleTimer = null; desiredPurpose = "confirm"; feedback({ purpose: "confirm", phase: "queued" }); pump();
+    }, 250);
   }
-  watch(signature, () => { clearPreview(false); queuePreview(); }, { flush: "sync" });
+  function cancelObsoletePrediction(): void {
+    for (const [requestId, request] of pending) {
+      if (request.cancelRequested || request.command !== "maneuver.reference" && request.purpose !== "confirm") continue;
+      const key = request.command === "maneuver.reference" ? referenceKey.value : signature.value;
+      if (request.signature === key && request.generation === generation) continue;
+      request.cancelRequested = true;
+      // A matching terminal result releases the prediction slot. The separate
+      // cancel ACK is never a preview, a flight operation or a new busy lock.
+      send("maneuver.cancel_preview", { prediction_request_id: requestId, body_id: request.bodyId });
+    }
+  }
+  watch(signature, () => { editRevision++; lastInputAt = performance.now(); clearPreview(false); feedback(); queuePreview(); cancelObsoletePrediction(); }, { flush: "sync" });
+  watch(() => [draft.value.id, draft.value.revision, draft.value.body_id, selectedSegmentId.value, referenceBodyId.value, viewReferenceBodyId.value,
+    effectiveTime.value, mode.value, replaceActive.value, samples.value, horizon.value], () => {
+    generation++; displayedRevision = -1; displayedCoverage = -Infinity; clearPreview(); feedback(); queuePreview(); cancelObsoletePrediction();
+  }, { flush: "sync" });
   watch([referenceKey, canPlan], () => { if (visual.value) queueMicrotask(pump); });
 
   function send(command: string, fields: UnknownRecord = {}): void {
@@ -81,18 +131,22 @@ export const useManeuversStore = defineStore("maneuvers", () => {
       stream_instance_id: instanceId.value, body_id: draft.value.body_id, ...fields });
     if (!result.ok) { error.value = result.error || "发送失败"; return; }
     const request = { command, signature: command === "maneuver.reference" ? referenceKey.value : signature.value,
-      bodyId: draft.value.body_id, instance: instanceId.value, context: contextRevision.value, timer: 0 };
-    request.timer = window.setTimeout(() => {
+      bodyId: draft.value.body_id, instance: instanceId.value, context: contextRevision.value, timer: 0,
+      purpose: command === "maneuver.preview" ? fields.purpose as ManeuverPredictionPurpose || "confirm" : null,
+      revision: editRevision, generation, selectedId: selectedSegmentId.value, sentAt: performance.now(), inputAt: lastInputAt, onTimeout: () => {}, cancelRequested: false };
+    request.onTimeout = () => {
       if (!pending.delete(requestId)) return;
+      if (command === "maneuver.cancel_preview") return;
       if (["maneuver.reference","maneuver.preview","maneuver.commit","maneuver.update"].includes(command)) busy.value = false;
-      if (request.instance !== instanceId.value || request.context !== contextRevision.value
+      if (request.generation !== generation || request.instance !== instanceId.value || request.context !== contextRevision.value
         || request.signature !== (command === "maneuver.reference" ? referenceKey.value : signature.value)) { pump(); return; }
       if (command === "maneuver.reference") failedReference = request.signature;
       else clearPreview(false);
       error.value = "运行时响应超时，请检查状态后重新预览；确认请求不会自动重发";
-      wantPreview = false;
+      desiredPurpose = null; feedback({ phase: "idle" });
       if (["maneuver.commit","maneuver.update"].includes(command)) send("maneuver.status");
-    },45000);
+    };
+    request.timer = window.setTimeout(request.onTimeout,45000);
     pending.set(requestId, request);
     if (["maneuver.reference", "maneuver.preview", "maneuver.commit", "maneuver.update"].includes(command)) busy.value = true;
     error.value = "";
@@ -109,7 +163,9 @@ export const useManeuversStore = defineStore("maneuvers", () => {
     // state advances the revision, that older init must not roll it back.
     if (nextId === instanceId.value && nextContext < contextRevision.value) return;
     if (nextId && nextId !== instanceId.value) { clearPending(); busy.value = false; runtimeTime.value = 0; crafts.value = []; }
-    if (nextId && (nextId !== instanceId.value || nextContext !== contextRevision.value)) clearPreview();
+    if (nextId && (nextId !== instanceId.value || nextContext !== contextRevision.value)) {
+      generation++; displayedRevision = -1; displayedCoverage = -Infinity; clearPreview(); feedback({ phase: "idle" });
+    }
     if (nextId) instanceId.value = nextId;
     contextRevision.value = nextContext;
     if (isRecord(packet.maneuver_capabilities)) capabilities.value = packet.maneuver_capabilities as unknown as ManeuverCapabilities;
@@ -129,37 +185,66 @@ export const useManeuversStore = defineStore("maneuvers", () => {
     const request = pending.get(String(packet.request_id));
     if (!request || request.command !== packet.command || (packet.body_id && packet.body_id !== request.bodyId)) return;
     if (packet.queued) return;
-    window.clearTimeout(request.timer);
-    pending.delete(String(packet.request_id));
-    if (["maneuver.reference", "maneuver.preview", "maneuver.commit", "maneuver.update"].includes(request.command)) { busy.value = false; queueMicrotask(pump); }
+    const progress = packet.progress === true;
+    if (!progress) {
+      window.clearTimeout(request.timer);
+      pending.delete(String(packet.request_id));
+      if (["maneuver.reference", "maneuver.preview", "maneuver.commit", "maneuver.update"].includes(request.command)) { busy.value = false; queueMicrotask(pump); }
+    } else {
+      window.clearTimeout(request.timer);
+      request.timer = window.setTimeout(request.onTimeout,45000);
+    }
+    if (request.command === "maneuver.cancel_preview") return;
     const prediction = ["maneuver.preview", "maneuver.reference"].includes(request.command);
-    if (prediction && (request.signature !== (request.command === "maneuver.reference" ? referenceKey.value : signature.value)
+    const interactive = request.purpose === "interactive";
+    if (prediction && (request.generation !== generation || request.bodyId !== draft.value.body_id || request.selectedId !== selectedSegmentId.value
       || request.instance !== instanceId.value || request.context !== contextRevision.value
-      || packet.stream_instance_id !== instanceId.value || packet.context_revision !== contextRevision.value)) return;
+      || packet.stream_instance_id !== instanceId.value || packet.context_revision !== contextRevision.value
+      || effectiveTime.value < runtimeTime.value
+      || packet.edit_revision != null && packet.edit_revision !== request.revision
+      || request.command === "maneuver.preview" && packet.purpose != null && packet.purpose !== request.purpose
+      || (interactive ? !gestureActive.value : request.signature !== (request.command === "maneuver.reference" ? referenceKey.value : signature.value)))) return;
     if (request.command === "maneuver.load" && (gestureActive.value || request.signature !== signature.value)) {
       notice.value = "装载期间草稿已进入编辑，已保留当前草稿；需要时重新装载"; return;
     }
     if (packet.ok === false) {
+      if (interactive && request.signature !== signature.value) return;
       if (request.command === "maneuver.reference") failedReference = request.signature;
       else clearPreview(false);
-      error.value = String(packet.error || packet.code || "机动请求失败"); return;
+      feedback({ phase: "idle" }); error.value = String(packet.error || packet.code || "机动请求失败"); return;
     }
     const committedDisplay = displayPreview.value;
     if (isRecord(packet.state)) applyState(packet.state);
     if (request.command === "maneuver.reference") {
       reference.value = packet.reference as unknown as ManeuverReference; referenceSignature.value = request.signature; failedReference = "";
     } else if (request.command === "maneuver.preview") {
-      if (request.signature !== signature.value || packet.stream_instance_id !== instanceId.value || packet.context_revision !== contextRevision.value) return;
-      preview.value = packet.preview as unknown as ManeuverPreview;
-      displayPreview.value = preview.value;
-      token.value = String(packet.preview_token || ""); previewSignature.value = request.signature;
+      if (!isRecord(packet.preview)) return;
+      const result = { ...packet.preview, purpose: request.purpose || "confirm", edit_revision: request.revision,
+        snapshot_id: String(packet.snapshot_id || "") } as unknown as ManeuverPreview;
+      const coverage = result.coverage_end_s ?? result.times_s.at(-1) ?? -Infinity;
+      // Cumulative chunks replace geometry; delayed/duplicate chunks can never
+      // restore an older edit or shorten coverage already shown for this edit.
+      if (request.revision < displayedRevision || String(packet.request_id) === displayedRequestId && coverage < displayedCoverage) return;
+      if (String(packet.request_id) !== displayedRequestId && displayPreview.value) {
+        const previousEnd = previousDisplayPreview.value?.coverage_end_s ?? previousDisplayPreview.value?.times_s.at(-1) ?? -Infinity;
+        const currentEnd = displayPreview.value.coverage_end_s ?? displayPreview.value.times_s.at(-1) ?? -Infinity;
+        if (currentEnd >= previousEnd) previousDisplayPreview.value = displayPreview.value;
+      }
+      displayPreview.value = result;
+      displayedRevision = request.revision; displayedCoverage = coverage; displayedRequestId = String(packet.request_id);
+      feedback({ purpose: request.purpose, phase: progress ? "progress" : "ready", inputToResultMs: performance.now() - request.inputAt, requestLatencyMs: performance.now() - request.sentAt });
+      if (!interactive && !progress && result.complete !== false && request.signature === signature.value) {
+        preview.value = result;
+        previousDisplayPreview.value = null;
+        token.value = String(packet.preview_token || ""); previewSignature.value = request.signature;
+      }
       const body = stream.catalog.find((b) => (b.bodyId || b.id) === request.bodyId);
       const factor = Number(stream.tableFrame.streamInfo.position_scale ?? 1) / Number(capabilities.value.meters_per_unit ?? 1);
       if (!visual.value) stream.setManeuverPreview({ type: "maneuver_preview_display", body_id: request.bodyId, source_index: body?.idx,
-        trail: { kind: "native_preview", points: (preview.value.tracks_m[request.bodyId] || []).map((p, i) => [preview.value!.times_s[i], ...p.map((v) => v * factor)]) } });
-      notice.value = "预览就绪，请检查轨迹与耗油后确认";
+        trail: { kind: "native_preview", points: (result.tracks_m[request.bodyId] || []).map((p, i) => [result.times_s[i], ...p.map((v) => v * factor)]) } });
+      notice.value = interactive ? "交互轨迹已更新；结束编辑后生成完整预览" : progress ? "正在扩展完整预览覆盖范围" : "预览就绪，请检查轨迹与耗油后确认";
     } else if (["maneuver.commit", "maneuver.update"].includes(request.command)) {
-      wantPreview = false; clearPreview(); displayPreview.value = committedDisplay; notice.value = "计划已由运行时确认";
+      stopScheduling(); clearPreview(); displayPreview.value = committedDisplay; notice.value = "计划已由运行时确认";
     } else if (request.command === "maneuver.list") savedPlans.value = packet.plans as typeof savedPlans.value;
     else if (request.command === "maneuver.load") importPlan(packet.plan);
     else if (request.command === "maneuver.save") { notice.value = "方案已保存"; send("maneuver.list"); }
@@ -170,13 +255,15 @@ export const useManeuversStore = defineStore("maneuvers", () => {
   watch(() => stream.connectionEpoch, () => send("maneuver.status"));
   watch(() => stream.status, (status) => {
     if (status !== "connected") {
-      wantPreview = false;
-      if (previewTimer != null) window.clearTimeout(previewTimer);
-      clearPreview(false); referenceSignature.value = ""; clearPending(); busy.value = false; awaitingPause.value = false;
+      stopScheduling(); generation++;
+      clearPreview(); clearPending(); busy.value = false; awaitingPause.value = false; feedback({ phase: "idle" });
       notice.value = "连接恢复后将查询运行时；未确认的请求不会自动重发";
     }
   });
-  watch(() => stream.tableFrame.simTime, (t) => { runtimeTime.value = Math.max(runtimeTime.value, t); });
+  watch(() => stream.tableFrame.simTime, (t) => {
+    runtimeTime.value = Math.max(runtimeTime.value, t);
+  });
+  watch(runtimeTime, (time) => { if (time > effectiveTime.value) { clearPreview(false); stopScheduling(); feedback({ phase: "idle" }); } }, { flush: "sync" });
   watch(() => stream.tableFrame.runtimeTiming.paused, (paused) => {
     if (paused && awaitingPause.value) send("maneuver.status");
   });
@@ -197,18 +284,32 @@ export const useManeuversStore = defineStore("maneuvers", () => {
     if (!result.ok) { awaitingPause.value = false; error.value = result.error || "暂停失败"; }
     else send("maneuver.status");
   }
-  function requestPreview(): void {
+  function requestPreview(purpose: ManeuverPredictionPurpose = "confirm"): void {
     if (!canPreview.value) { error.value = "先选择可机动飞船，并暂停规划或指定未来生效时刻"; return; }
     if (mode.value === "paused") effectiveTime.value = runtimeTime.value;
     if (mode.value === "scheduled" && effectiveTime.value <= runtimeTime.value) { error.value = "请选择未来的点火或修改生效时刻"; return; }
-    wantPreview = false;
+    clearPreview(false);
+    desiredPurpose = null;
+    if (previewTimer != null) window.clearTimeout(previewTimer);
+    previewTimer = null;
+    lastPreviewSentAt = performance.now();
+    feedback({ purpose, phase: "running" });
     send("maneuver.preview", { plan: clonePlan(draft.value), effective_time_s: effectiveTime.value,
       reference_body_id: referenceBodyId.value, view_reference_body_id: viewReferenceBodyId.value,
-      replace_active: replaceActive.value, samples: samples.value, horizon_s: horizon.value });
+      replace_active: replaceActive.value, samples: samples.value, horizon_s: horizon.value,
+      purpose, edit_revision: editRevision, selected_node_id: selectedSegmentId.value });
   }
   function pump(): void {
     if (!visual.value || busy.value || !canPlan.value || effectiveTime.value < runtimeTime.value) return;
-    if (wantPreview && draft.value.segments.length) { requestPreview(); return; }
+    if (desiredPurpose && draft.value.segments.length) {
+      if (desiredPurpose === "confirm" && token.value && previewSignature.value === signature.value) { desiredPurpose = null; feedback({ purpose: "confirm", phase: "ready" }); return; }
+      if (desiredPurpose === "interactive" && performance.now() < lastPreviewSentAt + 100) {
+        if (previewTimer == null) previewTimer = window.setTimeout(() => { previewTimer = null; pump(); }, lastPreviewSentAt + 100 - performance.now());
+        return;
+      }
+      if (desiredPurpose === "confirm" && settleTimer != null && !gestureActive.value) return;
+      requestPreview(desiredPurpose); return;
+    }
     if (!referenceBodyId.value || active.value && !replaceActive.value || referenceSignature.value === referenceKey.value || failedReference === referenceKey.value) return;
     send("maneuver.reference", { plan: draft.value.segments.length || replaceActive.value ? clonePlan(draft.value) : null,
       before_segment_id: selectedSegmentId.value, reference_body_id: referenceBodyId.value, view_reference_body_id: viewReferenceBodyId.value,
@@ -248,16 +349,31 @@ export const useManeuversStore = defineStore("maneuvers", () => {
   const editor: ManeuverEditorPort = {
     snapshot: (): ManeuverEditorSnapshot => clonePlan({ schema: "cde2.maneuver-editor.v1", plan: draft.value, effectiveTimeS: effectiveTime.value,
       selectedSegmentId: selectedSegmentId.value, nodes: nodes.value, preview: preview.value, canConfirm: canConfirm.value, error: error.value }),
-    subscribe(listener) { return watch([signature, preview, selectedSegmentId, canConfirm, error], () => listener(editor.snapshot()), { immediate: true }); },
+    subscribe(listener) { return watch([signature, preview, displayPreview, selectedSegmentId, canConfirm, error], () => listener(editor.snapshot()), { immediate: true }); },
     selectNode(id) { if (draft.value.segments.some((s) => s.id === id)) selectedSegmentId.value = id; },
     addNode(timeS, kind) { if (!Number.isFinite(timeS) || timeS < effectiveTime.value) throw new Error("无效节点时刻"); const segment = newSegment(kind, timeS - effectiveTime.value); draft.value.segments.push(segment); draft.value.segments.sort((a, b) => a.start_s - b.start_s); selectedSegmentId.value = segment.id; return segment.id; },
     removeNode(id) { draft.value.segments = draft.value.segments.filter((s) => s.id !== id); selectedSegmentId.value = draft.value.segments[0]?.id || ""; },
     setNodeTime(id, timeS) { const s = draft.value.segments.find((s) => s.id === id); if (!s || !Number.isFinite(timeS) || timeS < effectiveTime.value) throw new Error("无效节点时刻"); s.start_s = timeS - effectiveTime.value; draft.value.segments.sort((a, b) => a.start_s - b.start_s); },
     setNodeDeltaV(id, v, referenceBodyId) { const s = draft.value.segments.find((s) => s.id === id); if (!s || s.kind !== "impulse") throw new Error("Δv 手柄用于脉冲节点"); const vector: [number, number, number] = [v.radial, v.prograde, v.normal]; const magnitude = Math.hypot(...vector); if (!Number.isFinite(magnitude) || !referenceBodyId) throw new Error("无效 Δv 或参考天体"); const direction = magnitude ? unitVector(vector) : [0, 1, 0] as [number, number, number]; s.delta_v_m_s = magnitude; s.direction = { ...s.direction, mode: "frame", frame: "RTN", reference_body_id: referenceBodyId, vector: direction }; },
     setNodeDirection(id, direction) { const s = draft.value.segments.find((s) => s.id === id); if (s) s.direction = clonePlan(direction); },
-    beginGesture() { if (gesture) throw new Error("已有编辑操作进行中"); gestureActive.value = true; gesture = { plan: clonePlan(draft.value), selectedId: selectedSegmentId.value, effective: effectiveTime.value, reference: referenceBodyId.value, mode: mode.value, replace: replaceActive.value, samples: samples.value, horizon: horizon.value }; },
-    cancelGesture() { if (gesture) { draft.value = gesture.plan; selectedSegmentId.value = gesture.selectedId; effectiveTime.value = gesture.effective; referenceBodyId.value = gesture.reference; mode.value = gesture.mode; replaceActive.value = gesture.replace; samples.value = gesture.samples; horizon.value = gesture.horizon; } gesture = null; gestureActive.value = false; queuePreview(true); },
-    endGesture() { gesture = null; gestureActive.value = false; queuePreview(true); },
+    beginGesture() {
+      if (gesture) throw new Error("已有编辑操作进行中");
+      generation++; gestureActive.value = true; feedback();
+      gesture = { plan: clonePlan(draft.value), selectedId: selectedSegmentId.value, effective: effectiveTime.value, reference: referenceBodyId.value, mode: mode.value, replace: replaceActive.value, samples: samples.value, horizon: horizon.value, display: displayPreview.value };
+    },
+    cancelGesture() {
+      generation++; stopScheduling();
+      const canceled = gesture;
+      if (canceled) {
+        draft.value = canceled.plan; selectedSegmentId.value = canceled.selectedId; effectiveTime.value = canceled.effective;
+        referenceBodyId.value = canceled.reference; mode.value = canceled.mode; replaceActive.value = canceled.replace;
+        samples.value = canceled.samples; horizon.value = canceled.horizon;
+      }
+      clearPreview(false); displayPreview.value = canceled?.display || null; previousDisplayPreview.value = null;
+      displayedRevision = -1; displayedCoverage = -Infinity;
+      gesture = null; gestureActive.value = false; feedback(); queuePreview(true);
+    },
+    endGesture() { gesture = null; gestureActive.value = false; feedback(); queuePreview(true); },
     preview: requestPreview, confirm,
     abort() { send("maneuver.abort"); },
   };
@@ -269,18 +385,22 @@ export const useManeuversStore = defineStore("maneuvers", () => {
     const ids = [segment?.direction.reference_body_id, viewReferenceBodyId.value, autoBody?.bodyId || autoBody?.id];
     referenceBodyId.value = ids.find((id) => id && id !== draft.value.body_id && stream.catalog.some((b) => (b.bodyId || b.id) === id)) || "";
   }
-  function interactionSnapshot(): ManeuverInteractionSnapshot {
-    return clonePlan({ ...editor.snapshot(), version: 0, online: stream.isConnected, gestureOwner: "", visual: visual.value,
+  function interactionRenderSnapshot(): ManeuverInteractionSnapshot {
+    return { schema: "cde2.maneuver-editor.v1", plan: clonePlan(draft.value), effectiveTimeS: effectiveTime.value,
+      selectedSegmentId: selectedSegmentId.value, nodes: nodes.value, preview: preview.value, canConfirm: canConfirm.value, error: error.value,
+      version: 0, online: stream.isConnected, gestureOwner: "", visual: visual.value,
       mode: mode.value, replaceActive: replaceActive.value, referenceBodyId: referenceBodyId.value, viewReferenceBodyId: viewReferenceBodyId.value,
       reference: reference.value, referenceFresh: referenceSignature.value === referenceKey.value,
-      displayPreview: displayPreview.value, previewStale: !preview.value, canPreview: canPreview.value, planningReady: canPlan.value,
+      displayPreview: displayPreview.value, previousDisplayPreview: previousDisplayPreview.value, predictionFeedback: predictionFeedback.value,
+      previewStale: !preview.value, canPreview: canPreview.value, planningReady: canPlan.value,
       busy: busy.value, awaitingPause: awaitingPause.value, runtimeTime: runtimeTime.value, instanceId: instanceId.value,
-      contextRevision: contextRevision.value, capabilities: capabilities.value, samples: samples.value, horizon: horizon.value,
+      contextRevision: contextRevision.value, capabilities: clonePlan(capabilities.value), samples: samples.value, horizon: horizon.value,
       metersToRaw: Number(stream.tableFrame.streamInfo.position_scale ?? 1)/Number(capabilities.value.meters_per_unit ?? 1),
       targets: targets.value.map((b) => ({ id: b.bodyId || b.id, label: b.id })),
-      bodies: stream.catalog.map((b) => ({ id: b.bodyId || b.id, label: b.id })), currentCraft: currentCraft.value || null,
-      active: !!active.value, notice: notice.value, savedPlans: savedPlans.value });
+      bodies: stream.catalog.map((b) => ({ id: b.bodyId || b.id, label: b.id })), currentCraft: currentCraft.value ? clonePlan(currentCraft.value) : null,
+      active: !!active.value, notice: notice.value, savedPlans: clonePlan(savedPlans.value) };
   }
+  function interactionSnapshot(): ManeuverInteractionSnapshot { return clonePlan(interactionRenderSnapshot()); }
   function applyEdit(command: ManeuverEditCommand): unknown {
     if (!["begin","end","cancel"].includes(command.op)) error.value = "";
     if (visual.value && ["add","time","delta","segment","convert"].includes(command.op) && !canPlan.value)
@@ -330,7 +450,7 @@ export const useManeuversStore = defineStore("maneuvers", () => {
         if (p.horizon !== undefined) horizon.value = p.horizon;
         break;
       }
-      case "visual": visual.value = command.enabled; if (command.enabled) { if (!authoredPlan && !active.value) newDraft(true); stream.setManeuverPreview(null); chooseReference(); if (mode.value === "paused") pauseAndPlan(); else pump(); } break;
+      case "visual": visual.value = command.enabled; if (command.enabled) { if (!authoredPlan && !active.value) newDraft(true); stream.setManeuverPreview(null); chooseReference(); if (mode.value === "paused") pauseAndPlan(); else pump(); } else { generation++; stopScheduling(); clearPreview(false); feedback({ phase: "idle" }); } break;
       case "new": newDraft(command.empty ?? visual.value); chooseReference(); break;
       case "focus": useFocus(); chooseReference(); break;
       case "pause": pauseAndPlan(); break;
@@ -352,7 +472,7 @@ export const useManeuversStore = defineStore("maneuvers", () => {
   }
   return { draft, selectedSegmentId, selectedSegment, effectiveTime, mode, replaceActive, samples, horizon, error, notice, busy, awaitingPause,
     capabilities, instanceId, runtimeTime, targets, currentCraft, active, preview, nodes, canPreview, canConfirm, savedPlans, selectedSavedId,
-    editor, interactionSnapshot, applyEdit, visual, bindTarget, useFocus, pauseAndPlan, requestPreview, confirm, editRemaining, newDraft, importPlan,
+    editor, interactionSnapshot, interactionRenderSnapshot, applyEdit, visual, bindTarget, useFocus, pauseAndPlan, requestPreview, confirm, editRemaining, newDraft, importPlan,
     save: () => send("maneuver.save", { plan: clonePlan(draft.value) }), listSaved: () => send("maneuver.list"),
     loadSaved: () => send("maneuver.load", { plan_id: selectedSavedId.value }) };
 });

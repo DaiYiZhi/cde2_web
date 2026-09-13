@@ -39,7 +39,7 @@
       </fieldset>
       <div v-else class="muted">空草稿：点击轨道添加节点，或添加机动段。</div>
       <div class="form-grid"><label class="field"><span>预览时长 s</span><NumericInput :model-value="m.horizon" @update:model-value="settings({horizon:$event})" min="0" step="any" /></label><label class="field"><span>预览采样数</span><NumericInput :model-value="m.samples" @update:model-value="settings({samples:$event})" min="2" max="8192" step="1" /></label></div>
-      <div v-if="m.displayPreview" class="preview-summary">{{ m.previewStale ? '待更新 · ' : '' }}预览包含 {{ m.nodes.length }} 个机动节点 · 结束燃料 {{ formatNumber(previewFuel,5) }} kg</div>
+      <div v-if="m.displayPreview" class="preview-summary">{{ predictionLabel }} · {{ predictionCoverage }} · 该时刻剩余燃料 {{ formatNumber(previewFuel,5) }} kg</div>
       <details><summary>保存与装载方案</summary><div class="button-row"><button type="button" @click="run({op:'save'})" :disabled="!s">保存到数据目录</button><button type="button" @click="run({op:'list'})">刷新列表</button><button type="button" @click="download" :disabled="!s">导出 JSON</button><label class="import-label">导入 JSON<input type="file" accept="application/json,.json" @change="upload" /></label></div>
         <div class="button-row"><select aria-label="已保存方案" v-model="selectedSavedId"><option value="">选择已保存方案</option><option v-for="plan in m.savedPlans" :key="plan.id" :value="plan.id">{{ plan.name }} · v{{ plan.revision }}</option></select><button type="button" @click="run({op:'load',id:selectedSavedId})" :disabled="!selectedSavedId">装载草稿</button></div>
       </details>
@@ -57,7 +57,7 @@ import type { ManeuverDirection, ManeuverSegment, ManeuverEditCommand, Direction
 import { useManeuverUi } from "./useManeuverUi";
 import NumericInput from "./NumericInput.vue";
 import ManeuverCurveEditor from "./ManeuverCurveEditor.vue";
-const {interaction,locked,editingLocation,run,focus,blur,key} = useManeuverUi();
+const {interaction,locked,editingLocation,predictionLabel,predictionCoverage,run,focus,blur,key} = useManeuverUi();
 const m = computed(() => interaction.state);
 const s = computed(() => m.value.plan.segments.find((segment) => segment.id === m.value.selectedSegmentId));
 const selectedSavedId = ref("");
