@@ -55,7 +55,9 @@ def attach_rail_flight(runtime: Any, bodies: list[dict]) -> None:
         return runtime.table.sample(t)[table_indices[body_id]] if body_id in table_indices else None
 
     old = getattr(args, "_maneuver_flight", None)
-    flight = FlightDynamics(runtime.sim, units, {}, external_state=external, gravity=runtime._additional_forces)
+    native = runtime.native
+    flight = FlightDynamics(runtime.sim, units, {}, external_state=native.external_state if native else external,
+                            gravity=None if native else runtime._additional_forces, native=native)
     if old is not None:
         flight.crafts = old.crafts
         flight.executions = old.executions

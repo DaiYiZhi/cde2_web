@@ -1111,6 +1111,24 @@ def _first_party_python_sources(root: Path) -> list[Path]:
     return sorted(set(path.resolve() for path in sources if path.is_file()))
 
 
+def flight_build_dir(root: Path, config: str) -> Path:
+    return root / "temp" / "build" / "linux" / "flight-core-v1" / config
+
+
+def build_flight_core(root: Path, config: str) -> Path:
+    directory = flight_build_dir(root, config)
+    cmake = _tool("cmake")
+    run_checked([cmake, "-S", str(root / "src/native/jolt_consumer/flight_core"),
+                 "-B", str(directory), "-G", "Ninja", f"-DCMAKE_BUILD_TYPE={config}"],
+                root=root, label="configure C++ flight core")
+    run_checked([cmake, "--build", str(directory), "--target", "cde2_flight_core", "--parallel"],
+                root=root, label="build C++ flight core")
+    result = directory / "libcde2_flight_core.so"
+    if not result.is_file():
+        raise DevError(f"C++ flight core was not produced: {result}")
+    return result
+
+
 def _dev_env(root: Path, config: str, *, jolt: Path | None = None) -> dict[str, str]:
     env = os.environ.copy()
     pycache = root / "temp" / "pycache"
@@ -1120,6 +1138,7 @@ def _dev_env(root: Path, config: str, *, jolt: Path | None = None) -> dict[str, 
     if consumer is not None and consumer.is_file():
         env["CDE2_JOLT_CONSUMER"] = str(consumer.resolve())
         env["CDE2_JOLT_EXECUTABLE"] = str(consumer.resolve())
+        env["CDE2_FLIGHT_CORE"] = str(consumer.parent.parent / "flight" / "libcde2_flight_core.so")
     else:
         env.pop("CDE2_JOLT_CONSUMER", None)
         env.pop("CDE2_JOLT_EXECUTABLE", None)
@@ -1319,6 +1338,7 @@ def command_build(
     artifact_root = root / "temp" / "artifacts" / config / artifact_version
     frontend_artifact = artifact_root / "frontend"
     jolt_artifact = artifact_root / "jolt" / "JoltConsumer"
+    flight_artifact = artifact_root / "flight" / "libcde2_flight_core.so"
 
     # Build owns compilation and strict static analysis, but deliberately does
     # not own dependency bootstrap or the test suite.  Keep these probes in the
@@ -1330,6 +1350,9 @@ def command_build(
     canonical_jolt = build_jolt(root, config)
     jolt_artifact.parent.mkdir(parents=True, exist_ok=True)
     shutil.copy2(canonical_jolt, jolt_artifact)
+    canonical_flight = build_flight_core(root, config)
+    flight_artifact.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(canonical_flight, flight_artifact)
 
     try:
         from tools.runtime.install_payload import assemble, verify_manifest
@@ -1339,6 +1362,7 @@ def command_build(
             destination_root=wsl_install_root(),
             frontend=frontend_artifact,
             jolt=jolt_artifact,
+            flight_core=flight_artifact,
             runtime_digest=runtime_digest,
             source_digest=source_digest,
             runtime_input_digest=runtime_input_digest,
@@ -1381,6 +1405,7 @@ def command_build(
         "artifacts": {
             "frontend": _directory_artifact(frontend_artifact, root),
             "jolt": _artifact_file(jolt_artifact, root),
+            "flight": _artifact_file(flight_artifact, root),
         },
         "verification": {"status": "not-run"},
     }
@@ -1496,6 +1521,12 @@ def verify_build(
             raise DevError(f"frontend artifact hash/path does not match build manifest: {frontend_path}")
         if not jolt_path.is_file() or _artifact_file(jolt_path, root) != jolt:
             raise DevError(f"Jolt artifact hash/path does not match build manifest: {jolt_path}")
+        flight = artifacts.get("flight")
+        if not isinstance(flight, dict):
+            raise DevError(f"build manifest C++ flight entry is invalid: {manifest_path}")
+        flight_path = _manifest_artifact_path(root, flight.get("path"), "flight")
+        if not flight_path.is_file() or _artifact_file(flight_path, root) != flight:
+            raise DevError(f"C++ flight artifact hash/path does not match build manifest: {flight_path}")
 
     installation_value = runtime.get("installation")
     if installation_value != f"{config}/{runtime_digest}":
@@ -1551,12 +1582,13 @@ def execute_in_workspace(root: Path, arguments: Sequence[str]) -> None:
     run_checked(forwarded, root=root, label="workspace command")
 
 
-def frontend_test(root: Path) -> None:
+def frontend_test(root: Path, *, env: dict[str, str] | None = None) -> None:
     frontend_root = root / "src" / "frontend"
     run_checked(
         [_npm(), "run", "test:frontend"],
         root=frontend_root,
         label="frontend Playwright tests",
+        env=env,
     )
 
 
@@ -1638,7 +1670,7 @@ def command_test(
             run_python_test(root, path, config, jolt=consumer)
         print("[dev] quick checks completed")
         return
-    frontend_test(root)
+    frontend_test(root, env=_dev_env(root, config, jolt=consumer))
     if full:
         if not consumer.is_file():
             raise DevError(f"full tests require JoltConsumer; run build first ({consumer})")

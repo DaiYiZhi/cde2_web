@@ -498,7 +498,11 @@ class RailDrivenReboundRuntime:
         for body in dynamic_bodies:
             x, y, z, vx, vy, vz = dynamic_state_at(body, t)
             self.sim.add(m=0.0, x=x, y=y, z=z, vx=vx, vy=vy, vz=vz)
-        if self.G is not None and self.G > 0.0 and self.sources:
+        from cde2.maneuvers.native import NativeContext, enabled
+        self.native = NativeContext(self.sim) if enabled() else None
+        if self.native is not None:
+            self.native.configure_rail(table, self.G, self.sources, self.softening)
+        elif self.G is not None and self.G > 0.0 and self.sources:
             self.sim.additional_forces = self._additional_forces
         self.flight = None
         attach_rail_flight(self, dynamic_bodies)
@@ -540,7 +544,12 @@ class RailDrivenReboundRuntime:
         if self.flight is not None:
             self.flight.advance(target)
         elif target != float(self.sim.t):
+            if self.native is not None:
+                self.native.bind()
+                self.native.error(clear=True)
             self.sim.integrate(target)
+            if self.native is not None and self.native.error():
+                raise ValueError("Non-finite Rail state or acceleration")
 
     def write_back(self, dynamic_bodies: list[dict[str, Any]], t: float) -> None:
         for body, p in zip(dynamic_bodies, self.sim.particles):

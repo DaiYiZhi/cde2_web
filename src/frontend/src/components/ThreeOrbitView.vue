@@ -231,9 +231,30 @@ function ensureLine(map: Map<string, THREE.Line>, key: string, group: string, op
 }
 
 function updateLine(line: THREE.Line, points: Float32Array): void {
-  line.geometry.setAttribute("position", new THREE.BufferAttribute(points, 3));
-  line.geometry.setDrawRange(0, points.length / 3);
-  line.geometry.computeBoundingSphere();
+  const count = points.length / 3;
+  let geometry = line.geometry;
+  let position = geometry.getAttribute("position") as THREE.BufferAttribute | undefined;
+  if (!position || position.count < count) {
+    // Three disposes attributes attached to a geometry, not attributes that
+    // were replaced earlier. Dispose before growing so the old GPU buffer and
+    // VAO are released; reuse capacity for ordinary updates and shorter trails.
+    geometry.dispose();
+    geometry = new THREE.BufferGeometry();
+    const capacity = 2 ** Math.ceil(Math.log2(Math.max(2, count)));
+    position = new THREE.BufferAttribute(new Float32Array(capacity * 3), 3);
+    position.setUsage(THREE.DynamicDrawUsage);
+    geometry.setAttribute("position", position);
+    line.geometry = geometry;
+  }
+  position.set(points);
+  position.clearUpdateRanges();
+  if (points.length) position.addUpdateRange(0, points.length);
+  position.needsUpdate = true;
+  geometry.setDrawRange(0, count);
+  // Bounding only the live prefix excludes unused/stale capacity after a trim.
+  geometry.boundingBox ??= new THREE.Box3();
+  geometry.boundingSphere ??= new THREE.Sphere();
+  geometry.boundingBox.setFromArray(points).getBoundingSphere(geometry.boundingSphere);
 }
 
 function updateMeshes(frame: ViewerFrame, preview: boolean): void {

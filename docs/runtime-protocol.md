@@ -131,6 +131,36 @@ contact/collision detection. Production events must not be inferred in Python
 or the Dashboard from distance thresholds, orbit crossings, table state, or a
 REBOUND-only callback.
 
+### Dashboard delivery under load
+
+Each browser has one WebSocket sender and a bounded outbox, including the
+feed-thread handoff. Unsent `state`, `maneuver_state`, and text/binary
+`future_trails` snapshots are replaced by the latest of the same kind between
+ordering barriers. A slow browser therefore may omit intermediate visual
+samples; simulation integration, fuel accounting and executed maneuver history
+are unaffected. Init, seek, maneuver events, command results and acknowledgments
+retain their ordering and are never silently coalesced.
+
+The outbox permits at most 256 messages and 64 MiB of encoded payload per
+client, plus its single in-flight message. A send stalled for 10 seconds or an
+outbox overflow closes that client with WebSocket code 1013; reconnect obtains
+the latest cached snapshot. Clients have independent senders. Init clears old
+state/prediction caches so reconnect cannot combine two stream generations.
+
+Trajectory geometry reuses GPU buffer capacity. Growing a trail disposes the
+old geometry before allocating the replacement; clearing/removing a trail
+disposes its current geometry. Updating a BufferAttribute must not abandon an
+older allocation on every frame.
+
+Regression coverage is in `tests/unit/test_dashboard_delivery.py` (blocked
+client, high-rate feed, ordering, binary predictions, reconnect and queue/send
+limits) and `tests/frontend/dashboard.spec.ts` (actual WebGL allocations).
+The managed-WSL diagnostic `tools/benchmarks/dashboard_soak.py` accepts explicit
+`--rail`, `--flight-core` and `--output` paths and reports separate windows of
+Rail/enrichment/JSON timings and RSS. It reads the selected Rail without
+adopting it or changing runtime configuration; it does not model a live dynamic
+spacecraft, GPU, or browser queues.
+
 The current demo proves binary producer/Jolt readiness and logs versioned Jolt
 collision events in Jolt/Operator logs. Those events are not yet forwarded to
 the Dashboard event feed. This is a documented limitation, not a readiness

@@ -7,6 +7,8 @@ import json
 import math
 import os
 import threading
+from collections import OrderedDict
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable
 
@@ -15,6 +17,73 @@ from aiohttp import web, WSMsgType
 from cde2.runtime.paths import runtime_paths
 
 PATHS = runtime_paths()
+
+# Bounds apply before scheduling work on the event loop, as well as while a
+# socket is blocked. Events/command results are never silently discarded.
+MAX_PENDING_MESSAGES = 256
+MAX_PENDING_BYTES = 64 * 1024 * 1024
+SEND_TIMEOUT_SECONDS = 10.0
+_TELEMETRY = frozenset({"state", "maneuver_state", "future_trails"})
+
+
+@dataclass(frozen=True, slots=True)
+class _Message:
+    payload: str | bytes
+    key: str | None
+    size: int
+
+    @classmethod
+    def create(cls, payload: str | bytes, kind: str = "") -> _Message:
+        return cls(payload, kind if kind in _TELEMETRY else None,
+                   len(payload.encode("utf-8")) if isinstance(payload, str) else len(payload))
+
+
+class _Outbox:
+    """Latest telemetry between reliable ordering barriers; guarded by server lock."""
+    def __init__(self) -> None:
+        self.messages: OrderedDict[int, _Message] = OrderedDict()
+        self.latest: dict[str, int] = {}
+        self.sequence = 0
+        self.size = 0
+        self.overflow = False
+
+    def push(self, message: _Message) -> None:
+        if self.overflow:
+            return
+        if message.key is None:
+            # Never coalesce across init, seek, maneuver events or command results.
+            self.latest.clear()
+        elif message.key in self.latest:
+            previous = self.messages.pop(self.latest.pop(message.key))
+            self.size -= previous.size
+        if len(self.messages) >= MAX_PENDING_MESSAGES or self.size + message.size > MAX_PENDING_BYTES:
+            self.overflow = True
+            self.messages.clear()
+            self.latest.clear()
+            self.size = 0
+            return
+        self.sequence += 1
+        self.messages[self.sequence] = message
+        self.size += message.size
+        if message.key is not None:
+            self.latest[message.key] = self.sequence
+
+    def pop(self) -> _Message | None:
+        if not self.messages:
+            return None
+        sequence, message = self.messages.popitem(last=False)
+        self.size -= message.size
+        if message.key is not None and self.latest.get(message.key) == sequence:
+            del self.latest[message.key]
+        return message
+
+
+@dataclass(slots=True)
+class _Client:
+    outbox: _Outbox = field(default_factory=_Outbox)
+    wake: asyncio.Event = field(default_factory=asyncio.Event)
+    active: bool = False
+    task: asyncio.Task | None = None
 
 
 def _static_directory() -> Path:
@@ -60,11 +129,14 @@ class DashboardServer:
         self.command_handler = command_handler
         self._static_dir: Path | None = None
         self.clients: set[web.WebSocketResponse] = set()
+        self._client_state: dict[web.WebSocketResponse, _Client] = {}
+        self._lock = threading.Lock()
         self._last_init: str | None = None
         self._last_state: str | None = None
         self._last_future: str | None = None
         self._last_future_binary: bytes | None = None
         self._last_runtime_timing: str | None = None
+        self._last_maneuver_state: str | None = None
         self._app: web.Application | None = None
         self._runner: web.AppRunner | None = None
         self._loop: asyncio.AbstractEventLoop | None = None
@@ -77,69 +149,88 @@ class DashboardServer:
         self._thread.start()
 
     def broadcast(self, data: dict[str, Any] | bytes) -> None:
-        if isinstance(data, bytes):
-            self._last_future_binary = data
-            self._last_future = None
-            if self._loop is None or not self.clients:
-                return
-            asyncio.run_coroutine_threadsafe(self._do_broadcast_binary(data), self._loop)
-            return
-        text = json.dumps(_json_safe(data), ensure_ascii=False, allow_nan=False)
-        if data.get("type") == "init":
-            self._last_init = text
-        elif data.get("type") == "state":
-            self._last_state = text
-        elif data.get("type") == "future_trails":
-            self._last_future = text
-            self._last_future_binary = None
-        elif data.get("type") == "runtime_timing":
-            self._last_runtime_timing = text
-        if self._loop is None:
-            return
-        if not self.clients:
-            return
-        asyncio.run_coroutine_threadsafe(self._do_broadcast(text), self._loop)
+        binary = isinstance(data, bytes)
+        kind = "future_trails" if binary else data.get("type", "")
+        payload = data if binary else json.dumps(_json_safe(data), ensure_ascii=False, allow_nan=False)
+        message = _Message.create(payload, kind)
+        with self._lock:
+            if kind == "init":
+                self._last_init = payload
+                self._last_state = self._last_maneuver_state = None
+                self._last_future = self._last_future_binary = None
+            elif kind == "state":
+                self._last_state = payload
+            elif kind == "future_trails":
+                self._last_future_binary = payload if binary else None
+                self._last_future = None if binary else payload
+            elif kind == "runtime_timing":
+                self._last_runtime_timing = payload
+            elif kind == "maneuver_state":
+                self._last_maneuver_state = payload
+            elif kind == "runtime_seek" and data.get("ok"):
+                self._last_future = self._last_future_binary = None
+            for client in self._client_state.values():
+                self._enqueue(client, message)
 
     def set_command_handler(self, command_handler: Callable[[dict[str, Any]], bool] | None) -> None:
         self.command_handler = command_handler
 
     # ---- internals ----
 
-    async def _do_broadcast(self, text: str) -> None:
-        dead: list[web.WebSocketResponse] = []
-        for ws in self.clients:
-            try:
-                await ws.send_str(text)
-            except Exception:
-                dead.append(ws)
-        for ws in dead:
-            self.clients.discard(ws)
+    def _enqueue(self, client: _Client, message: _Message) -> None:
+        """Called under _lock; at most one wake callback per active sender."""
+        client.outbox.push(message)
+        if not client.active and self._loop is not None:
+            client.active = True
+            self._loop.call_soon_threadsafe(client.wake.set)
 
-    async def _do_broadcast_binary(self, payload: bytes) -> None:
-        dead: list[web.WebSocketResponse] = []
-        for ws in self.clients:
-            try:
-                await ws.send_bytes(payload)
-            except Exception:
-                dead.append(ws)
-        for ws in dead:
-            self.clients.discard(ws)
+    async def _send_client(self, ws: web.WebSocketResponse, client: _Client) -> None:
+        close_code = 1000
+        reason = b""
+        try:
+            while True:
+                await client.wake.wait()
+                with self._lock:
+                    if client.outbox.overflow:
+                        close_code, reason = 1013, b"Dashboard client backlog exceeded; reconnect for latest state"
+                        break
+                    message = client.outbox.pop()
+                    if message is None:
+                        client.active = False
+                        client.wake.clear()
+                        continue
+                # One writer per client, including initial snapshots and acks.
+                # Slow clients cannot stall another client's writer or the feed.
+                async with asyncio.timeout(SEND_TIMEOUT_SECONDS):
+                    if isinstance(message.payload, bytes):
+                        await ws.send_bytes(message.payload)
+                    else:
+                        await ws.send_str(message.payload)
+        except TimeoutError:
+            close_code, reason = 1013, b"Dashboard client send timed out; reconnect for latest state"
+        except (ConnectionError, RuntimeError):
+            pass
+        finally:
+            with self._lock:
+                self.clients.discard(ws)
+                self._client_state.pop(ws, None)
+            await ws.close(code=close_code, message=reason)
 
     async def _ws_handler(self, request: web.Request) -> web.WebSocketResponse:
-        ws = web.WebSocketResponse()
+        ws = web.WebSocketResponse(timeout=2.0)
         await ws.prepare(request)
-        self.clients.add(ws)
-        # Send cached state to new client
-        if self._last_init:
-            await ws.send_str(self._last_init)
-        if self._last_state:
-            await ws.send_str(self._last_state)
-        if self._last_runtime_timing:
-            await ws.send_str(self._last_runtime_timing)
-        if self._last_future_binary:
-            await ws.send_bytes(self._last_future_binary)
-        elif self._last_future:
-            await ws.send_str(self._last_future)
+        client = _Client()
+        with self._lock:
+            # Registration and snapshot form one boundary with feed broadcasts.
+            self.clients.add(ws)
+            self._client_state[ws] = client
+            for payload, kind in ((self._last_init, "init"), (self._last_state, "state"),
+                                  (self._last_runtime_timing, "runtime_timing"),
+                                  (self._last_maneuver_state, "maneuver_state"),
+                                  (self._last_future_binary or self._last_future, "future_trails")):
+                if payload is not None:
+                    self._enqueue(client, _Message.create(payload, kind))
+        client.task = asyncio.create_task(self._send_client(ws, client), name="dashboard-sender")
         try:
             async for msg in ws:
                 if msg.type == WSMsgType.TEXT:
@@ -148,7 +239,11 @@ class DashboardServer:
                 if msg.type == WSMsgType.ERROR:
                     break
         finally:
-            self.clients.discard(ws)
+            with self._lock:
+                self.clients.discard(ws)
+                self._client_state.pop(ws, None)
+            client.task.cancel()
+            await asyncio.gather(client.task, return_exceptions=True)
         return ws
 
     async def _handle_client_message(self, ws: web.WebSocketResponse, text: str) -> None:
@@ -175,7 +270,11 @@ class DashboardServer:
         }
         if error:
             response["error"] = error
-        await ws.send_str(json.dumps(_json_safe(response), ensure_ascii=False, allow_nan=False))
+        message = _Message.create(json.dumps(_json_safe(response), ensure_ascii=False, allow_nan=False))
+        with self._lock:
+            client = self._client_state.get(ws)
+            if client is not None:
+                self._enqueue(client, message)
 
     def _run(self) -> None:
         self._loop = asyncio.new_event_loop()

@@ -137,7 +137,14 @@ def restore(snapshot: dict[str, Any], cache: PredictionCache | None = None,
                         p.az += dz*factor
             if timings is not None:
                 timings["gravity_callback"] += (time.perf_counter()-began)*1000
-    flight = FlightDynamics(sim, snapshot["units"], dict(snapshot["body_indices"]), external_state=external, gravity=gravity)
+    from .native import NativeContext, enabled
+    native = None
+    if table is not None and enabled():
+        native = NativeContext(sim)
+        native.configure_rail(table, g, sources, softening)
+        external, gravity = native.external_state, None
+    flight = FlightDynamics(sim, snapshot["units"], dict(snapshot["body_indices"]),
+                            external_state=external, gravity=gravity, native=native)
     flight.crafts = copy.deepcopy(snapshot["crafts"])
     flight.executions = copy.deepcopy(snapshot["executions"])
     flight.replacements = copy.deepcopy(snapshot["replacements"])
@@ -202,6 +209,8 @@ def calculate(snapshot: dict[str, Any], request: dict[str, Any], *, cache: Predi
         body_ids = required if reference or interactive else list(dict.fromkeys([*snapshot.get("render_indices", flight.body_indices), *required]))
         tracks: dict[str, list] = {body_id: [] for body_id in body_ids}
         velocities: dict[str, list] = {body_id: [] for body_id in required}
+        from .native import NativeSampler
+        sampler = NativeSampler(flight, body_ids) if flight.native is not None else None
         times: list[float] = []
         budget_s = min(.5, max(.01, float(request.get("work_budget_ms", 150))/1000)) if interactive else math.inf
         last_progress = time.perf_counter()
@@ -214,8 +223,9 @@ def calculate(snapshot: dict[str, Any], request: dict[str, Any], *, cache: Predi
         def sample(t: float) -> None:
             sampling = time.perf_counter()
             times.append(t)
-            for body_id, points in tracks.items():
-                position, velocity = flight.state(body_id, t)
+            rows = sampler.sample() if sampler is not None else None
+            for j, (body_id, points) in enumerate(tracks.items()):
+                position, velocity = (rows[j, :3].tolist(), rows[j, 3:].tolist()) if rows is not None else flight.state(body_id, t)
                 points.append(list(position))
                 if body_id in velocities:
                     velocities[body_id].append(list(velocity))
@@ -277,7 +287,9 @@ def calculate(snapshot: dict[str, Any], request: dict[str, Any], *, cache: Predi
                 chosen = [candidates[min(len(candidates)-1, int(i*len(candidates)/remaining))]
                           for i in range(remaining)] if remaining and candidates else []
                 output_times = sorted(events | set(chosen))
-        for i, t in enumerate(output_times):
+        i = 0
+        while i < len(output_times):
+            t = output_times[i]
             # Low requested sample counts must not turn an interactive job into
             # one unbounded coast. Wall budgets remain cooperative at accepted
             # IAS15 boundaries; the supervisor handles a native call that stalls.
@@ -288,6 +300,29 @@ def calculate(snapshot: dict[str, Any], request: dict[str, Any], *, cache: Predi
                     return packet(False)
             advance(t)
             sample(t)
+            if sampler is not None and not interactive:
+                # Only batch times strictly before the next event. Python owns
+                # revision/node/history admission; all IAS15 output stops retain
+                # exact_finish_time. A failed step falls back to normal advance
+                # so per-craft abort and recovery keep their existing semantics.
+                boundary = flight._next_boundary(math.inf)
+                stop = i+1
+                while stop < min(len(output_times), i+8) and output_times[stop] < boundary:
+                    stop += 1
+                if stop > i+1:
+                    integration = time.perf_counter()
+                    rows, _code = sampler.batch(output_times[i+1:stop])
+                    timings["integration"] += (time.perf_counter()-integration)*1000
+                    flight._due()
+                    sampling = time.perf_counter()
+                    count = len(rows)
+                    times.extend(output_times[i+1:i+1+count])
+                    for j, body_id in enumerate(body_ids):
+                        tracks[body_id].extend(rows[:, j, :3].tolist())
+                        if body_id in velocities:
+                            velocities[body_id].extend(rows[:, j, 3:].tolist())
+                    timings["sampling"] += (time.perf_counter()-sampling)*1000
+                    i += count
             if len(times) >= 2 and i < len(output_times)-1:
                 current = time.perf_counter()
                 if interactive and current-began >= budget_s:
@@ -297,6 +332,7 @@ def calculate(snapshot: dict[str, Any], request: dict[str, Any], *, cache: Predi
                 if progress_enabled and on_progress is not None and current-last_progress >= .05:
                     on_progress(packet(False))
                     last_progress = current
+            i += 1
         return packet(True)
     finally:
         if table is not None and cache is None:
@@ -384,10 +420,10 @@ class _ResultMailbox:
 
 
 class PredictionWorker:
-    def __init__(self) -> None:
+    def __init__(self, *, name: str = "cde2-prediction") -> None:
         context = mp.get_context("spawn")
         self.connection, writer = context.Pipe()
-        self.process = context.Process(target=_child, args=(writer,), name="cde2-prediction", daemon=True)
+        self.process = context.Process(target=_child, args=(writer,), name=name, daemon=True)
         self.process.start()
         writer.close()
         self.closed = False

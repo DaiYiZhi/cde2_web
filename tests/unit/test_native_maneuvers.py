@@ -666,6 +666,19 @@ def test_native_future_obeys_total_point_budget_without_removing_gravity_bodies(
         packet = future.pop_ready(wait=True)
         assert sum(len(trail["points"]) for trail in packet["trails"]) <= 3
         assert runtime.sim.N == 10 and runtime.sim.t == 0
+        worker = future.worker
+        assert future.request(service, SimpleNamespace(position_scale=1, future_samples=20, future_max_points=200, future_horizon=10))
+        assert future.pop_ready(wait=True) is not None
+        assert future.worker is worker
+        # Background death must not affect the authority or its editor worker.
+        worker.process.kill()
+        worker.process.join(timeout=3)
+        assert future.request(service, SimpleNamespace(position_scale=1, future_samples=20, future_max_points=200, future_horizon=10))
+        assert future.pop_ready(wait=True) is None
+        assert worker.closed and runtime.sim.t == 0
+        assert future.request(service, SimpleNamespace(position_scale=1, future_samples=20, future_max_points=200, future_horizon=10))
+        assert future.pop_ready(wait=True) is not None
+        assert future.worker is not worker
     finally:
         future.close()
         service.close()

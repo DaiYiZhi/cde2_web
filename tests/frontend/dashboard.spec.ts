@@ -137,6 +137,48 @@ async function viewerApplyCount(page: Page): Promise<number> {
   return Number(await page.getByTestId("three-viewer").getAttribute("data-apply-count"));
 }
 
+test("repeated trajectory updates release or reuse WebGL buffers", async ({ page }) => {
+  await page.addInitScript(() => {
+    const stats = { created: 0, deleted: 0 };
+    (window as any).__trajectoryBuffers = stats;
+    const proto = WebGL2RenderingContext.prototype;
+    const create = proto.createBuffer;
+    const remove = proto.deleteBuffer;
+    proto.createBuffer = function () { stats.created += 1; return create.call(this); };
+    proto.deleteBuffer = function (buffer) { if (buffer) stats.deleted += 1; remove.call(this, buffer); };
+  });
+  const mock = await seedDashboard(page);
+  const sample = () => page.evaluate(() => {
+    const stats = (window as any).__trajectoryBuffers;
+    return { ...stats, live: stats.created - stats.deleted } as { created: number; deleted: number; live: number };
+  });
+  const update = async (iteration: number, count: number) => {
+    const before = await viewerApplyCount(page);
+    mock.send({ type: "future_trails", t: iteration, t0: iteration, horizon: 3600, dt: 60,
+      trails: [{ idx: 1, points: Array.from({ length: count }, (_, i) => [iteration + i * 60, i * 1000, -1.23456789e8 + i * 1000, 0]) }] });
+    await expect.poll(() => viewerApplyCount(page)).toBeGreaterThan(before);
+    await page.evaluate(() => new Promise<void>((resolve) => requestAnimationFrame(() => requestAnimationFrame(() => resolve()))));
+  };
+  await update(0, 64);
+  // Grid creation is deferred by the viewer's redraw timer. Include those
+  // initial buffers in the warm baseline before measuring trajectory churn.
+  await page.waitForTimeout(200);
+  const warm = await sample();
+  expect(warm.created).toBeGreaterThan(0);
+  for (let i = 1; i <= 30; i += 1) await update(i, 64);
+  const stable = await sample();
+  expect(stable.live - warm.live).toBeLessThanOrEqual(4);
+  expect(stable.created - warm.created).toBeLessThanOrEqual(4);
+  for (let i = 31; i <= 50; i += 1) await update(i, i % 2 ? 129 : 16);
+  const resized = await sample();
+  await test.info().attach("trajectory-buffer-counts", {
+    body: JSON.stringify({ warm, stable, resized }), contentType: "application/json",
+  });
+  expect(resized.live - warm.live).toBeLessThanOrEqual(4);
+  mock.send({ type: "future_trails", trails: [] });
+  await expect.poll(async () => (await sample()).deleted).toBeGreaterThan(stable.deleted);
+});
+
 async function exportWorkerSnapshot(page: Page): Promise<JsonPacket> {
   return page.evaluate(() => new Promise<Record<string, unknown>>((resolve, reject) => {
     const channel = new BroadcastChannel("cde2.dashboard.sync.v1");

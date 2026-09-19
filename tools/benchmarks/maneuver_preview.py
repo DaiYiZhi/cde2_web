@@ -9,6 +9,9 @@ import argparse
 import copy
 import json
 import math
+import hashlib
+import os
+import platform
 import statistics
 import struct
 import tempfile
@@ -152,21 +155,40 @@ def run_case(scratch, name, repeats, *, rail_bodies=0, long=False):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--repeats", type=int, default=20)
+    parser.add_argument("--backend", choices=("python", "native"), default="native")
+    parser.add_argument("--flight-core", type=Path, help="Exact managed shared-library artifact for native diagnostics")
+    parser.add_argument("--summary", action="store_true", help="Print distributions only; retain all runs in the report")
     parser.add_argument("--output", type=Path, help="Optional report path under managed temp/ or an explicit external location")
     args = parser.parse_args()
+    os.environ["CDE2_FLIGHT_BACKEND"] = args.backend
+    if args.flight_core:
+        os.environ["CDE2_FLIGHT_CORE"] = str(args.flight_core.resolve(strict=True))
     if args.repeats < 2:
         parser.error("--repeats must be at least 2")
     with tempfile.TemporaryDirectory(prefix="cde2-preview-benchmark-") as path:
         cases = [run_case(Path(path), "earth", args.repeats),
                  run_case(Path(path), "earth-long-three-nodes", args.repeats, long=True),
                  run_case(Path(path), "rail-32-sources", args.repeats, rail_bodies=32)]
+    root = Path(__file__).resolve().parents[2]
+    inputs = [*sorted((root / "src/cde2/maneuvers").glob("*.py")), root / "src/cde2/streams/rails.py",
+              *sorted((root / "src/native/jolt_consumer/flight_core").glob("*"))]
     report = {"schema": "cde2.maneuver-benchmark.v1", "rebound_version": rebound.__version__, "cases": cases,
+              "backend": args.backend, "python": platform.python_version(), "platform": platform.platform(),
+              "cpu": Path("/proc/cpuinfo").read_text().split("model name", 1)[-1].splitlines()[0].strip().lstrip(":").strip(),
+              "threads": {key: os.environ.get(key) for key in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS")},
+              "code_sha256": {path.relative_to(root).as_posix(): hashlib.sha256(path.read_bytes()).hexdigest()
+                              for path in inputs if path.is_file()},
               "scope": "Isolated prediction service; excludes Dashboard transport, browser input and render. Synthetic Rail fixture."}
     encoded = json.dumps(report, indent=2)
     if args.output:
         args.output.parent.mkdir(parents=True, exist_ok=True)
         args.output.write_text(encoded+"\n", encoding="utf-8")
-    print(encoded)
+    if args.summary:
+        print(json.dumps({"backend": args.backend, "cases": [{"case": c["case"],
+            "interactive": c["interactive"]["warm_completion"], "confirm": c["confirm"]["warm_completion"]}
+            for c in cases]}, indent=2))
+    else:
+        print(encoded)
 
 
 if __name__ == "__main__":

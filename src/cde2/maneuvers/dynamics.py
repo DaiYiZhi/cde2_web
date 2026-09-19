@@ -27,26 +27,46 @@ class Execution:
     applied: set[str] = field(default_factory=set)
     observed: set[str] = field(default_factory=set)
     error: str = ""
+    _compiled: Any = field(default=None, repr=False, compare=False)
+
+    def __getstate__(self):
+        # Native handles are process-local, immutable numeric caches. Never
+        # pickle/deepcopy their pointers into a prediction or rollback snapshot.
+        return {key: value for key, value in self.__dict__.items() if key != "_compiled"}
+
+    def __setstate__(self, state):
+        self.__dict__.update(state)
+        self._compiled = None
 
     def fuel_at(self, t: float, dry: float) -> float:
+        if (self._compiled is not None and self._compiled.plan is self.plan and self._compiled.dry == dry
+                and self._compiled.fuel == self.initial_fuel_kg):
+            return self._compiled.remaining(t-self.start_time_s)
         return self.initial_fuel_kg - self.plan.fuel_used(self.initial_fuel_kg, dry, t-self.start_time_s)
 
     def active(self, t: float) -> Segment | None:
         if self.status not in {"scheduled", "running"}:
             return None
         elapsed = t-self.start_time_s
+        if self._compiled is not None and self._compiled.plan is self.plan:
+            return self._compiled.active(elapsed)
         return next((s for s in self.plan.segments if s.kind == "burn" and s.start_s <= elapsed < s.end_s), None)
 
 
 class FlightDynamics:
     def __init__(self, sim: Any, units: Units, body_indices: dict[str, int], *,
                  external_state: Callable[[str, float], Any] | None = None,
-                 gravity: Callable[[Any], None] | None = None) -> None:
+                 gravity: Callable[[Any], None] | None = None, native: Any = None) -> None:
         self.sim = sim
         self.units = units
         self.body_indices = body_indices
         self.external_state = external_state
         self.gravity = gravity
+        if native is None and gravity is None and external_state is None and sim.integrator == "ias15":
+            from .native import NativeContext, enabled
+            if enabled():
+                native = NativeContext(sim)
+        self.native = native
         self.crafts: dict[str, Craft] = {}
         self.executions: dict[str, Execution] = {}
         self.replacements: dict[str, tuple[float, Plan]] = {}
@@ -56,15 +76,35 @@ class FlightDynamics:
         self.history: list[dict[str, Any]] = []
         self._forces: dict[str, Segment] = {}
         self._force_errors: dict[str, str] = {}
-        if sim.integrator == "ias15" and sim.G == 0 and gravity is None:
+        if sim.integrator == "ias15" and sim.G == 0 and gravity is None and (native is None or not native.has_gravity):
             # IAS15's global convergence ratio is 0/0 in a force-free coast.
             # Its individual estimator handles zero acceleration components.
             sim.ri_ias15.adaptive_mode = "individual"
         self.bind()
 
     def bind(self) -> None:
-        self.sim.additional_forces = self._additional_forces
+        if self.native is not None:
+            self.native.bind()
+        else:
+            self.sim.additional_forces = self._additional_forces
         self.sim.force_is_velocity_dependent = 1
+
+    def _native_plan(self, execution):
+        if self.native is None:
+            return None
+        from .native import NativePlan
+        refs = {}
+        for s in execution.plan.segments:
+            body_id = s.direction.reference_body_id
+            if body_id:
+                refs[body_id] = self.body_indices.get(body_id,
+                    -2-self.native.rail_indices[body_id] if body_id in self.native.rail_indices else -1)
+        craft = self.crafts[execution.plan.body_id]
+        current = execution._compiled
+        if (current is None or current.plan is not execution.plan or current.fuel != execution.initial_fuel_kg
+                or current.dry != craft.dry_mass_kg or current.references != refs):
+            execution._compiled = NativePlan(execution.plan, execution.initial_fuel_kg, craft.dry_mass_kg, refs)
+        return execution._compiled
 
     def register(self, body_id: str, index: int, dry: float = 850, fuel: float = 100) -> None:
         if not math.isfinite(dry) or not math.isfinite(fuel) or dry <= 0 or fuel < 0:
@@ -179,17 +219,21 @@ class FlightDynamics:
             craft = self.crafts[body_id]
             execution.status = "running"
             try:
-                for segment in execution.plan.segments:
+                compiled = self._native_plan(execution)
+                for segment in compiled.due(now, execution.start_time_s) if compiled else execution.plan.segments:
                     start = execution.start_time_s + segment.start_s
                     if now == start:
                         self._node(execution, segment)
                     if segment.kind == "impulse" and start <= now and segment.id not in execution.applied:
-                        direction = self.direction(segment.direction, body_id, now, 0)
-                        delta = scale(direction, segment.delta_v_m_s / self.units.meters_per_unit)
-                        p = self.sim.particles[craft.index]
-                        p.vx += delta[0]
-                        p.vy += delta[1]
-                        p.vz += delta[2]
+                        if compiled is not None:
+                            self.native.kick(compiled, segment.id, craft.index, self.units.meters_per_unit)
+                        else:
+                            direction = self.direction(segment.direction, body_id, now, 0)
+                            delta = scale(direction, segment.delta_v_m_s / self.units.meters_per_unit)
+                            p = self.sim.particles[craft.index]
+                            p.vx += delta[0]
+                            p.vy += delta[1]
+                            p.vz += delta[2]
                         execution.applied.add(segment.id)
                         self.sim.reset_integrator()
                 craft.fuel_mass_kg = execution.fuel_at(now, craft.dry_mass_kg)
@@ -208,6 +252,11 @@ class FlightDynamics:
         if previous_forces != {key: segment.id for key, segment in self._forces.items()}:
             self.sim.reset_integrator()
             self.sim.dt = min(abs(self.sim.dt), 1.0)
+        if self.native is not None:
+            self.native.set_burns([(self._native_plan(self.executions[body_id]), self.crafts[body_id].index,
+                segment.id, self.executions[body_id].start_time_s) for body_id, segment in self._forces.items()],
+                self.units.meters_per_unit)
+            self.bind()  # reset_integrator restores BASIC gravity; Rail must restore NONE.
 
     def _additional_forces(self, ptr: Any) -> None:
         sim = ptr.contents if hasattr(ptr, "contents") else ptr
@@ -244,6 +293,10 @@ class FlightDynamics:
         for execution in self.executions.values():
             if execution.status not in {"scheduled", "running"}:
                 continue
+            compiled = self._native_plan(execution)
+            if compiled is not None:
+                result = compiled.next_boundary(now, execution.start_time_s, result)
+                continue
             for segment in execution.plan.segments:
                 times = [segment.start_s, segment.end_s]
                 times.extend(segment.start_s+t for t, _ in segment.thrust_curve)
@@ -264,9 +317,20 @@ class FlightDynamics:
         while self.sim.t < target:
             boundary = self._next_boundary(target)
             before = float(self.sim.t)
-            checkpoint = [(p.x, p.y, p.z, p.vx, p.vy, p.vz) for p in self.sim.particles] if self._forces else None
+            checkpoint = [(p.x, p.y, p.z, p.vx, p.vy, p.vz) for p in self.sim.particles] if self._forces and self.native is None else None
             self._force_errors = {}
-            if self.sim.N:
+            if self.native is not None:
+                code = self.native.advance(boundary)
+                if code:
+                    from .native import error_message
+                    if not self._forces or code >= 10 or (self.native.failed_particle < 0 and code != 9):
+                        raise ManeuverError("propagation_failed", error_message(code))
+                    for body_id in self._forces:
+                        if self.crafts[body_id].index == self.native.failed_particle or code == 9:
+                            self.abort(body_id, error_message(code))
+                    self._due()
+                    continue
+            elif self.sim.N:
                 self.sim.integrate(boundary, exact_finish_time=1)
             else:
                 self.sim.t = boundary

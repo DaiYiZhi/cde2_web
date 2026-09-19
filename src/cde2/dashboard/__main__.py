@@ -43,6 +43,10 @@ def _compute_gravity_acceleration(
     softening: float = 0.0,
 ) -> dict[int, tuple[float, float, float]]:
     """Compute Newtonian gravity acceleration from positive-mass source bodies."""
+    from cde2.maneuvers.native import enabled
+    if enabled():
+        from .native import compute_frame
+        return compute_frame(bodies, gravity_constant, softening, flags=2)[1]
     sources = [b for b in bodies if _as_float(b.get("m")) > 0.0]
     eps2 = max(0.0, softening) ** 2
     out: dict[int, tuple[float, float, float]] = {}
@@ -141,7 +145,13 @@ def _broadcast_with_grouping(server: DashboardServer, gravity_constant: float):
                     else:
                         b["ax"] = b["ay"] = b["az"] = 0.0
 
-            gravity = _compute_gravity_acceleration(bodies_list, current_gravity)
+            from cde2.maneuvers.native import enabled
+            orbits = None
+            if enabled():
+                from cde2.dashboard.native import compute_frame
+                orbits, gravity = compute_frame(bodies_list, current_gravity)
+            else:
+                gravity = _compute_gravity_acceleration(bodies_list, current_gravity)
             for b in bodies_list:
                 gx, gy, gz = gravity.get(int(b["idx"]), (0.0, 0.0, 0.0))
                 b["gax"] = gx
@@ -154,7 +164,8 @@ def _broadcast_with_grouping(server: DashboardServer, gravity_constant: float):
             # try to compute orbital elements
             try:
                 from cde2.dashboard.orbital import compute_orbital_elements
-                orbits = compute_orbital_elements(current_gravity, bodies_list, primary_index=0)
+                if orbits is None:
+                    orbits = compute_orbital_elements(current_gravity, bodies_list, primary_index=0)
                 for b, orb in zip(bodies_list, orbits):
                     b["orbit"] = orb
             except Exception:

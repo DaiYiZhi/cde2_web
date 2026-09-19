@@ -102,6 +102,7 @@ export CDE2_BUILD_CONFIG="$configuration"
 export CDE2_RUNTIME_DIGEST="$runtime_digest"
 export CDE2_SOURCE_DIGEST="$runtime_digest"
 export CDE2_JOLT_EXECUTABLE="$jolt_binary"
+export CDE2_FLIGHT_CORE="$python_root/cde2/maneuvers/libcde2_flight_core.so"
 export NO_PROXY="127.0.0.1,localhost${NO_PROXY:+,$NO_PROXY}"
 export no_proxy="127.0.0.1,localhost${no_proxy:+,$no_proxy}"
 

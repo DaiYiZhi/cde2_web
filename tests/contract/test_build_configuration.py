@@ -651,6 +651,7 @@ def test_build_manifest_rejects_stale_tampered_and_escaping_artifacts() -> None:
             "artifacts": {
                 "frontend": dev._directory_artifact(frontend, runtime_root),
                 "jolt": dev._artifact_file(jolt, runtime_root),
+                "flight": dev._artifact_file(jolt, runtime_root),
             },
         }
         manifest.write_text(json.dumps(payload), encoding="utf-8")
@@ -750,7 +751,7 @@ def test_quick_and_full_tests_require_current_native_artifact_and_full_runs_nati
             dev.verify_build = lambda runtime, source_root, config: manifest
             dev._manifest_jolt_artifact = lambda runtime, path: consumer
             dev.command_check = lambda runtime, config, jolt=None: events.append(("check", str(jolt)))
-            dev.frontend_test = lambda runtime: events.append(("frontend", str(runtime)))
+            dev.frontend_test = lambda runtime, **_kwargs: events.append(("frontend", str(runtime)))
             dev.run_python_test = lambda runtime, path, config, jolt=None: events.append(("python", path.as_posix()))
             suites = [root / "tests" / "unit" / "test_one.py", root / "tests" / "integration" / "test_two.py"]
             dev._first_party_pytest_files = lambda runtime: suites

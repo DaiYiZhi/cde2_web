@@ -35,10 +35,11 @@ native shadow 同步；随后在同一个已准备的 shadow 中完成：
    `tools/release` 中的 first-party Python；
 2. 在 `src/frontend/` 执行 strict Vue/TypeScript 检查；
 3. 构建隔离的 production frontend；
-4. 以选定配置构建 `src/native/jolt_consumer/` 与 vendored Jolt；
-5. 对 frontend、Jolt、toolchain 与 runtime inputs 计算 SHA-256；
+4. 以选定配置构建 `src/native/jolt_consumer/` 与 vendored Jolt，独立配置/构建其
+   `flight_core/` C++ 数值库，避免继承 Jolt 的浮点优化选项；
+5. 对 frontend、Jolt、flight core、toolchain 与 runtime inputs 计算 SHA-256；
 6. 把 first-party runtime、frontend、Jolt、examples、resources 以及按顺序
-   安装的 vendored REBOUND/REBOUNDx 组装为只读 WSL payload；
+   安装的 vendored REBOUND/REBOUNDx 及 flight core 组装为只读 WSL payload；
 7. 安装 Windows launcher/selection records，并写 WSL 与 Windows manifests。
 
 `build` 不执行测试、不 bootstrap 缺失依赖、不修改 tracked source，也不生成
@@ -102,6 +103,7 @@ ${XDG_STATE_HOME:-$HOME/.local/state}/cde2_web/<source-path-hash>/
       <Config>/<runtime-prefix>/
         frontend/                    isolated production frontend
         jolt/JoltConsumer            verified native executable
+        flight/libcde2_flight_core.so verified numerical shared library
         build-manifest.json          WSL artifact manifest
   source-manifest.json               sync identity and file metadata
   sync.lock                          synchronization lock

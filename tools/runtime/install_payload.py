@@ -184,6 +184,9 @@ from pathlib import Path
 import cde2
 import rebound
 import reboundx
+from cde2.maneuvers.native import library
+flight = library()
+print(f'[runtime] verified flight ABI: {flight.cde2_fc_abi()}, REBOUND header: {flight.cde2_fc_rebound_header().decode()}')
 root = Path(__import__('os').environ['CDE2_VERIFY_PAYLOAD']).resolve()
 for name, module in [('cde2', cde2), ('rebound', rebound), ('reboundx', reboundx)]:
     origin = Path(module.__file__).resolve()
@@ -192,6 +195,7 @@ for name, module in [('cde2', cde2), ('rebound', rebound), ('reboundx', reboundx
     print(f'[runtime] verified {name}: {origin}')
 """
     environment = os.environ.copy()
+    environment.pop("CDE2_FLIGHT_CORE", None)
     environment.update(
         {
             "CDE2_VERIFY_PAYLOAD": str(payload),
@@ -208,6 +212,7 @@ def assemble(
     destination_root: Path,
     frontend: Path,
     jolt: Path,
+    flight_core: Path,
     runtime_digest: str,
     source_digest: str,
     runtime_input_digest: str,
@@ -235,6 +240,7 @@ def assemble(
         # against the REBOUND layer installed by the immediately preceding step.
         install_python_source(root / "third_party" / "rebound", python_target, "REBOUND")
         install_python_source(root / "third_party" / "reboundx", python_target, "REBOUNDx")
+        shutil.copy2(flight_core.resolve(strict=True), python_target / "cde2/maneuvers/libcde2_flight_core.so")
 
         copy_tree(frontend.resolve(strict=True), stage / "frontend")
         (stage / "bin").mkdir()
@@ -263,6 +269,7 @@ def assemble(
                 "binaryStream": "cde2.streams.binary",
                 "railsStream": "cde2.streams.rails",
                 "jolt": "bin/JoltConsumer",
+                "flightCore": "python/cde2/maneuvers/libcde2_flight_core.so",
                 "frontend": "frontend",
             },
             "files": records,
@@ -286,6 +293,7 @@ def parser() -> argparse.ArgumentParser:
     result.add_argument("--destination-root", type=Path, required=True)
     result.add_argument("--frontend", type=Path, required=True)
     result.add_argument("--jolt", type=Path, required=True)
+    result.add_argument("--flight-core", type=Path, required=True)
     result.add_argument("--runtime-digest", required=True)
     result.add_argument("--runtime-input-digest", required=True)
     result.add_argument("--source-digest", required=True)
@@ -305,6 +313,7 @@ def main() -> int:
             destination_root=args.destination_root,
             frontend=args.frontend,
             jolt=args.jolt,
+            flight_core=args.flight_core,
             runtime_digest=validate_digest(args.runtime_digest, "runtime digest"),
             runtime_input_digest=validate_digest(args.runtime_input_digest, "runtime input digest"),
             source_digest=validate_digest(args.source_digest, "source digest"),

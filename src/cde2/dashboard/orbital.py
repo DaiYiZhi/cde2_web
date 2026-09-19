@@ -1,8 +1,7 @@
 """Orbital element computation for dashboard frames.
 
-The dashboard may run with a different Python than the CDE2 REBOUND runtime, so
-this module intentionally avoids importing rebound. It computes classical
-two-body elements for each body relative to a selected primary.
+The managed dashboard uses the same installed REBOUND ABI as the flight core.
+The Python equations remain an explicit diagnostic reference for compatibility.
 """
 
 from __future__ import annotations
@@ -40,6 +39,10 @@ def compute_orbital_elements(
     """Compute classical orbital elements for each body relative to a primary."""
     if not bodies:
         return []
+    from cde2.maneuvers.native import enabled
+    if enabled():
+        from .native import compute_frame
+        return compute_frame(bodies, G, primary_index=primary_index, flags=1)[0]
     if primary_index < 0 or primary_index >= len(bodies):
         primary_index = 0
 

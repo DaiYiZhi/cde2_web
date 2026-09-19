@@ -6,12 +6,13 @@ import sys
 import time
 from typing import Any
 
-from .preview import PredictionJob
+from .preview import PredictionJob, PredictionWorker
 
 
 class ManeuverFuture:
     def __init__(self) -> None:
         self.job: PredictionJob | None = None
+        self.worker: PredictionWorker | None = None
         self.service: Any = None
         self.context = -1
         self.indices: dict[str, int] = {}
@@ -35,17 +36,23 @@ class ManeuverFuture:
         self.indices = dict(list(indices.items())[:budget//2])
         snapshot["render_indices"] = self.indices
         samples = min(requested, budget // len(self.indices))
-        self.job = PredictionJob(snapshot, {"horizon_s": float(args.future_horizon), "samples": samples,
-                                            "end_time_s": service.end_time})
+        if self.worker is None or self.worker.closed:
+            self.worker = PredictionWorker(name="cde2-future")
+        self.job = self.worker.submit(snapshot, {"horizon_s": float(args.future_horizon), "samples": samples,
+                                                "end_time_s": service.end_time})
         return True
 
     def pop_ready(self, wait: bool = False) -> dict | None:
         if self.job is None:
             return None
         completed = self.job.poll()
+        if completed is not None and completed.get("progress"):
+            completed = None
         while wait and completed is None:
             time.sleep(.01)
             completed = self.job.poll()
+            if completed is not None and completed.get("progress"):
+                completed = None
         if completed is None:
             return None
         self.job = None
@@ -67,3 +74,6 @@ class ManeuverFuture:
         if self.job is not None:
             self.job.close()
             self.job = None
+        if self.worker is not None:
+            self.worker.close(wait=True)
+            self.worker = None

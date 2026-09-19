@@ -1,0 +1,279 @@
+"""Versioned C++ numeric adapter for the REBOUND library already in this process.
+
+Installed payloads load the adjacent library. Managed diagnostics/tests may set
+CDE2_FLIGHT_CORE to the exact build artifact. There is no search for an arbitrary
+old installation and no second dynamically linked REBOUND implementation.
+"""
+from __future__ import annotations
+
+import ctypes as ct
+from functools import lru_cache
+import os
+from pathlib import Path
+import weakref
+
+import rebound
+
+
+class ThrustKey(ct.Structure):
+    _fields_ = [("t", ct.c_double), ("value", ct.c_double)]
+
+
+class DirectionKey(ct.Structure):
+    _fields_ = [(name, ct.c_double) for name in ("t", "x", "y", "z")]
+
+
+class SegmentInput(ct.Structure):
+    _fields_ = ([(name, ct.c_double) for name in ("start", "duration", "isp", "dv")]
+        + [(name, ct.c_uint32) for name in ("kind", "mode", "frame")]
+        + [("reference", ct.c_int32), ("vector", ct.c_double*3), ("point", ct.c_double*3)]
+        + [(name, ct.c_uint32) for name in ("thrust_offset", "thrust_count", "direction_offset", "direction_count")])
+
+
+class BurnInput(ct.Structure):
+    _fields_ = [("plan", ct.c_void_p), ("particle", ct.c_int32), ("segment", ct.c_int32),
+                ("start", ct.c_double), ("meters", ct.c_double)]
+
+
+def error_message(code):
+    return {5: "Non-finite Rail state or thrust acceleration", 6: "Direction or orbital reference axes are undefined",
+            7: "Opposite direction keys require an intermediate key", 8: "Reference body is unavailable",
+            9: "Non-finite state during thrust integration", 10: "REBOUND checkpoint could not be restored"}.get(
+                code, f"Native propagation failed (code {code})")
+
+
+def enabled():
+    backend = os.environ.get("CDE2_FLIGHT_BACKEND", "native")
+    if backend not in {"native", "python"}:
+        raise ValueError("CDE2_FLIGHT_BACKEND must be native or python")
+    return backend == "native"
+
+
+@lru_cache(maxsize=1)
+def library():
+    path = Path(os.environ.get("CDE2_FLIGHT_CORE") or Path(__file__).with_name("libcde2_flight_core.so"))
+    lib = ct.CDLL(str(path.resolve(strict=True)))
+    signatures = {
+        "abi": (ct.c_uint32, []),
+        "rebound_version": (ct.c_char_p, []),
+        "rebound_header": (ct.c_char_p, []),
+        "layout": (ct.c_size_t, [ct.POINTER(ct.c_size_t), ct.c_size_t]),
+        "attach": (ct.c_int, [ct.POINTER(rebound.Simulation)]),
+        "detach": (ct.c_int, [ct.POINTER(rebound.Simulation)]),
+        "states": (ct.c_int, [ct.POINTER(rebound.Simulation), ct.POINTER(ct.c_int32), ct.c_size_t,
+                              ct.POINTER(ct.c_double), ct.c_size_t]),
+        "contexts": (ct.c_uint64, []),
+        "calls": (ct.c_uint64, [ct.POINTER(rebound.Simulation)]),
+        "rail": (ct.c_int, [ct.POINTER(rebound.Simulation), ct.c_int, ct.c_size_t, ct.c_size_t,
+                            ct.c_size_t, ct.c_double, ct.c_double, ct.c_double,
+                            ct.POINTER(ct.c_int32), ct.POINTER(ct.c_double), ct.c_size_t]),
+        "rail_sample": (ct.c_int, [ct.POINTER(rebound.Simulation), ct.c_double,
+                                   ct.POINTER(ct.c_double), ct.c_size_t]),
+        "bind": (ct.c_int, [ct.POINTER(rebound.Simulation), ct.c_void_p]),
+        "error": (ct.c_int, [ct.POINTER(rebound.Simulation), ct.c_int]),
+        "rebound_api": (ct.c_int, [ct.POINTER(ct.c_void_p), ct.c_size_t]),
+        "plan_create": (ct.c_int, [ct.POINTER(SegmentInput), ct.c_size_t, ct.POINTER(ThrustKey), ct.c_size_t,
+                                   ct.POINTER(DirectionKey), ct.c_size_t, ct.c_double, ct.c_double, ct.POINTER(ct.c_void_p)]),
+        "plan_free": (None, [ct.c_void_p]),
+        "plan_fuel": (ct.c_double, [ct.c_void_p, ct.c_double]),
+        "plan_next": (ct.c_double, [ct.c_void_p, ct.c_double, ct.c_double, ct.c_double]),
+        "plan_active": (ct.c_int, [ct.c_void_p, ct.c_double]),
+        "plan_due": (ct.c_int, [ct.c_void_p, ct.c_double, ct.c_double, ct.POINTER(ct.c_int32), ct.c_size_t]),
+        "burns": (ct.c_int, [ct.POINTER(rebound.Simulation), ct.POINTER(BurnInput), ct.c_size_t]),
+        "kick": (ct.c_int, [ct.POINTER(rebound.Simulation), ct.c_void_p, ct.c_int32, ct.c_int32, ct.c_double]),
+        "advance": (ct.c_int, [ct.POINTER(rebound.Simulation), ct.c_double]),
+        "error_particle": (ct.c_int32, [ct.POINTER(rebound.Simulation)]),
+        "sample": (ct.c_int, [ct.POINTER(rebound.Simulation), ct.POINTER(ct.c_int32), ct.c_size_t,
+                              ct.c_double, ct.POINTER(ct.c_double), ct.c_size_t]),
+        "batch": (ct.c_int, [ct.POINTER(rebound.Simulation), ct.POINTER(ct.c_double), ct.c_size_t,
+                             ct.POINTER(ct.c_int32), ct.c_size_t, ct.c_double,
+                             ct.POINTER(ct.c_double), ct.c_size_t, ct.POINTER(ct.c_size_t)]),
+        "display": (ct.c_int, [ct.POINTER(ct.c_double), ct.POINTER(ct.c_int32), ct.c_size_t,
+                               ct.c_double, ct.c_double, ct.c_int32, ct.c_uint,
+                               ct.POINTER(ct.c_double), ct.c_size_t]),
+    }
+    for name, (result, arguments) in signatures.items():
+        function = getattr(lib, "cde2_fc_"+name)
+        function.restype, function.argtypes = result, arguments
+    version = ct.c_char_p.in_dll(rebound.clibrebound, "reb_version_str").value
+    if lib.cde2_fc_abi() != 1 or lib.cde2_fc_rebound_version() != version:
+        raise RuntimeError("Flight core / loaded REBOUND version mismatch; rebuild the runtime")
+    expected = [ct.sizeof(rebound.Simulation), ct.sizeof(rebound.Particle)]
+    expected.extend(getattr(rebound.Simulation, field).offset for field in (
+        "t", "G", "N", "_particles", "_gravity", "_additional_forces", "_extras_cleanup", "extras",
+        "force_is_velocity_dependent"))
+    expected.extend(getattr(rebound.Particle, field).offset for field in ("x", "vx", "ax", "m"))
+    actual = (ct.c_size_t*len(expected))()
+    count = lib.cde2_fc_layout(actual, len(actual))
+    if count != len(expected) or list(actual) != expected:
+        raise RuntimeError("Flight core / loaded REBOUND structure ABI mismatch; rebuild the runtime")
+    if (ct.sizeof(SegmentInput), ct.sizeof(ThrustKey), ct.sizeof(DirectionKey), ct.sizeof(BurnInput)) != (112, 16, 32, 32):
+        raise RuntimeError("Flight core plan buffer ABI mismatch")
+    symbols = (ct.c_void_p*5)(*(ct.cast(getattr(rebound.clibrebound, name), ct.c_void_p).value for name in (
+        "reb_simulation_create", "reb_simulation_copy_with_messages", "reb_simulation_free",
+        "reb_simulation_integrate", "reb_orbit_from_particle_err")))
+    if lib.cde2_fc_rebound_api(symbols, len(symbols)):
+        raise RuntimeError("Flight core refused a second REBOUND library")
+    return lib
+
+
+class NativePlan:
+    """Immutable compiled data; all mutable execution history stays in Execution."""
+    def __init__(self, plan, fuel, dry, references):
+        self.plan, self.fuel, self.dry = plan, fuel, dry
+        self.references = references
+        self.lib = library()
+        thrust, directions, segments = [], [], []
+        self.segment_indices = {s.id: i for i, s in enumerate(plan.segments)}
+        for s in plan.segments:
+            d = s.direction
+            segments.append(SegmentInput(s.start_s, s.duration_s, s.isp_s, s.delta_v_m_s,
+                int(s.kind == "burn"), {"vector": 0, "frame": 0, "target": 1, "curve": 2}[d.mode],
+                {"inertial": 0, "RTN": 1, "VNB": 2}[d.frame], references.get(d.reference_body_id, -1),
+                (ct.c_double*3)(*d.vector), (ct.c_double*3)(*d.point_m), len(thrust), len(s.thrust_curve),
+                len(directions), len(d.keys)))
+            thrust.extend(ThrustKey(t, value) for t, value in s.thrust_curve)
+            directions.extend(DirectionKey(t, *vector) for t, vector in d.keys)
+        self.handle = ct.c_void_p()
+        NativeContext.check(self.lib.cde2_fc_plan_create((SegmentInput*len(segments))(*segments), len(segments),
+            (ThrustKey*len(thrust))(*thrust), len(thrust), (DirectionKey*len(directions))(*directions), len(directions),
+            fuel, dry, ct.byref(self.handle)))
+        self._finalizer = weakref.finalize(self, self.lib.cde2_fc_plan_free, self.handle)
+        self._due_buffer = (ct.c_int32*len(segments))()
+
+    def remaining(self, elapsed):
+        return self.lib.cde2_fc_plan_fuel(self.handle, elapsed)
+
+    def active(self, elapsed):
+        index = self.lib.cde2_fc_plan_active(self.handle, elapsed)
+        return self.plan.segments[index] if index >= 0 else None
+
+    def next_boundary(self, now, start, target):
+        return self.lib.cde2_fc_plan_next(self.handle, now, start, target)
+
+    def due(self, now, start):
+        count = self.lib.cde2_fc_plan_due(self.handle, now, start, self._due_buffer, len(self._due_buffer))
+        if count < 0:
+            raise RuntimeError("Flight core rejected event buffer")
+        return (self.plan.segments[i] for i in self._due_buffer[:count])
+
+
+class NativeContext:
+    """Keep the Simulation alive; REBOUND frees the C++ context with its particles."""
+    def __init__(self, sim):
+        self.sim = sim
+        self.lib = library()
+        self.check(self.lib.cde2_fc_attach(ct.byref(sim)))
+        self._callback = None
+        self._callback_owner = None
+        self._rail_buffer = None
+        self.rail_indices = {}
+        self.has_gravity = False
+        self._burn_key = None
+
+    @staticmethod
+    def check(code):
+        if code:
+            raise RuntimeError(f"Flight core rejected operation (code {code})")
+
+    def states(self, indices):
+        indices = (ct.c_int32*len(indices))(*indices)
+        result = (ct.c_double*(6*len(indices)))()
+        self.check(self.lib.cde2_fc_states(ct.byref(self.sim), indices, len(indices), result, len(result)))
+        return result
+
+    def configure_rail(self, table, g, sources, softening):
+        indices = (ct.c_int32*len(sources))(*(i for i, _ in sources))
+        masses = (ct.c_double*len(sources))(*(mass for _, mass in sources))
+        self.check(self.lib.cde2_fc_rail(ct.byref(self.sim), table._file.fileno(), table.data_offset,
+            table.frame_count, table.body_count, table.sample_dt, float(g or 0), max(0., softening),
+            indices, masses, len(sources)))
+        self._rail_buffer = (ct.c_double*(table.body_count*6))()
+        self.rail_indices = {str(body.get("body_id", f"rail_{i}")): i for i, body in enumerate(table.bodies)}
+        self.has_gravity = bool(g and g > 0 and sources)
+
+    def rail_sample(self, t):
+        output = self._rail_buffer
+        if output is None:
+            raise RuntimeError("Flight core has no Rail table")
+        self.check(self.lib.cde2_fc_rail_sample(ct.byref(self.sim), t, output, len(output)))
+        return output
+
+    def external_state(self, body_id, t):
+        index = self.rail_indices.get(body_id)
+        if index is None:
+            return None
+        return tuple(self.rail_sample(t)[6*index:6*index+6])
+
+    def bind(self, callback=None):
+        if callback != self._callback_owner:
+            self._callback_owner = callback
+            self._callback = ct.CFUNCTYPE(None, ct.POINTER(rebound.Simulation))(callback) if callback else None
+        self.check(self.lib.cde2_fc_bind(ct.byref(self.sim), ct.cast(self._callback, ct.c_void_p) if self._callback else None))
+
+    def error(self, clear=False):
+        return self.lib.cde2_fc_error(ct.byref(self.sim), clear)
+
+    def set_burns(self, burns, meters):
+        # Plan objects remain alive in Execution; C++ additionally shares their
+        # immutable ownership, so changing revisions cannot leave a raw pointer.
+        key = tuple((plan, index, segment_id, start, meters) for plan, index, segment_id, start in burns)
+        if key == self._burn_key:
+            return
+        inputs = (BurnInput*len(burns))(*(BurnInput(plan.handle, index, plan.segment_indices[segment_id], start, meters)
+                                         for plan, index, segment_id, start in burns))
+        self.check(self.lib.cde2_fc_burns(ct.byref(self.sim), inputs, len(inputs)))
+        self._burn_key = key
+
+    def kick(self, plan, segment_id, index, meters):
+        code = self.lib.cde2_fc_kick(ct.byref(self.sim), plan.handle, plan.segment_indices[segment_id], index, meters)
+        if code:
+            from .model import ManeuverError
+            raise ManeuverError("undefined_direction", error_message(code))
+
+    def advance(self, target):
+        code = self.lib.cde2_fc_advance(ct.byref(self.sim), target)
+        self.sim.process_messages()
+        return code
+
+    @property
+    def failed_particle(self):
+        return self.lib.cde2_fc_error_particle(ct.byref(self.sim))
+
+    @property
+    def calls(self):
+        return self.lib.cde2_fc_calls(ct.byref(self.sim))
+
+
+class NativeSampler:
+    """Stable body mapping and owned contiguous results, never shared scratch."""
+    def __init__(self, flight, body_ids):
+        self.core = flight.native
+        self.meters = flight.units.meters_per_unit
+        ids = []
+        for body_id in body_ids:
+            if body_id in flight.body_indices:
+                ids.append(flight.body_indices[body_id])
+            elif body_id in self.core.rail_indices:
+                ids.append(-2-self.core.rail_indices[body_id])
+            else:
+                from .model import ManeuverError
+                raise ManeuverError("reference_missing", f"Body {body_id!r} is not present in this runtime")
+        self.ids = (ct.c_int32*len(ids))(*ids)
+
+    def sample(self):
+        import numpy as np
+        output = np.empty((len(self.ids), 6), dtype=np.float64)
+        self.core.check(self.core.lib.cde2_fc_sample(ct.byref(self.core.sim), self.ids, len(self.ids),
+            self.meters, output.ctypes.data_as(ct.POINTER(ct.c_double)), output.size))
+        return output
+
+    def batch(self, times):
+        import numpy as np
+        targets = (ct.c_double*len(times))(*times)
+        output = np.empty((len(times), len(self.ids), 6), dtype=np.float64)
+        completed = ct.c_size_t()
+        code = self.core.lib.cde2_fc_batch(ct.byref(self.core.sim), targets, len(times), self.ids, len(self.ids),
+            self.meters, output.ctypes.data_as(ct.POINTER(ct.c_double)), output.size, ct.byref(completed))
+        self.core.sim.process_messages()
+        return output[:completed.value], code

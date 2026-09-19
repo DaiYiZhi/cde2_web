@@ -1,0 +1,67 @@
+#pragma once
+#include <stddef.h>
+#include <stdint.h>
+
+#define CDE2_API __attribute__((visibility("default")))
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+struct reb_simulation;
+/* ABI v1: counts/capacities are element counts, states are row-major x,y,z,
+ * vx,vy,vz doubles in simulation units. Callers own all array buffers. Each
+ * simulation exclusively owns its context via REBOUND's extras_cleanup.
+ * Concurrent calls on one simulation/context are forbidden. Separate
+ * simulations are independent. No exception crosses any exported function. */
+CDE2_API uint32_t cde2_fc_abi(void);
+CDE2_API const char* cde2_fc_rebound_version(void);
+CDE2_API const char* cde2_fc_rebound_header(void);
+CDE2_API size_t cde2_fc_layout(size_t* output, size_t capacity);
+CDE2_API int cde2_fc_attach(struct reb_simulation* sim);
+CDE2_API int cde2_fc_detach(struct reb_simulation* sim);
+CDE2_API int cde2_fc_states(const struct reb_simulation* sim, const int32_t* indices,
+                          size_t count, double* output, size_t capacity);
+CDE2_API uint64_t cde2_fc_contexts(void);
+CDE2_API uint64_t cde2_fc_calls(const struct reb_simulation* sim);
+CDE2_API int cde2_fc_rail(struct reb_simulation* sim, int fd, size_t offset,
+                        size_t frames, size_t bodies, double dt, double g, double softening,
+                        const int32_t* indices, const double* masses, size_t count);
+CDE2_API int cde2_fc_rail_sample(struct reb_simulation* sim, double t,
+                               double* output, size_t capacity);
+CDE2_API int cde2_fc_bind(struct reb_simulation* sim, void (*after)(struct reb_simulation*));
+CDE2_API int cde2_fc_error(struct reb_simulation* sim, int clear);
+struct FCSegment;
+struct FCThrustKey;
+struct FCDirectionKey;
+struct FCBurnInput { void* plan; int32_t particle, segment; double start, meters; };
+CDE2_API int cde2_fc_rebound_api(void* const* symbols, size_t count);
+CDE2_API int cde2_fc_plan_create(const struct FCSegment*, size_t, const struct FCThrustKey*, size_t,
+                               const struct FCDirectionKey*, size_t, double fuel, double dry, void** output);
+CDE2_API void cde2_fc_plan_free(void* plan);
+CDE2_API double cde2_fc_plan_fuel(void* plan, double elapsed);
+CDE2_API double cde2_fc_plan_next(void* plan, double now, double start, double target);
+CDE2_API int cde2_fc_plan_active(void* plan, double elapsed);
+CDE2_API int cde2_fc_plan_due(void* plan, double now, double start, int32_t* output, size_t capacity);
+CDE2_API int cde2_fc_burns(struct reb_simulation*, const struct FCBurnInput*, size_t);
+CDE2_API int cde2_fc_kick(struct reb_simulation*, void* plan, int32_t segment, int32_t particle, double meters);
+CDE2_API int cde2_fc_advance(struct reb_simulation*, double target);
+CDE2_API int32_t cde2_fc_error_particle(const struct reb_simulation*);
+/* Mixed state indices: dynamic >= 0, rail = -2-index. Batch output is
+ * [time][body][6], scaled by meters. No event may occur within this batch;
+ * the caller owns event admission. On error only *completed rows are valid,
+ * and the failed step is restored by advance. Capacity is in doubles. */
+CDE2_API int cde2_fc_sample(struct reb_simulation*, const int32_t*, size_t, double meters,
+                          double* output, size_t capacity);
+CDE2_API int cde2_fc_batch(struct reb_simulation*, const double* times, size_t samples,
+                         const int32_t*, size_t bodies, double meters,
+                         double* output, size_t capacity, size_t* completed);
+/* Display only: states [N][7] = x,y,z,vx,vy,vz,m. Output [N][17] contains
+ * 14 dashboard orbit fields followed by gx,gy,gz. NaN encodes an undefined
+ * field. Equal ids suppress self gravity. Flags: 1 orbits, 2 gravity. */
+CDE2_API int cde2_fc_display(const double* states,const int32_t* ids,size_t count,
+                           double g,double softening,int32_t primary,unsigned flags,
+                           double* output,size_t capacity);
+
+#ifdef __cplusplus
+}
+#endif
