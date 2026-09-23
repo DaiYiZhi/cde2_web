@@ -29,6 +29,13 @@ async function fixture(page:Page,context:ReturnType<Page["context"]>,options:{mo
         reply({cancelled:index>=0});
       }
       if(c.command==="maneuver.reference"||c.command==="maneuver.preview") {
+        // Match the runtime's exact curve boundaries, so a visually plausible
+        // duration cannot hide an invalid plan behind a permissive preview mock.
+        const invalid=c.plan?.segments.some((s:Packet)=>s.kind==='burn'&&[
+          s.thrust_curve,...(s.direction.mode==='curve'?[s.direction.keys]:[]),
+        ].some((keys:Packet[])=>keys[0]?.t_s!==0||keys.at(-1)?.t_s!==s.duration_s
+          ||keys.some((key,index)=>!Number.isFinite(key.t_s)||key.t_s<0||key.t_s>s.duration_s||index>0&&key.t_s<=keys[index-1]!.t_s)));
+        if(invalid){reply({ok:false,code:'invalid_plan',error:'Curve key times must increase within the segment duration'});return;}
         const local=options.interactiveLocal&&c.command==='maneuver.preview'&&c.purpose==='interactive';
         const selected=local?c.plan.segments.find((s:Packet)=>s.id===c.selected_node_id):null;
         const localStart=selected?c.effective_time_s+selected.start_s:0;
@@ -123,6 +130,108 @@ test("time drag preserves identity and display units do not change physical delt
   await dragAxis(page,"N",1,15);const dv=(await snapshot(page)).plan.segments[0].delta_v_m_s;
   await page.getByTestId("distance-unit").selectOption("m");await page.getByTestId("time-unit").selectOption("h");
   expect((await snapshot(page)).plan.segments[0].delta_v_m_s).toBe(dv);
+});
+
+test("visual burn edits direction, thrust, ignition and cutoff with cancellable gestures",async({page,context},testInfo)=>{
+  const mock=await fixture(page,context),card=page.getByTestId('maneuver-node-card');
+  await card.getByLabel('放置节点类型',{exact:true}).selectOption('burn');
+  await clickTrack(page,.45);
+  await expect.poll(async()=>(await snapshot(page)).canConfirm).toBe(true);
+  const before=await snapshot(page),id=before.selectedSegmentId;
+  expect(before.plan.segments[0]).toMatchObject({kind:'burn',duration_s:60,direction:{mode:'frame',frame:'RTN',vector:[0,1,0]}});
+  await expect(page.getByTestId('maneuver-burn-track')).toHaveAttribute('d',/M.*L/);
+  await expect(page.getByTestId('maneuver-burn-end')).toBeVisible();
+  await dragAxis(page,'R',1,20);
+  const directed=(await snapshot(page)).plan.segments[0];
+  expect(directed.direction.vector[0]).toBeCloseTo(.2/Math.hypot(.2,1),6);
+  expect(directed.thrust_curve).toEqual(before.plan.segments[0].thrust_curve);
+  const saved=await snapshot(page);await dragAxis(page,'N',1,25,true);
+  expect((await snapshot(page)).plan).toEqual(saved.plan);
+  const radialDirection=card.getByLabel('R 燃烧方向',{exact:true});
+  await radialDirection.fill('.5');await radialDirection.press('Enter');
+  await expect.poll(async()=>(await snapshot(page)).canConfirm).toBe(true);
+  const expectedNorm=Math.hypot(.5,...saved.plan.segments[0].direction.vector.slice(1));
+  expect((await snapshot(page)).plan.segments[0].direction.vector[0]).toBeCloseTo(.5/expectedNorm,6);
+  const settled=await snapshot(page);
+  await radialDirection.fill('.9');await radialDirection.press('Escape');
+  await expect.poll(async()=>(await snapshot(page)).plan).toEqual(settled.plan);
+  await expect(radialDirection).toHaveValue(String(settled.plan.segments[0].direction.vector[0]));
+  const peak=card.getByLabel('燃烧峰值推力 N',{exact:true});await peak.fill('40');await peak.press('Enter');
+  await expect.poll(async()=>(await snapshot(page)).canConfirm).toBe(true);
+  expect((await snapshot(page)).plan.segments[0].thrust_curve.map((k:Packet)=>k.thrust_n)).toEqual([40,40]);
+  const endpoint=await page.getByTestId('maneuver-burn-end').locator('rect').boundingBox();
+  const target=await page.getByTestId('maneuver-candidate-track').evaluate(e=>{const path=e as SVGPathElement,p=path.getPointAtLength(path.getTotalLength()*.60),r=path.ownerSVGElement!.getBoundingClientRect();return{x:r.x+p.x,y:r.y+p.y};});
+  await page.mouse.move(endpoint!.x+endpoint!.width/2,endpoint!.y+endpoint!.height/2);await page.mouse.down();
+  await expect.poll(async()=>!!(await snapshot(page)).gestureOwner).toBe(true);
+  await page.mouse.move(target.x,target.y,{steps:8});await page.mouse.up();
+  await expect.poll(async()=>(await snapshot(page)).canConfirm).toBe(true);
+  const resized=(await snapshot(page)).plan.segments[0];
+  expect(resized.id).toBe(id);expect(resized.start_s).toBe(before.plan.segments[0].start_s);expect(resized.duration_s).toBeGreaterThan(100);
+  expect(resized.thrust_curve.at(-1).t_s).toBe(resized.duration_s);
+  const center=await page.locator('.maneuver-node circle').boundingBox();
+  const earlier=await page.getByTestId('maneuver-reference-track').evaluate(e=>{const path=e as SVGPathElement,p=path.getPointAtLength(path.getTotalLength()*.4),r=path.ownerSVGElement!.getBoundingClientRect();return{x:r.x+p.x,y:r.y+p.y};});
+  await page.mouse.move(center!.x+center!.width/2,center!.y+center!.height/2);await page.mouse.down();
+  await page.mouse.move(earlier.x,earlier.y,{steps:8});await page.mouse.up();
+  await expect.poll(async()=>(await snapshot(page)).canConfirm).toBe(true);
+  const moved=(await snapshot(page)).plan.segments[0];
+  expect(moved.start_s).toBeLessThan(resized.start_s);expect(moved.duration_s).toBe(resized.duration_s);
+  expect(mock.commands.filter(c=>c.command==='maneuver.commit')).toHaveLength(0);
+  await page.screenshot({path:testInfo.outputPath('visual-burn-editor.png')});
+});
+
+test("mixed node list preserves the plan and rejects overlapping burn intervals atomically",async({page,context},testInfo)=>{
+  const mock=await fixture(page,context),card=page.getByTestId('maneuver-node-card');
+  await card.getByLabel('放置节点类型',{exact:true}).selectOption('burn');
+  await card.getByRole('button',{name:'追加燃烧段',exact:true}).click();
+  await card.getByLabel('放置节点类型',{exact:true}).selectOption('impulse');
+  await card.getByRole('button',{name:'追加脉冲节点',exact:true}).click();
+  await card.getByLabel('放置节点类型',{exact:true}).selectOption('burn');
+  await card.getByRole('button',{name:'追加燃烧段',exact:true}).click();
+  await expect.poll(async()=>(await snapshot(page)).canConfirm).toBe(true);
+  await expect(page.locator('.maneuver-node')).toHaveCount(3);
+  await expect(card.getByRole('list',{name:'机动节点列表'}).locator('li')).toHaveCount(3);
+  const before=await snapshot(page),ids=before.plan.segments.map((s:Packet)=>s.id);
+  expect(before.plan.segments.map((s:Packet)=>s.kind)).toEqual(['burn','impulse','burn']);
+  await card.getByRole('button',{name:'选择节点 1',exact:true}).click();
+  await expect.poll(async()=>(await snapshot(page)).referenceFresh).toBe(true);
+  const duration=card.getByLabel('燃烧持续时间 s',{exact:true});await duration.fill('200');await duration.press('Enter');
+  await expect(card.getByRole('alert')).toContainText('相邻节点');
+  expect((await snapshot(page)).plan).toEqual(before.plan);
+  const time=card.getByLabel('节点时刻 s',{exact:true});await time.fill('150');await time.press('Enter');
+  expect((await snapshot(page)).plan).toEqual(before.plan);
+  await duration.fill('90');await duration.press('Enter');
+  await expect.poll(async()=>(await snapshot(page)).canConfirm).toBe(true);
+  expect((await snapshot(page)).plan.segments[0].duration_s).toBe(90);
+  expect((await snapshot(page)).plan.segments.slice(1)).toEqual(before.plan.segments.slice(1));
+  await card.getByRole('button',{name:'选择节点 3',exact:true}).click();
+  await expect.poll(async()=>(await snapshot(page)).referenceFresh).toBe(true);
+  expect(mock.commands.filter(c=>c.command==='maneuver.reference'&&c.before_segment_id===ids[2]).at(-1)!.plan.segments.slice(0,2).map((s:Packet)=>s.id)).toEqual(ids.slice(0,2));
+  await card.getByRole('button',{name:'选择节点 2',exact:true}).click();
+  await card.getByRole('button',{name:'删除节点',exact:true}).click();
+  await expect.poll(async()=>(await snapshot(page)).canConfirm).toBe(true);
+  expect((await snapshot(page)).plan.segments.map((s:Packet)=>s.id)).toEqual([ids[0],ids[2]]);
+  expect((await snapshot(page)).selectedSegmentId).toBe(ids[2]);
+  await expect(page.getByTestId('maneuver-burn-track')).toHaveCount(2);
+  await page.screenshot({path:testInfo.outputPath('mixed-maneuver-plan.png')});
+});
+
+test("burn duration and placement mode are shared with popout and Escape restores curves",async({page,context})=>{
+  await fixture(page,context);const card=page.getByTestId('maneuver-node-card');
+  await card.getByLabel('放置节点类型',{exact:true}).selectOption('burn');await clickTrack(page,.5);
+  const popupPromise=page.waitForEvent('popup');await page.getByRole('button',{name:'Popout',exact:true}).click();const popup=await popupPromise;
+  const popupCard=popup.getByTestId('maneuver-node-card');
+  await expect(popupCard.getByLabel('放置节点类型',{exact:true})).toHaveValue('burn');
+  const before=await snapshot(page),duration=popupCard.getByLabel('燃烧持续时间 s',{exact:true});
+  await duration.fill('120');
+  await expect(card.getByLabel('燃烧持续时间 s',{exact:true})).toBeDisabled();
+  await duration.press('Escape');
+  await expect.poll(async()=>(await snapshot(page)).plan).toEqual(before.plan);
+  await duration.fill('90');await duration.press('Enter');
+  await expect.poll(async()=>(await snapshot(page)).plan.segments[0].duration_s).toBe(90);
+  await popupCard.getByRole('button',{name:'追加燃烧段',exact:true}).click();
+  await expect.poll(async()=>(await snapshot(page)).plan.segments.length).toBe(2);
+  expect((await snapshot(page)).plan.segments[0].id).toBe(before.plan.segments[0].id);
+  await popup.close();
 });
 
 test("popout edits one owner plan, excludes concurrent writes and cannot confirm after owner closes",async({page,context})=>{

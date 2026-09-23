@@ -304,6 +304,22 @@ Unitless demonstration scenes retain ordinary copied-REBOUND future trails.
 Large planetary and satellite Rail bodies remain kinematic and are sampled
 from their validated rail instead of receiving maneuvers.
 
+Operator-managed streamers use `--future-wire-format auto`: TCP future trails
+use the existing `CDE2BIN1 <byte-count>\n` envelope and `CDE2FT1` payload; regular
+state/control messages remain JSONL. The payload stores Float64 relative seconds
+and positions. Dashboard forwards these bytes through grouping and WebSocket
+without decoding/re-encoding the point tree. File/stdout output and explicitly
+selected `--future-wire-format json` retain JSON compatibility.
+
+Physical future-trail scaling and packet construction run in the prediction
+worker before its result is delivered. The flight loop only consumes the completed
+packet after checking the context revision. This prevents dense prediction
+serialization from blocking live integration; sample budgets and physics are
+unchanged. `tools/benchmarks/rail_delivery.py` measures isolated Rail → Dashboard
+→ WebSocket arrival gaps with real dynamic-body creation, while `rail_epoch.py`
+separates integration cost from elapsed simulation time. Run these diagnostics
+through the managed WSL execution path; they are not substitutes for release gates.
+
 ### Replay fixtures
 
 Synthetic collision packets are allowed in explicitly documented

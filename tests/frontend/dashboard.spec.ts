@@ -1,4 +1,5 @@
 import { expect, test, type Browser, type Page, type WebSocketRoute } from "../../src/frontend/test-support/playwright";
+import { Buffer } from "node:buffer";
 
 type JsonPacket = Record<string, unknown>;
 
@@ -6,6 +7,7 @@ interface MockConnection {
   commands: JsonPacket[];
   readonly connectionCount: number;
   send: (packet: JsonPacket) => void;
+  sendBinary: (packet: Buffer) => void;
   close: () => Promise<void>;
 }
 
@@ -120,6 +122,7 @@ async function openMockDashboard(page: Page): Promise<MockConnection> {
     commands,
     get connectionCount() { return connectionCount; },
     send: (packet) => currentSocket.send(JSON.stringify(packet)),
+    sendBinary: (packet) => currentSocket.send(packet),
     close: () => currentSocket.close({ code: 1001, reason: "test connection loss" }),
   };
 }
@@ -209,6 +212,40 @@ async function workerProbeX(page: Page): Promise<number> {
   const bodyState = snapshot.bodyState as Record<string, JsonPacket> | undefined;
   return Number(bodyState?.["1"]?.x);
 }
+
+test("dense binary future at a large epoch preserves coordinates and subsequent live positions", async ({ page }) => {
+  const mock = await seedDashboard(page);
+  const epoch = 1e8;
+  const count = 8192;
+  const step = 120.125;
+  const header = Buffer.from(JSON.stringify({ type: "future_trails", t: epoch, t0: epoch,
+    horizon: step * (count - 1), dt: step, source: "native",
+    trails: [{ idx: 1, id: "probe", kind: "native", offset: 0, count }] }));
+  const offset = Math.ceil((16 + header.length) / 8) * 8;
+  const payload = Buffer.alloc(offset + count * 32);
+  payload.write("CDE2FT1\0", 0, "ascii");
+  payload.writeUInt32LE(header.length, 8);
+  payload.writeUInt32LE(offset, 12);
+  header.copy(payload, 16);
+  for (let i = 0; i < count; i += 1) {
+    payload.writeDoubleLE(epoch + i * step, offset + i * 32);
+    payload.writeDoubleLE(1e13 + i * .125, offset + i * 32 + 8);
+    payload.writeDoubleLE(-1.23456789e8, offset + i * 32 + 16);
+    payload.writeDoubleLE(4.2e-12, offset + i * 32 + 24);
+  }
+  mock.send(statePacket(epoch));
+  mock.sendBinary(payload);
+  mock.send(statePacket(epoch + 1, { x: 42.25 }));
+  await expect.poll(() => workerProbeX(page)).toBe(42.25);
+  const snapshot = await exportWorkerSnapshot(page);
+  const futures = snapshot.futureTrails as Record<string, { points: { t: number; x: number; y: number; z: number }[] }>;
+  expect(futures["1"].points).toHaveLength(count);
+  expect(futures["1"].points[count - 1]).toEqual({
+    t: epoch + (count - 1) * step, x: 1e13 + (count - 1) * .125, y: -1.23456789e8, z: 4.2e-12,
+  });
+  expect(snapshot.simTime).toBe(epoch + 1);
+  await expect(page.getByTestId("three-viewer")).toHaveAttribute("data-frame-version", /\d+/);
+});
 
 test("responsive viewport and DPR matrix keeps the shell bounded", async ({ browser }) => {
   test.setTimeout(90_000);

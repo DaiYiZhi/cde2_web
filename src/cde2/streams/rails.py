@@ -1176,7 +1176,7 @@ class FutureTrailWorker:
         )
         return True
 
-    def pop_ready(self, wait: bool = False) -> dict[str, Any] | None:
+    def pop_ready(self, wait: bool = False) -> dict[str, Any] | bytes | None:
         if self._native.job is not None:
             return self._native.pop_ready(wait)
         if self._pending is None:

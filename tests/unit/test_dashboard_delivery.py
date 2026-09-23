@@ -1,11 +1,16 @@
 """Dashboard transport must stay bounded when a browser stops consuming."""
 import asyncio
+import json
+import socket
 from contextlib import asynccontextmanager
 from aiohttp import ClientSession, WSMsgType, web
 import pytest
 
 from cde2.dashboard import server as server_module
 from cde2.dashboard.server import DashboardServer
+from cde2.dashboard.__main__ import _broadcast_with_grouping
+from cde2.dashboard.feed import _read_jsonl_socket
+from cde2.runtime.future_wire import binary_envelope, encode_future_trails_packet
 
 
 @asynccontextmanager
@@ -36,6 +41,33 @@ async def receive_until(ws, predicate):
             packet = await ws.receive_json()
             if predicate(packet):
                 return packet
+
+
+def test_binary_future_crosses_real_tcp_grouping_and_websocket_before_following_state():
+    async def run():
+        async with dashboard() as (server, session, url):
+            async with session.ws_connect(url) as ws:
+                payload = encode_future_trails_packet({'type': 'future_trails', 'time': 1e8,
+                    'trails': [{'idx': 3, 'body_id': 'earth', 'points': [[1e8, 1, 2, 3], [1e8+120, 4, 5, 6]]}]})
+                broadcast = _broadcast_with_grouping(server, 6.6743e-11)
+                # Exercise the production mixed JSONL/binary reader, including
+                # partial envelope/payload boundaries and a following JSON frame.
+                with socket.socket() as listener, socket.socket() as writer:
+                    listener.bind(('127.0.0.1', 0))
+                    listener.listen()
+                    writer.connect(listener.getsockname())
+                    reader, _ = listener.accept()
+                    with reader:
+                        task = asyncio.create_task(asyncio.to_thread(_read_jsonl_socket, reader, broadcast))
+                        packet = binary_envelope(payload) + json.dumps({'type': 'snapshot', 'time': 1e8+120, 'bodies': []}).encode() + b'\n'
+                        for offset in range(0, len(packet), 13):
+                            writer.sendall(packet[offset:offset+13])
+                        writer.shutdown(socket.SHUT_WR)
+                        await asyncio.wait_for(task, 3)
+                message = await asyncio.wait_for(ws.receive(), 3)
+                assert message.type == WSMsgType.BINARY and message.data == payload
+                assert (await receive_until(ws, lambda p: p.get('type') == 'state'))['t'] == 1e8+120
+    asyncio.run(run())
 
 
 def test_slow_browser_has_one_sender_and_does_not_block_other_browsers():

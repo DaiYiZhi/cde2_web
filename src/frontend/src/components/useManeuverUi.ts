@@ -26,9 +26,9 @@ export function useManeuverUi() {
     return end == null ? "" : `已预测至 t=${end.toFixed(1)} s`;
   });
   async function run(command: ManeuverEditCommand): Promise<unknown> {
-    if (suppressBlurWrite && ["settings","segment","time","delta"].includes(command.op)) return;
+    if (suppressBlurWrite && ["settings","segment","time","delta","direction","duration"].includes(command.op)) return;
     const granted = acquisition;
-    try { if (granted) await granted; interaction.localError = ""; return await interaction.port.execute(command); }
+    try { if (granted) await granted; if (command.op !== "end") interaction.localError = ""; return await interaction.port.execute(command); }
     catch (cause) { interaction.localError = String(cause); return undefined; }
   }
   function focus(event: FocusEvent): void {

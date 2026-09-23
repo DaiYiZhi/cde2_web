@@ -154,6 +154,7 @@ class CommandFactory:
             "--future-every", _number(f.every),
             "--future-max-points", str(f.max_points),
             "--future-workers", str(max(1, f.workers)),
+            "--future-wire-format", "auto",
         ]
         if include_backend:
             argv += [

@@ -16,7 +16,7 @@ async function snapshot(page: Page): Promise<Packet> {
 
 for (const backend of ["rebound", "rails"]) {
   test(`Earth reference supports real Dashboard canvas editing and confirmation (${backend})`, async ({ page, baseURL }, testInfo) => {
-    test.setTimeout(75_000);
+    test.setTimeout(100_000);
     const output = testInfo.outputPath("runtime");
     await mkdir(output, { recursive: true });
     const helper = spawn("python", ["-u", "tests/integration/maneuver_browser_runtime.py", baseURL!, output, backend], {
@@ -118,6 +118,51 @@ for (const backend of ["rebound", "rails"]) {
       expect(state.reference.before_segment_id).toBe(id);
       expect(state.preview.nodes[0].reference_states.earth).toBeDefined();
       expect(commands.some(p => p.command === "maneuver.preview" && p.plan.segments[0].id === id && p.plan.segments[0].delta_v_m_s > 19.99)).toBe(true);
+      // Exercise a mixed visual plan against both real backends, including the
+      // finite burn's analytical fuel cost and prefix after the earlier impulse.
+      await card.getByLabel("放置节点类型", { exact: true }).selectOption("burn");
+      await card.getByRole("button", { name: "追加燃烧段", exact: true }).click();
+      const duration = card.getByLabel("燃烧持续时间 s", { exact: true });
+      await duration.fill("30"); await duration.press("Enter");
+      const thrust = card.getByLabel("燃烧峰值推力 N", { exact: true });
+      await thrust.fill("40"); await thrust.press("Enter");
+      await expect.poll(async () => (await snapshot(page)).canConfirm, { timeout: 15_000 }).toBe(true);
+      await expect.poll(async () => (await snapshot(page)).referenceFresh, { timeout: 15_000 }).toBe(true);
+      const mixed = await snapshot(page);
+      expect(mixed.plan.segments.map((s: Packet) => s.kind)).toEqual(["impulse", "burn"]);
+      expect(mixed.plan.segments[0].id).toBe(id);
+      expect(mixed.reference.before_segment_id).toBe(mixed.plan.segments[1].id);
+      expect(state.preview.crafts[0].fuel_mass_kg - mixed.preview.crafts[0].fuel_mass_kg).toBeCloseTo(40 * 30 / (300 * 9.80665), 6);
+      await expect(page.getByTestId("maneuver-burn-end")).toBeVisible();
+      await expect(page.locator(".maneuver-node")).toHaveCount(2);
+      // Re-enter the cutoff gesture after each real preview. Fractional times
+      // from picking the orbit must remain valid through every pointer update.
+      let previousDuration = mixed.plan.segments[1].duration_s;
+      for (const fraction of [.65, .68, .64]) {
+        const endpoint = await page.getByTestId("maneuver-burn-end").locator("rect").boundingBox();
+        const target = await page.getByTestId("maneuver-candidate-track").evaluate((element, fraction) => {
+          const path = element as SVGPathElement, p = path.getPointAtLength(path.getTotalLength() * fraction);
+          const rect = path.ownerSVGElement!.getBoundingClientRect();
+          return { x: rect.x + p.x, y: rect.y + p.y };
+        }, fraction);
+        await page.mouse.move(endpoint!.x + endpoint!.width / 2, endpoint!.y + endpoint!.height / 2);
+        await page.mouse.down();
+        await expect.poll(async () => Boolean((await snapshot(page)).gestureOwner)).toBe(true);
+        await page.mouse.move(target.x, target.y, { steps: 8 });
+        await page.mouse.up();
+        await expect.poll(async () => (await snapshot(page)).canConfirm, { timeout: 15_000 }).toBe(true);
+        const resized = await snapshot(page), burn = resized.plan.segments[1];
+        expect(resized.error).toBe("");
+        expect(burn.id).toBe(mixed.plan.segments[1].id);
+        expect(Math.abs(burn.duration_s - previousDuration)).toBeGreaterThan(1);
+        for (const keys of [burn.thrust_curve, burn.direction.keys]) {
+          expect(keys[0].t_s).toBe(0);
+          expect(keys.at(-1).t_s).toBe(burn.duration_s);
+        }
+        expect(state.preview.crafts[0].fuel_mass_kg - resized.preview.crafts[0].fuel_mass_kg)
+          .toBeCloseTo(40 * burn.duration_s / (300 * 9.80665), 6);
+        previousDuration = burn.duration_s;
+      }
       await card.getByRole("button", { name: "确认执行", exact: true }).click();
       await expect.poll(() => results.some(p => p.command === "maneuver.commit" && p.ok && !p.queued)).toBe(true);
       expect(commands.filter(p => p.command === "maneuver.commit")).toHaveLength(1);

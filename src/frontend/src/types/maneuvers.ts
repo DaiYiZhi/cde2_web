@@ -139,6 +139,7 @@ export interface ManeuverInteractionSnapshot extends ManeuverEditorSnapshot {
   online: boolean;
   gestureOwner: string;
   visual: boolean;
+  placementKind: "burn" | "impulse";
   mode: "paused" | "scheduled";
   replaceActive: boolean;
   referenceBodyId: string;
@@ -173,8 +174,10 @@ export type ManeuverEditCommand =
   | { op: "add"; time: number; kind: "burn" | "impulse" }
   | { op: "time"; id: string; time: number }
   | { op: "delta"; id: string; value: Vector3; reference: string }
+  | { op: "direction"; id: string; value: Vector3; reference: string }
+  | { op: "duration"; id: string; duration: number }
   | { op: "segment"; id: string; patch: Partial<ManeuverSegment> }
-  | { op: "settings"; patch: Partial<{ name: string; body: string; reference: string; mode: "paused" | "scheduled"; effective: number; samples: number; horizon: number }> }
+  | { op: "settings"; patch: Partial<{ name: string; body: string; reference: string; placementKind: "burn" | "impulse"; mode: "paused" | "scheduled"; effective: number; samples: number; horizon: number }> }
   | { op: "visual"; enabled: boolean }
   | { op: "new"; empty?: boolean }
   | { op: "import"; plan: unknown };

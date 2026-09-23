@@ -74,6 +74,32 @@ def encode_future_trails_packet(packet: dict[str, Any]) -> bytes:
     return _encode_future_header_and_data(header, data)
 
 
+def packet_from_prediction(preview: dict[str, Any], indices: dict[str, int], factor: float,
+                           *, binary: bool) -> dict[str, Any] | bytes:
+    """Pack a completed physical prediction inside its isolated worker.
+
+    Binary points retain Float64 time/position and the existing CDE2FT1 layout.
+    Do not build nested point lists on the authoritative flight loop.
+    """
+    times = preview["times_s"]
+    horizon = times[-1] - times[0]
+    dt = horizon / (len(times) - 1)
+    if binary:
+        def arrays():
+            for body_id, index in indices.items():
+                values = array("d")
+                for t, point in zip(times, preview["tracks_m"].get(body_id, [])):
+                    values.extend((t, point[0]*factor, point[1]*factor, point[2]*factor))
+                yield {"id": body_id, "idx": index, "kind": "native", "values": values}
+        return encode_future_trails_arrays(schema="rebound.jolt.kinematic.v1", source="native",
+            time_value=times[0], t0=times[0], horizon=horizon, dt=dt, trail_arrays=arrays())
+    trails = [{"body_id": body_id, "idx": index, "source_index": index, "kind": "native",
+               "points": [[t, *(v*factor for v in point)] for t, point in zip(times, preview["tracks_m"].get(body_id, []))]}
+              for body_id, index in indices.items()]
+    return {"type": "future_trails", "schema": "rebound.jolt.kinematic.v1", "source": "native",
+            "time": times[0], "t0": times[0], "horizon": horizon, "dt": dt, "trails": trails}
+
+
 def encode_future_trails_arrays(
     *,
     schema: str,

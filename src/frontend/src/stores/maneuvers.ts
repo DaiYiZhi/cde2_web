@@ -1,6 +1,6 @@
 import { computed, ref, shallowRef, watch } from "vue";
 import { defineStore } from "pinia";
-import { clonePlan, importDraft, newPlan, newSegment, remainingPlan, unitVector } from "../domain/maneuvers";
+import { clonePlan, importDraft, newPlan, newSegment, remainingPlan, resizeSegment, unitVector, validatePlacement } from "../domain/maneuvers";
 import { nodeBasis, dot } from "../domain/maneuverGeometry";
 import type { CraftManeuverState, ManeuverCapabilities, ManeuverEditorPort, ManeuverEditorSnapshot, ManeuverPlan, ManeuverPreview, ManeuverReference, ManeuverInteractionSnapshot, ManeuverEditCommand, ManeuverPredictionPurpose, ManeuverPredictionFeedback } from "../types/maneuvers";
 import type { InboundPacket, UnknownRecord } from "../types/dashboard";
@@ -35,6 +35,7 @@ export const useManeuversStore = defineStore("maneuvers", () => {
   const gestureActive = ref(false);
   const referenceSignature = ref("");
   const visual = ref(false);
+  const placementKind = ref<"burn" | "impulse">("impulse");
   let previewTimer: number | null = null;
   let settleTimer: number | null = null;
   let desiredPurpose: ManeuverPredictionPurpose | null = null;
@@ -119,7 +120,10 @@ export const useManeuversStore = defineStore("maneuvers", () => {
     }
   }
   watch(signature, () => { editRevision++; lastInputAt = performance.now(); clearPreview(false); feedback(); queuePreview(); cancelObsoletePrediction(); }, { flush: "sync" });
-  watch(() => [draft.value.id, draft.value.revision, draft.value.body_id, selectedSegmentId.value, referenceBodyId.value, viewReferenceBodyId.value,
+  watch(selectedSegmentId, () => {
+    generation++; clearPreview(false); feedback(); queuePreview(); cancelObsoletePrediction();
+  }, { flush: "sync" });
+  watch(() => [draft.value.id, draft.value.revision, draft.value.body_id, referenceBodyId.value, viewReferenceBodyId.value,
     effectiveTime.value, mode.value, replaceActive.value, samples.value, horizon.value], () => {
     generation++; displayedRevision = -1; displayedCoverage = -Infinity; clearPreview(); feedback(); queuePreview(); cancelObsoletePrediction();
   }, { flush: "sync" });
@@ -351,9 +355,25 @@ export const useManeuversStore = defineStore("maneuvers", () => {
       selectedSegmentId: selectedSegmentId.value, nodes: nodes.value, preview: preview.value, canConfirm: canConfirm.value, error: error.value }),
     subscribe(listener) { return watch([signature, preview, displayPreview, selectedSegmentId, canConfirm, error], () => listener(editor.snapshot()), { immediate: true }); },
     selectNode(id) { if (draft.value.segments.some((s) => s.id === id)) selectedSegmentId.value = id; },
-    addNode(timeS, kind) { if (!Number.isFinite(timeS) || timeS < effectiveTime.value) throw new Error("无效节点时刻"); const segment = newSegment(kind, timeS - effectiveTime.value); draft.value.segments.push(segment); draft.value.segments.sort((a, b) => a.start_s - b.start_s); selectedSegmentId.value = segment.id; return segment.id; },
-    removeNode(id) { draft.value.segments = draft.value.segments.filter((s) => s.id !== id); selectedSegmentId.value = draft.value.segments[0]?.id || ""; },
-    setNodeTime(id, timeS) { const s = draft.value.segments.find((s) => s.id === id); if (!s || !Number.isFinite(timeS) || timeS < effectiveTime.value) throw new Error("无效节点时刻"); s.start_s = timeS - effectiveTime.value; draft.value.segments.sort((a, b) => a.start_s - b.start_s); },
+    addNode(timeS, kind) {
+      if (!Number.isFinite(timeS) || timeS < effectiveTime.value) throw new Error("无效节点时刻");
+      if (draft.value.segments.length >= 128) throw new Error("一个计划最多包含 128 个机动节点");
+      const segment = newSegment(kind, timeS - effectiveTime.value);
+      validatePlacement(draft.value.segments,segment);
+      draft.value.segments.push(segment); draft.value.segments.sort((a, b) => a.start_s - b.start_s);
+      selectedSegmentId.value = segment.id; return segment.id;
+    },
+    removeNode(id) {
+      const index = draft.value.segments.findIndex(s => s.id === id);
+      draft.value.segments = draft.value.segments.filter((s) => s.id !== id);
+      if (selectedSegmentId.value === id) selectedSegmentId.value = draft.value.segments[Math.min(index,draft.value.segments.length-1)]?.id || "";
+    },
+    setNodeTime(id, timeS) {
+      const s = draft.value.segments.find((s) => s.id === id);
+      if (!s || !Number.isFinite(timeS) || timeS < effectiveTime.value) throw new Error("无效节点时刻");
+      validatePlacement(draft.value.segments,{...s,start_s:timeS-effectiveTime.value});
+      s.start_s = timeS-effectiveTime.value;
+    },
     setNodeDeltaV(id, v, referenceBodyId) { const s = draft.value.segments.find((s) => s.id === id); if (!s || s.kind !== "impulse") throw new Error("Δv 手柄用于脉冲节点"); const vector: [number, number, number] = [v.radial, v.prograde, v.normal]; const magnitude = Math.hypot(...vector); if (!Number.isFinite(magnitude) || !referenceBodyId) throw new Error("无效 Δv 或参考天体"); const direction = magnitude ? unitVector(vector) : [0, 1, 0] as [number, number, number]; s.delta_v_m_s = magnitude; s.direction = { ...s.direction, mode: "frame", frame: "RTN", reference_body_id: referenceBodyId, vector: direction }; },
     setNodeDirection(id, direction) { const s = draft.value.segments.find((s) => s.id === id); if (s) s.direction = clonePlan(direction); },
     beginGesture() {
@@ -388,7 +408,7 @@ export const useManeuversStore = defineStore("maneuvers", () => {
   function interactionRenderSnapshot(): ManeuverInteractionSnapshot {
     return { schema: "cde2.maneuver-editor.v1", plan: clonePlan(draft.value), effectiveTimeS: effectiveTime.value,
       selectedSegmentId: selectedSegmentId.value, nodes: nodes.value, preview: preview.value, canConfirm: canConfirm.value, error: error.value,
-      version: 0, online: stream.isConnected, gestureOwner: "", visual: visual.value,
+      version: 0, online: stream.isConnected, gestureOwner: "", visual: visual.value, placementKind: placementKind.value,
       mode: mode.value, replaceActive: replaceActive.value, referenceBodyId: referenceBodyId.value, viewReferenceBodyId: viewReferenceBodyId.value,
       reference: reference.value, referenceFresh: referenceSignature.value === referenceKey.value,
       displayPreview: displayPreview.value, previousDisplayPreview: previousDisplayPreview.value, predictionFeedback: predictionFeedback.value,
@@ -403,9 +423,9 @@ export const useManeuversStore = defineStore("maneuvers", () => {
   function interactionSnapshot(): ManeuverInteractionSnapshot { return clonePlan(interactionRenderSnapshot()); }
   function applyEdit(command: ManeuverEditCommand): unknown {
     if (!["begin","end","cancel"].includes(command.op)) error.value = "";
-    if (visual.value && ["add","time","delta","segment","convert"].includes(command.op) && !canPlan.value)
+    if (visual.value && ["add","time","delta","direction","duration","segment","convert"].includes(command.op) && !canPlan.value)
       throw new Error("等待运行时确认暂停，或选择运行中预约后编辑");
-    if (["add","remove","time","delta","segment","convert","new","import","remaining","load"].includes(command.op)) authoredPlan = true;
+    if (["add","remove","time","delta","direction","duration","segment","convert","new","import","remaining","load"].includes(command.op)) authoredPlan = true;
     switch (command.op) {
       case "begin": editor.beginGesture(); break;
       case "end": editor.endGesture(); break;
@@ -414,29 +434,45 @@ export const useManeuversStore = defineStore("maneuvers", () => {
       case "add": {
         const offset = command.time-effectiveTime.value;
         if (draft.value.segments.some((s) => s.kind === "burn" ? offset >= s.start_s && offset < s.start_s+s.duration_s : Math.abs(offset-s.start_s)<1e-9)) throw new Error("此时刻已有机动，请选择相邻轨道上的时刻");
-        if (visual.value && command.kind === "impulse" && !referenceBodyId.value) throw new Error("请先选择参考天体");
+        if (visual.value && !referenceBodyId.value) throw new Error("请先选择参考天体");
         const id = editor.addNode(command.time,command.kind);
         if (visual.value && command.kind === "impulse") editor.setNodeDeltaV(id,{radial:0,prograde:0,normal:0},referenceBodyId.value);
+        if (visual.value && command.kind === "burn") {
+          const segment = draft.value.segments.find(s => s.id === id)!;
+          editor.setNodeDirection(id,{...segment.direction,mode:"frame",frame:"RTN",reference_body_id:referenceBodyId.value,vector:[0,1,0]});
+        }
         return id;
       }
       case "remove": editor.removeNode(command.id); break;
       case "time": {
-        const index = draft.value.segments.findIndex((s) => s.id === command.id), previous = draft.value.segments[index-1], next = draft.value.segments[index+1];
-        const offset = command.time-effectiveTime.value;
-        if (visual.value && (previous && offset <= previous.start_s+previous.duration_s || next && offset >= next.start_s)) throw new Error("节点时刻必须位于相邻机动之间");
         editor.setNodeTime(command.id,command.time); break;
       }
       case "delta": editor.setNodeDeltaV(command.id,{radial:command.value[0],prograde:command.value[1],normal:command.value[2]},command.reference); break;
+      case "direction": {
+        const segment = draft.value.segments.find(s => s.id === command.id);
+        if (!segment || segment.kind !== "burn" || segment.direction.mode !== "frame" || segment.direction.frame !== "RTN"
+          || !command.reference) throw new Error("方向手柄用于 RTN 燃烧段");
+        editor.setNodeDirection(command.id,{...segment.direction,reference_body_id:command.reference,vector:unitVector(command.value)});
+        break;
+      }
+      case "duration": {
+        const segment = draft.value.segments.find(s => s.id === command.id);
+        if (!segment || segment.kind !== "burn") throw new Error("请选择燃烧段");
+        const resized = clonePlan(segment);
+        resizeSegment(resized,command.duration); validatePlacement(draft.value.segments,resized);
+        Object.assign(segment,resized); break;
+      }
       case "segment": {
         const segment = draft.value.segments.find((s) => s.id === command.id);
         if (!segment) throw new Error("节点已不存在");
         const patch = clonePlan(command.patch);
         delete patch.id; delete patch.kind;
-        if (patch.start_s != null) { applyEdit({op:"time",id:command.id,time:effectiveTime.value+patch.start_s}); delete patch.start_s; }
+        validatePlacement(draft.value.segments,{...segment,...patch});
         Object.assign(segment,patch); break;
       }
       case "settings": {
         const p = command.patch;
+        if (p.placementKind !== undefined) placementKind.value = p.placementKind;
         if (p.body !== undefined) { bindTarget(p.body); clearPreview(); chooseReference(); }
         if (p.reference !== undefined) {
           if (p.reference === draft.value.body_id) throw new Error("飞船不能作为自己的参考天体");

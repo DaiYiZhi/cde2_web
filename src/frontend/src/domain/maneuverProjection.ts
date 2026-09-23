@@ -44,11 +44,18 @@ export function createManeuverProjectionCache() {
       let pathMinimum = NaN, pathMaximum = NaN, pathValue = "";
       const result: ManeuverProjection = { points, segments, path(minimum, maximum = Infinity) {
         if (minimum === pathMinimum && maximum === pathMaximum) return pathValue;
-        let pen = false;
+        let previousIndex = -1;
         pathValue = ""; pathMinimum = minimum; pathMaximum = maximum;
-        for (const point of points) {
-          if (!point || point.time < minimum || point.time > maximum) { pen = false; continue; }
-          pathValue += (pen ? " L " : " M ") + point.x.toFixed(2) + " " + point.y.toFixed(2); pen = true;
+        for (const {a,b,index} of segments) {
+          if (b.time < minimum || a.time > maximum) continue;
+          const first = Math.max(a.time,minimum), last = Math.min(b.time,maximum);
+          if (last <= first) continue;
+          const at = (time:number) => {
+            const fraction=(time-a.time)/(b.time-a.time || 1);
+            return (a.x+(b.x-a.x)*fraction).toFixed(2)+" "+(a.y+(b.y-a.y)*fraction).toFixed(2);
+          };
+          if (index !== previousIndex+1) pathValue += " M "+at(first);
+          pathValue += " L "+at(last); previousIndex=index;
         }
         return pathValue;
       } };

@@ -71,11 +71,38 @@ export function interpolateDirection(a: Vector3, b: Vector3, f: number): Vector3
 }
 
 export function resizeSegment(segment: ManeuverSegment, duration: number): void {
-  if (!(duration > 0)) throw new Error("燃烧时长必须大于零");
+  if (!Number.isFinite(duration) || duration < .001) throw new Error("燃烧时长必须至少为 0.001 秒");
   const previous = segment.duration_s || duration;
-  segment.thrust_curve.forEach((key) => { key.t_s *= duration / previous; });
-  segment.direction.keys.forEach((key) => { key.t_s *= duration / previous; });
+  const curves = [segment.thrust_curve, segment.direction.keys];
+  // Runtime requires exact endpoints. Multiplying the old endpoint by a ratio
+  // can put it one ULP beyond duration, especially over successive drag updates.
+  const times = curves.map(keys => keys.map((key, index) => index === 0 ? 0
+    : index === keys.length - 1 ? duration : key.t_s / previous * duration));
+  for (const curve of times) {
+    if (curve.some((time, index) => !Number.isFinite(time) || time < 0 || time > duration
+      || index > 0 && time <= curve[index - 1]!)) throw new Error("缩放后曲线关键帧时间重合或超出燃烧区间，请调整关键帧或时长");
+  }
+  // Validate both curves before changing either, including precision collapse
+  // between adjacent interior keys when shortening a burn.
+  curves.forEach((keys, curve) => keys.forEach((key, index) => { key.t_s = times[curve]![index]!; }));
   segment.duration_s = duration;
+}
+
+/** Check the entire occupied interval before applying an edit to the shared draft. */
+export function validatePlacement(segments: ManeuverSegment[], candidate: ManeuverSegment): void {
+  const { start_s: start, duration_s: duration } = candidate;
+  if (!Number.isFinite(start) || start < 0 || !Number.isFinite(duration)
+    || (candidate.kind === "burn" ? duration < .001 : duration !== 0)) throw new Error("无效的机动开始时刻或持续时间");
+  const index = segments.findIndex(segment => segment.id === candidate.id);
+  if (index >= 0) {
+    const previous = segments[index-1], next = segments[index+1];
+    if (previous && (start < previous.start_s+previous.duration_s || start === previous.start_s)
+      || next && (start+duration > next.start_s || start === next.start_s)) throw new Error("机动段必须位于相邻节点之间，燃烧期间不能重叠其他节点");
+  } else if (segments.some(segment => start === segment.start_s
+    || start < segment.start_s+segment.duration_s && start+duration > segment.start_s
+    || segment.kind === "impulse" && segment.start_s > start && segment.start_s < start+duration)) {
+    throw new Error("此时段已有机动，请选择相邻节点之间的空闲时段");
+  }
 }
 
 /** A revision describes only what will execute after its effective boundary. */

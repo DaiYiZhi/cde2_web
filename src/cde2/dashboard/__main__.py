@@ -85,8 +85,12 @@ def _broadcast_with_grouping(server: DashboardServer, gravity_constant: float):
     prev_t: float | None = None
     current_gravity = gravity_constant
 
-    def _handle(data: dict):
+    def _handle(data: dict | bytes):
         nonlocal prev_t, prev_velocities, current_gravity
+
+        if isinstance(data, bytes):
+            server.broadcast(data)
+            return
 
         if data["type"] == "init":
             current_gravity = _as_float(data.get("G"), gravity_constant)

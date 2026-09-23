@@ -13,7 +13,7 @@
 import { ref, watch } from "vue";
 
 defineOptions({ inheritAttrs: false });
-const props = defineProps<{ modelValue: number }>();
+const props = defineProps<{ modelValue: number; commitOnBlur?: boolean }>();
 const emit = defineEmits<{
   (event: "update:modelValue", value: number): void;
   (event: "focus", value: FocusEvent): void;
@@ -30,7 +30,7 @@ function displayValue(value: number): string {
 function handleInput(event: Event): void {
   const input = event.target as HTMLInputElement;
   draft.value = input.value;
-  if (Number.isFinite(input.valueAsNumber)) emit("update:modelValue", input.valueAsNumber);
+  if (!props.commitOnBlur && Number.isFinite(input.valueAsNumber)) emit("update:modelValue", input.valueAsNumber);
 }
 
 function handleFocus(event: FocusEvent): void {
@@ -43,6 +43,7 @@ function handleBlur(event: FocusEvent): void {
   const input = event.target as HTMLInputElement;
   if (Number.isFinite(input.valueAsNumber)) emit("update:modelValue", input.valueAsNumber);
   else draft.value = displayValue(props.modelValue);
+  if (props.commitOnBlur) draft.value = displayValue(props.modelValue);
   emit("blur", event);
 }
 

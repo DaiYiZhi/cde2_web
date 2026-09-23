@@ -352,11 +352,16 @@ def _child(connection: Any, snapshot: dict[str, Any] | None = None, request: dic
                 if snapshot is None:
                     return
             assert snapshot is not None and request is not None
-            key = "reference" if request.get("command") == "maneuver.reference" else "preview"
+            future_format = request.get("_future_packet")
+            key = "future" if future_format is not None else ("reference" if request.get("command") == "maneuver.reference" else "preview")
             try:
                 def progress(value: dict) -> None:
                     connection.send({"ok": True, "progress": True, key: value})
-                value = calculate(snapshot, request, cache=cache, on_progress=progress if persistent else None)
+                value = calculate(snapshot, request, cache=cache,
+                                  on_progress=progress if persistent and future_format is None else None)
+                if future_format is not None:
+                    from cde2.runtime.future_wire import packet_from_prediction
+                    value = packet_from_prediction(value, **future_format)
                 connection.send({"ok": True, "progress": False, key: value})
             except Exception as exc:
                 connection.send({"ok": False, "code": getattr(exc, "code", "prediction_failed"), "error": str(exc)})

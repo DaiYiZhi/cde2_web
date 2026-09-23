@@ -14,7 +14,7 @@ type Handle = {id:string; axis:number; sign:number; dx:number; dy:number};
 type PointerInput = {pointer:number; x:number; y:number; shift:boolean; canvas:boolean; inputAt:number};
 type Anchor = {point:Vector3; basis:[Vector3,Vector3,Vector3]|null; data:Track; frame:ViewerFrame; referencePoint?:Vector3};
 type Drag = {pointer:number; x:number; y:number; id:string; axis:number; sign:number; dx:number; dy:number; value:Vector3; time:number;
-  reference:string; data:ManeuverReference|null; state:ManeuverInteractionSnapshot; frame:ViewerFrame; canceled:boolean;
+  reference:string; data:Track|null; state:ManeuverInteractionSnapshot; frame:ViewerFrame; canceled:boolean;
   anchor:Anchor; granted:boolean; desired:ManeuverEditCommand|null; desiredAt:number; writing:Promise<void>|null};
 const NS = "http://www.w3.org/2000/svg";
 const colors = [ORBIT_VISUAL_THEME.axes.x,ORBIT_VISUAL_THEME.axes.y,ORBIT_VISUAL_THEME.axes.z];
@@ -26,7 +26,7 @@ function element<K extends keyof SVGElementTagNameMap>(tag:K, attrs:Record<strin
 
 /** Keep the actual hit targets mounted across telemetry and gesture updates. */
 function reconcile(parent:Element, next:Element): void {
-  const key=(e:Element,index:number)=>e.tagName+":"+(e.getAttribute("data-testid") || e.getAttribute("data-node-id") || e.getAttribute("data-handle") || index);
+  const key=(e:Element,index:number)=>e.tagName+":"+(e.getAttribute("data-testid") || e.getAttribute("data-node-id") || e.getAttribute("data-handle") || index)+":"+(e.getAttribute("data-segment-id") || "");
   const existing=new Map(Array.from(parent.children,(child,index)=>[key(child,index),child]));
   const live=new Set<Element>();
   Array.from(next.children).forEach((fresh,index)=>{
@@ -117,6 +117,21 @@ export function createManeuverOverlay(root:HTMLElement, canvas:HTMLCanvasElement
         Math.max(state.runtimeTime,state.effectiveTimeS,coverageEnd),true);
     }
     addTrack(state.displayPreview,frame,ORBIT_VISUAL_THEME.maneuver,false,state.previewStale);
+    const rootBounds=root.getBoundingClientRect(),cardBounds=root.closest(".orbit-panel")?.querySelector(".maneuver-node-card")?.getBoundingClientRect();
+    const free=(x:number,y:number,occupied:Array<{x:number;y:number}>)=>x>=20 && y>=20 && x<=width-20 && y<=height-20
+      && (!cardBounds || x<cardBounds.left-rootBounds.left-20 || x>cardBounds.right-rootBounds.left+20
+        || y<cardBounds.top-rootBounds.top-18 || y>cardBounds.bottom-rootBounds.top+18)
+      && !occupied.some(p=>Math.hypot(p.x-x,p.y-y)<32);
+    function controlPosition(center:{x:number;y:number},dx:number,dy:number,radius:number,occupied:Array<{x:number;y:number}>) {
+      const angle=Math.atan2(dy,dx);
+      for (const distance of [radius,radius+30,radius+60,radius+90]) for (let attempt=0;attempt<16;attempt++) {
+        const offset=Math.ceil(attempt/2)*(attempt%2?1:-1)*Math.PI/8;
+        const x=center.x+Math.cos(angle+offset)*distance,y=center.y+Math.sin(angle+offset)*distance;
+        if (free(x,y,occupied)) return {x,y};
+      }
+      return {x:Math.max(20,Math.min(width-20,center.x+dx*radius)),y:Math.max(20,Math.min(height-20,center.y+dy*radius))};
+    }
+    const occupiedNodes:Array<{x:number;y:number}>=[];
     for (const [index,segment] of state.plan.segments.entries()) {
       const time=state.effectiveTimeS+segment.start_s;
       let data:Track|null=state.displayPreview, point:Vector3|null=null;
@@ -143,41 +158,77 @@ export function createManeuverOverlay(root:HTMLElement, canvas:HTMLCanvasElement
       const currentDrag = drag?.id===segment.id ? drag : null;
       basis ||= state.reference && basisAt(state.reference,state.plan.body_id,segment.direction.reference_body_id,time);
       if (currentDrag) {
-        referencePoint=currentDrag.axis<0 ? undefined : currentDrag.anchor.referencePoint;
-        data=currentDrag.axis<0 ? currentDrag.data : currentDrag.anchor.data;
-        point=currentDrag.axis<0 && data ? sample(data.times_s,data.tracks_m[state.plan.body_id],time) : currentDrag.anchor.point;
-        basis=currentDrag.axis<0 && currentDrag.data ? basisAt(currentDrag.data,state.plan.body_id,segment.direction.reference_body_id,time) : currentDrag.anchor.basis;
+        referencePoint=currentDrag.axis===-1 ? undefined : currentDrag.anchor.referencePoint;
+        data=currentDrag.axis===-1 ? currentDrag.data : currentDrag.anchor.data;
+        point=currentDrag.axis===-1 && data ? sample(data.times_s,data.tracks_m[state.plan.body_id],time) : currentDrag.anchor.point;
+        basis=currentDrag.axis===-1 && currentDrag.data ? basisAt(currentDrag.data,state.plan.body_id,segment.direction.reference_body_id,time) : currentDrag.anchor.basis;
       }
       if (!point || !data) continue;
       const drawingFrame=currentDrag?.anchor.frame || frame;
       const position=project(point,time,data,drawingFrame,currentDrag?.state || state,referencePoint); if (!position) continue;
       anchors.set(segment.id,{point,basis,data,frame:drawingFrame,referencePoint});
       const selected=segment.id===state.selectedSegmentId;
+      const original={x:position.x,y:position.y};
+      for (let attempt=0;occupiedNodes.some(p=>Math.hypot(p.x-position.x,p.y-position.y)<27) && attempt<48;attempt++) {
+        const angle=attempt*Math.PI/4,radius=30*(1+Math.floor(attempt/8));
+        position.x=original.x+Math.cos(angle)*radius;position.y=original.y+Math.sin(angle)*radius;
+      }
+      occupiedNodes.push(position);
+      if (position.x!==original.x || position.y!==original.y) output.append(element("line",{x1:original.x,y1:original.y,x2:position.x,y2:position.y,stroke:ORBIT_VISUAL_THEME.maneuver}));
       gizmos.place(segment.id,{nodeId:segment.id},position.world,position.x,position.y,String(index+1),ORBIT_VISUAL_THEME.maneuver,true,selected,nodeStale);
       const group=element("g",{"data-node-id":segment.id,class:"maneuver-node",role:"button",tabindex:0,"aria-label":"机动节点 "+(index+1),opacity:0});
       group.style.pointerEvents="all"; group.style.cursor="grab";
       group.append(element("circle",{cx:position.x,cy:position.y,r:selected?10:8,fill:selected?ORBIT_VISUAL_THEME.maneuver:"#ffffff",stroke:ORBIT_VISUAL_THEME.maneuver,"stroke-width":2,opacity:nodeStale?0.7:1}));
       const label=element("text",{x:position.x,y:position.y+4,"text-anchor":"middle","font-size":11,fill:selected?"#fff":"#805025"});
       label.textContent=String(index+1); group.append(label); output.append(group);
-      if (!selected || segment.kind!=="impulse" || segment.direction.mode!=="frame" || segment.direction.frame!=="RTN" || !permitted() || !state.referenceFresh) continue;
+      const occupiedControls:Array<{x:number;y:number}>=[];
+      if (segment.kind==="burn") {
+        const endTime=time+segment.duration_s;
+        const covers=(track:Track|null|undefined)=>track && track.times_s[0]!<=time && track.times_s.at(-1)!>=endTime;
+        const burnData=currentDrag?.axis===-2 ? currentDrag.data : covers(state.displayPreview) ? state.displayPreview : covers(state.previousDisplayPreview) ? state.previousDisplayPreview : state.displayPreview;
+        if (burnData) {
+          const path=projectedTrack(burnData,drawingFrame,currentDrag?.state || state).path(time,endTime);
+          output.append(element("path",{d:path,fill:"none",stroke:ORBIT_VISUAL_THEME.maneuver,"stroke-width":selected?7:4,opacity:state.previewStale ? .3 : .65,"data-testid":"maneuver-burn-track","data-segment-id":segment.id}));
+          const endPoint=sample(burnData.times_s,burnData.tracks_m[state.plan.body_id],endTime);
+          const end=endPoint && project(endPoint,endTime,burnData,drawingFrame,currentDrag?.state || state);
+          if (end && selected) {
+            let hx=end.x,hy=end.y;
+            // Short burns need a separate endpoint target even at an end-on view.
+            if (Math.hypot(hx-position.x,hy-position.y)<90) {
+              const angle=Math.atan2(hy-position.y,hx-position.x);
+              hx=position.x+Math.cos(angle)*96;hy=position.y+Math.sin(angle)*96;
+            }
+            if (!free(hx,hy,occupiedNodes)) {
+              const distance=Math.hypot(hx-position.x,hy-position.y) || 1;
+              const placed=controlPosition(position,(hx-position.x)/distance,(hy-position.y)/distance,96,occupiedNodes);
+              hx=placed.x;hy=placed.y;
+            }
+            occupiedControls.push({x:hx,y:hy});
+            output.append(element("line",{x1:end.x,y1:end.y,x2:hx,y2:hy,stroke:ORBIT_VISUAL_THEME.maneuver,"stroke-dasharray":"3 3"}));
+            const endpoint=element("g",{"data-testid":"maneuver-burn-end","data-node-id":segment.id,role:"button",tabindex:0,"aria-label":"拖动关机时刻",opacity:0});
+            endpoint.style.pointerEvents="all";endpoint.style.cursor="grab";
+            endpoint.append(element("rect",{x:hx-16,y:hy-12,width:32,height:24}));output.append(endpoint);
+            gizmos.place("end:"+segment.id,{nodeId:segment.id,handleId:"duration"},end.world,hx,hy,"关",ORBIT_VISUAL_THEME.maneuver,false);
+            handles.set("duration",{id:segment.id,axis:-2,sign:1,dx:0,dy:0});
+          }
+        }
+      }
+      if (!selected || segment.direction.mode!=="frame" || segment.direction.frame!=="RTN" || !permitted() || !state.referenceFresh) continue;
       if (!basis) continue;
-      const occupied:Array<{x:number;y:number}>=[];
+      const occupied=[...occupiedControls,...occupiedNodes.filter(p=>p!==position)];
       for (let axis=0;axis<3;axis++) for (const sign of [1,-1]) {
         const direction=new THREE.Vector3(...toSceneAxes(basis[axis]!)).transformDirection(camera.matrixWorldInverse);
         let dx=direction.x*sign,dy=-direction.y*sign,len=Math.hypot(dx,dy);
         if (len<0.15) { const angle=-Math.PI/2+axis*Math.PI/3+(sign<0?Math.PI:0); dx=Math.cos(angle);dy=Math.sin(angle);len=1; }
         dx/=len;dy/=len;
         let hx=position.x+dx*62,hy=position.y+dy*62;
-        if (occupied.some((p)=>Math.hypot(p.x-hx,p.y-hy)<27)) {
-          for (let attempt=0;attempt<12;attempt++) {
-            const angle=axis*Math.PI/3+(sign<0?Math.PI:0)+attempt*Math.PI/6;
-            dx=Math.cos(angle);dy=Math.sin(angle);hx=position.x+dx*62;hy=position.y+dy*62;
-            if (!occupied.some((p)=>Math.hypot(p.x-hx,p.y-hy)<27)) break;
-          }
+        if (!free(hx,hy,occupied)) {
+          const placed=controlPosition(position,dx,dy,62,occupied);hx=placed.x;hy=placed.y;
+          const length=Math.hypot(hx-position.x,hy-position.y) || 1;dx=(hx-position.x)/length;dy=(hy-position.y)/length;
         }
         occupied.push({x:hx,y:hy});
         output.append(element("line",{x1:position.x,y1:position.y,x2:hx,y2:hy,stroke:colors[axis]!,"stroke-width":1.5}));
-        const id=axis+":"+sign,handle=element("g",{"data-handle":id,"data-axis":["R","T","N"][axis]!,"data-sign":sign,class:"maneuver-handle",role:"button",tabindex:0,"aria-label":(sign>0?"+":"−")+["R","T","N"][axis]+" Δv",opacity:0});
+        const id=axis+":"+sign,handle=element("g",{"data-handle":id,"data-axis":["R","T","N"][axis]!,"data-sign":sign,class:"maneuver-handle",role:"button",tabindex:0,"aria-label":(sign>0?"+":"−")+["R","T","N"][axis]+(segment.kind==="burn"?" 燃烧方向":" Δv"),opacity:0});
         gizmos.place("handle:"+id,{nodeId:segment.id,handleId:id},position.world,hx,hy,(sign>0?"+":"−")+["R","T","N"][axis],colors[axis]!,false);
         handle.style.pointerEvents="all";handle.style.cursor="ew-resize";
         handle.append(element("rect",{x:hx-15,y:hy-12,width:30,height:24,rx:7,fill:"#fff",stroke:colors[axis]!,"stroke-width":2}));
@@ -214,7 +265,7 @@ export function createManeuverOverlay(root:HTMLElement, canvas:HTMLCanvasElement
   }
   async function create(time:number): Promise<void> {
     choices.style.display="none";
-    try { await port.addNode(time,"impulse"); } catch (cause) { report(String(cause)); }
+    try { await port.addNode(time,state.placementKind); } catch (cause) { report(String(cause)); }
   }
   function cancel(): void {
     pointerFrames.clear();
@@ -244,10 +295,12 @@ export function createManeuverOverlay(root:HTMLElement, canvas:HTMLCanvasElement
       if (id!==state.selectedSegmentId) { void port.execute({op:"select",id}).catch((cause)=>report(String(cause)));return; }
       const segment=state.plan.segments.find((s)=>s.id===id);
       const anchor=anchors.get(id);
-      if (!segment || segment.kind!=="impulse" || !state.referenceFresh || !state.reference || !anchor) return;
+      if (!segment || !state.referenceFresh || !state.reference || !anchor) return;
+      if (handle?.axis===-2 && !state.preview) { report("请等待最新预览，再拖动关机时刻");return; }
+      const axis=handle?.axis??-1;
       const d:Drag={pointer:event.pointerId,...point,id,axis:handle?.axis??-1,sign:handle?.sign??1,dx:handle?.dx??0,dy:handle?.dy??0,
-        value:segment.direction.vector.map((x)=>x*segment.delta_v_m_s) as Vector3,time:state.effectiveTimeS+segment.start_s,
-        reference:segment.direction.reference_body_id,data:state.reference,state:state,frame:frame,anchor,canceled:false,granted:false,desired:null,desiredAt:0,writing:null};
+        value:segment.direction.vector.map((x)=>x*(segment.kind==="burn"?1:segment.delta_v_m_s)) as Vector3,time:state.effectiveTimeS+segment.start_s+(axis===-2?segment.duration_s:0),
+        reference:segment.direction.reference_body_id,data:axis===-2?state.preview:state.reference,state:state,frame:frame,anchor,canceled:false,granted:false,desired:null,desiredAt:0,writing:null};
       drag=d;root.setPointerCapture(event.pointerId);setDragging(true);
       void port.beginGesture().then(async()=>{d.granted=true;if(d.canceled) await port.cancelGesture();else await write(d);}).catch((cause)=>{report(String(cause));cancel();});
       return;
@@ -265,15 +318,19 @@ export function createManeuverOverlay(root:HTMLElement, canvas:HTMLCanvasElement
     const frame=getFrame();
     if (drag && drag.pointer===point.pointer) {
       const d=drag;
+      const index=d.state.plan.segments.findIndex((s)=>s.id===d.id),segment=d.state.plan.segments[index]!,previous=d.state.plan.segments[index-1],next=d.state.plan.segments[index+1];
       if (d.axis>=0) {
-        const value=[...d.value] as Vector3;value[d.axis]=d.value[d.axis]!+((point.x-d.x)*d.dx+(point.y-d.y)*d.dy)*d.sign*(point.shift?0.1:1);
-        d.desired={op:"delta",id:d.id,value,reference:d.reference};
+        const value=[...d.value] as Vector3;value[d.axis]=d.value[d.axis]!+((point.x-d.x)*d.dx+(point.y-d.y)*d.dy)*d.sign*(point.shift?0.1:1)*(segment.kind==="burn"?.01:1);
+        if (segment.kind==="impulse" || Math.hypot(...value)>1e-10) d.desired={op:segment.kind==="burn"?"direction":"delta",id:d.id,value,reference:d.reference};
       } else {
-        const index=d.state.plan.segments.findIndex((s)=>s.id===d.id),previous=d.state.plan.segments[index-1],next=d.state.plan.segments[index+1];
-        const minimum=Math.max(d.state.runtimeTime,d.state.effectiveTimeS+(previous?previous.start_s+previous.duration_s+1e-6:0));
-        const maximum=next?d.state.effectiveTimeS+next.start_s-1e-6:Infinity;
+        const start=d.state.effectiveTimeS+segment.start_s;
+        const minimum=d.axis===-2?start+.001:Math.max(d.state.runtimeTime,d.state.effectiveTimeS+(previous?previous.start_s+previous.duration_s+1e-6:0));
+        const maximum=next?d.state.effectiveTimeS+next.start_s-(d.axis===-2?0:segment.duration_s)-1e-6:Infinity;
         const hits=pick(d.data,d.frame,point.x,point.y,minimum,maximum,d.state);
-        if (hits.length) { const nearest=hits.sort((a,b)=>Math.abs(a.time-d.time)-Math.abs(b.time-d.time))[0]!;d.time=nearest.time;d.desired={op:"time",id:d.id,time:d.time}; }
+        if (hits.length) {
+          const nearest=hits.sort((a,b)=>Math.abs(a.time-d.time)-Math.abs(b.time-d.time))[0]!;d.time=nearest.time;
+          d.desired=d.axis===-2?{op:"duration",id:d.id,duration:d.time-start}:{op:"time",id:d.id,time:d.time};
+        }
       }
       if (d.desired) d.desiredAt=point.inputAt;
       if (d.granted) void write(d).catch((cause)=>{report(String(cause));cancel();});return;
@@ -282,7 +339,7 @@ export function createManeuverOverlay(root:HTMLElement, canvas:HTMLCanvasElement
     const hover=pick(state.plan.segments.length?state.preview:state.referenceFresh?state.reference:null,frame,point.x,point.y,Math.max(state.runtimeTime,state.effectiveTimeS));
     hint.style.display=hover.length?"block":"none";
     hint.style.left=Math.min(width-160,point.x+12)+"px";hint.style.top=point.y+16+"px";
-    hint.textContent=hover.length>1?"轨道重叠 · 点击选择时刻":hover[0]?"＋节点 · t="+hover[0].time.toFixed(3)+" s":"";
+    hint.textContent=hover.length>1?"轨道重叠 · 点击选择时刻":hover[0]?"＋"+(state.placementKind==="burn"?"燃烧节点":"脉冲节点")+" · t="+hover[0].time.toFixed(3)+" s":"";
   }
   function pointerup(event:PointerEvent): void {
     if (drag?.pointer===event.pointerId) { consume(event);pointerFrames.flush();void finish(drag);return; }

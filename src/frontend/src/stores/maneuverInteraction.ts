@@ -9,7 +9,7 @@ import type { ManeuverEditCommand, ManeuverInteractionPort, ManeuverInteractionS
 
 function emptySnapshot(): ManeuverInteractionSnapshot {
   return { schema:"cde2.maneuver-editor.v1",plan:newPlan(),effectiveTimeS:0,selectedSegmentId:"",nodes:[],preview:null,
-    canConfirm:false,error:"",version:0,online:false,gestureOwner:"",visual:false,mode:"paused",replaceActive:false,
+    canConfirm:false,error:"",version:0,online:false,gestureOwner:"",visual:false,placementKind:"impulse",mode:"paused",replaceActive:false,
     referenceBodyId:"",viewReferenceBodyId:"",reference:null,referenceFresh:false,displayPreview:null,previewStale:true,
     canPreview:false,planningReady:false,busy:false,awaitingPause:false,runtimeTime:0,instanceId:"",contextRevision:0,
     capabilities:{enabled:false,reason:"等待编辑主窗口",scene_frame:"simulation_inertial",meters_per_unit:null,target_ids:[]},
@@ -62,7 +62,7 @@ export const useManeuverInteractionStore = defineStore("maneuver-interaction", (
       core.applyEdit(command); gestureOwner = ""; version++; refresh(); return;
     }
     if (command.op === "confirm" && gestureOwner) throw new Error("请先结束当前编辑");
-    const transactional = ["add","remove","time","delta","segment","settings","convert","new","import","remaining"].includes(command.op);
+    const transactional = ["add","remove","time","delta","direction","duration","segment","settings","convert","new","import","remaining"].includes(command.op);
     const short = transactional && !gestureOwner;
     if (short) core.applyEdit({op:"begin"});
     try {

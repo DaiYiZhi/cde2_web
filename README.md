@@ -96,6 +96,7 @@ explicit adopt action validates and atomically promotes a candidate Rail into
 - [Windows + WSL2 manual installation](docs/windows-wsl-install.md)
 - [Build and test contract](docs/build-test.md)
 - [Runtime and protocol guide](docs/runtime-protocol.md)
+- [Orbital mechanics improvement plan (Chinese)](docs/orbital-mechanics-improvement-plan.md)
 - [Ephemeris raw/metadata/cache contract](third_party/ephemeris/README.md)
 - [Local source release guide](docs/source-release.md)
 - [Windows/WSL development boundaries](docs/wsl_development.md)

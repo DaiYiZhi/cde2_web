@@ -79,11 +79,12 @@ test("projection cache invalidates every view input and preserves independent cr
     return { same, crossing, invalidated: variants.every(value => value !== initial),
       lensChanged: lens.points[0].x !== initial.points[0].x, cameraChanged: moved.points[0].x !== lens.points[0].x,
       points: initial.points.map((point: { x: number; y: number }) => [point.x, point.y]),
-      trimmedPath: initial.path(3) };
+      trimmedPath: initial.path(3), shortBurnPath: initial.path(1.25,1.5) };
   });
   expect(result.same).toBe(true);
   expect(result.crossing).toEqual([1, 3]);
   expect(result.invalidated && result.lensChanged && result.cameraChanged).toBe(true);
   expect(result.points).toEqual([[25, 50], [50, 50], [75, 50], [50, 50], [25, 50]]);
   expect(result.trimmedPath).toBe(" M 50.00 50.00 L 25.00 50.00");
+  expect(result.shortBurnPath).toBe(" M 56.25 50.00 L 62.50 50.00");
 });

@@ -684,5 +684,48 @@ def test_native_future_obeys_total_point_budget_without_removing_gravity_bodies(
         service.close()
 
 
+def test_native_future_packs_binary_in_worker_with_same_units_and_epoch(monkeypatch):
+    import json
+    import struct
+    from types import SimpleNamespace
+    from cde2.maneuvers.future import ManeuverFuture
+    from cde2.runtime import future_wire
+    runtime = flight(length=.01)
+    runtime.sim.t = 1e8
+    service = ManeuverService(lambda: runtime, end_time=1e8+100)
+    future = ManeuverFuture()
+    args = SimpleNamespace(position_scale=.25, future_samples=20, future_max_points=100,
+                           future_horizon=10, mode="tcp", future_wire_format="json")
+    # Spawned prediction workers import their own encoder. Neither format should
+    # traverse/pack the dense point tree back on the authoritative process.
+    def forbidden(*args, **kwargs):
+        raise AssertionError("Packing ran on the authority")
+    monkeypatch.setattr(future_wire, "packet_from_prediction", forbidden)
+    try:
+        assert future.request(service, args)
+        expected = future.pop_ready(wait=True)
+        args.future_wire_format = "auto"
+        assert future.request(service, args)
+        payload = future.pop_ready(wait=True)
+        assert isinstance(payload, bytes)
+        magic, header_len, offset = future_wire.HEADER_PREFIX.unpack_from(payload)
+        assert magic == future_wire.FUTURE_MAGIC
+        header = json.loads(payload[16:16+header_len])
+        assert header['t0'] == 1e8 and header['horizon'] == 10
+        assert header['trails'][0]['id'] == 'ship' and header['trails'][0]['count'] == 20
+        points = list(struct.iter_unpack('<4d', payload[offset:]))
+        for actual, wanted in zip(points, expected['trails'][0]['points'], strict=True):
+            assert actual == pytest.approx(wanted, rel=0, abs=0)
+        assert points[0] == (1e8, 250, 0, 0)
+        assert runtime.sim.t == 1e8 and runtime.crafts['ship'].fuel_mass_kg == 100
+        # A completed result from the previous scene/revision remains invalid.
+        assert future.request(service, args)
+        service.invalidate()
+        assert future.pop_ready(wait=True) is None
+    finally:
+        future.close()
+        service.close()
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-q"]))
