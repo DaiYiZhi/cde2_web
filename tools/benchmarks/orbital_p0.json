@@ -1,0 +1,232 @@
+{
+  "schema": "cde2.orbital-p0-profile.v2",
+  "frozen": "2026-09-24",
+  "case_deadline_s": 120,
+  "warm_repetitions": 20,
+  "policy": {
+    "integrator": "vendored IAS15",
+    "epsilon": "unchanged default 1e-9",
+    "rail_interpolation": "CDE2TRK1 linear-v1",
+    "position_unit": "m",
+    "velocity_unit": "m/s",
+    "time_unit": "relative seconds",
+    "frame": "simulation_inertial",
+    "checkpoint": "existing per output stop",
+    "thread_policy": "one worker per measured case, sequential cases",
+    "adaptive_mode": "PRS23, matching production RailDrivenReboundRuntime; supersedes invalid helper individual-mode calibration"
+  },
+  "cases": [
+    {
+      "id": "earth-64",
+      "sources": 0,
+      "crafts": 1,
+      "samples": 64,
+      "horizon_s": 3600
+    },
+    {
+      "id": "earth-256",
+      "sources": 0,
+      "crafts": 1,
+      "samples": 256,
+      "horizon_s": 3600
+    },
+    {
+      "id": "earth-1024",
+      "sources": 0,
+      "crafts": 1,
+      "samples": 1024,
+      "horizon_s": 3600
+    },
+    {
+      "id": "earth-8192",
+      "sources": 0,
+      "crafts": 1,
+      "samples": 8192,
+      "horizon_s": 3600
+    },
+    {
+      "id": "rail-1-ships",
+      "sources": 1,
+      "crafts": 1,
+      "samples": 256,
+      "horizon_s": 3600
+    },
+    {
+      "id": "rail-16-ships",
+      "sources": 1,
+      "crafts": 16,
+      "samples": 256,
+      "horizon_s": 3600
+    },
+    {
+      "id": "rail-128-ships",
+      "sources": 1,
+      "crafts": 128,
+      "samples": 256,
+      "horizon_s": 3600
+    },
+    {
+      "id": "rail-32-sources",
+      "sources": 32,
+      "crafts": 1,
+      "samples": 256,
+      "horizon_s": 3600
+    },
+    {
+      "id": "rail-near-periapsis",
+      "sources": 1,
+      "crafts": 1,
+      "eccentricity": 0.7,
+      "samples": 256,
+      "horizon_s": 3600
+    },
+    {
+      "id": "rail-mixed",
+      "sources": 1,
+      "crafts": 16,
+      "eccentricity": 0.7,
+      "samples": 256,
+      "horizon_s": 3600
+    },
+    {
+      "id": "rail-impulse",
+      "sources": 1,
+      "crafts": 1,
+      "plan": "impulse",
+      "samples": 256,
+      "horizon_s": 3600
+    },
+    {
+      "id": "rail-burn",
+      "sources": 1,
+      "crafts": 1,
+      "plan": "burn",
+      "samples": 256,
+      "horizon_s": 3600
+    },
+    {
+      "id": "rail-curve",
+      "sources": 1,
+      "crafts": 1,
+      "plan": "curve",
+      "samples": 256,
+      "horizon_s": 3600
+    },
+    {
+      "id": "rail-depletion",
+      "sources": 1,
+      "crafts": 1,
+      "plan": "depletion",
+      "samples": 256,
+      "horizon_s": 3600
+    },
+    {
+      "id": "rail-revision",
+      "sources": 1,
+      "crafts": 1,
+      "plan": "revision",
+      "samples": 256,
+      "horizon_s": 3600
+    },
+    {
+      "id": "rail-epoch-1e8",
+      "sources": 1,
+      "crafts": 1,
+      "epoch_s": 100000000,
+      "samples": 256,
+      "horizon_s": 3600
+    }
+  ],
+  "adopted_rail_case": {
+    "id": "adopted-earth",
+    "sources": 1,
+    "crafts": 1,
+    "samples": 256,
+    "horizon_s": 3600,
+    "epoch_s": 0
+  },
+  "error_budgets": {
+    "orbit_integration": {
+      "scope": "massless Earth circular and e=0.7 periapsis 7000 km, 3600 s, analytic Kepler",
+      "position_max_m": 0.01,
+      "position_p95_m": 0.005,
+      "velocity_max_m_s": 1E-05,
+      "velocity_p95_m_s": 5E-06
+    },
+    "rail_interpolation": {
+      "scope": "analytic Moon circle radius 384400 km, period 27.321661 d, 60 s knots, 3600 s, off-knot/reverse queries",
+      "position_max_m": 2,
+      "position_p95_m": 2,
+      "velocity_max_m_s": 6E-06,
+      "velocity_p95_m_s": 6E-06,
+      "adopted_spice_default_switch": "forbidden until body-specific CSPICE budgets and errors are recorded in P4"
+    },
+    "physical_reference": {
+      "scope": "Earth circular 7000 km, exact node reference at 64 off-grid times in 3600 s",
+      "position_max_m": 0.01,
+      "position_p95_m": 0.005,
+      "velocity_max_m_s": 1E-05,
+      "velocity_p95_m_s": 5E-06
+    },
+    "display_curve": {
+      "scope": "Earth circular 7000 km, inertial chord midpoint error over 3600 s; display only",
+      "position_max_m": {
+        "64": 5000,
+        "256": 300,
+        "1024": 20,
+        "8192": 0.3
+      },
+      "position_p95_m": {
+        "64": 5000,
+        "256": 300,
+        "1024": 20,
+        "8192": 0.3
+      }
+    },
+    "preview_live": {
+      "scope": "existing Earth 1 h acceptance",
+      "position_max_m": 0.1,
+      "velocity_max_m_s": 0.0001
+    }
+  },
+  "performance": {
+    "slow_cases": [
+      "rail-32-sources",
+      "rail-128-ships",
+      "earth-8192"
+    ],
+    "median_ratio_max": 0.8,
+    "p95_ratio_max": 1,
+    "light_cases": [
+      "earth-64",
+      "rail-1-ships"
+    ],
+    "light_ratio_max": 1.1,
+    "noise_policy": "20+ warm repetitions, cold separate; if (p95/median)>1.25 repeat both builds before interpreting ratios",
+    "absolute_ceiling_policy": "Freeze each case ceiling from initial baseline: p95 ceiling = max(1.25 * baseline p95, baseline p95 + 5 ms), median ceiling = baseline median for slow cases; persist baseline SHA256 with comparison. Never retune after candidate results.",
+    "phases": {
+      "P1": [
+        "rail-32-sources",
+        "rail-128-ships"
+      ],
+      "P2": [
+        "service progress/IPC and rail_delivery transport, separate from this profile"
+      ],
+      "P3": [
+        "earth-64",
+        "earth-256",
+        "earth-1024",
+        "earth-8192"
+      ],
+      "P4": [
+        "rail-near-periapsis",
+        "adopted-earth"
+      ],
+      "P5": [
+        "rail-16-ships",
+        "rail-128-ships",
+        "rail-mixed"
+      ]
+    }
+  }
+}

@@ -24,6 +24,8 @@ class Rail {
     }
 public:
     double g, eps2;
+    bool diagnostics = false;
+    uint64_t queries = 0, evaluations = 0;
     std::vector<int32_t> indices;
     std::vector<double> masses, states;
     Rail(int fd, size_t offset, size_t frames, size_t bodies, double dt,
@@ -63,9 +65,12 @@ public:
     Rail& operator=(const Rail&) = delete;
     ~Rail() { if (mapping_!=MAP_FAILED) munmap(mapping_, bytes_); }
     size_t bodies() const noexcept { return bodies_; }
+    void invalidate() noexcept { time_=std::numeric_limits<double>::quiet_NaN(); }
     bool sample(double t) noexcept {
+        if (diagnostics) ++queries;
         if (!std::isfinite(t)) return false;
         if (t==time_) return true;
+        if (diagnostics) ++evaluations;
         double position = frames_<=1 || dt_<=0 ? 0 :
             std::max(0., std::min(t/dt_, static_cast<double>(frames_-1)));
         size_t left = static_cast<size_t>(position);
@@ -81,4 +86,3 @@ public:
         return true;
     }
 };
-

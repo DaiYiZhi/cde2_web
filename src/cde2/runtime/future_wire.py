@@ -84,6 +84,27 @@ def packet_from_prediction(preview: dict[str, Any], indices: dict[str, int], fac
     times = preview["times_s"]
     horizon = times[-1] - times[0]
     dt = horizon / (len(times) - 1)
+    if "_trajectory" in preview:
+        import numpy as np
+        ids, _required, states = preview["_trajectory"]
+        if binary:
+            data = array("d")
+            trails = []
+            for body_id, index in indices.items():
+                points = np.empty((len(times), 4), dtype="<f8")
+                points[:, 0] = times
+                points[:, 1:] = states[:, ids.index(body_id), :3]*factor
+                trails.append({"idx": index, "id": body_id, "kind": "native",
+                               "offset": len(data)//4, "count": len(times)})
+                chunk = array("d")
+                chunk.frombytes(points.tobytes())
+                if sys.byteorder != "little":
+                    chunk.byteswap()
+                data.extend(chunk)
+            return _encode_future_header_and_data({"type": "future_trails", "schema": "rebound.jolt.kinematic.v1",
+                "t": times[0], "t0": times[0], "horizon": horizon, "dt": dt,
+                "source": "native", "trails": trails}, data)
+        preview = {**preview, "tracks_m": {body: states[:, i, :3] for i, body in enumerate(ids)}}
     if binary:
         def arrays():
             for body_id, index in indices.items():

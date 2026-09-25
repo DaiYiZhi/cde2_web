@@ -778,6 +778,15 @@ DLLEXPORT int reb_simulation_output_screenshot(struct reb_simulation* r, const c
 
 // Advance simulation by 1 timestep.
 DLLEXPORT void reb_simulation_step(struct reb_simulation* const r);
+/* CDE2 diagnostic observer v1. Thread-local, opt-in, scoped to one simulation.
+ * Does not change the simulation layout, archive format, or numerical policy.
+ * Counters: accepted IAS15 steps, rejected trials, copy calls, serialized bytes.
+ * begin fails if this thread already has an observer; end clears only its owner.
+ * Storage belongs to the caller and must remain alive until end. */
+DLLEXPORT int reb_simulation_diagnostics_begin(const struct reb_simulation* r, uint64_t* counters);
+DLLEXPORT void reb_simulation_diagnostics_end(const struct reb_simulation* r);
+DLLEXPORT uint64_t* reb_simulation_diagnostics_current(const struct reb_simulation* r);
+
 // Advance simulation by N_steps timesteps.
 DLLEXPORT void reb_simulation_steps(struct reb_simulation* const r, unsigned int N_steps);
 // Integrate simulation to at least time tmax (see exact_finish_time).

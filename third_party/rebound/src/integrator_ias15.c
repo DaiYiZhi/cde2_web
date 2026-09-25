@@ -770,7 +770,11 @@ void reb_integrator_ias15_step(struct reb_simulation* r){
     integrator_generate_constants();
 #endif  // GENERATE_CONSTANTS
         // Try until a step was successful.
-    while(!reb_integrator_ias15_step_try(r));
+    uint64_t* counters = reb_simulation_diagnostics_current(r);
+    while(!reb_integrator_ias15_step_try(r)){
+        if (counters) counters[1]++;
+    }
+    if (counters) counters[0]++;
 }
 
 void reb_integrator_ias15_synchronize(struct reb_simulation* r){

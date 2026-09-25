@@ -12,6 +12,7 @@ import threading
 import time
 import warnings
 from collections import OrderedDict, deque
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable
 
@@ -46,9 +47,24 @@ def rail_identity(snapshot: dict[str, Any]) -> tuple | None:
     return str(path.resolve()), stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns
 
 
-def snapshot_identity(snapshot: dict[str, Any], instance: str = "", context: int = 0) -> str:
+@dataclass(frozen=True)
+class FrozenSnapshot:
+    """The sole encoded request snapshot; immutable across queues and IPC."""
+    payload: bytes
+    identity: str
+
+    @classmethod
+    def seal(cls, snapshot: dict[str, Any], instance: str = "", context: int = 0) -> FrozenSnapshot:
+        payload = pickle.dumps((instance, context, snapshot, rail_identity(snapshot)), protocol=5)
+        return cls(payload, hashlib.sha256(payload).hexdigest())
+
+    def restore(self) -> dict[str, Any]:
+        return pickle.loads(self.payload)[2]
+
+
+def snapshot_identity(snapshot: dict[str, Any] | FrozenSnapshot, instance: str = "", context: int = 0) -> str:
     """Include integrator bytes, fuel, schedules, units and external-rail identity."""
-    return hashlib.sha256(pickle.dumps((instance, context, snapshot, rail_identity(snapshot)), protocol=5)).hexdigest()
+    return snapshot.identity if isinstance(snapshot, FrozenSnapshot) else FrozenSnapshot.seal(snapshot, instance, context).identity
 
 
 class PredictionCache:
@@ -57,7 +73,7 @@ class PredictionCache:
     def __init__(self) -> None:
         self.rail_key: tuple | None = None
         self.table: Any = None
-        self.prefixes: OrderedDict[str, tuple[dict, list, int]] = OrderedDict()
+        self.prefixes: OrderedDict[str, bytes] = OrderedDict()
 
     def rail(self, snapshot: dict) -> Any:
         key = rail_identity(snapshot)
@@ -73,12 +89,12 @@ class PredictionCache:
 
     def put_prefix(self, key: str, flight: FlightDynamics, source: dict) -> None:
         snapshot = {**source, **flight.snapshot()}
-        size = len(snapshot["simulation"])
-        if size > 32*1024*1024:
+        payload = pickle.dumps((snapshot, flight.nodes), protocol=5)
+        if len(payload) > 32*1024*1024:
             return
-        self.prefixes[key] = (snapshot, copy.deepcopy(flight.nodes), size)
+        self.prefixes[key] = payload
         self.prefixes.move_to_end(key)
-        while len(self.prefixes) > 4 or sum(item[2] for item in self.prefixes.values()) > 32*1024*1024:
+        while len(self.prefixes) > 4 or sum(map(len, self.prefixes.values())) > 32*1024*1024:
             self.prefixes.popitem(last=False)
 
     def close(self) -> None:
@@ -151,54 +167,82 @@ def restore(snapshot: dict[str, Any], cache: PredictionCache | None = None,
     return flight, table
 
 
+def trajectory_lists(value: dict) -> dict:
+    """Materialize caller-owned JSON lists only at the public result boundary."""
+    if "_trajectory" not in value:
+        return value
+    result = dict(value)
+    ids, required, states = result.pop("_trajectory")
+    result["tracks_m"] = {body: states[:, i, :3].tolist() for i, body in enumerate(ids)}
+    result["velocities_m_s"] = {body: states[:, i, 3:].tolist() for i, body in enumerate(ids) if body in required}
+    return result
+
+
 def calculate(snapshot: dict[str, Any], request: dict[str, Any], *, cache: PredictionCache | None = None,
-              on_progress: Callable[[dict], None] | None = None) -> dict[str, Any]:
+              on_progress: Callable[[dict], None] | None = None, array_output: bool = False) -> dict[str, Any]:
+    import numpy as np
     began = time.perf_counter()
     timings = {key: 0.0 for key in ("restoration", "integration", "sampling", "rail_sampling", "gravity_callback")}
     timings["queue"] = max(0.0, (time.monotonic()-request.get("_queued_at", time.monotonic()))*1000)
-    flight, table = restore(snapshot, cache, timings)
-    timings["restoration"] = (time.perf_counter()-began)*1000
-    try:
+    # Select a prefix before allocating/restoring an IAS15 workspace. Older
+    # in-process snapshots without time metadata retain one compatibility read.
+    initial_t = snapshot.get("time_s")
+    flight = table = None
+    if initial_t is None:
+        flight, table = restore(snapshot, cache, timings)
         initial_t = float(flight.sim.t)
-        reference = request.get("command") == "maneuver.reference"
-        purpose = request.get("purpose", "confirm")
-        interactive = purpose == "interactive" and not reference
-        raw = reference_plan(request) if reference else request.get("plan")
-        plan = parse_plan(raw) if raw else None
-        start = float(request.get("effective_time_s", initial_t))
-        if plan:
+    reference = request.get("command") == "maneuver.reference"
+    purpose = request.get("purpose", "confirm")
+    interactive = purpose == "interactive" and not reference
+    raw = reference_plan(request) if reference else request.get("plan")
+    plan = parse_plan(raw) if raw else None
+    start = float(request.get("effective_time_s", initial_t))
+    horizon = float(request.get("horizon_s", 3600))
+    local_start = initial_t
+    prefix_key = None
+    cached = None
+    if interactive and plan:
+        selected = request.get("selected_node_id", request.get("selected_segment_id"))
+        index = next((i for i, segment in enumerate(plan.segments) if segment.id == selected), 0)
+        local_start = max(initial_t, start+plan.segments[index].start_s)
+        horizon = min(300.0, horizon)
+        if cache is not None and local_start > initial_t:
+            prefix = {**plan.to_dict(), "segments": plan.to_dict()["segments"][:index]}
+            prefix_key = hashlib.sha256(json.dumps({"snapshot": request.get("snapshot_id") or snapshot_identity(snapshot),
+                "plan": prefix, "effective": start, "boundary": local_start,
+                "required_body_ids": request.get("required_body_ids", []),
+                "replace": bool(request.get("replace_active"))}, sort_keys=True).encode()).hexdigest()
+            cached = cache.prefixes.get(prefix_key)
+    cache_hit = cached is not None
+    if cached is not None:
+        selected_snapshot, nodes = pickle.loads(cached)
+        flight, table = restore(selected_snapshot, cache, timings)
+        flight.nodes = nodes
+        if plan.body_id in flight.replacements:
+            boundary, _ = flight.replacements[plan.body_id]
+            flight.replacements[plan.body_id] = (boundary, plan)
+        else:
+            flight.executions[plan.body_id].plan = plan
+        cache.prefixes.move_to_end(prefix_key)
+    else:
+        if flight is None:
+            flight, table = restore(snapshot, cache, timings)
+    timings["restoration"] = (time.perf_counter()-began)*1000
+    diagnostic = bool(request.get("_diagnostics"))
+    if diagnostic and flight.native is not None:
+        flight.native.diagnostics()
+    try:
+        if plan and cache_hit:
+            # Prefix admission already checked schedule conflicts for this base
+            # identity. Revalidate the edited suffix with the original fuel
+            # budget (or the replacement boundary's budget), not prefix fuel.
+            craft = snapshot["crafts"][plan.body_id]
+            fuel = craft.fuel_mass_kg
+            if request.get("replace_active"):
+                fuel = snapshot["executions"][plan.body_id].fuel_at(math.nextafter(start, -math.inf), craft.dry_mass_kg)
+            flight.validate(plan, initial_t, fuel=fuel)
+        if plan and not cache_hit:
             flight.schedule(plan, start, replace=bool(request.get("replace_active")))
-        horizon = float(request.get("horizon_s", 3600))
-        local_start = initial_t
-        prefix_key = None
-        cache_hit = False
-        if interactive and plan:
-            selected = request.get("selected_node_id", request.get("selected_segment_id"))
-            index = next((i for i, segment in enumerate(plan.segments) if segment.id == selected), 0)
-            local_start = max(initial_t, start+plan.segments[index].start_s)
-            horizon = min(300.0, horizon)
-            if cache is not None and local_start > initial_t:
-                # Only state strictly BEFORE the edited event is reusable.
-                # Complete physics/context keys include fuel and execution
-                # boundaries, not merely positions and velocities.
-                prefix = {**plan.to_dict(), "segments": plan.to_dict()["segments"][:index]}
-                prefix_key = hashlib.sha256(json.dumps({"snapshot": request.get("snapshot_id") or snapshot_identity(snapshot),
-                    "plan": prefix, "effective": start, "boundary": local_start,
-                    "required_body_ids": request.get("required_body_ids", []),
-                    "replace": bool(request.get("replace_active"))}, sort_keys=True).encode()).hexdigest()
-                cached = cache.prefixes.get(prefix_key)
-                if cached is not None:
-                    restoring = time.perf_counter()
-                    flight, table = restore(cached[0], cache, timings)
-                    flight.nodes = copy.deepcopy(cached[1])
-                    if plan.body_id in flight.replacements:
-                        boundary, _ = flight.replacements[plan.body_id]
-                        flight.replacements[plan.body_id] = (boundary, plan)
-                    else:
-                        flight.executions[plan.body_id].plan = plan
-                    timings["restoration"] += (time.perf_counter()-restoring)*1000
-                    cache.prefixes.move_to_end(prefix_key)
-                    cache_hit = True
         end = local_start+horizon if interactive else max(initial_t+horizon, start+plan.duration_s if plan else initial_t)
         end = min(end, float(request.get("end_time_s", end)))
         samples = max(2, min(64 if interactive else 8192, int(request.get("samples", 256))))
@@ -207,8 +251,7 @@ def calculate(snapshot: dict[str, Any], request: dict[str, Any], *, cache: Predi
             required.insert(0, plan.body_id)
         flight.node_reference_ids = required
         body_ids = required if reference or interactive else list(dict.fromkeys([*snapshot.get("render_indices", flight.body_indices), *required]))
-        tracks: dict[str, list] = {body_id: [] for body_id in body_ids}
-        velocities: dict[str, list] = {body_id: [] for body_id in required}
+        states = np.empty((samples+2, len(body_ids), 6), dtype=np.float64)
         from .native import NativeSampler
         sampler = NativeSampler(flight, body_ids) if flight.native is not None else None
         times: list[float] = []
@@ -222,23 +265,31 @@ def calculate(snapshot: dict[str, Any], request: dict[str, Any], *, cache: Predi
 
         def sample(t: float) -> None:
             sampling = time.perf_counter()
-            times.append(t)
             rows = sampler.sample() if sampler is not None else None
-            for j, (body_id, points) in enumerate(tracks.items()):
-                position, velocity = (rows[j, :3].tolist(), rows[j, 3:].tolist()) if rows is not None else flight.state(body_id, t)
-                points.append(list(position))
-                if body_id in velocities:
-                    velocities[body_id].append(list(velocity))
+            if rows is not None:
+                states[len(times)] = rows
+            else:
+                for j, body_id in enumerate(body_ids):
+                    position, velocity = flight.state(body_id, t)
+                    states[len(times), j, :3] = position
+                    states[len(times), j, 3:] = velocity
+            times.append(t)
             timings["sampling"] += (time.perf_counter()-sampling)*1000
 
         def packet(complete: bool) -> dict:
+            constructing = time.perf_counter()
             if plan:
                 execution = flight.executions.get(plan.body_id)
                 if execution and execution.status == "failed":
                     raise ManeuverError("prediction_failed", execution.error)
             coverage_end = times[-1] if times else float(flight.sim.t)
-            result = {"time_s": initial_t, "times_s": list(times), "tracks_m": copy.deepcopy(tracks),
-                      "velocities_m_s": copy.deepcopy(velocities), "purpose": purpose,
+            # Byte-backed arrays cannot be made writable by a downstream view.
+            # JSON callers convert directly, without a redundant array copy.
+            rows = states[:len(times)]
+            if array_output:
+                rows = np.frombuffer(rows.tobytes(), dtype=np.float64).reshape(rows.shape)
+            result = {"time_s": initial_t, "times_s": list(times),
+                      "_trajectory": (tuple(body_ids), tuple(required), rows), "purpose": purpose,
                       "coverage_start_s": times[0] if times else float(flight.sim.t),
                       "coverage_end_s": coverage_end, "requested_end_s": end, "complete": complete,
                       "snapshot_id": request.get("snapshot_id", ""), "prefix_cache_hit": cache_hit,
@@ -251,6 +302,18 @@ def calculate(snapshot: dict[str, Any], request: dict[str, Any], *, cache: Predi
                 result.update(nodes=copy.deepcopy(flight.nodes),
                               final_states={body_id: flight.state(body_id, coverage_end) for body_id in flight.crafts},
                               crafts=flight.status())
+            if not array_output:
+                result = trajectory_lists(result)
+            result["timings_ms"]["total"] = (time.perf_counter()-began)*1000
+            if diagnostic:
+                result["diagnostics"] = {
+                    "schema": "cde2.prediction-diagnostics.v1",
+                    "native": flight.native.metrics() if flight.native is not None else None,
+                    "output_points": len(times)*len(body_ids),
+                    "packet_copy_ms": (time.perf_counter()-constructing)*1000,
+                    "sampling_kind": "exact-output-stops",
+                    "integration_timing_includes_batch_sampling": True,
+                }
             return result
 
         if interactive and local_start > float(flight.sim.t):
@@ -266,8 +329,6 @@ def calculate(snapshot: dict[str, Any], request: dict[str, Any], *, cache: Predi
             if prefix_key is not None and cache is not None:
                 cache.put_prefix(prefix_key, flight, snapshot)
             times.clear()
-            for points in (*tracks.values(), *velocities.values()):
-                points.clear()
         output_times = [local_start+(end-local_start)*i/(samples-1) for i in range(samples)]
         if interactive and plan and end > local_start:
             events = {local_start, end}
@@ -290,6 +351,28 @@ def calculate(snapshot: dict[str, Any], request: dict[str, Any], *, cache: Predi
         i = 0
         while i < len(output_times):
             t = output_times[i]
+            batched = False
+            if sampler is not None and not interactive and t > float(flight.sim.t):
+                # Python admits only stops strictly before the next event.
+                # Every complete group of eight shares one native checkpoint.
+                boundary = flight._next_boundary(math.inf)
+                stop = i
+                while stop < min(len(output_times), i+8) and output_times[stop] < boundary:
+                    stop += 1
+                if stop > i:
+                    integration = time.perf_counter()
+                    rows, code = sampler.batch(output_times[i:stop])
+                    timings["integration"] += (time.perf_counter()-integration)*1000
+                    if not code:
+                        flight._due()
+                        sampling = time.perf_counter()
+                        states[len(times):len(times)+len(rows)] = rows
+                        times.extend(output_times[i:stop])
+                        timings["sampling"] += (time.perf_counter()-sampling)*1000
+                        i = stop-1
+                        batched = True
+                    # Failure restores the entire entry. Retry this first stop
+                    # through normal advance for existing per-craft recovery.
             # Low requested sample counts must not turn an interactive job into
             # one unbounded coast. Wall budgets remain cooperative at accepted
             # IAS15 boundaries; the supervisor handles a native call that stalls.
@@ -298,31 +381,9 @@ def calculate(snapshot: dict[str, Any], request: dict[str, Any], *, cache: Predi
                 if time.perf_counter()-began >= budget_s and times:
                     sample(float(flight.sim.t))
                     return packet(False)
-            advance(t)
-            sample(t)
-            if sampler is not None and not interactive:
-                # Only batch times strictly before the next event. Python owns
-                # revision/node/history admission; all IAS15 output stops retain
-                # exact_finish_time. A failed step falls back to normal advance
-                # so per-craft abort and recovery keep their existing semantics.
-                boundary = flight._next_boundary(math.inf)
-                stop = i+1
-                while stop < min(len(output_times), i+8) and output_times[stop] < boundary:
-                    stop += 1
-                if stop > i+1:
-                    integration = time.perf_counter()
-                    rows, _code = sampler.batch(output_times[i+1:stop])
-                    timings["integration"] += (time.perf_counter()-integration)*1000
-                    flight._due()
-                    sampling = time.perf_counter()
-                    count = len(rows)
-                    times.extend(output_times[i+1:i+1+count])
-                    for j, body_id in enumerate(body_ids):
-                        tracks[body_id].extend(rows[:, j, :3].tolist())
-                        if body_id in velocities:
-                            velocities[body_id].extend(rows[:, j, 3:].tolist())
-                    timings["sampling"] += (time.perf_counter()-sampling)*1000
-                    i += count
+            if not batched:
+                advance(t)
+                sample(t)
             if len(times) >= 2 and i < len(output_times)-1:
                 current = time.perf_counter()
                 if interactive and current-began >= budget_s:
@@ -339,25 +400,25 @@ def calculate(snapshot: dict[str, Any], request: dict[str, Any], *, cache: Predi
             table.close()
 
 
-def _child(connection: Any, snapshot: dict[str, Any] | None = None, request: dict[str, Any] | None = None) -> None:
+def _child(connection: Any, snapshot: FrozenSnapshot | None = None, request: dict[str, Any] | None = None) -> None:
     cache = PredictionCache()
     persistent = snapshot is None
     try:
         while True:
             if persistent:
                 try:
-                    snapshot, request = connection.recv()
+                    request = pickle.loads(connection.recv_bytes())
+                    payload = connection.recv_bytes()
                 except EOFError:
                     return
-                if snapshot is None:
-                    return
+                snapshot = FrozenSnapshot(payload, request["snapshot_id"])
             assert snapshot is not None and request is not None
             future_format = request.get("_future_packet")
             key = "future" if future_format is not None else ("reference" if request.get("command") == "maneuver.reference" else "preview")
             try:
                 def progress(value: dict) -> None:
                     connection.send({"ok": True, "progress": True, key: value})
-                value = calculate(snapshot, request, cache=cache,
+                value = calculate(snapshot.restore(), request, cache=cache, array_output=True,
                                   on_progress=progress if persistent and future_format is None else None)
                 if future_format is not None:
                     from cde2.runtime.future_wire import packet_from_prediction
@@ -367,6 +428,10 @@ def _child(connection: Any, snapshot: dict[str, Any] | None = None, request: dic
                 connection.send({"ok": False, "code": getattr(exc, "code", "prediction_failed"), "error": str(exc)})
             if not persistent:
                 return
+            # IPC now owns the result. Keep only the bounded prefix cache while
+            # idle, not a second completed trajectory and input snapshot.
+            snapshot = request = value = None
+            payload = b""
     finally:
         cache.close()
         connection.close()
@@ -436,9 +501,14 @@ class PredictionWorker:
         self.reaper: threading.Thread | None = None
         self.mailbox = _ResultMailbox(self.connection)
 
-    def submit(self, snapshot: dict, request: dict, timeout: float = 30) -> PredictionJob:
+    def submit(self, snapshot: dict | FrozenSnapshot, request: dict, timeout: float = 30) -> PredictionJob:
         if self.closed or self.active is not None:
             raise RuntimeError("Prediction worker is unavailable or busy")
+        frozen = snapshot if isinstance(snapshot, FrozenSnapshot) else FrozenSnapshot.seal(snapshot)
+        request = {**request, "snapshot_id": frozen.identity}
+        # Freeze both frames before returning: the caller may mutate its request
+        # immediately while the pipe writer waits for the worker to import.
+        request_bytes = pickle.dumps(request, protocol=5)
         job = PredictionJob.__new__(PredictionJob)
         job.worker = self
         job.connection, job.process = self.connection, self.process
@@ -450,7 +520,8 @@ class PredictionWorker:
         # spawned worker imports modules. Keep that write off the flight loop.
         def send() -> None:
             try:
-                self.connection.send((snapshot, request))
+                self.connection.send_bytes(request_bytes)
+                self.connection.send_bytes(frozen.payload)
             except (OSError, ValueError) as exc:
                 job.send_error = str(exc)
         threading.Thread(target=send, name="cde2-prediction-submit", daemon=True).start()
@@ -474,7 +545,9 @@ class PredictionJob:
     def __init__(self, snapshot: dict[str, Any], request: dict[str, Any], timeout: float = 30) -> None:
         context = mp.get_context("spawn")
         self.connection, writer = context.Pipe(duplex=False)
-        self.process = context.Process(target=_child, args=(writer, snapshot, request), name="cde2-prediction", daemon=True)
+        frozen = FrozenSnapshot.seal(snapshot)
+        request = {**copy.deepcopy(request), "snapshot_id": frozen.identity}
+        self.process = context.Process(target=_child, args=(writer, frozen, request), name="cde2-prediction", daemon=True)
         self.deadline = time.monotonic()+timeout
         self.process.start()
         writer.close()
@@ -500,6 +573,9 @@ class PredictionJob:
         elif self.connection.poll():
             try:
                 result = self.connection.recv()
+                for key in ("preview", "reference"):
+                    if key in result:
+                        result[key] = trajectory_lists(result[key])
             except (EOFError, OSError):
                 result = {"ok": False, "code": "prediction_crashed", "error": "Prediction process exited unexpectedly"}
         elif not self.process.is_alive():

@@ -386,10 +386,34 @@ struct reb_simulation* reb_simulation_create(){
 }
 
 
+/* CDE2: diagnostic storage is per calling thread, never simulation/archive state. */
+static __thread const struct reb_simulation* diagnostics_owner = NULL;
+static __thread uint64_t* diagnostics_counters = NULL;
+int reb_simulation_diagnostics_begin(const struct reb_simulation* r, uint64_t* counters){
+    if (!r || !counters || diagnostics_owner) return 1;
+    diagnostics_owner = r;
+    diagnostics_counters = counters;
+    return 0;
+}
+void reb_simulation_diagnostics_end(const struct reb_simulation* r){
+    if (diagnostics_owner == r){
+        diagnostics_owner = NULL;
+        diagnostics_counters = NULL;
+    }
+}
+uint64_t* reb_simulation_diagnostics_current(const struct reb_simulation* r){
+    return diagnostics_owner == r ? diagnostics_counters : NULL;
+}
+
 void reb_simulation_copy_with_messages(struct reb_simulation* r_copy,  struct reb_simulation* r, enum reb_simulation_binary_error_codes* warnings){
     char* bufp;
     size_t sizep;
     reb_simulation_save_to_stream(r, &bufp,&sizep);
+    uint64_t* counters = reb_simulation_diagnostics_current(r);
+    if (counters){
+        counters[2]++;
+        counters[3] += sizep;
+    }
 
     reb_simulation_free_pointers(r_copy);
     memset(r_copy, 0, sizeof(struct reb_simulation));

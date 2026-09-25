@@ -18,6 +18,28 @@ class Craft:
     fuel_mass_kg: float
 
 
+@dataclass(frozen=True)
+class CraftInput:
+    """Numeric admission from the outer model, never a second fuel ledger.
+
+    Position, velocity and gravitational mass already belong to the simulation.
+    These physical masses are used only for propulsion. No component tree,
+    rendering tags or mutable business object may cross this boundary.
+    """
+
+    body_id: str
+    index: int
+    dry_mass_kg: float = 850
+    fuel_mass_kg: float = 100
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.body_id, str) or not self.body_id or type(self.index) is not int or self.index < 0:
+            raise ManeuverError("invalid_body", "A stable body ID and non-negative particle index are required")
+        if (not math.isfinite(self.dry_mass_kg) or not math.isfinite(self.fuel_mass_kg)
+                or self.dry_mass_kg <= 0 or self.fuel_mass_kg < 0):
+            raise ManeuverError("invalid_mass", "Spacecraft dry mass must be positive and propellant non-negative")
+
+
 @dataclass
 class Execution:
     plan: Plan
@@ -59,7 +81,7 @@ class FlightDynamics:
                  gravity: Callable[[Any], None] | None = None, native: Any = None) -> None:
         self.sim = sim
         self.units = units
-        self.body_indices = body_indices
+        self.body_indices = dict(body_indices)
         self.external_state = external_state
         self.gravity = gravity
         if native is None and gravity is None and external_state is None and sim.integrator == "ias15":
@@ -107,13 +129,18 @@ class FlightDynamics:
         return execution._compiled
 
     def register(self, body_id: str, index: int, dry: float = 850, fuel: float = 100) -> None:
-        if not math.isfinite(dry) or not math.isfinite(fuel) or dry <= 0 or fuel < 0:
-            raise ManeuverError("invalid_mass", "Spacecraft dry mass must be positive and propellant non-negative")
+        self.register_input(CraftInput(body_id, index, dry, fuel))
+
+    def register_input(self, value: CraftInput) -> None:
+        """Admit/rebind a craft; refreshing metadata must not replenish fuel."""
+        body_id, index = value.body_id, value.index
+        if index >= self.sim.N:
+            raise ManeuverError("invalid_body", "Spacecraft particle is missing from the numerical state")
         self.body_indices[body_id] = index
         if body_id in self.crafts:
             self.crafts[body_id].index = index
         else:
-            self.crafts[body_id] = Craft(body_id, index, dry, fuel)
+            self.crafts[body_id] = Craft(body_id, index, value.dry_mass_kg, value.fuel_mass_kg)
 
     def state(self, body_id: str, t: float, sim: Any | None = None) -> tuple:
         current = self.sim if sim is None else sim
@@ -355,9 +382,15 @@ class FlightDynamics:
             self._due()
 
     def snapshot(self) -> dict[str, Any]:
+        """Owned boundary copy: immutable integrator bytes/Units, detached ledgers.
+
+        The caller owns the returned envelope. Seal it before worker submission;
+        later live changes and prediction writes must not alias it. Display
+        metadata is added by stream adapters, never read by force callbacks.
+        """
         # REBOUND's pickling protocol preserves integrator state but cannot
         # preserve function pointers. Workers always reconstruct/bind them.
-        return {"simulation": self.sim.__reduce__()[1][0], "units": self.units,
+        return {"simulation": self.sim.__reduce__()[1][0], "time_s": float(self.sim.t), "units": self.units,
                 "body_indices": dict(self.body_indices), "crafts": copy.deepcopy(self.crafts),
                 "executions": copy.deepcopy(self.executions), "replacements": copy.deepcopy(self.replacements)}
 

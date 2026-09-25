@@ -9,6 +9,8 @@
 #include <new>
 #include <memory>
 #include <mutex>
+#include <chrono>
+#include <ctime>
 #include "rail.h"
 #include "plan.h"
 #include "display.h"
@@ -23,11 +25,16 @@ struct ReboundAPI {
     decltype(&reb_simulation_free) free = nullptr;
     decltype(&reb_simulation_integrate) integrate = nullptr;
     decltype(&reb_orbit_from_particle_err) orbit = nullptr;
+    decltype(&reb_simulation_diagnostics_begin) diagnostics_begin = nullptr;
+    decltype(&reb_simulation_diagnostics_end) diagnostics_end = nullptr;
 } api;
 std::mutex api_mutex;
 void* api_symbols[5] = {};
+void* diagnostics_symbols[2] = {};
 struct Context {
     uint64_t calls = 0;
+    bool diagnostics = false;
+    uint64_t metrics[16] = {};
     std::unique_ptr<Rail> rail;
     void (*after)(reb_simulation*) = nullptr;
     int error = 0;
@@ -72,6 +79,7 @@ void forces(reb_simulation* sim) noexcept {
     auto* ctx = context(sim);
     if (!ctx) return;
     ++ctx->calls;
+    if (ctx->diagnostics) ++ctx->metrics[4];
     if (ctx->rail) {
         auto& rail = *ctx->rail;
         if (!rail.sample(sim->t)) { ctx->error=5; sim->status=REB_STATUS_USER; return; }
@@ -177,6 +185,28 @@ uint64_t cde2_fc_calls(const reb_simulation* sim) {
     return ctx ? ctx->calls : 0;
 }
 
+int cde2_fc_diagnostics(reb_simulation* sim,int enabled) {
+    auto* ctx=context(sim);
+    if (!ctx || (enabled!=0 && enabled!=1) || (enabled && !api.diagnostics_begin)) return 1;
+    ctx->diagnostics=enabled;
+    if (enabled) std::fill(std::begin(ctx->metrics),std::end(ctx->metrics),0);
+    if (ctx->rail) {
+        ctx->rail->diagnostics=enabled;
+        if (enabled) ctx->rail->queries=ctx->rail->evaluations=0;
+    }
+    return 0;
+}
+int cde2_fc_metrics(const reb_simulation* sim,uint64_t* output,size_t capacity) {
+    const auto* ctx=context(sim);
+    if (!ctx || !output || capacity<16) return 1;
+    std::copy(std::begin(ctx->metrics),std::end(ctx->metrics),output);
+    if (ctx->rail) {
+        output[5]=ctx->rail->queries;
+        output[6]=ctx->rail->evaluations;
+    }
+    return 0;
+}
+
 int cde2_fc_rail(reb_simulation* sim, int fd, size_t offset, size_t frames,
                  size_t bodies, double dt, double g, double softening,
                  const int32_t* indices, const double* masses, size_t count) {
@@ -185,6 +215,7 @@ int cde2_fc_rail(reb_simulation* sim, int fd, size_t offset, size_t frames,
     for (unsigned i=0; i<sim->N; ++i) if (sim->particles[i].m!=0) return 2;
     try {
         auto rail = std::make_unique<Rail>(fd, offset, frames, bodies, dt, g, softening, indices, masses, count);
+        rail->diagnostics=ctx->diagnostics;
         ctx->rail = std::move(rail);
         return cde2_fc_bind(sim, ctx->after);
     } catch (const std::bad_alloc&) { return 3; }
@@ -232,6 +263,19 @@ int cde2_fc_rebound_api(void* const* symbols,size_t count) {
     api.integrate=reinterpret_cast<decltype(api.integrate)>(symbols[3]);
     api.orbit=reinterpret_cast<decltype(api.orbit)>(symbols[4]);
     return 0;
+    } catch (...) { return 3; }
+}
+int cde2_fc_diagnostics_api(void* const* symbols,size_t count) {
+    if (!symbols || count!=2) return 1;
+    try {
+        std::lock_guard<std::mutex> lock(api_mutex);
+        for (size_t i=0;i<count;++i)
+            if (!symbols[i] || (diagnostics_symbols[i] && diagnostics_symbols[i]!=symbols[i])) return 2;
+        if (diagnostics_symbols[0]) return 0;
+        std::copy(symbols,symbols+count,diagnostics_symbols);
+        api.diagnostics_begin=reinterpret_cast<decltype(api.diagnostics_begin)>(symbols[0]);
+        api.diagnostics_end=reinterpret_cast<decltype(api.diagnostics_end)>(symbols[1]);
+        return 0;
     } catch (...) { return 3; }
 }
 int cde2_fc_plan_create(const FCSegment* segments,size_t n,const FCThrustKey* thrust,size_t nt,
@@ -306,27 +350,73 @@ int cde2_fc_kick(reb_simulation* sim,void* handle,int32_t segment,int32_t partic
     p.vx+=delta[0]; p.vy+=delta[1]; p.vz+=delta[2];
     return 0;
 }
-int cde2_fc_advance(reb_simulation* sim,double target) {
-    auto* ctx=context(sim);
-    if (!ctx || !api.create || !std::isfinite(target) || target<sim->t) return 1;
-    if (int code=cde2_fc_bind(sim,nullptr)) return code;
-    ctx->error=0;
-    ctx->failed_particle=-1;
-    if (!sim->N) { sim->t=target; return 0; }
-    if (target==sim->t) return 0;
-    // Numerical trial work cannot spend fuel or publish events. Those are
-    // committed by Python only after this exact boundary succeeds. A force
-    // failure restores the complete IAS15 state, not just Cartesian vectors.
-    std::unique_ptr<reb_simulation,decltype(api.free)> checkpoint(nullptr,api.free);
-    if (ctx->rail || !ctx->burns.empty()) {
+namespace {
+uint64_t wall_ns() noexcept {
+    return std::chrono::duration_cast<std::chrono::nanoseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+uint64_t cpu_ns() noexcept {
+    timespec t{};
+    clock_gettime(CLOCK_THREAD_CPUTIME_ID,&t);
+    return uint64_t(t.tv_sec)*1000000000+uint64_t(t.tv_nsec);
+}
+struct Timer {
+    uint64_t* counter;
+    uint64_t start;
+    explicit Timer(uint64_t* value):counter(value),start(value ? wall_ns() : 0) {}
+    ~Timer() { if (counter) *counter+=wall_ns()-start; }
+};
+struct Observer {
+    reb_simulation* sim;
+    int error;
+    Observer(reb_simulation* s,Context* ctx):sim(ctx->diagnostics ? s : nullptr),
+        error(sim ? api.diagnostics_begin(sim,ctx->metrics) : 0) {}
+    ~Observer() { if (sim && !error) api.diagnostics_end(sim); }
+};
+// One complete integrator checkpoint per bounded transaction. Context-owned
+// plans and Rail mappings are immutable during a transaction; diagnostics count
+// attempted work and deliberately survive rollback.
+struct Transaction {
+    reb_simulation* sim;
+    Context* ctx;
+    std::unique_ptr<reb_simulation,decltype(api.free)> checkpoint{nullptr,api.free};
+    Transaction(reb_simulation* s,Context* c):sim(s),ctx(c) {}
+    int save() {
+        Timer timer(ctx->diagnostics ? &ctx->metrics[12] : nullptr);
         checkpoint.reset(api.create());
         if (!checkpoint) return 3;
         auto warnings=REB_SIMULATION_BINARY_WARNING_NONE;
         api.copy(checkpoint.get(),sim,&warnings);
-        if (int(warnings)&~int(REB_SIMULATION_BINARY_WARNING_POINTERS)) return 10;
+        return (int(warnings)&~int(REB_SIMULATION_BINARY_WARNING_POINTERS)) ? 10 : 0;
     }
+    int rollback(int error) {
+        if (ctx->diagnostics) ++ctx->metrics[11];
+        sim->extras=nullptr; sim->extras_cleanup=nullptr;
+        auto warnings=REB_SIMULATION_BINARY_WARNING_NONE;
+        api.copy(sim,checkpoint.get(),&warnings);
+        sim->extras=ctx; sim->extras_cleanup=cleanup;
+        sim->additional_forces=forces;
+        if (ctx->rail) ctx->rail->invalidate();
+        // A corrupt restoration is never treated as a recoverable craft error.
+        if (int(warnings)&~int(REB_SIMULATION_BINARY_WARNING_POINTERS)) error=10;
+        ctx->error=error;
+        return error;
+    }
+};
+int advance_unchecked(reb_simulation* sim,Context* ctx,double target) {
+    ctx->error=0;
+    ctx->failed_particle=-1;
+    if (!sim->N) { sim->t=target; return 0; }
+    if (target==sim->t) return 0;
+    if (ctx->diagnostics) ++ctx->metrics[7];
     sim->exact_finish_time=1;
-    int status=api.integrate(sim,target);
+    int status;
+    {
+        Timer timer(ctx->diagnostics ? &ctx->metrics[13] : nullptr);
+        uint64_t cpu=ctx->diagnostics ? cpu_ns() : 0;
+        status=api.integrate(sim,target);
+        if (ctx->diagnostics) ctx->metrics[14]+=cpu_ns()-cpu;
+    }
     int error=ctx->error;
     if (!error && status) error=20+status;
     for (unsigned i=0;!error && i<sim->N;++i) {
@@ -334,18 +424,21 @@ int cde2_fc_advance(reb_simulation* sim,double target) {
         if (!std::isfinite(p.x) || !std::isfinite(p.y) || !std::isfinite(p.z) ||
             !std::isfinite(p.vx) || !std::isfinite(p.vy) || !std::isfinite(p.vz)) error=9;
     }
-    if (error && checkpoint) {
-        // Keep context ownership outside the destination while REBOUND frees
-        // and replaces its buffers. The restored simulation gets fresh hooks.
-        sim->extras=nullptr; sim->extras_cleanup=nullptr;
-        auto warnings=REB_SIMULATION_BINARY_WARNING_NONE;
-        api.copy(sim,checkpoint.get(),&warnings);
-        sim->extras=ctx; sim->extras_cleanup=cleanup;
-        sim->additional_forces=forces;
-        cde2_fc_bind(sim,nullptr);
-    }
     ctx->error=error;
     return error;
+}
+}
+int cde2_fc_advance(reb_simulation* sim,double target) {
+    auto* ctx=context(sim);
+    if (!ctx || !api.create || !std::isfinite(target) || target<sim->t) return 1;
+    if (int code=cde2_fc_bind(sim,nullptr)) return code;
+    Observer observer(sim,ctx);
+    if (observer.error) return 11;
+    Transaction transaction(sim,ctx);
+    if (sim->N && target!=sim->t && (ctx->rail || !ctx->burns.empty()))
+        if (int code=transaction.save()) return code;
+    int error=advance_unchecked(sim,ctx,target);
+    return error && transaction.checkpoint ? transaction.rollback(error) : error;
 }
 int32_t cde2_fc_error_particle(const reb_simulation* sim) {
     const auto* ctx=context(sim);
@@ -368,6 +461,8 @@ int cde2_fc_sample(reb_simulation* sim,const int32_t* ids,size_t count,double me
     if (count>capacity/6 || (count && !out) || !std::isfinite(meters) || meters<=0 ||
         !valid_indices(sim,ids,count)) return 1;
     auto* ctx=context(sim);
+    Timer timer(ctx->diagnostics ? &ctx->metrics[15] : nullptr);
+    if (ctx->diagnostics) { ++ctx->metrics[8]; ctx->metrics[9]+=count; }
     if (ctx->rail && !ctx->rail->sample(sim->t)) return 5;
     for (size_t i=0;i<count;++i) {
         double* row=out+6*i;
@@ -378,7 +473,10 @@ int cde2_fc_sample(reb_simulation* sim,const int32_t* ids,size_t count,double me
             const double* state=ctx->rail->states.data()+6*(-int64_t(ids[i])-2);
             std::copy(state,state+6,row);
         }
-        for (size_t j=0;j<6;++j) row[j]*=meters;
+        for (size_t j=0;j<6;++j) {
+            row[j]*=meters;
+            if (!std::isfinite(row[j])) return 9;
+        }
     }
     return 0;
 }
@@ -386,7 +484,7 @@ int cde2_fc_batch(reb_simulation* sim,const double* times,size_t samples,const i
                   double meters,double* out,size_t capacity,size_t* completed) {
     if (!completed) return 1;
     *completed=0;
-    if (!valid_indices(sim,ids,bodies) || !std::isfinite(meters) || meters<=0 ||
+    if (!api.create || samples>8 || !valid_indices(sim,ids,bodies) || !std::isfinite(meters) || meters<=0 ||
         (samples && !times) || bodies>capacity/6 || (bodies && samples>capacity/(6*bodies)) ||
         (samples && bodies && !out)) return 1;
     double previous=sim->t;
@@ -394,12 +492,29 @@ int cde2_fc_batch(reb_simulation* sim,const double* times,size_t samples,const i
         if (!std::isfinite(times[i]) || times[i]<previous) return 1;
         previous=times[i];
     }
-    for (size_t i=0;i<samples;++i) {
-        if (int code=cde2_fc_advance(sim,times[i])) return code;
-        if (int code=cde2_fc_sample(sim,ids,bodies,meters,bodies ? out+6*bodies*i : out,6*bodies)) return code;
-        ++*completed;
+    auto* ctx=context(sim);
+    if (ctx->diagnostics) ++ctx->metrics[10];
+    if (!samples) return 0;
+    if (int code=cde2_fc_bind(sim,nullptr)) return code;
+    Observer observer(sim,ctx);
+    if (observer.error) return 11;
+    try {
+        // Output is unpublished until every advance AND sample succeeds.
+        std::vector<double> staged(samples*bodies*6);
+        Transaction transaction(sim,ctx);
+        if (int code=transaction.save()) return code;
+        for (size_t i=0;i<samples;++i) {
+            int code=advance_unchecked(sim,ctx,times[i]);
+            if (!code) code=cde2_fc_sample(sim,ids,bodies,meters,
+                bodies ? staged.data()+6*bodies*i : nullptr,6*bodies);
+            if (code) return transaction.rollback(code);
+        }
+        if (!staged.empty()) std::copy(staged.begin(),staged.end(),out);
+        *completed=samples;
+        return 0;
+    } catch (const std::bad_alloc&) {
+        return 3;
     }
-    return 0;
 }
 
 int cde2_fc_display(const double* states,const int32_t* ids,size_t count,double g,double softening,

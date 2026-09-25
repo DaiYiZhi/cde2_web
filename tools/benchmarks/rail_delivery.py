@@ -10,6 +10,8 @@ import asyncio
 from collections import defaultdict
 from contextlib import closing
 import json
+import hashlib
+import platform
 import math
 import os
 from pathlib import Path
@@ -108,7 +110,7 @@ async def measure(args, epoch, samples):
                 process = subprocess.Popen([
                     sys.executable, '-m', 'cde2.streams.rails', '--input', str(args.rail),
                     '--mode', 'tcp', '--host', '127.0.0.1', '--port', str(listener.getsockname()[1]),
-                    '--t-end', str(args.duration), '--dt-out', str(args.time_scale / 30),
+                    '--t-end', str(args.duration), '--dt-out', str(args.time_scale / args.hz),
                     '--time-scale', str(args.time_scale), '--realtime', '--future-horizon', '0',
                     '--future-wire-format', args.wire_format,
                 ], env=env, stdout=subprocess.DEVNULL, stderr=stderr, start_new_session=True)
@@ -184,7 +186,7 @@ async def measure(args, epoch, samples):
         return {'states': len(advancing), 'gap_ms': distribution(gaps) if gaps else None,
                 'first_t': advancing[0][1] if advancing else None, 'last_t': advancing[-1][1] if advancing else None}
 
-    return {'epoch': epoch, 'time_scale': args.time_scale, 'samples': samples, 'horizon': args.horizon,
+    return {'epoch': epoch, 'time_scale': args.time_scale, 'requested_hz': args.hz, 'samples': samples, 'horizon': args.horizon,
             'wire_format': args.wire_format,
             'max_points': args.max_points, 'raw': intervals(raw_times), 'websocket': intervals(ws_times),
             'ws_packets': dict(ws_packets), 'dispatch_ms': {k: distribution(v) for k, v in dispatch_ms.items()},
@@ -205,12 +207,16 @@ async def main():
     parser.add_argument('--crafts', type=int, default=3)
     parser.add_argument('--seconds', type=float, default=6)
     parser.add_argument('--wire-format', choices=('json', 'auto'), default='auto')
+    parser.add_argument('--hz', type=int, choices=(10, 30, 60), default=30)
+    parser.add_argument('--repeats', type=int, default=20)
     args = parser.parse_args()
     epochs, samples = list(map(float, args.epochs.split(','))), list(map(int, args.samples.split(',')))
     if not all(math.isfinite(v) and v > 0 for v in [args.seconds, args.time_scale, args.horizon]) or args.crafts < 1:
         parser.error('seconds, time-scale, horizon and crafts must be positive and finite')
     if any(n < 0 or n > 8192 for n in samples) or not 0 <= args.max_points <= 500000:
         parser.error('samples must be between 0 and 8192; max-points between 0 and 500000')
+    if args.repeats < 20:
+        parser.error('at least 20 warm windows are required')
     os.environ['CDE2_FLIGHT_CORE'] = str(args.flight_core.resolve(strict=True))
     with closing(RailTable(args.rail)) as table:
         args.duration, args.bodies = float(table.header['duration_seconds']), table.body_count
@@ -222,11 +228,25 @@ async def main():
     rows = []
     for epoch in epochs:
         for count in samples:
-            result = await measure(args, epoch, count)
-            rows.append(result)
-            print(json.dumps(result), flush=True)
+            for repeat in range(args.repeats + 1):
+                result = await measure(args, epoch, count)
+                result.update(repetition=repeat, cold=(repeat == 0))
+                rows.append(result)
+                print(json.dumps(result), flush=True)
+    def sha(path):
+        value = hashlib.sha256()
+        with path.open('rb') as stream:
+            for block in iter(lambda: stream.read(1024*1024), b''):
+                value.update(block)
+        return value.hexdigest()
+    report = {'schema': 'cde2.rail-delivery-baseline.v1', 'rows': rows,
+              'rail_sha256': sha(args.rail), 'library_sha256': sha(args.flight_core),
+              'script_sha256': sha(Path(__file__)), 'platform': platform.platform(),
+              'scope': 'Rail with dynamic craft -> real TCP -> Dashboard -> WebSocket; no browser render or isolated socket-wait attribution',
+              'window_semantics': 'Each window starts a fresh owned producer. First window is cold; later windows warm OS/import caches, not persistent producer state.',
+              'actual_output': 'Use observed raw/websocket states and payload bytes; requested Hz is not achieved Hz.'}
     args.output.parent.mkdir(parents=True, exist_ok=True)
-    args.output.write_text(json.dumps(rows, indent=2) + '\n')
+    args.output.write_text(json.dumps(report, indent=2) + '\n')
 
 
 if __name__ == '__main__':

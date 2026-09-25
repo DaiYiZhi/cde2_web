@@ -23,6 +23,15 @@ CDE2_API int cde2_fc_states(const struct reb_simulation* sim, const int32_t* ind
                           size_t count, double* output, size_t capacity);
 CDE2_API uint64_t cde2_fc_contexts(void);
 CDE2_API uint64_t cde2_fc_calls(const struct reb_simulation* sim);
+/* Diagnostics v1, opt-in per context, reset on enable; never serialized.
+ * All outputs are uint64: accepted, rejected, checkpoints, checkpoint_bytes,
+ * force_calls, rail_queries, rail_evaluations, advances, samples, sampled_rows,
+ * batches, rollbacks, checkpoint_wall_ns, integrate_wall_ns, integrate_cpu_ns,
+ * sample_wall_ns. Counts describe attempted work, including failed transactions.
+ * Read requires capacity >= 16. Invalid operations leave output/state unchanged. */
+CDE2_API int cde2_fc_diagnostics_api(void* const* symbols, size_t count);
+CDE2_API int cde2_fc_diagnostics(struct reb_simulation*, int enabled);
+CDE2_API int cde2_fc_metrics(const struct reb_simulation*, uint64_t* output, size_t capacity);
 CDE2_API int cde2_fc_rail(struct reb_simulation* sim, int fd, size_t offset,
                         size_t frames, size_t bodies, double dt, double g, double softening,
                         const int32_t* indices, const double* masses, size_t count);
@@ -48,8 +57,9 @@ CDE2_API int cde2_fc_advance(struct reb_simulation*, double target);
 CDE2_API int32_t cde2_fc_error_particle(const struct reb_simulation*);
 /* Mixed state indices: dynamic >= 0, rail = -2-index. Batch output is
  * [time][body][6], scaled by meters. No event may occur within this batch;
- * the caller owns event admission. On error only *completed rows are valid,
- * and the failed step is restored by advance. Capacity is in doubles. */
+ * the caller owns event admission. At most 8 samples form one transaction.
+ * On error *completed is zero, output is untouched and the complete integrator
+ * is restored to the batch entry. Capacity is in doubles. */
 CDE2_API int cde2_fc_sample(struct reb_simulation*, const int32_t*, size_t, double meters,
                           double* output, size_t capacity);
 CDE2_API int cde2_fc_batch(struct reb_simulation*, const double* times, size_t samples,

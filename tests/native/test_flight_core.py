@@ -275,3 +275,94 @@ def test_native_failure_restores_ias15_checkpoint_and_keeps_fuel_pure():
     core.set_burns([], 1)
     assert core.advance(3) == 0
     assert sim.particles[0].x == pytest.approx(3)
+
+def test_p0_metrics_are_opt_in_exact_and_do_not_change_numerics(tmp_path):
+    from cde2.maneuvers.dynamics import FlightDynamics
+    from cde2.maneuvers.model import Units
+    from cde2.maneuvers.native import NativeSampler
+    from cde2.maneuvers.preview import restore
+    table = rail_fixture(tmp_path)
+    try:
+        sim = rebound.Simulation()
+        sim.G = 0
+        sim.add(x=7e6, vy=7546)
+        core = NativeContext(sim)
+        core.configure_rail(table, 6.6743e-11, [(0, 5.972168e24)], 0)
+        flight = FlightDynamics(sim, Units(1), {"ship": 0}, native=core)
+        snapshot = {**flight.snapshot(), "rail": {"path": str(table.path), "softening": 0}}
+        plain, plain_table = restore(snapshot)
+        measured, measured_table = restore(snapshot)
+        try:
+            measured.native.diagnostics()
+            baseline_steps = measured.sim.steps_done
+            a, code_a = NativeSampler(plain, ["ship", "earth"]).batch([1, 2, 3, 4, 5, 6, 7, 8])
+            b, code_b = NativeSampler(measured, ["ship", "earth"]).batch([1, 2, 3, 4, 5, 6, 7, 8])
+            assert code_a == code_b == 0
+            assert (a == b).all()
+            assert plain.sim.dt == measured.sim.dt
+            m = measured.native.metrics()
+            assert m["checkpoints"] == 1
+            assert m["advances"] == m["samples"] == 8
+            assert m["batches"] == 1 and m["sampled_rows"] == 16
+            assert m["checkpoint_bytes"] == len(snapshot["simulation"])
+            assert m["accepted_steps"] == measured.sim.steps_done-baseline_steps > 0
+            assert m["force_calls"] == measured.native.calls > 0
+            assert m["rail_queries"] >= m["rail_evaluations"] > 0
+            assert m["integrate_cpu_ns"] > 0 and m["checkpoint_wall_ns"] > 0
+            assert all(v == 0 for v in plain.native.metrics().values())
+            measured.native.diagnostics(False)
+            assert measured.native.advance(9) == 0
+            assert measured.native.metrics() == m
+            measured.native.diagnostics()
+            assert all(v == 0 for v in measured.native.metrics().values())
+            output = (ct.c_uint64*16)(*([99]*16))
+            assert measured.native.lib.cde2_fc_metrics(ct.byref(measured.sim), output, 15) != 0
+            assert list(output) == [99]*16
+        finally:
+            plain_table.close()
+            measured_table.close()
+    finally:
+        table.close()
+
+
+def test_p0_rejected_trials_and_thread_local_observers():
+    def run(_):
+        sim = rebound.Simulation()
+        sim.G = 1
+        sim.add(m=1)
+        sim.add(x=1, vy=1)
+        sim.dt = 100
+        core = NativeContext(sim)
+        core.diagnostics()
+        assert core.advance(2) == 0
+        result = core.metrics()
+        assert result["rejected_steps"] > 0
+        assert result["accepted_steps"] == sim.steps_done
+        assert result["checkpoints"] == 0
+        # The scoped observer was released, including between repeated calls.
+        assert core.advance(3) == 0
+        return tuple(core.states([1])), result["rejected_steps"]
+    with ThreadPoolExecutor(4) as pool:
+        results = list(pool.map(run, range(12)))
+    assert all(result == results[0] for result in results)
+
+
+def test_p0_diagnostics_observer_does_not_escape_failure(tmp_path):
+    table = rail_fixture(tmp_path)
+    try:
+        sim = rebound.Simulation()
+        sim.G = 0
+        sim.add(x=1e-200)
+        core = NativeContext(sim)
+        core.configure_rail(table, 1e300, [(0, 1e300)], 0)
+        core.diagnostics()
+        before = list(core.states([0]))
+        assert core.advance(1) != 0
+        assert list(core.states([0])) == before and sim.t == 0
+        assert core.metrics()["rollbacks"] == 1
+        core.configure_rail(table, 0, [], 0)
+        sim.ri_ias15.adaptive_mode = "individual"
+        assert core.advance(1) == 0
+        assert core.metrics()["checkpoints"] == 2
+    finally:
+        table.close()

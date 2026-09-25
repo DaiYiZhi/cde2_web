@@ -64,6 +64,9 @@ def library():
                               ct.POINTER(ct.c_double), ct.c_size_t]),
         "contexts": (ct.c_uint64, []),
         "calls": (ct.c_uint64, [ct.POINTER(rebound.Simulation)]),
+        "diagnostics_api": (ct.c_int, [ct.POINTER(ct.c_void_p), ct.c_size_t]),
+        "diagnostics": (ct.c_int, [ct.POINTER(rebound.Simulation), ct.c_int]),
+        "metrics": (ct.c_int, [ct.POINTER(rebound.Simulation), ct.POINTER(ct.c_uint64), ct.c_size_t]),
         "rail": (ct.c_int, [ct.POINTER(rebound.Simulation), ct.c_int, ct.c_size_t, ct.c_size_t,
                             ct.c_size_t, ct.c_double, ct.c_double, ct.c_double,
                             ct.POINTER(ct.c_int32), ct.POINTER(ct.c_double), ct.c_size_t]),
@@ -114,7 +117,21 @@ def library():
         "reb_simulation_integrate", "reb_orbit_from_particle_err")))
     if lib.cde2_fc_rebound_api(symbols, len(symbols)):
         raise RuntimeError("Flight core refused a second REBOUND library")
+    try:
+        diagnostic_symbols = (ct.c_void_p*2)(*(ct.cast(getattr(rebound.clibrebound, name), ct.c_void_p).value
+            for name in ("reb_simulation_diagnostics_begin", "reb_simulation_diagnostics_end")))
+    except AttributeError as exc:
+        raise RuntimeError("Vendored REBOUND diagnostics missing; rebuild/install the matching vendored package") from exc
+    if lib.cde2_fc_diagnostics_api(diagnostic_symbols, len(diagnostic_symbols)):
+        raise RuntimeError("Flight core refused mismatched REBOUND diagnostics")
     return lib
+
+
+METRIC_NAMES = (
+    "accepted_steps", "rejected_steps", "checkpoints", "checkpoint_bytes", "force_calls",
+    "rail_queries", "rail_evaluations", "advances", "samples", "sampled_rows", "batches",
+    "rollbacks", "checkpoint_wall_ns", "integrate_wall_ns", "integrate_cpu_ns", "sample_wall_ns",
+)
 
 
 class NativePlan:
@@ -236,6 +253,15 @@ class NativeContext:
         self.sim.process_messages()
         return code
 
+    def diagnostics(self, enabled=True):
+        """Opt-in counters for this context; enabling resets, disabling retains."""
+        self.check(self.lib.cde2_fc_diagnostics(ct.byref(self.sim), int(enabled)))
+
+    def metrics(self):
+        output = (ct.c_uint64*len(METRIC_NAMES))()
+        self.check(self.lib.cde2_fc_metrics(ct.byref(self.sim), output, len(output)))
+        return dict(zip(METRIC_NAMES, output))
+
     @property
     def failed_particle(self):
         return self.lib.cde2_fc_error_particle(ct.byref(self.sim))
@@ -269,7 +295,10 @@ class NativeSampler:
         return output
 
     def batch(self, times):
+        """At most eight event-free stops; failure returns no committed rows."""
         import numpy as np
+        if len(times) > 8:
+            raise ValueError("A native trajectory transaction supports at most 8 samples")
         targets = (ct.c_double*len(times))(*times)
         output = np.empty((len(times), len(self.ids), 6), dtype=np.float64)
         completed = ct.c_size_t()

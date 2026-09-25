@@ -4,9 +4,15 @@ from __future__ import annotations
 
 from typing import Any
 
-from cde2.maneuvers.dynamics import FlightDynamics
+from cde2.maneuvers.dynamics import CraftInput, FlightDynamics
 from cde2.maneuvers.model import ManeuverError, Units
 from cde2.maneuvers.service import ManeuverService
+
+
+def craft_input(body_id: str, index: int, tags: dict) -> CraftInput:
+    """Whitelist outer metadata once, outside all force/trial callbacks."""
+    return CraftInput(body_id, index, float(tags.get("maneuver_dry_mass_kg", 850)),
+                      float(tags.get("maneuver_fuel_mass_kg", 100)))
 
 
 def refresh_rebound(args: Any, sim: Any) -> None:
@@ -20,7 +26,7 @@ def refresh_rebound(args: Any, sim: Any) -> None:
         metadata = body_metadata(args, index)
         tags = metadata.get("tags", {})
         if tags.get("dynamic") and tags.get("group") in {"ship", "probe", "debris"} and particle.m == 0:
-            flight.register(body_id, index, float(tags.get("maneuver_dry_mass_kg", 850)), float(tags.get("maneuver_fuel_mass_kg", 100)))
+            flight.register_input(craft_input(body_id, index, tags))
 
 
 def attach_rebound(args: Any, sim: Any) -> ManeuverService:
@@ -66,7 +72,7 @@ def attach_rail_flight(runtime: Any, bodies: list[dict]) -> None:
         flight.events = old.events
     for index, body in enumerate(bodies):
         tags = body.get("tags", {})
-        flight.register(str(body["body_id"]), index, float(tags.get("maneuver_dry_mass_kg", 850)), float(tags.get("maneuver_fuel_mass_kg", 100)))
+        flight.register_input(craft_input(str(body["body_id"]), index, tags))
     args._maneuver_flight = flight
     runtime.flight = flight
 

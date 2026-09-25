@@ -13,7 +13,7 @@ from typing import Any, Callable
 from cde2.runtime.paths import runtime_paths
 from .dynamics import FlightDynamics
 from .model import ManeuverError, identifier, number, parse_plan
-from .preview import PredictionJob, PredictionWorker, reference_plan, snapshot_identity
+from .preview import FrozenSnapshot, PredictionJob, PredictionWorker, reference_plan, trajectory_lists
 from .storage import PlanStore
 
 
@@ -32,8 +32,8 @@ class ManeuverService:
         self.result_bytes = 0
         self.pending: tuple[PredictionJob, dict, int] | None = None
         self.worker: PredictionWorker | None = None
-        self.waiting_preview: tuple[dict, dict, dict, int] | None = None
-        self.waiting_reference: tuple[dict, dict, dict, int] | None = None
+        self.waiting_preview: tuple[FrozenSnapshot, dict, dict, int] | None = None
+        self.waiting_reference: tuple[FrozenSnapshot, dict, dict, int] | None = None
         self.store = PlanStore(runtime_paths().data_root)
         self.now = 0.0
         self.outbox: list[dict] = []
@@ -205,11 +205,12 @@ class ManeuverService:
             count = len(required) if reference or interactive else len(set(snapshot.get("render_indices", flight.body_indices)) | set(required))
             if samples * count > 262144:
                 raise ManeuverError("preview_too_large", "Reduce samples; a preview supports at most 262144 body positions")
+            snapshot = FrozenSnapshot.seal(snapshot, self.instance_id, self.context_revision)
             request = {**copy.deepcopy(command), "effective_time_s": effective,
                        "required_body_ids": required, "horizon_s": horizon, "samples": int(samples), "end_time_s": self.end_time,
                        "purpose": purpose, "edit_revision": int(edit_revision), "_queued_at": time.monotonic(),
                        "_progress_enabled": "purpose" in command,
-                       "snapshot_id": snapshot_identity(snapshot, self.instance_id, self.context_revision)}
+                       "snapshot_id": snapshot.identity}
             if interactive:
                 request["work_budget_ms"] = number(command.get("work_budget_ms", 150), "work_budget_ms", minimum=1)
             if not reference and plan:
@@ -259,7 +260,7 @@ class ManeuverService:
             return self._packet(command, state=self.state_packet())
         raise ManeuverError("unsupported_command", f"Unsupported maneuver command {name}")
 
-    def _start_prediction(self, snapshot: dict, request: dict, command: dict, context: int) -> None:
+    def _start_prediction(self, snapshot: FrozenSnapshot, request: dict, command: dict, context: int) -> None:
         if self.worker is not None and not self.worker.closed and (
                 self.worker.mailbox.error is not None or not self.worker.process.is_alive()):
             self.worker.close()
@@ -283,6 +284,9 @@ class ManeuverService:
                     job.close()
                     self.pending = None
                     progress = False
+                for key in ("preview", "reference"):
+                    if key in completed:
+                        completed[key] = trajectory_lists(completed[key])
                 packet = self._packet(command, snapshot_id=job.request["snapshot_id"], **completed)
                 if (completed["ok"] and not progress and command["command"] == "maneuver.preview"
                         and job.request["purpose"] == "confirm" and completed["preview"].get("complete")):
