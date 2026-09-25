@@ -14,7 +14,7 @@
         :title="body.id"
         @click="workspace.setFocus(body.idx)"
       >
-        <span class="object-dot" :style="{ background: GROUP_COLORS[groupOf(body)] || GROUP_COLORS.unknown }" aria-hidden="true"></span>
+        <span class="object-dot" :style="{ color: groupColor(scenePalette, groupOf(body)) }" aria-hidden="true"></span>
         <span class="object-copy"><span class="object-name">{{ body.id }}</span><small>{{ groupOf(body) }}</small></span>
         <span v-if="sameBodyIndex(body.idx, workspace.referenceBodyIdx)" class="object-reference">REF</span>
       </button>
@@ -32,7 +32,8 @@
 
 <script setup lang="ts">
 import { computed } from "vue";
-import { GROUP_COLORS } from "../domain/dashboard";
+import { scenePalette } from "../appearance";
+import { groupColor } from "../domain/visualTheme";
 import { useStreamStore } from "../stores/stream";
 import { useWorkspaceStore } from "../stores/workspace";
 import { sameBodyIndex, type BodyMetadata } from "../types/dashboard";

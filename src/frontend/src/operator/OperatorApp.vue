@@ -1,5 +1,5 @@
 <template>
-  <div class="op-shell">
+  <div class="op-shell cde-backdrop">
     <OperatorHeader />
     <main class="op-main">
       <div v-if="runtime.loading" class="op-loading"><span></span><strong>正在连接本地 Operator…</strong></div>

@@ -1,8 +1,9 @@
 <template>
-  <header class="dashboard-toolbar" data-testid="dashboard-toolbar">
+  <header class="dashboard-toolbar glass-chrome" data-testid="dashboard-toolbar" data-scene-occluder>
     <div class="toolbar-brand-lane">
       <div class="dashboard-brand"><span class="brand-orbit" aria-hidden="true"></span><h1>CDE2</h1><span class="development-badge">INDEV</span><span class="mission-label">MISSION CONTROL</span></div>
       <span class="workspace-description">Development workspace · 开发工作台</span>
+      <AppearanceControls />
     </div>
     <div class="toolbar-lane status-lane">
       <span class="status-pill" :data-state="stream.status">{{ stream.status }}</span>
@@ -75,6 +76,7 @@
 
 <script setup lang="ts">
 import { computed } from "vue";
+import AppearanceControls from "./AppearanceControls.vue";
 import NumericInput from "./NumericInput.vue";
 import { formatNumber } from "../domain/dashboard";
 import { useRuntimeStore } from "../stores/runtime";

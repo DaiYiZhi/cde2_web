@@ -1,21 +1,219 @@
+/*
+ * Shared Dashboard/Operator design tokens.
+ * Dark is the default; appearance.ts and the inline boot script in each HTML
+ * entry set html[data-theme] and html[data-transparency].
+ */
 :root {
-  color-scheme: light;
   --cde-font-sans: Inter, "Segoe UI Variable", "Segoe UI", "PingFang SC", "Microsoft YaHei", ui-sans-serif, system-ui, sans-serif;
   --cde-font-mono: "SFMono-Regular", Consolas, "Liberation Mono", monospace;
-  --cde-bg: #f3f5f9;
-  --cde-surface: #ffffff;
-  --cde-surface-soft: #f5f7fb;
-  --cde-surface-raised: #eaf0f8;
-  --cde-text: #243147;
-  --cde-muted: #617087;
-  --cde-line: #d5dfeb;
-  --cde-line-soft: #e7edf4;
-  --cde-accent: #326cdb;
-  --cde-accent-strong: #275bbe;
+  --radius-panel: 18px;
+  --radius-control: 9px;
+  --radius-chip: 6px;
+  --radius-pill: 999px;
+  --glass-blur: 22px;
+  --glass-blur-dense: 16px;
+  --glass-saturate: 170%;
+  --glass-filter: blur(var(--glass-blur)) saturate(var(--glass-saturate));
+  --glass-filter-dense: blur(var(--glass-blur-dense)) saturate(var(--glass-saturate));
+  --cde-accent-highlight: rgb(255 255 255 / 22%);
+  --cde-starfield-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='640' height='640'%3E%3Cg fill='white'%3E%3Ccircle cx='23' cy='41' r='.7' opacity='.8'/%3E%3Ccircle cx='97' cy='12' r='.5' opacity='.5'/%3E%3Ccircle cx='151' cy='88' r='1.1' opacity='.9'/%3E%3Ccircle cx='212' cy='37' r='.6' opacity='.6'/%3E%3Ccircle cx='287' cy='121' r='.5' opacity='.45'/%3E%3Ccircle cx='334' cy='19' r='.8' opacity='.7'/%3E%3Ccircle cx='401' cy='76' r='.5' opacity='.5'/%3E%3Ccircle cx='458' cy='143' r='1.3' opacity='.85'/%3E%3Ccircle cx='523' cy='54' r='.6' opacity='.55'/%3E%3Ccircle cx='601' cy='109' r='.7' opacity='.7'/%3E%3Ccircle cx='47' cy='176' r='.5' opacity='.5'/%3E%3Ccircle cx='118' cy='231' r='.8' opacity='.75'/%3E%3Ccircle cx='189' cy='198' r='.5' opacity='.4'/%3E%3Ccircle cx='246' cy='263' r='1' opacity='.8'/%3E%3Ccircle cx='312' cy='214' r='.6' opacity='.55'/%3E%3Ccircle cx='377' cy='281' r='.5' opacity='.45'/%3E%3Ccircle cx='436' cy='236' r='.7' opacity='.65'/%3E%3Ccircle cx='497' cy='302' r='.5' opacity='.5'/%3E%3Ccircle cx='566' cy='219' r='1.2' opacity='.9'/%3E%3Ccircle cx='622' cy='274' r='.5' opacity='.45'/%3E%3Ccircle cx='14' cy='318' r='.9' opacity='.75'/%3E%3Ccircle cx='79' cy='371' r='.5' opacity='.5'/%3E%3Ccircle cx='143' cy='344' r='.6' opacity='.6'/%3E%3Ccircle cx='205' cy='412' r='.5' opacity='.4'/%3E%3Ccircle cx='268' cy='357' r='.7' opacity='.7'/%3E%3Ccircle cx='331' cy='429' r='1.1' opacity='.85'/%3E%3Ccircle cx='392' cy='366' r='.5' opacity='.5'/%3E%3Ccircle cx='447' cy='418' r='.6' opacity='.55'/%3E%3Ccircle cx='518' cy='381' r='.5' opacity='.45'/%3E%3Ccircle cx='584' cy='443' r='.8' opacity='.7'/%3E%3Ccircle cx='38' cy='487' r='.5' opacity='.5'/%3E%3Ccircle cx='101' cy='532' r='1' opacity='.8'/%3E%3Ccircle cx='166' cy='476' r='.5' opacity='.45'/%3E%3Ccircle cx='228' cy='548' r='.7' opacity='.65'/%3E%3Ccircle cx='296' cy='503' r='.5' opacity='.5'/%3E%3Ccircle cx='354' cy='571' r='.6' opacity='.6'/%3E%3Ccircle cx='419' cy='522' r='1.2' opacity='.9'/%3E%3Ccircle cx='476' cy='589' r='.5' opacity='.4'/%3E%3Ccircle cx='541' cy='537' r='.7' opacity='.7'/%3E%3Ccircle cx='609' cy='596' r='.5' opacity='.5'/%3E%3Ccircle cx='61' cy='619' r='.6' opacity='.6'/%3E%3Ccircle cx='258' cy='627' r='.5' opacity='.45'/%3E%3Ccircle cx='447' cy='633' r='.8' opacity='.7'/%3E%3C/g%3E%3Cg%3E%3Ccircle cx='182' cy='141' r='.9' fill='rgb(180,205,255)' opacity='.8'/%3E%3Ccircle cx='489' cy='471' r='.9' fill='rgb(255,226,180)' opacity='.75'/%3E%3Ccircle cx='372' cy='168' r='.8' fill='rgb(200,190,255)' opacity='.7'/%3E%3Ccircle cx='86' cy='441' r='.8' fill='rgb(170,230,255)' opacity='.7'/%3E%3C/g%3E%3C/svg%3E");
+}
+
+:root,
+:root[data-theme="dark"] {
+  color-scheme: dark;
+  --cde-bg: #05070d;
+  --cde-backdrop-image:
+    radial-gradient(ellipse 70% 55% at 82% 8%, rgb(92 76 196 / 24%), transparent 70%),
+    radial-gradient(ellipse 60% 50% at 8% 92%, rgb(20 118 158 / 20%), transparent 72%),
+    radial-gradient(ellipse 45% 38% at 46% 52%, rgb(48 70 150 / 12%), transparent 70%),
+    linear-gradient(180deg, #080b16 0%, #04060b 100%);
+  --cde-starfield-opacity: 0.85;
+  --cde-text: #e7ecf6;
+  --cde-muted: #97a3ba;
+  --cde-subtle: #6f7b92;
+  --cde-accent: #6ea2ff;
+  --cde-accent-strong: #9cc0ff;
+  --cde-accent-soft: rgb(110 162 255 / 16%);
+  --cde-accent-fill: #4f86f7;
+  --cde-accent-fill-end: #3565d6;
+  --cde-on-accent: #ffffff;
+  --cde-green: #4fd192;
+  --cde-yellow: #f2c14e;
+  --cde-red: #ff7081;
+  --cde-good-soft: rgb(79 209 146 / 13%);
+  --cde-warn-soft: rgb(242 193 78 / 13%);
+  --cde-bad-soft: rgb(255 112 129 / 13%);
+  --cde-good-line: rgb(79 209 146 / 32%);
+  --cde-warn-line: rgb(242 193 78 / 32%);
+  --cde-bad-line: rgb(255 112 129 / 34%);
+  --cde-line: rgb(255 255 255 / 12%);
+  --cde-line-soft: rgb(255 255 255 / 7%);
+  --cde-line-strong: rgb(255 255 255 / 24%);
+  --cde-surface: #111827;
+  --cde-surface-soft: #0d1320;
+  --cde-surface-raised: #182033;
+  --cde-control: rgb(255 255 255 / 6%);
+  --cde-control-hover: rgb(255 255 255 / 12%);
+  --cde-control-active: rgb(110 162 255 / 20%);
+  --cde-input: rgb(3 6 14 / 38%);
+  --cde-sticky: #121a2a;
+  --cde-table-head: #172033;
+  --cde-table-group: #0f1624;
+  --cde-row-hover: rgb(110 162 255 / 8%);
+  --cde-row-selected: rgb(110 162 255 / 17%);
+  --cde-badge-bg: rgb(255 255 255 / 6%);
+  --cde-badge-line: rgb(255 255 255 / 12%);
+  --cde-badge-text: #a9b6cf;
+  --cde-inset: rgb(0 0 0 / 22%);
+  --cde-scrim: rgb(2 4 10 / 55%);
+  --cde-scrollbar: rgb(255 255 255 / 18%);
+  --cde-shadow-panel: 0 16px 44px rgb(0 0 0 / 38%), 0 2px 6px rgb(0 0 0 / 28%);
+  --cde-shadow-pop: 0 22px 60px rgb(0 0 0 / 55%), 0 2px 8px rgb(0 0 0 / 35%);
+  --cde-shadow-control: 0 1px 2px rgb(0 0 0 / 30%);
+  --glass-tint: rgb(24 31 50 / 42%);
+  --glass-tint-strong: rgb(15 20 33 / 72%);
+  --glass-sheen: rgb(255 255 255 / 6%);
+  --glass-border: rgb(255 255 255 / 9%);
+  --glass-rim-hi: rgb(255 255 255 / 38%);
+  --glass-rim-lo: rgb(255 255 255 / 10%);
+  --glass-highlight: rgb(255 255 255 / 12%);
+  --glass-shadow: 0 18px 50px rgb(0 0 0 / 42%), 0 2px 8px rgb(0 0 0 / 30%);
+}
+
+:root[data-theme="light"] {
+  color-scheme: light;
+  --cde-bg: #e9eef6;
+  --cde-backdrop-image:
+    radial-gradient(ellipse 60% 55% at 88% 0%, rgb(157 190 255 / 55%), transparent 70%),
+    radial-gradient(ellipse 55% 50% at 0% 100%, rgb(168 226 238 / 50%), transparent 72%),
+    radial-gradient(ellipse 45% 40% at 52% 48%, rgb(222 210 255 / 38%), transparent 70%),
+    linear-gradient(180deg, #f6f8fc 0%, #e6ebf4 100%);
+  --cde-starfield-opacity: 0;
+  --cde-text: #1d2839;
+  --cde-muted: #5a687f;
+  --cde-subtle: #7b889c;
+  --cde-accent: #2f6fe4;
+  --cde-accent-strong: #2358c4;
+  --cde-accent-soft: rgb(47 111 228 / 12%);
+  --cde-accent-fill: #3c7ae8;
+  --cde-accent-fill-end: #2a5fcb;
+  --cde-on-accent: #ffffff;
   --cde-green: #19794d;
   --cde-yellow: #966414;
   --cde-red: #bd3a43;
-  --cde-glass: rgb(255 255 255 / 78%);
-  --cde-shadow-panel: 0 3px 14px rgb(39 62 98 / 4%), 0 1px 2px rgb(39 62 98 / 3%);
-  --cde-shadow-glass: inset 0 1px 0 rgb(255 255 255 / 95%), 0 7px 24px rgb(39 62 98 / 7%);
+  --cde-good-soft: rgb(25 121 77 / 10%);
+  --cde-warn-soft: rgb(150 100 20 / 10%);
+  --cde-bad-soft: rgb(189 58 67 / 9%);
+  --cde-good-line: rgb(25 121 77 / 28%);
+  --cde-warn-line: rgb(150 100 20 / 28%);
+  --cde-bad-line: rgb(189 58 67 / 28%);
+  --cde-line: rgb(29 52 94 / 14%);
+  --cde-line-soft: rgb(29 52 94 / 8%);
+  --cde-line-strong: rgb(29 52 94 / 28%);
+  --cde-surface: #ffffff;
+  --cde-surface-soft: #f5f7fb;
+  --cde-surface-raised: #eaf0f8;
+  --cde-control: rgb(255 255 255 / 55%);
+  --cde-control-hover: rgb(255 255 255 / 88%);
+  --cde-control-active: rgb(47 111 228 / 13%);
+  --cde-input: rgb(255 255 255 / 62%);
+  --cde-sticky: #f5f8fc;
+  --cde-table-head: #edf2f9;
+  --cde-table-group: #f1f5fa;
+  --cde-row-hover: rgb(47 111 228 / 6%);
+  --cde-row-selected: rgb(47 111 228 / 12%);
+  --cde-badge-bg: rgb(255 255 255 / 60%);
+  --cde-badge-line: rgb(29 52 94 / 14%);
+  --cde-badge-text: #546d92;
+  --cde-inset: rgb(255 255 255 / 45%);
+  --cde-scrim: rgb(28 45 73 / 24%);
+  --cde-scrollbar: rgb(29 52 94 / 24%);
+  --cde-shadow-panel: 0 14px 38px rgb(35 55 95 / 13%), 0 1px 3px rgb(35 55 95 / 8%);
+  --cde-shadow-pop: 0 18px 48px rgb(35 55 95 / 20%), 0 1px 3px rgb(35 55 95 / 10%);
+  --cde-shadow-control: 0 1px 2px rgb(35 55 95 / 6%);
+  --glass-tint: rgb(255 255 255 / 46%);
+  --glass-tint-strong: rgb(255 255 255 / 74%);
+  --glass-sheen: rgb(255 255 255 / 55%);
+  --glass-border: rgb(255 255 255 / 70%);
+  --glass-rim-hi: rgb(255 255 255 / 100%);
+  --glass-rim-lo: rgb(255 255 255 / 35%);
+  --glass-highlight: rgb(255 255 255 / 90%);
+  --glass-shadow: 0 16px 44px rgb(35 55 95 / 14%), 0 1px 3px rgb(35 55 95 / 8%);
+}
+
+/* Solid surfaces: user choice, prefers-reduced-transparency/contrast, or no backdrop-filter support. */
+:root[data-transparency="reduced"] {
+  --glass-tint: var(--cde-surface);
+  --glass-tint-strong: var(--cde-surface);
+  --glass-sheen: transparent;
+  --glass-filter: none;
+  --glass-filter-dense: none;
+  --cde-control: var(--cde-surface-soft);
+  --cde-control-hover: var(--cde-surface-raised);
+  --cde-input: var(--cde-surface-soft);
+}
+
+@supports not ((backdrop-filter: blur(1px)) or (-webkit-backdrop-filter: blur(1px))) {
+  :root {
+    --glass-tint: var(--cde-surface);
+    --glass-tint-strong: var(--cde-surface);
+    --glass-sheen: transparent;
+  }
+}
+
+/* Deep-space or pastel page backdrop; glass surfaces refract whatever is behind them. */
+.cde-backdrop {
+  position: relative;
+  isolation: isolate;
+  background-color: var(--cde-bg);
+  background-image: var(--cde-backdrop-image);
+}
+
+.cde-backdrop::before {
+  position: absolute;
+  inset: 0;
+  z-index: -1;
+  background-image: var(--cde-starfield-image);
+  background-size: 640px 640px;
+  opacity: var(--cde-starfield-opacity);
+  pointer-events: none;
+  content: "";
+}
+
+/*
+ * Liquid glass. Chrome surfaces (toolbar, docks) are lighter and blur more;
+ * dense surfaces (panels, cards, menus) keep text legible over bright orbits.
+ * Never nest a glass surface inside another: inner controls use tinted fills.
+ */
+.glass-chrome,
+.glass-surface {
+  position: relative;
+  border: 1px solid var(--glass-border);
+  background: linear-gradient(180deg, var(--glass-sheen), transparent 42%), var(--glass-tint-strong);
+  box-shadow: var(--glass-shadow), inset 0 1px 0 var(--glass-highlight);
+  -webkit-backdrop-filter: var(--glass-filter-dense);
+  backdrop-filter: var(--glass-filter-dense);
+}
+
+.glass-chrome {
+  background: linear-gradient(180deg, var(--glass-sheen), transparent 55%), var(--glass-tint);
+  -webkit-backdrop-filter: var(--glass-filter);
+  backdrop-filter: var(--glass-filter);
+}
+
+/* Specular rim: a 1px gradient ring just inside the border. */
+.glass-chrome::after,
+.glass-surface::after {
+  position: absolute;
+  inset: 0;
+  z-index: 1;
+  padding: 1px;
+  border-radius: inherit;
+  background: linear-gradient(150deg, var(--glass-rim-hi), transparent 32% 68%, var(--glass-rim-lo));
+  pointer-events: none;
+  content: "";
+  -webkit-mask: linear-gradient(#000 0 0) content-box, linear-gradient(#000 0 0);
+  -webkit-mask-composite: xor;
+  mask-composite: exclude;
 }

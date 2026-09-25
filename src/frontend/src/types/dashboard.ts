@@ -256,10 +256,10 @@ export interface PanelLayoutNode {
 export type TabletPanelGroup = "data" | "trajectory" | "control" | "events";
 
 export interface PanelDefinition {
-  id: "objects" | "orbit" | "trajectory" | "maneuver" | "bodies" | "spawn" | "events" | "energy";
+  id: "objects" | "trajectory" | "maneuver" | "bodies" | "spawn" | "events" | "energy";
   title: string;
   component: string;
-  group: TabletPanelGroup | "primary";
+  group: TabletPanelGroup;
   layout: PanelLayoutNode;
   minW: number;
   minH: number;

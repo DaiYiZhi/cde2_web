@@ -19,7 +19,8 @@
 <script setup lang="ts">
 import { computed } from "vue";
 import type { ThrustKey, DirectionKey } from "../types/maneuvers";
-import { ORBIT_VISUAL_THEME } from "../domain/visualTheme";
+import { scenePalette } from "../appearance";
+import { axisColors } from "../domain/visualTheme";
 const props = defineProps<{ keys: Array<ThrustKey | DirectionKey>; duration: number; direction?: boolean }>();
 const emit = defineEmits<{ (event: "update:keys", value: Array<ThrustKey | DirectionKey>): void }>();
 const copy = () => JSON.parse(JSON.stringify(props.keys)) as Array<ThrustKey | DirectionKey>;
@@ -35,8 +36,8 @@ function change(index: number, field: "t_s" | "thrust_n" | number, event: Event)
 function remove(index: number): void { const keys = copy(); keys.splice(index,1); emit("update:keys",keys); }
 const axes = [0, 1, 2] as const;
 const colors = computed(() => props.direction
-  ? [ORBIT_VISUAL_THEME.axes.x, ORBIT_VISUAL_THEME.axes.y, ORBIT_VISUAL_THEME.axes.z]
-  : [ORBIT_VISUAL_THEME.maneuver]);
+  ? axisColors(scenePalette.value)
+  : [scenePalette.value.maneuver]);
 const lines = computed(() => {
   const maximum = props.direction ? 1 : Math.max(1, ...props.keys.map((k) => "thrust_n" in k ? k.thrust_n : 0));
   return (props.direction ? axes : [0]).map((axis) => props.keys.map((key) => {
@@ -58,9 +59,9 @@ function addKey(): void {
 }
 </script>
 <style scoped>
-.maneuver-curve svg { width: 100%; height: 72px; color: var(--muted, #68788e); background: #f4f7fb; border: 1px solid rgb(132 151 181 / 18%); border-radius: 8px; box-sizing: border-box; }
+.maneuver-curve svg { width: 100%; height: 72px; color: var(--muted); background: var(--cde-inset); border: 1px solid var(--line-soft); border-radius: 8px; box-sizing: border-box; }
 table { width: 100%; table-layout: fixed; border-collapse: collapse; }
-th { font-size: 10px; font-weight: 500; color: var(--muted, #68788e); }
+th { font-size: 10px; font-weight: 500; color: var(--muted); }
 td { padding: 2px; } td:last-child { width: 24px; }
 input { width: 100%; min-width: 0; box-sizing: border-box; font-size: 11px; padding: 4px; }
 </style>

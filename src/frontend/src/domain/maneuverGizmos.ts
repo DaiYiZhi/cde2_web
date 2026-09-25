@@ -2,6 +2,7 @@ import * as THREE from "three";
 
 const LAYER = 7;
 export interface GizmoHit { nodeId: string; handleId?: string }
+export interface GizmoStyle { fill: string; selectedText: string }
 
 /** Scene-owned billboards. Their size is in CSS pixels; their anchors remain 3D. */
 export function createManeuverGizmos(scene: THREE.Scene, camera: THREE.Camera) {
@@ -15,9 +16,10 @@ export function createManeuverGizmos(scene: THREE.Scene, camera: THREE.Camera) {
   const textures = new Map<string,THREE.CanvasTexture>();
   const live = new Set<string>();
   let width = 1, height = 1;
+  let style: GizmoStyle = { fill: "#ffffff", selectedText: "#ffffff" };
 
   function texture(label: string, color: string, circle: boolean, selected: boolean): THREE.CanvasTexture {
-    const key = JSON.stringify([label,color,circle,selected]);
+    const key = JSON.stringify([label,color,circle,selected,style.fill,style.selectedText]);
     const cached = textures.get(key);
     if (cached) return cached;
     const canvas = document.createElement("canvas");
@@ -27,9 +29,9 @@ export function createManeuverGizmos(scene: THREE.Scene, camera: THREE.Camera) {
     ctx.beginPath();
     if (circle) ctx.arc(32/3,32/3,9,0,Math.PI*2);
     else ctx.roundRect(1,1,30,23,7);
-    ctx.fillStyle = selected ? color : "#ffffff"; ctx.fill();
+    ctx.fillStyle = selected ? color : style.fill; ctx.fill();
     ctx.strokeStyle = color; ctx.lineWidth = 1.8; ctx.stroke();
-    ctx.fillStyle = selected ? "#ffffff" : color;
+    ctx.fillStyle = selected ? style.selectedText : color;
     ctx.font = "bold 11px sans-serif"; ctx.textAlign = "center"; ctx.textBaseline = "middle";
     ctx.fillText(label,canvas.width/6,canvas.height/6);
     const result = new THREE.CanvasTexture(canvas);
@@ -41,7 +43,7 @@ export function createManeuverGizmos(scene: THREE.Scene, camera: THREE.Camera) {
     return new THREE.Vector3(x/width*2-1,1-y/height*2,depth).unproject(camera);
   }
   return {
-    begin(w: number, h: number, visible: boolean) { width=w; height=h; live.clear(); group.visible=visible; },
+    begin(w: number, h: number, visible: boolean, nextStyle?: GizmoStyle) { width=w; height=h; live.clear(); group.visible=visible; if (nextStyle) style=nextStyle; },
     place(key: string, hit: GizmoHit, anchor: THREE.Vector3, x: number, y: number, label: string, color: string, circle: boolean, selected = false, stale = false) {
       live.add(key);
       let sprite = sprites.get(key);
@@ -68,6 +70,11 @@ export function createManeuverGizmos(scene: THREE.Scene, camera: THREE.Camera) {
       const hits = raycaster.intersectObjects([...sprites.values()],false);
       const hit = hits.find(value=>value.object.userData.handleId) || hits[0];
       return hit?.object.userData as GizmoHit | undefined;
+    },
+    /** Drops cached billboards after a theme change; the next draw re-creates the ones in use. */
+    clearTextures() {
+      for (const item of textures.values()) item.dispose();
+      textures.clear();
     },
     dispose() {
       scene.remove(group);

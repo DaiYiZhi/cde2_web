@@ -1,5 +1,5 @@
 <template>
-  <aside class="maneuver-node-card" data-testid="maneuver-node-card" aria-label="轨道机动编辑器">
+  <aside class="maneuver-node-card glass-surface" data-testid="maneuver-node-card" aria-label="轨道机动编辑器">
     <div class="node-card-title"><strong>机动计划 · {{ m.plan.segments.length }} 个节点</strong><span>{{ predictionLabel }}</span></div>
     <fieldset :disabled="locked" @focusin="focus" @focusout="blur" @keydown="key">
       <label>飞船<select aria-label="节点目标飞船" :value="m.plan.body_id" @change="settings({body:value($event)})"><option value="">选择动态飞船</option><option v-for="body in m.targets" :key="body.id" :value="body.id">{{ body.label }}</option></select></label>
@@ -53,7 +53,8 @@ import { useManeuverUi } from "./useManeuverUi";
 import NumericInput from "./NumericInput.vue";
 import NativeManeuverPanel from "./NativeManeuverPanel.vue";
 import ManeuverCurveEditor from "./ManeuverCurveEditor.vue";
-import { ORBIT_VISUAL_THEME } from "../domain/visualTheme";
+import { scenePalette } from "../appearance";
+import { axisColors } from "../domain/visualTheme";
 import type { ManeuverEditCommand,ThrustKey,Vector3 } from "../types/maneuvers";
 const {interaction,locked,editingLocation,predictionLabel,predictionCoverage,run,focus,blur,key}=useManeuverUi();
 const advanced=ref(false),m=computed(()=>interaction.state);
@@ -63,7 +64,7 @@ const components=computed(()=>s.value?.direction.vector.map(x=>x*s.value!.delta_
 const peakThrust=computed(()=>Math.max(0,...(s.value?.thrust_curve.map(key=>key.thrust_n) || [])));
 const fuel=computed(()=>m.value.displayPreview?.crafts.find(c=>c.body_id===m.value.plan.body_id)?.fuel_mass_kg);
 const expired=computed(()=>m.value.effectiveTimeS<=m.value.runtimeTime);
-const colors=[ORBIT_VISUAL_THEME.axes.x,ORBIT_VISUAL_THEME.axes.y,ORBIT_VISUAL_THEME.axes.z];
+const colors=computed(()=>axisColors(scenePalette.value));
 const value=(event:Event)=>(event.target as HTMLSelectElement).value;
 function settings(patch:Extract<ManeuverEditCommand,{op:'settings'}>['patch']):void{void run({op:'settings',patch});}
 function delta(index:number,value:number):void{if(!s.value)return;const vector=[...components.value] as Vector3;vector[index]=value;void run({op:'delta',id:s.value.id,value:vector,reference:s.value.direction.reference_body_id});}
@@ -72,8 +73,10 @@ function thrust(value:number):void{if(!s.value || !Number.isFinite(value) || val
 function append():void{const end=Math.max(0,...m.value.plan.segments.map(segment=>segment.start_s+segment.duration_s));void run({op:'add',time:m.value.effectiveTimeS+end+60,kind:m.value.placementKind});}
 </script>
 <style scoped>
-.maneuver-node-card{position:absolute;right:10px;top:56px;z-index:5;width:288px;max-width:46%;max-height:calc(100% - 96px);overflow:auto;padding:12px;border:1px solid var(--line,#cbd5e2);border-radius:12px;background:var(--panel,#fff);box-shadow:0 6px 24px #23355018;font-size:11px;}
-.node-list{list-style:none;padding:0;margin:8px 0;max-height:112px;overflow:auto;}.node-list button{display:flex;justify-content:space-between;gap:6px;width:100%;margin:2px 0;text-align:left;}.node-list button[aria-pressed=true]{border-color:var(--accent,#805025);background:#fff3df;}.burn-curve{margin:8px 0;}.burn-curve summary{cursor:pointer;margin-bottom:6px;}
+.maneuver-node-card{position:absolute;right:10px;top:56px;z-index:5;width:288px;max-width:46%;max-height:calc(100% - 96px);overflow:auto;padding:12px;border-radius:16px;font-size:11px;}
+/* The card scrolls, so its rim is an inset shadow rather than the shared ::after ring. */
+.maneuver-node-card.glass-surface::after{display:none;}.maneuver-node-card.glass-surface{box-shadow:var(--glass-shadow),inset 0 1px 0 var(--glass-highlight),inset 0 0 0 1px var(--glass-rim-lo);}
+.node-list{list-style:none;padding:0;margin:8px 0;max-height:112px;overflow:auto;}.node-list button{display:flex;justify-content:space-between;gap:6px;width:100%;margin:2px 0;text-align:left;}.node-list button[aria-pressed=true]{border-color:var(--accent);background:var(--cde-control-active);}.burn-curve{margin:8px 0;}.burn-curve summary{cursor:pointer;margin-bottom:6px;}
 .node-card-title,.node-total{display:flex;justify-content:space-between;gap:8px;margin-bottom:8px;}.node-card-title span{color:var(--muted);}
 fieldset{border:0;margin:0;padding:0;min-width:0;}label{display:grid;grid-template-columns:82px 1fr;align-items:center;gap:6px;margin:6px 0;}input,select{min-width:0;width:100%;box-sizing:border-box;font-size:11px;}
 .node-card-buttons{display:flex;gap:5px;margin:8px 0;}.node-card-buttons button{flex:1;}button{font-size:11px;}p{line-height:1.5;}.inline-error{margin:7px 0;overflow-wrap:anywhere;}.maneuver-panel{min-height:350px;margin-top:8px;}

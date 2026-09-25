@@ -88,12 +88,12 @@ async function upload(event: Event): Promise<void> { const file = (event.target 
 .button-row button { font-size: 11px; padding: 4px 7px; }
 .plan-stages { display: flex; flex-wrap: wrap; gap: 5px; color: var(--muted); font-size: 11px; }
 .plan-stages span { padding: 3px 6px; border-radius: 5px; background: var(--panel-strong); }
-.plan-stages .current { color: var(--accent-strong); background: #eaf1fe; }
+.plan-stages .current { color: var(--accent-strong); background: var(--cde-accent-soft); }
 .maneuver-timeline { position: relative; height: 30px; border-bottom: 1px solid var(--line); margin: 4px 0; }
-.maneuver-timeline button { position: absolute; bottom: 1px; min-width: 18px; min-height: 24px; height: 24px; padding: 0; background: #edf3fc; border: 1px solid #c5d6ee; }
-.maneuver-timeline button.selected { border-color: var(--accent); color: var(--accent-strong); background: #deebff; }
-.segment-editor { display: flex; flex-direction: column; gap: 8px; border: 1px solid var(--line-soft); border-radius: 10px; padding: 8px; background: #fbfcfe; }
-.preview-summary { padding: 7px 8px; border-radius: 7px; font-size: 11px; color: var(--warn); background: #fff7e8; }
+.maneuver-timeline button { position: absolute; bottom: 1px; min-width: 18px; min-height: 24px; height: 24px; padding: 0; background: var(--cde-accent-soft); border: 1px solid var(--line); }
+.maneuver-timeline button.selected { border-color: var(--accent); color: var(--accent-strong); background: var(--cde-control-active); }
+.segment-editor { display: flex; flex-direction: column; gap: 8px; border: 1px solid var(--line-soft); border-radius: 10px; padding: 8px; background: var(--cde-inset); }
+.preview-summary { padding: 7px 8px; border-radius: 7px; font-size: 11px; color: var(--warn); background: var(--cde-warn-soft); }
 details summary { cursor: pointer; font-size: 12px; margin-bottom: 8px; }
 .import-label { font-size: 11px; cursor: pointer; text-decoration: underline; }
 .import-label input { display: none; }

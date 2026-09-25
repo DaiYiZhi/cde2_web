@@ -1,6 +1,6 @@
 <template>
   <div ref="root" class="three-viewer" data-testid="three-viewer">
-    <div class="orbit-hud" :title="hudText">
+    <div class="orbit-hud glass-chrome" :style="hudStyle" :title="hudText">
       <span v-for="(item, index) in hudItems" :key="index">{{ item }}</span>
     </div>
   </div>
@@ -11,9 +11,10 @@ import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from "vue"
 import * as THREE from "three";
 import { OrbitControls } from "three/addons/controls/OrbitControls.js";
 import { createManeuverOverlay } from "../domain/maneuverOverlay";
+import type { SceneRect } from "../domain/sceneSafeArea";
 import { toSceneAxes, fromSceneAxes } from "../domain/viewCoordinates";
 import type { ManeuverInteractionPort } from "../types/maneuvers";
-import { ORBIT_VISUAL_THEME } from "../domain/visualTheme";
+import { groupColor, type ScenePalette } from "../domain/visualTheme";
 import type { CameraState, Projection, TrailSegment, ViewerFrame, VisualMetadata } from "../types/dashboard";
 
 interface Props {
@@ -23,7 +24,11 @@ interface Props {
   futureSamples?: number;
   futureAvailableHorizon?: number;
   futureDt?: number;
-  colors: Record<string, string>;
+  palette: ScenePalette;
+  /** Unobstructed part of the full-screen canvas; the camera frames and centers the scene there. */
+  safeArea?: SceneRect | null;
+  /** Space reserved at the top of the framing area for floating controls. */
+  frameInsetTop?: number;
   distanceUnit?: string;
   timeUnit?: string;
   rawDistanceToDisplay: (value: unknown) => number;
@@ -41,6 +46,8 @@ const props = withDefaults(defineProps<Props>(), {
   futureSamples: 720,
   futureAvailableHorizon: 0,
   futureDt: 0,
+  safeArea: null,
+  frameInsetTop: 0,
   distanceUnit: "km",
   timeUnit: "s",
   cameraState: null,
@@ -57,6 +64,7 @@ const emit = defineEmits<{
 const root = ref<HTMLDivElement | null>(null);
 const hudText = ref("");
 const hudItems = computed(() => hudText.value.split(" | ").filter(Boolean));
+const hudStyle = ref<Record<string, string>>({});
 let renderer: THREE.WebGLRenderer | null = null;
 let scene: THREE.Scene | null = null;
 let camera: THREE.OrthographicCamera | null = null;
@@ -77,6 +85,17 @@ let lastCameraEmitAt = 0;
 let cameraEmitTimer: number | null = null;
 let lastAppliedFrame: ViewerFrame | null = null;
 let applyCount = 0;
+let renderRequested = true;
+let renderCount = 0;
+let rootWidth = 1;
+let rootHeight = 1;
+// Canvas pixels framed at zoom 1 (VIEW_HALF_HEIGHT world units above and below its center).
+let frameArea: SceneRect = { x: 0, y: 0, width: 1, height: 1 };
+let unitsPerPixel = 1;
+let gridMaterial: THREE.LineBasicMaterial | null = null;
+let firstAxisMaterial: THREE.LineBasicMaterial | null = null;
+let secondAxisMaterial: THREE.LineBasicMaterial | null = null;
+let gridAxes: readonly ["x" | "y" | "z", "x" | "y" | "z"] = ["x", "y"];
 
 const bodyMeshes = new Map<string, THREE.Mesh>();
 const previewMeshes = new Map<string, THREE.Mesh>();
@@ -87,6 +106,7 @@ const materialCache = new Map<string, THREE.MeshBasicMaterial | THREE.LineBasicM
 const geometryCache = new Map<string, THREE.BufferGeometry>();
 const GRID_REDRAW_INTERVAL_MS = 90;
 const CAMERA_EMIT_INTERVAL_MS = 80;
+const VIEW_HALF_HEIGHT = 10;
 const VIEW_UP = new THREE.Vector3(0, 1, 0);
 const AXIS_VECTORS: Record<string, THREE.Vector3> = {
   "+x": new THREE.Vector3(1, 0, 0),
@@ -97,23 +117,58 @@ const AXIS_VECTORS: Record<string, THREE.Vector3> = {
   "-z": new THREE.Vector3(0, 0, -1),
 };
 
-function colorForGroup(group: string): string {
-  return props.colors[group] || props.colors.unknown || ORBIT_VISUAL_THEME.unknown;
+type MaterialKind = "mesh" | "preview" | "line" | "maneuver";
+
+function requestRender(): void {
+  renderRequested = true;
 }
 
-function getMaterial(kind: "mesh" | "preview" | "line" | "maneuver", group: string, opacity = 1): THREE.MeshBasicMaterial | THREE.LineBasicMaterial {
+function materialColor(kind: MaterialKind, group: string): string {
+  return kind === "maneuver" ? props.palette.maneuver : groupColor(props.palette, group);
+}
+
+function getMaterial(kind: MaterialKind, group: string, opacity = 1): THREE.MeshBasicMaterial | THREE.LineBasicMaterial {
   const key = `${kind}:${group}:${opacity}`;
   const cached = materialCache.get(key);
   if (cached) return cached;
   const params: THREE.MeshBasicMaterialParameters = {
-    color: new THREE.Color(kind === "maneuver" ? ORBIT_VISUAL_THEME.maneuver : colorForGroup(group)),
+    color: new THREE.Color(materialColor(kind, group)),
     transparent: opacity < 1,
     opacity,
     depthWrite: kind !== "preview",
   };
   const material = kind === "mesh" || kind === "preview" ? new THREE.MeshBasicMaterial(params) : new THREE.LineBasicMaterial(params);
+  material.userData = { kind, group };
   materialCache.set(key, material);
   return material;
+}
+
+function applyGridPalette(): void {
+  const palette = props.palette;
+  if (gridMaterial) {
+    gridMaterial.color.set(palette.grid);
+    gridMaterial.opacity = palette.gridOpacity;
+  }
+  if (firstAxisMaterial) {
+    firstAxisMaterial.color.set(palette.axes[gridAxes[0]]);
+    firstAxisMaterial.opacity = palette.axisOpacity;
+  }
+  if (secondAxisMaterial) {
+    secondAxisMaterial.color.set(palette.axes[gridAxes[1]]);
+    secondAxisMaterial.opacity = palette.axisOpacity;
+  }
+}
+
+/** Recolors existing materials in place so a theme switch allocates no GPU buffers. */
+function applyPalette(): void {
+  for (const material of materialCache.values()) {
+    const { kind, group } = material.userData as { kind: MaterialKind; group: string };
+    material.color.set(materialColor(kind, group));
+  }
+  applyGridPalette();
+  maneuverOverlay?.refreshPalette();
+  if (root.value) root.value.dataset.sceneTheme = props.palette.name;
+  requestRender();
 }
 
 function removeMissing<T extends THREE.Object3D>(map: Map<string, T>, liveKeys: Set<string>, disposeGeometry = true): void {
@@ -315,21 +370,27 @@ function disposeGroupChildren(group: THREE.Group | null): void {
   }
 }
 
+/** Raw-unit extent of the framing area (the unobstructed view), used for the HUD and grid density. */
 function visibleRawDimensions(): { width: number; height: number } {
   if (!camera) return { width: fitExtent * 2, height: fitExtent * 2 };
-  const zoom = Math.max(camera.zoom, 1.0e-12);
-  const scale = Math.max(frameScale, 1.0e-30);
-  return {
-    width: Math.abs(camera.right - camera.left) / zoom / scale,
-    height: Math.abs(camera.top - camera.bottom) / zoom / scale,
-  };
+  const rawPerPixel = unitsPerPixel / Math.max(camera.zoom, 1.0e-12) / Math.max(frameScale, 1.0e-30);
+  return { width: frameArea.width * rawPerPixel, height: frameArea.height * rawPerPixel };
 }
 
 function drawGrid(): void {
-  if (!gridGroup || !controls) return;
+  if (!gridGroup || !controls || !camera || !gridMaterial || !firstAxisMaterial || !secondAxisMaterial) return;
   const visible = visibleRawDimensions();
   const step = niceGridStep(Math.max(visible.width, visible.height) / 8);
-  const radius = Math.hypot(visible.width, visible.height) / 2 + step * 2;
+  // The target sits at the framing-area center, which may be far from the
+  // canvas center; reach the farthest canvas corner from there.
+  const rawPerPixel = unitsPerPixel / Math.max(camera.zoom, 1.0e-12) / Math.max(frameScale, 1.0e-30);
+  const centerPixelX = frameArea.x + frameArea.width / 2;
+  const centerPixelY = frameArea.y + frameArea.height / 2;
+  const reach = Math.hypot(Math.max(centerPixelX, rootWidth - centerPixelX), Math.max(centerPixelY, rootHeight - centerPixelY)) * rawPerPixel;
+  // An oblique camera foreshortens the grid plane; extend it so it still reaches the canvas edges.
+  const planeNormal = new THREE.Vector3(...toSceneAxes(currentProjection === "xy" ? [0, 0, 1] : currentProjection === "yz" ? [1, 0, 0] : [0, 1, 0]));
+  const facing = Math.max(0.2, Math.abs(camera.getWorldDirection(new THREE.Vector3()).dot(planeNormal)));
+  const radius = reach / facing + step * 2;
   const scale = Math.max(frameScale, 1.0e-30);
   const target = fromSceneAxes([controls.target.x,controls.target.y,controls.target.z]);
   const centerX = (currentProjection === "yz" ? target[1] : target[0]) / scale;
@@ -341,28 +402,31 @@ function drawGrid(): void {
   const nextSignature = [currentProjection, frameScale.toPrecision(8), step.toPrecision(8), startX, endX, startY, endY].join(":");
   if (nextSignature === gridSignature) return;
   gridSignature = nextSignature;
-  disposeGroupChildren(gridGroup);
-  const material = new THREE.LineBasicMaterial({ color: ORBIT_VISUAL_THEME.grid, transparent: true, opacity: 0.24 });
-  const axisColors = ORBIT_VISUAL_THEME.axes;
-  const projectionAxes = currentProjection === "xy" ? ["x", "y"] as const
+  for (const child of gridGroup.children) (child as THREE.LineSegments).geometry.dispose();
+  gridGroup.clear();
+  gridAxes = currentProjection === "xy" ? ["x", "y"] as const
     : currentProjection === "yz" ? ["y", "z"] as const
       : ["x", "z"] as const;
-  const firstAxis = new THREE.LineBasicMaterial({ color: axisColors[projectionAxes[0]], transparent: true, opacity: 0.5 });
-  const secondAxis = new THREE.LineBasicMaterial({ color: axisColors[projectionAxes[1]], transparent: true, opacity: 0.5 });
-  if (root.value) root.value.dataset.gridAxes = projectionAxes.join("");
+  applyGridPalette();
+  if (root.value) root.value.dataset.gridAxes = gridAxes.join("");
   const toScene = (x: number, y: number): THREE.Vector3 => {
     const point: [number,number,number] = currentProjection === "xy" ? [x,y,0] : currentProjection === "yz" ? [0,x,y] : [x,0,y];
     return new THREE.Vector3(...toSceneAxes(point)).multiplyScalar(frameScale);
   };
-  const addLine = (start: THREE.Vector3, end: THREE.Vector3, lineMaterial: THREE.LineBasicMaterial = material): void => {
-    gridGroup?.add(new THREE.Line(new THREE.BufferGeometry().setFromPoints([start, end]), lineMaterial));
-  };
+  const gridPoints: THREE.Vector3[] = [];
+  const firstAxisPoints: THREE.Vector3[] = [];
+  const secondAxisPoints: THREE.Vector3[] = [];
   const minX = startX * step;
   const maxX = endX * step;
   const minY = startY * step;
   const maxY = endY * step;
-  for (let x = startX; x <= endX; x += 1) addLine(toScene(x * step, minY), toScene(x * step, maxY), x === 0 ? secondAxis : material);
-  for (let y = startY; y <= endY; y += 1) addLine(toScene(minX, y * step), toScene(maxX, y * step), y === 0 ? firstAxis : material);
+  for (let x = startX; x <= endX; x += 1) (x === 0 ? secondAxisPoints : gridPoints).push(toScene(x * step, minY), toScene(x * step, maxY));
+  for (let y = startY; y <= endY; y += 1) (y === 0 ? firstAxisPoints : gridPoints).push(toScene(minX, y * step), toScene(maxX, y * step));
+  // One draw call per material instead of one line object per grid line.
+  for (const [points, material] of [[gridPoints, gridMaterial], [firstAxisPoints, firstAxisMaterial], [secondAxisPoints, secondAxisMaterial]] as const) {
+    if (points.length) gridGroup.add(new THREE.LineSegments(new THREE.BufferGeometry().setFromPoints(points), material));
+  }
+  requestRender();
 }
 
 function scheduleGridRedraw(): void {
@@ -420,6 +484,7 @@ function applyCameraState(next: CameraState | null): void {
     controls.update();
     scheduleGridRedraw();
     updateHud();
+    requestRender();
   } finally {
     applyingCameraState = false;
   }
@@ -442,6 +507,16 @@ function applyFrame(frame: ViewerFrame | null, force = false): void {
   updateLineMap(maneuverLines, frame.maneuverSegments, 0.95, true);
   scheduleGridRedraw();
   updateHud();
+  requestRender();
+}
+
+/** The safe area clamped to the canvas; null or degenerate areas mean the whole canvas. */
+function unobstructedArea(width: number, height: number): SceneRect {
+  const safe = props.safeArea;
+  if (!safe || !(safe.width >= 1) || !(safe.height >= 1)) return { x: 0, y: 0, width, height };
+  const x = Math.min(Math.max(0, safe.x), width - 1);
+  const y = Math.min(Math.max(0, safe.y), height - 1);
+  return { x, y, width: Math.max(1, Math.min(safe.width, width - x)), height: Math.max(1, Math.min(safe.height, height - y)) };
 }
 
 function resize(): void {
@@ -449,25 +524,49 @@ function resize(): void {
   const rect = root.value.getBoundingClientRect();
   const width = Math.max(1, rect.width);
   const height = Math.max(1, rect.height);
+  rootWidth = width;
+  rootHeight = height;
   const pixelRatio = Math.min(window.devicePixelRatio || 1, 2);
   if (renderer.getPixelRatio() !== pixelRatio) renderer.setPixelRatio(pixelRatio);
   renderer.setSize(width, height, false);
-  const view = 10;
-  const aspect = width / height;
-  camera.left = -view * aspect;
-  camera.right = view * aspect;
-  camera.top = view;
-  camera.bottom = -view;
+  const unobstructed = unobstructedArea(width, height);
+  const inset = props.frameInsetTop;
+  frameArea = inset > 0 && unobstructed.height > inset * 3
+    ? { ...unobstructed, y: unobstructed.y + inset, height: unobstructed.height - inset }
+    : unobstructed;
+  // The frustum spans the full canvas at the framing area's scale. A view
+  // offset (not an asymmetric frustum) moves its center onto the framing
+  // area, so zoom and OrbitControls stay centered there at every zoom level.
+  unitsPerPixel = VIEW_HALF_HEIGHT * 2 / frameArea.height;
+  camera.left = -width / 2 * unitsPerPixel;
+  camera.right = width / 2 * unitsPerPixel;
+  camera.top = height / 2 * unitsPerPixel;
+  camera.bottom = -height / 2 * unitsPerPixel;
+  const offsetX = width / 2 - (frameArea.x + frameArea.width / 2);
+  const offsetY = height / 2 - (frameArea.y + frameArea.height / 2);
+  if (Math.abs(offsetX) < 0.5 && Math.abs(offsetY) < 0.5) camera.clearViewOffset();
+  else camera.setViewOffset(width, height, offsetX, offsetY, width, height);
   camera.updateProjectionMatrix();
+  hudStyle.value = {
+    right: `${width - (unobstructed.x + unobstructed.width) + 10}px`,
+    bottom: `${height - (unobstructed.y + unobstructed.height) + 10}px`,
+    maxWidth: `${Math.max(120, unobstructed.width - 20)}px`,
+  };
   scheduleGridRedraw();
   updateHud();
+  requestRender();
 }
 
+/** Renders only when the scene, camera or overlay changed, so idle glass is not re-blurred every frame. */
 function animate(): void {
   animationId = requestAnimationFrame(animate);
-  if (!maneuverDragging) controls?.update();
-  maneuverOverlay?.draw();
-  if (renderer && scene && camera) renderer.render(scene, camera);
+  if (!maneuverDragging && controls?.update()) renderRequested = true;
+  if (maneuverOverlay?.draw()) renderRequested = true;
+  if (!renderRequested || !renderer || !scene || !camera) return;
+  renderRequested = false;
+  renderer.render(scene, camera);
+  renderCount += 1;
+  if (root.value) root.value.dataset.renderCount = String(renderCount);
 }
 
 function fitAll(): void {
@@ -481,6 +580,7 @@ function fitAll(): void {
   gridSignature = "";
   scheduleGridRedraw();
   updateHud();
+  requestRender();
   emitCameraChange(true);
 }
 
@@ -508,6 +608,7 @@ function setProjection(projection: Projection, shouldEmit = true): void {
     gridSignature = "";
     scheduleGridRedraw();
     updateHud();
+    requestRender();
   } finally {
     applyingCameraState = previousApplyingState;
   }
@@ -526,16 +627,24 @@ onMounted(async () => {
   await nextTick();
   if (!root.value) return;
   scene = new THREE.Scene();
-  scene.background = new THREE.Color(ORBIT_VISUAL_THEME.background);
+  // Transparent canvas: the page backdrop (starfield or pastel) shows through,
+  // so switching theme needs no GL work for the background.
+  scene.background = null;
   contentGroup = new THREE.Group();
   gridGroup = new THREE.Group();
   scene.add(gridGroup, contentGroup);
+  gridMaterial = new THREE.LineBasicMaterial({ transparent: true });
+  firstAxisMaterial = new THREE.LineBasicMaterial({ transparent: true });
+  secondAxisMaterial = new THREE.LineBasicMaterial({ transparent: true });
+  applyGridPalette();
+  root.value.dataset.sceneTheme = props.palette.name;
   const rect = root.value.getBoundingClientRect();
   const aspect = Math.max(1, rect.width) / Math.max(1, rect.height);
   camera = new THREE.OrthographicCamera(-10 * aspect, 10 * aspect, 10, -10, 0.001, 1_000);
   camera.position.set(8, 7, 8);
   camera.up.set(0, 1, 0);
-  renderer = new THREE.WebGLRenderer({ antialias: true, powerPreference: "high-performance" });
+  renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true, powerPreference: "high-performance" });
+  renderer.setClearColor(0x000000, 0);
   root.value.appendChild(renderer.domElement);
   controls = new OrbitControls(camera, renderer.domElement);
   controls.enableDamping = true;
@@ -545,18 +654,21 @@ onMounted(async () => {
   controls.addEventListener("change", () => {
     scheduleGridRedraw();
     updateHud();
+    requestRender();
     emitCameraChange(false);
   });
   updateControlState();
   if (props.maneuverPort) maneuverOverlay = createManeuverOverlay(root.value, renderer.domElement, camera, scene,
     () => props.viewerFrame, props.maneuverPort, (active) => { maneuverDragging = active; updateControlState(); },
-    (error) => emit("maneuver-error", error));
+    (error) => emit("maneuver-error", error),
+    { palette: () => props.palette, safeArea: () => unobstructedArea(rootWidth, rootHeight) });
   renderer.domElement.addEventListener("webglcontextlost", (event) => event.preventDefault());
   renderer.domElement.addEventListener("webglcontextrestored", () => {
     lastAppliedFrame = null;
     gridSignature = "";
     applyFrame(props.viewerFrame, true);
     resize();
+    requestRender();
   });
   resizeObserver = new ResizeObserver(resize);
   resizeObserver.observe(root.value);
@@ -579,6 +691,8 @@ onBeforeUnmount(() => {
   resizeObserver?.disconnect();
   controls?.dispose();
   disposeGroupChildren(gridGroup);
+  for (const material of [gridMaterial, firstAxisMaterial, secondAxisMaterial]) material?.dispose();
+  gridMaterial = firstAxisMaterial = secondAxisMaterial = null;
   for (const object of [...bodyMeshes.values(), ...previewMeshes.values()]) contentGroup?.remove(object);
   for (const object of [...historyLines.values(), ...futureLines.values(), ...maneuverLines.values()]) object.geometry.dispose();
   bodyMeshes.clear();
@@ -602,42 +716,6 @@ watch(() => [props.controlsEnabled, props.overlayActive], () => {
   if (!props.controlsEnabled || props.overlayActive) maneuverOverlay?.cancel();
   updateControlState();
 });
+watch(() => props.palette, applyPalette);
+watch(() => [props.safeArea, props.frameInsetTop], () => resize());
 </script>
-
-<style scoped>
-.orbit-hud {
-  display: flex;
-  flex-wrap: wrap;
-  right: 10px;
-  bottom: 10px;
-  gap: 2px 0;
-  max-width: calc(100% - 20px);
-  padding: 6px 9px;
-  border: 1px solid rgb(255 255 255 / 92%);
-  border-radius: 10px;
-  background: rgb(255 255 255 / 84%);
-  box-shadow: 0 2px 10px rgb(66 87 123 / 7%), inset 0 1px 0 #fff;
-  backdrop-filter: blur(14px) saturate(1.2);
-  color: #596981;
-  font-size: 10px;
-  line-height: 1.5;
-  text-overflow: clip;
-  white-space: normal;
-}
-
-.orbit-hud span {
-  max-width: 100%;
-  margin-right: 8px;
-  padding-right: 8px;
-  overflow: hidden;
-  border-right: 1px solid rgb(132 151 181 / 22%);
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.orbit-hud span:last-child {
-  margin-right: 0;
-  padding-right: 0;
-  border-right: 0;
-}
-</style>

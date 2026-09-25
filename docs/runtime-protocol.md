@@ -407,6 +407,18 @@ directory.
 - `runtime` owns timing, seek, maneuver, and create-body actions.
 - `events` owns the bounded event feed.
 - Panels are registered through typed `PANEL_MANIFEST` and the component map.
+- The orbit view is not a panel: `OrbitPanel` is a full-screen scene layer
+  rendered once behind the toolbar and panel grid (one WebGL context across
+  breakpoints). Only panels, the toolbar and floating docks take pointer input;
+  empty grid space reaches the scene. The camera frames the largest panel-free
+  grid area (`domain/sceneSafeArea.ts`) through an orthographic view offset, and
+  the canvas renders only when the scene, camera or maneuver overlay changes.
+- Appearance (`src/appearance.ts`) owns the dark/light theme and the
+  reduced-transparency choice, stored per origin in `cde2.theme` and
+  `cde2.transparency` and followed by popouts through `storage` events. CSS
+  tokens live in `src/theme.css`; canvas, WebGL, SVG and chart colors come from
+  `SCENE_PALETTES` in `domain/visualTheme.ts`. Theme changes recolor existing
+  materials and allocate no GPU buffers.
 - Popouts synchronize same-origin snapshots through `BroadcastChannel`.
 - Viewer geometry/appearance is independent of collision shape.
 

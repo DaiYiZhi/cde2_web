@@ -1,5 +1,5 @@
 <template>
-  <header class="op-header" data-testid="operator-header">
+  <header class="op-header glass-chrome" data-testid="operator-header">
     <div class="op-header__primary">
       <a class="op-brand" href="#run" @click.prevent="ui.setRoute('run')">
         <span class="op-brand__mark">C2</span>
@@ -9,6 +9,7 @@
         <button v-for="item in routes" :key="item.id" type="button" :class="{ active: ui.route === item.id }" @click="ui.setRoute(item.id)">{{ item.label }}</button>
       </nav>
       <div class="op-header__actions">
+        <AppearanceControls />
         <span class="op-connection" :data-state="runtime.socketState"><i></i>{{ connectionLabel }}</span>
         <button type="button" class="op-button op-button--quiet" :disabled="!config.dirty || config.saving" @click="runtime.saveConfig()">{{ config.saving ? "保存中…" : config.dirty ? "保存草稿" : "配置已保存" }}</button>
         <button type="button" class="op-button op-button--quiet" @click="ui.toggleLogs()">日志 <span v-if="logs.entries.length" class="op-count">{{ logs.entries.length }}</span></button>
@@ -29,6 +30,7 @@
 
 <script setup lang="ts">
 import { computed } from "vue";
+import AppearanceControls from "../../components/AppearanceControls.vue";
 import { useOperatorConfigStore } from "../stores/config";
 import { useOperatorLogsStore } from "../stores/logs";
 import { useOperatorRuntimeStore } from "../stores/runtime";

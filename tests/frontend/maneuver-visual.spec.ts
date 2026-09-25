@@ -285,8 +285,12 @@ test("three projections keep end-on handles separated with Shift precision and z
     expect((await snapshot(page)).plan.segments[0].delta_v_m_s).toBeCloseTo(expected,3);
   }
   await page.getByRole('button',{name:'XY',exact:true}).click();
-  const canvas=await page.getByTestId('three-viewer').boundingBox();
-  await page.mouse.move(canvas!.x+canvas!.width*.3,canvas!.y+canvas!.height*.5);await page.mouse.wheel(0,-100);
+  // The canvas spans the window behind the panels; zoom inside the unobstructed scene area.
+  const view=await page.getByTestId('scene-viewport').boundingBox();
+  const hudZoom=async()=>Number((await page.locator('.orbit-hud').innerText()).match(/zoom\s+([\d.]+)x/)?.[1]||0);
+  const zoomBefore=await hudZoom();
+  await page.mouse.move(view!.x+view!.width*.3,view!.y+view!.height*.5);await page.mouse.wheel(0,-100);
+  await expect.poll(hudZoom).toBeGreaterThan(zoomBefore);
   await expect.poll(async()=>page.getByTestId('three-viewer').getAttribute('data-controls-enabled')).toBe('true');
   // Wait for OrbitControls damping to settle before picking a moving billboard.
   await page.waitForTimeout(400);
@@ -379,10 +383,10 @@ test("inclined orbit with a moving view reference preserves SI geometry and ecce
 test("edge-on overlapping orbit offers explicit time branches before creating a node",async({page,context})=>{
   await fixture(page,context);await page.getByRole('button',{name:'XZ',exact:true}).click();
   await expect.poll(async()=>page.getByTestId('maneuver-reference-track').evaluate(e=>(e as SVGPathElement).getBBox().height)).toBeLessThan(.1);
-  const canvas=await page.getByTestId('three-viewer').boundingBox();
+  const view=await page.getByTestId('scene-viewport').boundingBox();
   // Pan the overlap clear of the floating card using the normal camera control.
-  await page.mouse.move(canvas!.x+220,canvas!.y+canvas!.height-80);await page.mouse.down({button:'right'});
-  await page.mouse.move(canvas!.x+70,canvas!.y+canvas!.height-80,{steps:6});await page.mouse.up({button:'right'});
+  await page.mouse.move(view!.x+220,view!.y+view!.height-80);await page.mouse.down({button:'right'});
+  await page.mouse.move(view!.x+70,view!.y+view!.height-80,{steps:6});await page.mouse.up({button:'right'});
   await page.waitForTimeout(400);
   const position=await page.getByTestId('maneuver-reference-track').evaluate(e=>{const p=e as SVGPathElement,point=p.getPointAtLength(p.getTotalLength()*.88),r=p.ownerSVGElement!.getBoundingClientRect();return{x:r.x+point.x,y:r.y+point.y};});
   await page.mouse.move(position.x,position.y);await expect(page.getByTestId('maneuver-hover')).toContainText('轨道重叠');

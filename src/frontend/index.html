@@ -1,10 +1,23 @@
 <!DOCTYPE html>
-<html lang="zh-CN">
+<html lang="zh-CN" data-theme="dark" data-transparency="normal">
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <meta name="color-scheme" content="dark light">
     <link rel="icon" href="data:,">
     <title>CDE2 Dashboard</title>
+    <script>
+      // Apply the stored appearance before first paint; src/appearance.ts owns it afterwards.
+      try {
+        var root = document.documentElement;
+        root.dataset.theme = localStorage.getItem("cde2.theme") === "light" ? "light" : "dark";
+        var transparency = localStorage.getItem("cde2.transparency");
+        if (transparency !== "normal" && transparency !== "reduced") {
+          transparency = matchMedia("(prefers-reduced-transparency: reduce), (prefers-contrast: more)").matches ? "reduced" : "normal";
+        }
+        root.dataset.transparency = transparency;
+      } catch (error) {}
+    </script>
   </head>
 <body>
   <div id="app"></div>

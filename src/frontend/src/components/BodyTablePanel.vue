@@ -58,7 +58,7 @@
     </div>
 
     <Teleport to="body">
-      <div v-if="contextMenu.open" class="body-context-menu" :style="{ left: `${contextMenu.x}px`, top: `${contextMenu.y}px` }" @click.stop>
+      <div v-if="contextMenu.open" class="body-context-menu glass-surface" :style="{ left: `${contextMenu.x}px`, top: `${contextMenu.y}px` }" @click.stop>
         <button type="button" @click="focusContextBody">聚焦视角</button>
         <button type="button" @click="referenceContextBody">设为参考系</button>
         <button type="button" @click="openVisualEditor">Edit Visual</button>
@@ -73,7 +73,7 @@
       </div>
 
       <dialog ref="visualDialog" class="visual-dialog" @close="handleVisualDialogClose" @cancel="handleVisualDialogClose">
-        <form v-if="visualDraft && contextBody" method="dialog" class="dialog-card" @submit.prevent>
+        <form v-if="visualDraft && contextBody" method="dialog" class="dialog-card glass-surface" @submit.prevent>
           <div class="panel-header"><span>Visual · {{ contextBody.id }}</span><button type="button" @click="closeVisualEditor">Close</button></div>
           <div class="compact-form visual-form">
             <label class="field"><span>Geometry</span><select :value="visualDraft.geometry" @change="setVisualGeometry"><option v-for="item in VISUAL_GEOMETRIES" :key="item" :value="item">{{ item }}</option></select></label>
@@ -98,7 +98,6 @@
 import { computed, onBeforeUnmount, onMounted, reactive, ref } from "vue";
 import NumericInput from "./NumericInput.vue";
 import {
-  GROUP_COLORS,
   GROUP_LABELS,
   GROUP_ORDER,
   VISUAL_DIMENSION_FIELDS,
@@ -110,6 +109,8 @@ import {
   defaultVisual,
   formatNumber,
 } from "../domain/dashboard";
+import { scenePalette } from "../appearance";
+import { groupColor } from "../domain/visualTheme";
 import { useRuntimeStore } from "../stores/runtime";
 import { useStreamStore } from "../stores/stream";
 import { useWorkspaceStore } from "../stores/workspace";
@@ -184,7 +185,7 @@ const visibleGroups = computed<BodyGroup[]>(() => {
   return orderedKeys.map((key) => ({
     key,
     label: GROUP_LABELS[key] || key,
-    color: GROUP_COLORS[key] || GROUP_COLORS.unknown,
+    color: groupColor(scenePalette.value, key),
     members: sortMembers(grouped.get(key) || []),
   })).filter((group) => group.members.length > 0);
 });

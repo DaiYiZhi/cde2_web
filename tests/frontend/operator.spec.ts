@@ -408,3 +408,21 @@ test("native v4 config and navigation have no external maneuver service", async 
   await openOperator(page);
   await expect(page.getByRole("button", { name: "GMAT", exact: true })).toHaveCount(0);
 });
+test("appearance toggle switches theme and solid surfaces and persists across reload", async ({ page }) => {
+  await openOperator(page);
+  const html = page.locator("html");
+  await expect(html).toHaveAttribute("data-theme", "dark");
+  await expect.poll(() => page.evaluate(() => getComputedStyle(document.documentElement).colorScheme)).toBe("dark");
+  const themes = page.getByTestId("theme-toggle");
+  await themes.getByRole("button", { name: "Light", exact: true }).click();
+  await expect(html).toHaveAttribute("data-theme", "light");
+  await expect.poll(() => page.evaluate(() => getComputedStyle(document.documentElement).colorScheme)).toBe("light");
+  await page.getByTestId("transparency-toggle").click();
+  await expect(html).toHaveAttribute("data-transparency", "reduced");
+  await expect.poll(() => page.locator(".op-card").first().evaluate((card) => getComputedStyle(card).backdropFilter)).toBe("none");
+  await page.reload();
+  await expect(page.getByTestId("operator-run-page")).toBeVisible();
+  await expect(html).toHaveAttribute("data-theme", "light");
+  await expect(html).toHaveAttribute("data-transparency", "reduced");
+  await expect(themes.getByRole("button", { name: "Light", exact: true })).toHaveAttribute("aria-pressed", "true");
+});

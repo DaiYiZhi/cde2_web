@@ -278,6 +278,7 @@ test("responsive viewport and DPR matrix keeps the shell bounded", async ({ brow
         documentWidth: document.documentElement.scrollWidth,
         viewportWidth: document.documentElement.clientWidth,
         canvasRatio: rect && canvas ? canvas.width / Math.max(1, rect.width) : 0,
+        canvasWidth: rect?.width || 0,
         desktopGrid: Boolean(document.querySelector(".grid-stack")),
         tabletTools: Boolean(document.querySelector(".tablet-tools")),
         viewerHeight: rect?.height || 0,
@@ -287,6 +288,8 @@ test("responsive viewport and DPR matrix keeps the shell bounded", async ({ brow
     expect(metrics.documentWidth).toBe(metrics.viewportWidth);
     expect(metrics.dpr).toBe(item.dpr);
     expect(metrics.canvasRatio).toBeCloseTo(Math.min(item.dpr, 2), 1);
+    // The orbit scene is a full-bleed background layer at every breakpoint.
+    expect(Math.abs(metrics.canvasWidth - metrics.viewportWidth)).toBeLessThanOrEqual(1);
     expect(metrics.desktopGrid).toBe(item.width >= 1024);
     expect(metrics.tabletTools).toBe(item.width < 1024);
     expect(metrics.viewerHeight).toBeGreaterThan(24);
@@ -396,7 +399,9 @@ test("a viewer frame is applied once and tablet drawers suspend Orbit controls",
   };
   const initialZoom = await zoomFromHud();
   await expect(viewer).toHaveAttribute("data-grid-axes", "xy");
-  await viewer.hover();
+  // The canvas fills the window behind the panels; wheel over the unobstructed scene area.
+  const view = await page.getByTestId("scene-viewport").boundingBox();
+  await page.mouse.move(view!.x + view!.width / 2, view!.y + view!.height / 2);
   await page.mouse.wheel(0, -500);
   await expect.poll(zoomFromHud).toBeGreaterThan(initialZoom);
   const userZoom = await zoomFromHud();
@@ -450,29 +455,38 @@ test("desktop workbench keeps every panel open and survives tablet round-trips",
   });
   await page.setViewportSize({ width: 1440, height: 900 });
   await seedDashboard(page);
-  const panelIds = ["objects", "orbit", "bodies", "trajectory", "maneuver", "spawn", "energy", "events"];
+  const panelIds = ["objects", "bodies", "trajectory", "maneuver", "spawn", "energy", "events"];
   await expect(page.locator(".grid-stack-item")).toHaveCount(panelIds.length);
   for (const id of panelIds) {
     const panel = page.locator(`.grid-stack-item[gs-id='${id}']`);
     await expect(panel.locator(".panel-header").first()).toBeInViewport();
     await expect(panel.locator(".panel").first()).toBeVisible();
   }
-  const orbit = page.locator(".grid-stack-item[gs-id='orbit']");
-  await expect(orbit).toHaveCount(1);
-  await expect(orbit).toHaveAttribute("gs-x", "2");
-  await expect(orbit).toHaveAttribute("gs-w", "6");
-  await expect(orbit).toHaveAttribute("gs-h", "8");
+  // The orbit view is the full-screen scene; the old orbit tile is its unobstructed area.
+  await expect(page.locator(".grid-stack-item[gs-id='orbit']")).toHaveCount(0);
+  const bodies = page.locator(".grid-stack-item[gs-id='bodies']");
+  await expect(bodies).toHaveAttribute("gs-x", "2");
+  await expect(bodies).toHaveAttribute("gs-w", "6");
+  const gridBox = (await page.locator(".grid-stack").boundingBox())!;
+  await expect.poll(async () => {
+    const view = (await page.getByTestId("scene-viewport").boundingBox())!;
+    return [
+      Math.abs(view.x - (gridBox.x + gridBox.width * 2 / 12)) <= 12,
+      Math.abs(view.width - gridBox.width * 6 / 12) <= 16,
+      Math.abs(view.y - gridBox.y) <= 12,
+    ];
+  }).toEqual([true, true, true]);
 
   await page.setViewportSize({ width: 1023, height: 768 });
   await expect(page.locator(".tablet-tools")).toBeVisible();
   const savedLayout = await page.evaluate(() => localStorage.getItem("cde2.panelLayout.v3"));
   expect(savedLayout).not.toBeNull();
   await page.setViewportSize({ width: 1440, height: 900 });
-  await expect(orbit).toBeVisible();
-  await expect(orbit).toHaveAttribute("gs-w", "6");
+  await expect(bodies).toBeVisible();
+  await expect(bodies).toHaveAttribute("gs-w", "6");
   expect(await page.evaluate(() => localStorage.getItem("cde2.panelLayout.v3"))).toBe(savedLayout);
   await page.reload();
-  await expect(page.locator(".grid-stack-item[gs-id='orbit']")).toHaveAttribute("gs-w", "6");
+  await expect(page.locator(".grid-stack-item[gs-id='bodies']")).toHaveAttribute("gs-w", "6");
 });
 
 test("the previous default v3 layout upgrades to the resident workbench", async ({ page }) => {
@@ -489,13 +503,15 @@ test("the previous default v3 layout upgrades to the resident workbench", async 
   });
   await page.setViewportSize({ width: 1440, height: 900 });
   await seedDashboard(page);
-  const orbit = page.locator(".grid-stack-item[gs-id='orbit']");
-  await expect(orbit).toHaveAttribute("gs-x", "2");
-  await expect(orbit).toHaveAttribute("gs-w", "6");
+  await expect(page.locator(".grid-stack-item[gs-id='orbit']")).toHaveCount(0);
+  const bodies = page.locator(".grid-stack-item[gs-id='bodies']");
+  await expect(bodies).toHaveAttribute("gs-x", "2");
+  await expect(bodies).toHaveAttribute("gs-w", "6");
   await expect(page.locator(".grid-stack-item[gs-id='objects']")).toBeVisible();
   const saved = await page.evaluate(() => JSON.parse(localStorage.getItem("cde2.panelLayout.v3") || "[]") as Array<{ id: string; w: number }>);
-  expect(saved).toHaveLength(8);
-  expect(saved.find((panel) => panel.id === "orbit")?.w).toBe(6);
+  expect(saved).toHaveLength(7);
+  expect(saved.some((panel) => panel.id === "orbit")).toBe(false);
+  expect(saved.find((panel) => panel.id === "bodies")?.w).toBe(6);
 });
 
 test("custom v3 panel coordinates survive migration, reload and responsive changes until reset", async ({ page }) => {
@@ -515,6 +531,8 @@ test("custom v3 panel coordinates survive migration, reload and responsive chang
   }, customLayout);
   await page.setViewportSize({ width: 1440, height: 900 });
   await seedDashboard(page);
+  // The retired orbit tile is dropped; every other custom coordinate is kept.
+  const expectedLayout = customLayout.filter((panel) => panel.id !== "orbit");
   const currentLegacyLayout = () => page.locator(".grid-stack-item:not([gs-id='objects'])").evaluateAll((panels) => panels.map((panel) => ({
     id: panel.getAttribute("gs-id") || "",
     x: Number(panel.getAttribute("gs-x")),
@@ -522,25 +540,30 @@ test("custom v3 panel coordinates survive migration, reload and responsive chang
     w: Number(panel.getAttribute("gs-w")),
     h: Number(panel.getAttribute("gs-h")),
   })).sort((left, right) => left.id.localeCompare(right.id)));
-  await expect.poll(currentLegacyLayout).toEqual(customLayout);
-  const orbit = page.locator(".grid-stack-item[gs-id='orbit']");
+  await expect.poll(currentLegacyLayout).toEqual(expectedLayout);
+  const bodies = page.locator(".grid-stack-item[gs-id='bodies']");
   const objects = page.locator(".grid-stack-item[gs-id='objects']");
   await expect(objects).toBeVisible();
   await expect(objects).toHaveAttribute("gs-y", "18");
+  expect(await page.evaluate(() => localStorage.getItem("cde2.panelLayout.v3"))).not.toContain("\"orbit\"");
   await page.setViewportSize({ width: 1023, height: 768 });
   await expect(page.locator(".tablet-tools")).toBeVisible();
   const savedLayout = await page.evaluate(() => localStorage.getItem("cde2.panelLayout.v3"));
   await page.setViewportSize({ width: 1440, height: 900 });
-  await expect.poll(currentLegacyLayout).toEqual(customLayout);
+  await expect.poll(currentLegacyLayout).toEqual(expectedLayout);
   await page.reload();
-  await expect.poll(currentLegacyLayout).toEqual(customLayout);
+  await expect.poll(currentLegacyLayout).toEqual(expectedLayout);
   await expect(objects).toHaveAttribute("gs-y", "18");
   expect(await page.evaluate(() => localStorage.getItem("cde2.panelLayout.v3"))).toBe(savedLayout);
 
-  await page.getByRole("button", { name: "Layout", exact: true }).click();
-  await expect(orbit).toHaveAttribute("gs-w", "6");
+  // "Layout" now lives in the floating scene dock.
+  await page.getByTestId("scene-viewport").getByRole("button", { name: "Layout", exact: true }).click();
+  await expect(bodies).toHaveAttribute("gs-x", "2");
+  await expect(bodies).toHaveAttribute("gs-w", "6");
+  await expect(objects).toHaveAttribute("gs-y", "0");
   await page.reload();
-  await expect(orbit).toHaveAttribute("gs-w", "6");
+  await expect(bodies).toHaveAttribute("gs-w", "6");
+  await expect(objects).toHaveAttribute("gs-y", "0");
 });
 
 test("object navigation shares focus and reference with the table without editing a maneuver draft", async ({ page }) => {
@@ -863,4 +886,143 @@ test("native authoritative revision survives repeated older init metadata", asyn
   await expect(abort).toBeVisible();
   await abort.click();
   await expect.poll(() => mock.commands.some((c) => c.command === "maneuver.abort")).toBe(true);
+});
+
+test("the full-screen scene takes pointer input only where no panel covers it", async ({ page }) => {
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await seedDashboard(page);
+  const empty = await page.evaluate(async () => {
+    const path = "/static/src/domain/sceneSafeArea.ts";
+    const { largestEmptyRect } = await import(path);
+    const options = { columns: 12, rowStart: 0, rowEnd: 18, cellWidth: 100, cellHeight: 40, minColumns: 2, minRows: 2 };
+    const full = [{ id: "all", x: 0, y: 0, w: 12, h: 18 }];
+    const strip = [{ id: "left", x: 0, y: 0, w: 5, h: 18 }, { id: "right", x: 7, y: 0, w: 5, h: 18 }];
+    return {
+      full: largestEmptyRect(full, options),
+      strip: largestEmptyRect(strip, options),
+      open: largestEmptyRect([], { ...options, rowEnd: 4 }),
+    };
+  });
+  expect(empty.full).toBeNull();
+  expect(empty.strip).toEqual({ x: 5, y: 0, w: 2, h: 18 });
+  expect(empty.open).toEqual({ x: 0, y: 0, w: 12, h: 4 });
+
+  const viewer = page.getByTestId("three-viewer");
+  const zoom = async (): Promise<number> => Number((await viewer.locator(".orbit-hud").innerText()).match(/zoom\s+([\d.]+)x/)?.[1] || 0);
+  const target = async (): Promise<number[]> => page.evaluate(async () => {
+    const path = "/static/src/stores/workspace.ts";
+    return (await import(path)).useWorkspaceStore().cameraState?.target || [];
+  });
+  const view = (await page.getByTestId("scene-viewport").boundingBox())!;
+  const table = (await page.locator(".bodies-panel .body-table-scroll").boundingBox())!;
+
+  const beforeWheel = await zoom();
+  await page.mouse.move(table.x + table.width / 2, table.y + table.height / 2);
+  await page.mouse.wheel(0, -400);
+  await page.waitForTimeout(300);
+  expect(await zoom()).toBeCloseTo(beforeWheel, 5);
+  await page.mouse.move(view.x + view.width / 2, view.y + view.height / 2);
+  await page.mouse.wheel(0, -400);
+  await expect.poll(zoom).toBeGreaterThan(beforeWheel);
+
+  await page.waitForTimeout(400);
+  const beforePan = await target();
+  await page.mouse.move(table.x + 40, table.y + table.height / 2);
+  await page.mouse.down({ button: "right" });
+  await page.mouse.move(table.x + 140, table.y + table.height / 2, { steps: 5 });
+  await page.mouse.up({ button: "right" });
+  await page.waitForTimeout(300);
+  expect(await target()).toEqual(beforePan);
+  await page.mouse.move(view.x + view.width / 2, view.y + view.height / 2);
+  await page.mouse.down({ button: "right" });
+  await page.mouse.move(view.x + view.width / 2 + 90, view.y + view.height / 2 + 30, { steps: 5 });
+  await page.mouse.up({ button: "right" });
+  await expect.poll(target).not.toEqual(beforePan);
+});
+
+test("the scene renders on demand and keeps one WebGL context across breakpoints", async ({ page }) => {
+  await page.addInitScript(() => {
+    const counts = { webgl: 0 };
+    (window as any).__sceneContexts = counts;
+    const getContext = HTMLCanvasElement.prototype.getContext;
+    HTMLCanvasElement.prototype.getContext = function (this: HTMLCanvasElement, kind: string, ...rest: unknown[]) {
+      if (kind === "webgl2" || kind === "webgl") counts.webgl += 1;
+      return (getContext as (...args: unknown[]) => unknown).call(this, kind, ...rest);
+    } as typeof HTMLCanvasElement.prototype.getContext;
+  });
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await seedDashboard(page);
+  const viewer = page.getByTestId("three-viewer");
+  const renders = async (): Promise<number> => Number(await viewer.getAttribute("data-render-count"));
+  await expect.poll(renders).toBeGreaterThan(0);
+  // Let damping, the deferred grid and the first frames settle before sampling idle.
+  await page.waitForTimeout(1200);
+  const idle = await renders();
+  await page.waitForTimeout(500);
+  expect(await renders()).toBe(idle);
+  const view = (await page.getByTestId("scene-viewport").boundingBox())!;
+  await page.mouse.move(view.x + view.width / 2, view.y + view.height / 2);
+  await page.mouse.wheel(0, -300);
+  await expect.poll(renders).toBeGreaterThan(idle);
+
+  await page.setViewportSize({ width: 1023, height: 768 });
+  await expect(page.locator(".tablet-tools")).toBeVisible();
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await expect(page.locator(".grid-stack")).toBeVisible();
+  expect(await page.evaluate(() => (window as any).__sceneContexts.webgl)).toBe(1);
+});
+
+test("theme and transparency choices apply live, persist, and never allocate scene buffers", async ({ browser }) => {
+  const context = await browser.newContext({ viewport: { width: 1440, height: 900 } });
+  await context.addInitScript(() => {
+    const stats = { created: 0 };
+    (window as any).__themeBuffers = stats;
+    const proto = WebGL2RenderingContext.prototype;
+    const create = proto.createBuffer;
+    proto.createBuffer = function () { stats.created += 1; return create.call(this); };
+  });
+  const page = await context.newPage();
+  await seedDashboard(page);
+  const html = page.locator("html");
+  const viewer = page.getByTestId("three-viewer");
+  const toolbar = page.getByTestId("dashboard-toolbar");
+  await expect(html).toHaveAttribute("data-theme", "dark");
+  await expect(viewer).toHaveAttribute("data-scene-theme", "dark");
+  const darkHeight = (await toolbar.boundingBox())!.height;
+  await page.waitForTimeout(400);
+  const buffersBefore = await page.evaluate(() => (window as any).__themeBuffers.created);
+  const themes = page.getByTestId("theme-toggle");
+  for (let index = 0; index < 5; index += 1) {
+    await themes.getByRole("button", { name: "Light", exact: true }).click();
+    await expect(viewer).toHaveAttribute("data-scene-theme", "light");
+    await themes.getByRole("button", { name: "Dark", exact: true }).click();
+    await expect(viewer).toHaveAttribute("data-scene-theme", "dark");
+  }
+  await page.waitForTimeout(200);
+  expect(await page.evaluate(() => (window as any).__themeBuffers.created)).toBe(buffersBefore);
+
+  await themes.getByRole("button", { name: "Light", exact: true }).click();
+  await expect(html).toHaveAttribute("data-theme", "light");
+  expect((await toolbar.boundingBox())!.height).toBe(darkHeight);
+  const panel = page.locator(".grid-stack-item-content > .panel").first();
+  await expect.poll(() => panel.evaluate((element) => getComputedStyle(element).backdropFilter)).toContain("blur");
+  await page.getByTestId("transparency-toggle").click();
+  await expect(html).toHaveAttribute("data-transparency", "reduced");
+  await expect.poll(() => panel.evaluate((element) => getComputedStyle(element).backdropFilter)).toBe("none");
+
+  await page.reload();
+  await expect(html).toHaveAttribute("data-theme", "light");
+  await expect(html).toHaveAttribute("data-transparency", "reduced");
+  await expect(page.getByTestId("three-viewer")).toHaveAttribute("data-scene-theme", "light");
+
+  const popupPromise = page.waitForEvent("popup");
+  // Keep the popout's own stream socket mocked; appearance does not depend on stream data.
+  await context.routeWebSocket(/\/ws$/, () => {});
+  await page.getByRole("button", { name: "Popout", exact: true }).click();
+  const popup = await popupPromise;
+  await expect(popup.locator("html")).toHaveAttribute("data-theme", "light");
+  await page.getByTestId("theme-toggle").getByRole("button", { name: "Dark", exact: true }).click();
+  await expect(popup.locator("html")).toHaveAttribute("data-theme", "dark");
+  await expect(popup.getByTestId("three-viewer")).toHaveAttribute("data-scene-theme", "dark");
+  await context.close();
 });

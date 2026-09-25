@@ -4,7 +4,8 @@ import { createManeuverGizmos } from "./maneuverGizmos";
 import { createManeuverProjectionCache, pickManeuverProjection } from "./maneuverProjection";
 import { createFrameCoalescer } from "./frameCoalescer";
 import { toSceneAxes } from "./viewCoordinates";
-import { ORBIT_VISUAL_THEME } from "./visualTheme";
+import { axisColors, type ScenePalette } from "./visualTheme";
+import type { SceneRect } from "./sceneSafeArea";
 import type { ViewerFrame } from "../types/dashboard";
 import type { ManeuverInteractionPort, ManeuverInteractionSnapshot, ManeuverEditCommand, ManeuverPreview, ManeuverReference, Vector3 } from "../types/maneuvers";
 
@@ -17,7 +18,13 @@ type Drag = {pointer:number; x:number; y:number; id:string; axis:number; sign:nu
   reference:string; data:Track|null; state:ManeuverInteractionSnapshot; frame:ViewerFrame; canceled:boolean;
   anchor:Anchor; granted:boolean; desired:ManeuverEditCommand|null; desiredAt:number; writing:Promise<void>|null};
 const NS = "http://www.w3.org/2000/svg";
-const colors = [ORBIT_VISUAL_THEME.axes.x,ORBIT_VISUAL_THEME.axes.y,ORBIT_VISUAL_THEME.axes.z];
+/** Elements floating over the scene; handles are never placed beneath them. */
+const OCCLUDER_SELECTOR = "[data-scene-occluder]";
+export interface OverlayView {
+  palette: () => ScenePalette;
+  /** Unobstructed canvas area (root-relative pixels) that popups stay inside. */
+  safeArea: () => SceneRect;
+}
 function element<K extends keyof SVGElementTagNameMap>(tag:K, attrs:Record<string,string|number> = {}): SVGElementTagNameMap[K] {
   const value = document.createElementNS(NS,tag);
   for (const [name,content] of Object.entries(attrs)) value.setAttribute(name,String(content));
@@ -43,13 +50,13 @@ function reconcile(parent:Element, next:Element): void {
 
 /** Projection-only UI: never integrates or writes live spacecraft coordinates. */
 export function createManeuverOverlay(root:HTMLElement, canvas:HTMLCanvasElement, camera:THREE.Camera, scene:THREE.Scene,
-  getFrame:()=>ViewerFrame|null, port:ManeuverInteractionPort, setDragging:(active:boolean)=>void, report:(error:string)=>void) {
+  getFrame:()=>ViewerFrame|null, port:ManeuverInteractionPort, setDragging:(active:boolean)=>void, report:(error:string)=>void, view:OverlayView) {
   const svg = element("svg",{"aria-label":"轨道机动节点",class:"maneuver-overlay"});
   Object.assign(svg.style,{position:"absolute",inset:"0",width:"100%",height:"100%",pointerEvents:"none",overflow:"hidden",zIndex:"3"});
   const hint = document.createElement("div");
-  hint.className = "maneuver-pick-hint"; hint.dataset.testid = "maneuver-hover"; hint.setAttribute("role","status");
+  hint.className = "maneuver-pick-hint glass-surface"; hint.dataset.testid = "maneuver-hover"; hint.setAttribute("role","status");
   Object.assign(hint.style,{position:"absolute",pointerEvents:"none",zIndex:"4",display:"none"});
-  const choices = document.createElement("div"); choices.className = "maneuver-time-choices";
+  const choices = document.createElement("div"); choices.className = "maneuver-time-choices glass-surface";
   Object.assign(choices.style,{position:"absolute",zIndex:"6",display:"none"});
   root.append(svg,hint,choices);
   const gizmos = createManeuverGizmos(scene,camera);
@@ -57,7 +64,7 @@ export function createManeuverOverlay(root:HTMLElement, canvas:HTMLCanvasElement
   let state = renderPort.snapshot(), drag:Drag|null = null, down:{pointer:number;x:number;y:number;hits:Hit[]}|null = null;
   let handles = new Map<string,Handle>(), anchors = new Map<string,Anchor>(), disposed = false, finishing = false;
   let transformKey = "", originKey = "", width = 1, height = 1;
-  let dirty = true, output: SVGElement = svg;
+  let dirty = true, output: SVGElement = svg, gizmosVisible = false;
   let renderedInputAt: number | null = null, inputMeasurements = 0;
   let predictedInputAt: number | null = null, predictionMeasurements = 0;
   const pointerFrames = createFrameCoalescer<PointerInput>(processPointer);
@@ -96,31 +103,38 @@ export function createManeuverOverlay(root:HTMLElement, canvas:HTMLCanvasElement
     if (dashed || stale) line.setAttribute("stroke-dasharray",dashed?"5 5":"3 4");
     output.append(line);
   }
-  function draw(): void {
-    if (disposed) return;
+  /** Returns true when the scene needs a new WebGL frame (gizmos rebuilt or hidden). */
+  function draw(): boolean {
+    if (disposed) return false;
     const frame=getFrame(); width=root.clientWidth; height=root.clientHeight;
     svg.style.display=state.visual?"block":"none";
-    if (!state.visual || !frame) { hint.style.display="none"; gizmos.begin(width,height,false); return; }
+    if (!state.visual || !frame) {
+      hint.style.display="none"; gizmos.begin(width,height,false);
+      const changed=gizmosVisible; gizmosVisible=false; return changed;
+    }
     camera.updateMatrixWorld();
     const nextTransform=JSON.stringify([frame.focusName,state.viewReferenceBodyId,camera.projectionMatrix.elements,camera.matrixWorld.elements,width,height]);
     if (drag && transformKey && transformKey!==nextTransform) cancel();
     const nextOrigin=JSON.stringify([frame.focusOrigin,frame.scale]);
-    if (!dirty && transformKey===nextTransform && originKey===nextOrigin) return;
+    if (!dirty && transformKey===nextTransform && originKey===nextOrigin) return false;
     dirty=false;
     transformKey=nextTransform; originKey=nextOrigin;
+    const palette=view.palette(), colors=axisColors(palette);
     svg.setAttribute("viewBox","0 0 "+width+" "+height);
-    output=element("g"); handles=new Map(); anchors=new Map(); gizmos.begin(width,height,true);
-    addTrack(state.reference,frame,"#7c899c",true,!state.referenceFresh);
+    output=element("g"); handles=new Map(); anchors=new Map(); gizmos.begin(width,height,true,palette.gizmo); gizmosVisible=true;
+    addTrack(state.reference,frame,palette.referenceTrack,true,!state.referenceFresh);
     if (state.previousDisplayPreview && state.displayPreview) {
       const coverageEnd=state.displayPreview.times_s.at(-1);
-      if (coverageEnd !== undefined) addTrack(state.previousDisplayPreview,frame,ORBIT_VISUAL_THEME.maneuver,false,true,
+      if (coverageEnd !== undefined) addTrack(state.previousDisplayPreview,frame,palette.maneuver,false,true,
         Math.max(state.runtimeTime,state.effectiveTimeS,coverageEnd),true);
     }
-    addTrack(state.displayPreview,frame,ORBIT_VISUAL_THEME.maneuver,false,state.previewStale);
-    const rootBounds=root.getBoundingClientRect(),cardBounds=root.closest(".orbit-panel")?.querySelector(".maneuver-node-card")?.getBoundingClientRect();
+    addTrack(state.displayPreview,frame,palette.maneuver,false,state.previewStale);
+    const rootBounds=root.getBoundingClientRect();
+    const occluders=Array.from(document.querySelectorAll(OCCLUDER_SELECTOR),(item)=>item.getBoundingClientRect())
+      .filter((rect)=>rect.width>0 && rect.height>0)
+      .map((rect)=>({left:rect.left-rootBounds.left-20,right:rect.right-rootBounds.left+20,top:rect.top-rootBounds.top-18,bottom:rect.bottom-rootBounds.top+18}));
     const free=(x:number,y:number,occupied:Array<{x:number;y:number}>)=>x>=20 && y>=20 && x<=width-20 && y<=height-20
-      && (!cardBounds || x<cardBounds.left-rootBounds.left-20 || x>cardBounds.right-rootBounds.left+20
-        || y<cardBounds.top-rootBounds.top-18 || y>cardBounds.bottom-rootBounds.top+18)
+      && !occluders.some((rect)=>x>=rect.left && x<=rect.right && y>=rect.top && y<=rect.bottom)
       && !occupied.some(p=>Math.hypot(p.x-x,p.y-y)<32);
     function controlPosition(center:{x:number;y:number},dx:number,dy:number,radius:number,occupied:Array<{x:number;y:number}>) {
       const angle=Math.atan2(dy,dx);
@@ -174,12 +188,12 @@ export function createManeuverOverlay(root:HTMLElement, canvas:HTMLCanvasElement
         position.x=original.x+Math.cos(angle)*radius;position.y=original.y+Math.sin(angle)*radius;
       }
       occupiedNodes.push(position);
-      if (position.x!==original.x || position.y!==original.y) output.append(element("line",{x1:original.x,y1:original.y,x2:position.x,y2:position.y,stroke:ORBIT_VISUAL_THEME.maneuver}));
-      gizmos.place(segment.id,{nodeId:segment.id},position.world,position.x,position.y,String(index+1),ORBIT_VISUAL_THEME.maneuver,true,selected,nodeStale);
+      if (position.x!==original.x || position.y!==original.y) output.append(element("line",{x1:original.x,y1:original.y,x2:position.x,y2:position.y,stroke:palette.maneuver}));
+      gizmos.place(segment.id,{nodeId:segment.id},position.world,position.x,position.y,String(index+1),palette.maneuver,true,selected,nodeStale);
       const group=element("g",{"data-node-id":segment.id,class:"maneuver-node",role:"button",tabindex:0,"aria-label":"机动节点 "+(index+1),opacity:0});
       group.style.pointerEvents="all"; group.style.cursor="grab";
-      group.append(element("circle",{cx:position.x,cy:position.y,r:selected?10:8,fill:selected?ORBIT_VISUAL_THEME.maneuver:"#ffffff",stroke:ORBIT_VISUAL_THEME.maneuver,"stroke-width":2,opacity:nodeStale?0.7:1}));
-      const label=element("text",{x:position.x,y:position.y+4,"text-anchor":"middle","font-size":11,fill:selected?"#fff":"#805025"});
+      group.append(element("circle",{cx:position.x,cy:position.y,r:selected?10:8,fill:selected?palette.maneuver:palette.gizmo.fill,stroke:palette.maneuver,"stroke-width":2,opacity:nodeStale?0.7:1}));
+      const label=element("text",{x:position.x,y:position.y+4,"text-anchor":"middle","font-size":11,fill:selected?palette.gizmo.selectedText:palette.maneuver});
       label.textContent=String(index+1); group.append(label); output.append(group);
       const occupiedControls:Array<{x:number;y:number}>=[];
       if (segment.kind==="burn") {
@@ -188,7 +202,7 @@ export function createManeuverOverlay(root:HTMLElement, canvas:HTMLCanvasElement
         const burnData=currentDrag?.axis===-2 ? currentDrag.data : covers(state.displayPreview) ? state.displayPreview : covers(state.previousDisplayPreview) ? state.previousDisplayPreview : state.displayPreview;
         if (burnData) {
           const path=projectedTrack(burnData,drawingFrame,currentDrag?.state || state).path(time,endTime);
-          output.append(element("path",{d:path,fill:"none",stroke:ORBIT_VISUAL_THEME.maneuver,"stroke-width":selected?7:4,opacity:state.previewStale ? .3 : .65,"data-testid":"maneuver-burn-track","data-segment-id":segment.id}));
+          output.append(element("path",{d:path,fill:"none",stroke:palette.maneuver,"stroke-width":selected?7:4,opacity:state.previewStale ? .3 : .65,"data-testid":"maneuver-burn-track","data-segment-id":segment.id}));
           const endPoint=sample(burnData.times_s,burnData.tracks_m[state.plan.body_id],endTime);
           const end=endPoint && project(endPoint,endTime,burnData,drawingFrame,currentDrag?.state || state);
           if (end && selected) {
@@ -204,11 +218,11 @@ export function createManeuverOverlay(root:HTMLElement, canvas:HTMLCanvasElement
               hx=placed.x;hy=placed.y;
             }
             occupiedControls.push({x:hx,y:hy});
-            output.append(element("line",{x1:end.x,y1:end.y,x2:hx,y2:hy,stroke:ORBIT_VISUAL_THEME.maneuver,"stroke-dasharray":"3 3"}));
+            output.append(element("line",{x1:end.x,y1:end.y,x2:hx,y2:hy,stroke:palette.maneuver,"stroke-dasharray":"3 3"}));
             const endpoint=element("g",{"data-testid":"maneuver-burn-end","data-node-id":segment.id,role:"button",tabindex:0,"aria-label":"拖动关机时刻",opacity:0});
             endpoint.style.pointerEvents="all";endpoint.style.cursor="grab";
             endpoint.append(element("rect",{x:hx-16,y:hy-12,width:32,height:24}));output.append(endpoint);
-            gizmos.place("end:"+segment.id,{nodeId:segment.id,handleId:"duration"},end.world,hx,hy,"关",ORBIT_VISUAL_THEME.maneuver,false);
+            gizmos.place("end:"+segment.id,{nodeId:segment.id,handleId:"duration"},end.world,hx,hy,"关",palette.maneuver,false);
             handles.set("duration",{id:segment.id,axis:-2,sign:1,dx:0,dy:0});
           }
         }
@@ -231,7 +245,7 @@ export function createManeuverOverlay(root:HTMLElement, canvas:HTMLCanvasElement
         const id=axis+":"+sign,handle=element("g",{"data-handle":id,"data-axis":["R","T","N"][axis]!,"data-sign":sign,class:"maneuver-handle",role:"button",tabindex:0,"aria-label":(sign>0?"+":"−")+["R","T","N"][axis]+(segment.kind==="burn"?" 燃烧方向":" Δv"),opacity:0});
         gizmos.place("handle:"+id,{nodeId:segment.id,handleId:id},position.world,hx,hy,(sign>0?"+":"−")+["R","T","N"][axis],colors[axis]!,false);
         handle.style.pointerEvents="all";handle.style.cursor="ew-resize";
-        handle.append(element("rect",{x:hx-15,y:hy-12,width:30,height:24,rx:7,fill:"#fff",stroke:colors[axis]!,"stroke-width":2}));
+        handle.append(element("rect",{x:hx-15,y:hy-12,width:30,height:24,rx:7,fill:palette.gizmo.fill,stroke:colors[axis]!,"stroke-width":2}));
         const text=element("text",{x:hx,y:hy+4,"text-anchor":"middle","font-size":11,fill:colors[axis]!});
         text.textContent=(sign>0?"+":"−")+["R","T","N"][axis];handle.append(text);output.append(handle);
         handles.set(id,{id:segment.id,axis,sign,dx,dy});
@@ -251,6 +265,7 @@ export function createManeuverOverlay(root:HTMLElement, canvas:HTMLCanvasElement
       performance.measure("cde2.maneuver.prediction-input-to-render",{start:Math.max(0,predictedInputAt),end:performance.now()});
       predictedInputAt = null;
     }
+    return true;
   }
   function coordinates(event:PointerEvent): {x:number;y:number} { const rect=root.getBoundingClientRect(); return {x:event.clientX-rect.left,y:event.clientY-rect.top}; }
   function consume(event:Event): void { event.preventDefault();event.stopImmediatePropagation(); }
@@ -338,8 +353,14 @@ export function createManeuverOverlay(root:HTMLElement, canvas:HTMLCanvasElement
     if (!frame || !permitted() || !point.canvas) { hint.style.display="none";return; }
     const hover=pick(state.plan.segments.length?state.preview:state.referenceFresh?state.reference:null,frame,point.x,point.y,Math.max(state.runtimeTime,state.effectiveTimeS));
     hint.style.display=hover.length?"block":"none";
-    hint.style.left=Math.min(width-160,point.x+12)+"px";hint.style.top=point.y+16+"px";
+    const hintAt=insideSafe(point.x+12,point.y+16,160,28);
+    hint.style.left=hintAt.x+"px";hint.style.top=hintAt.y+"px";
     hint.textContent=hover.length>1?"轨道重叠 · 点击选择时刻":hover[0]?"＋"+(state.placementKind==="burn"?"燃烧节点":"脉冲节点")+" · t="+hover[0].time.toFixed(3)+" s":"";
+  }
+  /** Keeps a popup of the given size inside the unobstructed area, so no panel covers it. */
+  function insideSafe(x:number,y:number,popupWidth:number,popupHeight:number): {x:number;y:number} {
+    const safe=view.safeArea();
+    return {x:Math.max(safe.x+8,Math.min(safe.x+safe.width-popupWidth-8,x)),y:Math.max(safe.y+8,Math.min(safe.y+safe.height-popupHeight-8,y))};
   }
   function pointerup(event:PointerEvent): void {
     if (drag?.pointer===event.pointerId) { consume(event);pointerFrames.flush();void finish(drag);return; }
@@ -347,20 +368,22 @@ export function createManeuverOverlay(root:HTMLElement, canvas:HTMLCanvasElement
     consume(event);down=null;release(click.pointer);
     const point=coordinates(event);if (Math.hypot(point.x-click.x,point.y-click.y)>5) return;
     if (click.hits.length===1) { void create(click.hits[0]!.time);return; }
-    choices.replaceChildren();choices.style.display="grid";choices.style.left=Math.min(width-180,point.x)+"px";choices.style.top=point.y+"px";
+    choices.replaceChildren();choices.style.display="grid";
     for (const hit of click.hits.sort((a,b)=>a.time-b.time)) {
       const button=document.createElement("button");button.type="button";button.textContent="t="+hit.time.toFixed(3)+" s";
       button.onclick=()=>void create(hit.time);choices.append(button);
     }
-    choices.style.maxHeight=Math.max(60,Math.min(240,height-16))+"px";
+    const safe=view.safeArea();
+    choices.style.maxHeight=Math.max(60,Math.min(240,safe.height-16))+"px";
     choices.style.overflowY="auto";
-    choices.style.top=Math.max(8,Math.min(height-choices.offsetHeight-8,point.y))+"px";
+    const choicesAt=insideSafe(point.x,point.y,Math.max(160,choices.offsetWidth),choices.offsetHeight);
+    choices.style.left=choicesAt.x+"px";choices.style.top=choicesAt.y+"px";
   }
   function key(event:KeyboardEvent): void { if (event.key==="Escape") cancel(); }
   function lostCapture(): void { if (!finishing && (drag || down)) cancel(); }
   root.addEventListener("pointerdown",pointerdown,true);root.addEventListener("pointermove",pointermove,true);root.addEventListener("pointerup",pointerup,true);
   root.addEventListener("pointercancel",cancel);root.addEventListener("lostpointercapture",lostCapture);window.addEventListener("blur",cancel);window.addEventListener("keydown",key);
-  return {draw,cancel,dispose() {
+  return {draw,cancel,refreshPalette() { gizmos.clearTextures(); dirty=true; },dispose() {
     disposed=true;cancel();unsubscribe();gizmos.dispose();svg.remove();hint.remove();choices.remove();
     root.removeEventListener("pointerdown",pointerdown,true);root.removeEventListener("pointermove",pointermove,true);root.removeEventListener("pointerup",pointerup,true);
     root.removeEventListener("pointercancel",cancel);root.removeEventListener("lostpointercapture",lostCapture);window.removeEventListener("blur",cancel);window.removeEventListener("keydown",key);

@@ -26,19 +26,6 @@ export const TIME_UNIT_SECONDS: Record<TimeUnit, number> = {
   yr: 31_557_600,
 };
 
-export const GROUP_COLORS: Record<string, string> = {
-  star: "#a96c0b",
-  planet: "#326cdb",
-  dwarf_planet: "#737d90",
-  moon: "#5474a4",
-  asteroid: "#a16c32",
-  kbo: "#087e99",
-  ship: "#bd3b87",
-  probe: "#22845a",
-  debris: "#8952b6",
-  unknown: "#758195",
-};
-
 export const GROUP_ORDER = [
   "star",
   "planet",
@@ -100,8 +87,9 @@ export const LEGACY_DEFAULT_PANEL_LAYOUT: readonly PanelLayoutNode[] = [
 ];
 
 export const PANEL_MANIFEST: readonly PanelDefinition[] = [
+  // The orbit scene is the full-screen background; the default layout keeps
+  // columns 2-8 of rows 0-8 free as its unobstructed viewing area.
   { id: "objects", title: "Objects", component: "ObjectListPanel", group: "data", layout: { id: "objects", x: 0, y: 0, w: 2, h: 7 }, minW: 2, minH: 3 },
-  { id: "orbit", title: "Orbit View", component: "OrbitPanel", group: "primary", layout: { id: "orbit", x: 2, y: 0, w: 6, h: 8 }, minW: 4, minH: 4 },
   { id: "trajectory", title: "Trajectories", component: "TrajectoryPanel", group: "trajectory", layout: { id: "trajectory", x: 8, y: 0, w: 4, h: 5 }, minW: 3, minH: 3 },
   { id: "maneuver", title: "Maneuver", component: "ManeuverPanel", group: "control", layout: { id: "maneuver", x: 8, y: 5, w: 4, h: 9 }, minW: 3, minH: 3 },
   { id: "bodies", title: "Bodies", component: "BodyTablePanel", group: "data", layout: { id: "bodies", x: 2, y: 8, w: 6, h: 6 }, minW: 4, minH: 4 },
