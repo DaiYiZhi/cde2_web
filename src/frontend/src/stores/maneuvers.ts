@@ -2,6 +2,7 @@ import { computed, ref, shallowRef, watch } from "vue";
 import { defineStore } from "pinia";
 import { clonePlan, importDraft, newPlan, newSegment, remainingPlan, resizeSegment, unitVector, validatePlacement } from "../domain/maneuvers";
 import { nodeBasis, dot } from "../domain/maneuverGeometry";
+import { PredictionAssembly, predictionProtocol } from "../domain/predictionDelivery";
 import type { CraftManeuverState, ManeuverCapabilities, ManeuverEditorPort, ManeuverEditorSnapshot, ManeuverPlan, ManeuverPreview, ManeuverReference, ManeuverInteractionSnapshot, ManeuverEditCommand, ManeuverPredictionPurpose, ManeuverPredictionFeedback } from "../types/maneuvers";
 import type { InboundPacket, UnknownRecord } from "../types/dashboard";
 import { isRecord, sameBodyIndex } from "../types/dashboard";
@@ -54,8 +55,10 @@ export const useManeuversStore = defineStore("maneuvers", () => {
   const savedPlans = ref<Array<{ id: string; name: string; revision: number }>>([]);
   const selectedSavedId = ref("");
   const pending = new Map<string, { command: string; signature: string; bodyId: string; instance: string; context: number; timer: number;
+    assembly: PredictionAssembly;
     purpose: ManeuverPredictionPurpose | null; revision: number; generation: number; selectedId: string; sentAt: number; inputAt: number; onTimeout: () => void; cancelRequested: boolean }>();
   let gesture: { plan: ManeuverPlan; selectedId: string; effective: number; reference: string; mode: "paused" | "scheduled"; replace: boolean; samples: number; horizon: number; display: ManeuverPreview | null } | null = null;
+  const unknownDeliveries = new Map<string, string>();
   const selectedSegment = computed(() => draft.value.segments.find((s) => s.id === selectedSegmentId.value) || draft.value.segments[0]!);
   const currentCraft = computed(() => crafts.value.find((c) => c.body_id === draft.value.body_id));
   const targets = computed(() => stream.catalog.filter((body) => capabilities.value.target_ids.includes(body.bodyId || body.id)));
@@ -132,9 +135,9 @@ export const useManeuversStore = defineStore("maneuvers", () => {
   function send(command: string, fields: UnknownRecord = {}): void {
     const requestId = crypto.randomUUID();
     const result = stream.sendCommand({ type: "command", target: "streamer", command, request_id: requestId,
-      stream_instance_id: instanceId.value, body_id: draft.value.body_id, ...fields });
+      stream_instance_id: instanceId.value, body_id: draft.value.body_id, progress_protocol: predictionProtocol, ...fields });
     if (!result.ok) { error.value = result.error || "发送失败"; return; }
-    const request = { command, signature: command === "maneuver.reference" ? referenceKey.value : signature.value,
+    const request = { command, assembly: new PredictionAssembly(requestId), signature: command === "maneuver.reference" ? referenceKey.value : signature.value,
       bodyId: draft.value.body_id, instance: instanceId.value, context: contextRevision.value, timer: 0,
       purpose: command === "maneuver.preview" ? fields.purpose as ManeuverPredictionPurpose || "confirm" : null,
       revision: editRevision, generation, selectedId: selectedSegmentId.value, sentAt: performance.now(), inputAt: lastInputAt, onTimeout: () => {}, cancelRequested: false };
@@ -148,7 +151,11 @@ export const useManeuversStore = defineStore("maneuvers", () => {
       else clearPreview(false);
       error.value = "运行时响应超时，请检查状态后重新预览；确认请求不会自动重发";
       desiredPurpose = null; feedback({ phase: "idle" });
-      if (["maneuver.commit","maneuver.update"].includes(command)) send("maneuver.status");
+      if (["maneuver.commit","maneuver.update","maneuver.abort"].includes(command)) {
+        unknownDeliveries.set(requestId, request.instance);
+        error.value = "命令交付状态未知，正在按请求编号核对运行时结果";
+        send("maneuver.result", { target_request_id: requestId });
+      }
     };
     request.timer = window.setTimeout(request.onTimeout,45000);
     pending.set(requestId, request);
@@ -183,12 +190,28 @@ export const useManeuversStore = defineStore("maneuvers", () => {
   }
 
   function handleEvent(packet: InboundPacket): void {
+    if (packet.type === "stream_delivery") {
+      if (packet.connected) {
+        send("maneuver.status");
+        for (const [id, instance] of unknownDeliveries) {
+          if (instance === packet.stream_instance_id) send("maneuver.result", { target_request_id: id });
+        }
+      } else {
+        for (const [id, request] of pending) {
+          if (["maneuver.commit", "maneuver.update", "maneuver.abort"].includes(request.command)) unknownDeliveries.set(id, request.instance);
+        }
+        stopScheduling(); generation++; clearPending(); clearPreview(); busy.value = false;
+        notice.value = "运行时交付连接中断，命令交付状态未知；恢复后核对权威状态";
+      }
+      return;
+    }
     if (packet.type === "maneuver_state") { applyState(packet); return; }
     if (packet.type === "runtime_timing" && awaitingPause.value && packet.ok === false) { awaitingPause.value = false; error.value = String(packet.error); }
     if (packet.type !== "maneuver_result" && !(packet.type === "command_ack" && packet.ok === false)) return;
     const request = pending.get(String(packet.request_id));
     if (!request || request.command !== packet.command || (packet.body_id && packet.body_id !== request.bodyId)) return;
     if (packet.queued) return;
+    packet = request.assembly.accept(packet);
     const progress = packet.progress === true;
     if (!progress) {
       window.clearTimeout(request.timer);
@@ -199,6 +222,8 @@ export const useManeuversStore = defineStore("maneuvers", () => {
       request.timer = window.setTimeout(request.onTimeout,45000);
     }
     if (request.command === "maneuver.cancel_preview") return;
+    // A reference query anchors node geometry; only its complete result applies.
+    if (progress && request.command === "maneuver.reference") return;
     const prediction = ["maneuver.preview", "maneuver.reference"].includes(request.command);
     const interactive = request.purpose === "interactive";
     if (prediction && (request.generation !== generation || request.bodyId !== draft.value.body_id || request.selectedId !== selectedSegmentId.value
@@ -219,7 +244,12 @@ export const useManeuversStore = defineStore("maneuvers", () => {
     }
     const committedDisplay = displayPreview.value;
     if (isRecord(packet.state)) applyState(packet.state);
-    if (request.command === "maneuver.reference") {
+    if (request.command === "maneuver.result") {
+      unknownDeliveries.delete(String(packet.target_request_id));
+      notice.value = packet.delivery_status === "known" ? "已找回原请求结果并同步权威状态" : "结果已超出重放窗口；已同步权威状态，请核对执行记录，命令不会自动重发";
+      if (isRecord(packet.result) && packet.result.ok === false) error.value = String(packet.result.error || "原请求未成功");
+      else error.value = "";
+    } else if (request.command === "maneuver.reference") {
       reference.value = packet.reference as unknown as ManeuverReference; referenceSignature.value = request.signature; failedReference = "";
     } else if (request.command === "maneuver.preview") {
       if (!isRecord(packet.preview)) return;
@@ -256,12 +286,20 @@ export const useManeuversStore = defineStore("maneuvers", () => {
 
   watch(() => stream.eventSerial, () => { if (stream.lastEvent) handleEvent(stream.lastEvent); }, { flush: "sync" });
   watch(() => stream.tableFrame.streamInfo, (info) => { if (info.stream_instance_id) applyState(info); });
-  watch(() => stream.connectionEpoch, () => send("maneuver.status"));
+  watch(() => stream.connectionEpoch, () => {
+    send("maneuver.status");
+    for (const [id, instance] of unknownDeliveries) {
+      if (instance === instanceId.value) send("maneuver.result", { target_request_id: id });
+    }
+  });
   watch(() => stream.status, (status) => {
     if (status !== "connected") {
+      for (const [id, request] of pending) {
+        if (["maneuver.commit", "maneuver.update", "maneuver.abort"].includes(request.command)) unknownDeliveries.set(id, request.instance);
+      }
       stopScheduling(); generation++;
       clearPreview(); clearPending(); busy.value = false; awaitingPause.value = false; feedback({ phase: "idle" });
-      notice.value = "连接恢复后将查询运行时；未确认的请求不会自动重发";
+      notice.value = unknownDeliveries.size ? "命令交付状态未知；连接恢复后按请求编号核对，不会自动重发" : "连接恢复后将查询运行时；未确认的请求不会自动重发";
     }
   });
   watch(() => stream.tableFrame.simTime, (t) => {

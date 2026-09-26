@@ -142,10 +142,51 @@ are unaffected. Init, seek, maneuver events, command results and acknowledgments
 retain their ordering and are never silently coalesced.
 
 The outbox permits at most 256 messages and 64 MiB of encoded payload per
-client, plus its single in-flight message. A send stalled for 10 seconds or an
-outbox overflow closes that client with WebSocket code 1013; reconnect obtains
-the latest cached snapshot. Clients have independent senders. Init clears old
-state/prediction caches so reconnect cannot combine two stream generations.
+client; the single in-flight message counts against the same byte budget. A
+send stalled for 10 seconds or an outbox overflow closes that client with
+WebSocket code 1013; reconnect obtains the latest cached snapshot. Clients have
+independent senders. Init clears old state/prediction caches so reconnect
+cannot combine two stream generations, and a lost streamer connection clears
+them as well.
+
+### Streamer TCP delivery
+
+The REBOUND and Rail streamers write TCP JSONL through one bounded writer
+thread (`cde2.runtime.delivery.TCPSink`). The simulation thread hands over a
+detached copy of each packet and never waits on encoding or a socket; the
+writer owns JSON/`CDE2BIN1` encoding, sending and the command reader. Pending
+data, including the frame being sent, is limited to 256 packets and 64 MiB of
+charged size, one encoded frame to 16 MiB, and one frame's send to 2 seconds.
+Incoming commands are limited to 256 lines and 1 MiB.
+
+`--tcp-delivery` selects the consumer contract:
+
+- `reliable` (default) never coalesces or drops a packet. Exceeding a budget,
+  a send deadline or a lost peer fails the stream explicitly on its next
+  write; it never blocks integration.
+- `display` is for the Dashboard. Operator-managed streamers use it whenever
+  they target the Dashboard listener. Unsent `snapshot`, `maneuver_state` and
+  `future_trails` are replaced by the latest of the same kind before encoding,
+  but never across a reliable packet. Overflow, a stalled send or a lost peer
+  closes that consumer session instead: its unsent packets are discarded, the
+  run keeps integrating, and the writer reconnects in the background.
+
+After a display reconnect, the next simulation boundary emits a fresh baseline
+before any later packet: `create_bodies` (with `stream_instance_id`,
+`context_revision`, `event_sequence` and a new `metadata_revision`), the
+current `snapshot`, `maneuver_state` and `runtime_timing`. Nothing queued for
+the previous consumer crosses that cut. Display snapshots omit per-body radius,
+visual, tag and display-name metadata; each carries the `metadata_revision` of
+the `create_bodies` it depends on, and the Dashboard rejects a snapshot whose
+baseline it has not received. The Binary Jolt chain does not use this sink and
+never applies display coalescing.
+
+The Dashboard feed bounds a JSONL line or binary payload to 16 MiB. It emits
+`{"type": "stream_delivery", "connected": true, "stream_instance_id": ...}`
+after the first baseline of each streamer connection and `connected: false`
+when that connection ends. Commands whose response may have been lost in
+between are reported as delivery-unknown; see
+[native-maneuvers.md](native-maneuvers.md#分块交付与结果查询).
 
 Trajectory geometry reuses GPU buffer capacity. Growing a trail disposes the
 old geometry before allocating the replacement; clearing/removing a trail
@@ -239,7 +280,8 @@ Already spent fuel and executed history cannot be rewritten.
 
 On disconnect, the Dashboard discards local previews and pending requests.
 Reconnection queries authoritative state and never automatically resubmits a
-commit. Saving/loading a plan never arms it. Operator v4 migrates v1–v3 files
+commit; a commit, update or abort whose response was lost is looked up by
+`request_id` with `maneuver.result`. Saving/loading a plan never arms it. Operator v4 migrates v1–v3 files
 read-only and translates an explicit old `future.gmatUnits` to `inputUnits`.
 
 The protocol, persistence and renderer-independent KSP-style node interface
@@ -375,6 +417,15 @@ and cannot mutate live spacecraft or plan storage. A failed or crashed preview
 returns a structured error; its owned process is reaped and the streamer
 continues. See [native-maneuvers.md](native-maneuvers.md).
 
+Editor predictions return from the persistent worker as ordered binary chunks
+of at most about 256 KiB of states, each written within 2 seconds, followed by
+a terminal manifest. The service's reader thread validates and assembles one
+generation at a time within 32 MiB and 262144 body states. A worker that cannot
+complete a frame stops rather than appending to a partial frame, and the
+service reports it as a crash and replaces the worker. Rejected, duplicated,
+reordered, stale-generation or incomplete chunks never publish a complete
+result.
+
 ## Maintainer diagnostics
 
 The root commands remain preferred. When isolating a stream module, run it in
@@ -413,12 +464,21 @@ directory.
   empty grid space reaches the scene. The camera frames the largest panel-free
   grid area (`domain/sceneSafeArea.ts`) through an orthographic view offset, and
   the canvas renders only when the scene, camera or maneuver overlay changes.
-- Appearance (`src/appearance.ts`) owns the dark/light theme and the
-  reduced-transparency choice, stored per origin in `cde2.theme` and
-  `cde2.transparency` and followed by popouts through `storage` events. CSS
+- Appearance (`src/appearance.ts`) owns the dark/light theme, the
+  reduced-transparency choice, panel glass opacity and blur, and Chromium-only
+  edge refraction (`domain/glassLens.ts`, an SVG displacement map referenced
+  from `backdrop-filter`). They are stored per origin in `cde2.theme`,
+  `cde2.transparency`, `cde2.glassOpacity`, `cde2.glassBlur` and
+  `cde2.refraction` and followed by popouts through `storage` events. CSS
   tokens live in `src/theme.css`; canvas, WebGL, SVG and chart colors come from
   `SCENE_PALETTES` in `domain/visualTheme.ts`. Theme changes recolor existing
   materials and allocate no GPU buffers.
+- On desktop the panels are either gridstack tiles or free-floating windows
+  (`cde2.layoutMode`). Windows (`WindowWorkspace.vue`, `domain/windowLayout.ts`)
+  overlap in last-touched order, snap their position and edges to a workspace
+  grid (`cde2.snapSize`; Alt places freely) rather than to each other, and
+  persist in `cde2.windowLayout.v1`. The scene frames the largest window-free
+  region the same way it frames the largest tile-free region.
 - Popouts synchronize same-origin snapshots through `BroadcastChannel`.
 - Viewer geometry/appearance is independent of collision shape.
 

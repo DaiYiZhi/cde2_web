@@ -28,7 +28,8 @@ def plan(frame, revision=1):
 
 
 @contextmanager
-def streamer(tmp_path, backend, *, command_channel=None, broadcast=None, input_path=None, rail_body_count=1):
+def streamer(tmp_path, backend, *, command_channel=None, broadcast=None, input_path=None, rail_body_count=1,
+             delivery="reliable"):
     input_path = input_path or ROOT / "examples/inputs/maneuver_earth_orbit.json"
     if backend == "rails":
         input_path = tmp_path / "earth.trk"
@@ -52,6 +53,7 @@ def streamer(tmp_path, backend, *, command_channel=None, broadcast=None, input_p
         args = [sys.executable, "-m", f"cde2.streams.{backend}", "--input", str(input_path),
                 "--mode", "tcp", "--host", "127.0.0.1", "--port", str(server.getsockname()[1]),
                 "--t-end", "10000", "--dt-out", ".1", "--realtime", "--future-horizon", "0"]
+        args += ["--tcp-delivery", delivery]
         if backend == "rebound":
             args.append("--include-static-source")
         process = subprocess.Popen(args, cwd=ROOT, env=env, stdout=subprocess.DEVNULL, stderr=stderr)
@@ -60,9 +62,9 @@ def streamer(tmp_path, backend, *, command_channel=None, broadcast=None, input_p
         try:
             connection, _ = server.accept()
             channel.attach(connection)
-            def reader():
+            def reader(peer):
                 try:
-                    with connection.makefile("rb") as stream:
+                    with peer.makefile("rb") as stream:
                         for line in stream:
                             packet = json.loads(line)
                             if broadcast is not None:
@@ -70,10 +72,22 @@ def streamer(tmp_path, backend, *, command_channel=None, broadcast=None, input_p
                             packets.put(packet)
                 except (OSError, ValueError):
                     pass
-            thread = threading.Thread(target=reader, daemon=True)
+            thread = threading.Thread(target=reader, args=(connection,), daemon=True)
             thread.start()
             def send(command, **fields):
                 assert channel.send({"type": "command", "target": "streamer", "command": command, **fields})
+            def reconnect():
+                nonlocal connection, thread
+                channel.detach(connection)
+                connection.close()
+                thread.join(timeout=2)
+                while not packets.empty():
+                    packets.get_nowait()
+                connection, _ = server.accept()
+                channel.attach(connection)
+                thread = threading.Thread(target=reader, args=(connection,), daemon=True)
+                thread.start()
+            send.reconnect = reconnect
             def receive(predicate, timeout=25):
                 deadline = time.monotonic()+timeout
                 while time.monotonic() < deadline:
@@ -94,6 +108,53 @@ def streamer(tmp_path, backend, *, command_channel=None, broadcast=None, input_p
             if connection is not None:
                 channel.detach(connection)
                 connection.close()
+
+
+@pytest.mark.parametrize("backend", ["rebound", "rails"])
+def test_display_reconnect_continues_physics_and_recovers_lost_command_result(tmp_path, backend):
+    class ReconnectingChannel(StreamCommandChannel):
+        pass
+    # Use the production sink and a listener that deliberately replaces its TCP
+    # peer. The ordinary fixture creates a verified small Rail when requested.
+    channel = ReconnectingChannel()
+    with streamer(tmp_path, backend, command_channel=channel, delivery="display") as (send, receive, process):
+        initial = receive(lambda p: p["type"] == "create_bodies")
+        instance = initial["stream_instance_id"]
+        send("runtime_timing", paused=True)
+        receive(lambda p: p["type"] == "runtime_timing" and p.get("paused"))
+        if backend == "rails":
+            send("add_body", body_id="ship", group="ship", x=7000000, vy=7546.053)
+            receive(lambda p: p["type"] == "create_bodies" and "ship" in p["maneuver_capabilities"]["target_ids"])
+        send("maneuver.abort", request_id="lost-response", body_id="ship", stream_instance_id=instance)
+        original = receive(lambda p: p.get("request_id") == "lost-response")
+        # The browser is assumed to have lost this response; only a query, never
+        # a resubmission of the flight command, is used to recover it.
+        send("runtime_timing", paused=False)
+        receive(lambda p: p["type"] == "runtime_timing" and not p.get("paused"))
+        before = receive(lambda p: p["type"] == "snapshot")["time"]
+        # Drop the consumer and assert the independent runtime control endpoint
+        # is not needed to keep the process alive and integrating.
+        sock = channel._sock
+        sock.shutdown(socket.SHUT_RDWR)
+        time.sleep(.4)
+        assert process.poll() is None
+        send.reconnect()
+        # The kernel completes the reconnect before accept(), so the baseline
+        # is cut at the disconnect; nothing queued for the old peer precedes it.
+        baseline = receive(lambda p: True)
+        assert baseline["type"] == "create_bodies"
+        assert baseline["stream_instance_id"] == instance and "event_sequence" in baseline
+        first = receive(lambda p: p["type"] == "snapshot")
+        assert first["time"] >= before and first["metadata_revision"] == baseline["metadata_revision"]
+        # Integration continues past the disconnect at 1x realtime.
+        after = receive(lambda p: p["type"] == "snapshot" and p["time"] >= before+.3)
+        assert after["metadata_revision"] == baseline["metadata_revision"]
+        send("maneuver.result", request_id="recover", target_request_id="lost-response", stream_instance_id=instance)
+        recovered = receive(lambda p: p.get("request_id") == "recover")
+        assert recovered["result"] == original
+        assert recovered["state"]["context_revision"] == original["context_revision"]
+        send("maneuver.result", request_id="expired", target_request_id="outside-window", stream_instance_id=instance)
+        assert receive(lambda p: p.get("request_id") == "expired")["delivery_status"] == "resync_required"
 
 
 @pytest.mark.parametrize("backend", ["rebound", "rails"])

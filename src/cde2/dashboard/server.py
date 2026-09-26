@@ -47,7 +47,7 @@ class _Outbox:
         self.size = 0
         self.overflow = False
 
-    def push(self, message: _Message) -> None:
+    def push(self, message: _Message, reserved: int = 0) -> None:
         if self.overflow:
             return
         if message.key is None:
@@ -56,7 +56,7 @@ class _Outbox:
         elif message.key in self.latest:
             previous = self.messages.pop(self.latest.pop(message.key))
             self.size -= previous.size
-        if len(self.messages) >= MAX_PENDING_MESSAGES or self.size + message.size > MAX_PENDING_BYTES:
+        if len(self.messages) >= MAX_PENDING_MESSAGES or self.size + message.size + reserved > MAX_PENDING_BYTES:
             self.overflow = True
             self.messages.clear()
             self.latest.clear()
@@ -84,6 +84,7 @@ class _Client:
     wake: asyncio.Event = field(default_factory=asyncio.Event)
     active: bool = False
     task: asyncio.Task | None = None
+    inflight_bytes: int = 0
 
 
 def _static_directory() -> Path:
@@ -169,6 +170,9 @@ class DashboardServer:
                 self._last_maneuver_state = payload
             elif kind == "runtime_seek" and data.get("ok"):
                 self._last_future = self._last_future_binary = None
+            elif kind == "stream_delivery" and not data.get("connected"):
+                self._last_init = self._last_state = self._last_maneuver_state = None
+                self._last_future = self._last_future_binary = None
             for client in self._client_state.values():
                 self._enqueue(client, message)
 
@@ -179,7 +183,7 @@ class DashboardServer:
 
     def _enqueue(self, client: _Client, message: _Message) -> None:
         """Called under _lock; at most one wake callback per active sender."""
-        client.outbox.push(message)
+        client.outbox.push(message, client.inflight_bytes)
         if not client.active and self._loop is not None:
             client.active = True
             self._loop.call_soon_threadsafe(client.wake.set)
@@ -199,6 +203,7 @@ class DashboardServer:
                         client.active = False
                         client.wake.clear()
                         continue
+                    client.inflight_bytes = message.size
                 # One writer per client, including initial snapshots and acks.
                 # Slow clients cannot stall another client's writer or the feed.
                 async with asyncio.timeout(SEND_TIMEOUT_SECONDS):
@@ -206,6 +211,8 @@ class DashboardServer:
                         await ws.send_bytes(message.payload)
                     else:
                         await ws.send_str(message.payload)
+                with self._lock:
+                    client.inflight_bytes = 0
         except TimeoutError:
             close_code, reason = 1013, b"Dashboard client send timed out; reconnect for latest state"
         except (ConnectionError, RuntimeError):

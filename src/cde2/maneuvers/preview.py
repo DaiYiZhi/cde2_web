@@ -11,6 +11,7 @@ import pickle
 import threading
 import time
 import warnings
+import uuid
 from collections import OrderedDict, deque
 from dataclasses import dataclass
 from pathlib import Path
@@ -18,6 +19,7 @@ from typing import Any, Callable
 
 from .dynamics import FlightDynamics
 from .model import ManeuverError, parse_plan
+from .delivery import SCHEMA as CHUNK_SCHEMA, ChunkReader, ChunkWriter, DeliveryLost, MAX_BYTES, MAX_POINTS, send_frame
 
 
 def reference_plan(request: dict[str, Any]) -> dict | None:
@@ -179,7 +181,8 @@ def trajectory_lists(value: dict) -> dict:
 
 
 def calculate(snapshot: dict[str, Any], request: dict[str, Any], *, cache: PredictionCache | None = None,
-              on_progress: Callable[[dict], None] | None = None, array_output: bool = False) -> dict[str, Any]:
+              on_progress: Callable[[dict], None] | None = None, array_output: bool = False,
+              incremental: bool = False) -> dict[str, Any]:
     import numpy as np
     began = time.perf_counter()
     timings = {key: 0.0 for key in ("restoration", "integration", "sampling", "rail_sampling", "gravity_callback")}
@@ -251,12 +254,15 @@ def calculate(snapshot: dict[str, Any], request: dict[str, Any], *, cache: Predi
             required.insert(0, plan.body_id)
         flight.node_reference_ids = required
         body_ids = required if reference or interactive else list(dict.fromkeys([*snapshot.get("render_indices", flight.body_indices), *required]))
+        if (samples+2)*max(1, len(body_ids)) > MAX_POINTS+2*max(1, len(body_ids)):
+            raise ManeuverError("preview_too_large", "Prediction output exceeds point budget")
         states = np.empty((samples+2, len(body_ids), 6), dtype=np.float64)
         from .native import NativeSampler
         sampler = NativeSampler(flight, body_ids) if flight.native is not None else None
         times: list[float] = []
         budget_s = min(.5, max(.01, float(request.get("work_budget_ms", 150))/1000)) if interactive else math.inf
         last_progress = time.perf_counter()
+        published = 0
 
         def advance(t: float) -> None:
             integration = time.perf_counter()
@@ -277,6 +283,7 @@ def calculate(snapshot: dict[str, Any], request: dict[str, Any], *, cache: Predi
             timings["sampling"] += (time.perf_counter()-sampling)*1000
 
         def packet(complete: bool) -> dict:
+            nonlocal published
             constructing = time.perf_counter()
             if plan:
                 execution = flight.executions.get(plan.body_id)
@@ -285,15 +292,19 @@ def calculate(snapshot: dict[str, Any], request: dict[str, Any], *, cache: Predi
             coverage_end = times[-1] if times else float(flight.sim.t)
             # Byte-backed arrays cannot be made writable by a downstream view.
             # JSON callers convert directly, without a redundant array copy.
-            rows = states[:len(times)]
+            offset = published if incremental else 0
+            rows = states[offset:len(times)]
             if array_output:
                 rows = np.frombuffer(rows.tobytes(), dtype=np.float64).reshape(rows.shape)
-            result = {"time_s": initial_t, "times_s": list(times),
+            result = {"time_s": initial_t, "times_s": list(times[offset:]),
                       "_trajectory": (tuple(body_ids), tuple(required), rows), "purpose": purpose,
                       "coverage_start_s": times[0] if times else float(flight.sim.t),
                       "coverage_end_s": coverage_end, "requested_end_s": end, "complete": complete,
                       "snapshot_id": request.get("snapshot_id", ""), "prefix_cache_hit": cache_hit,
                       "timings_ms": {**timings, "total": (time.perf_counter()-began)*1000}}
+            if incremental:
+                result["start_index"] = offset
+                published = len(times)
             if reference:
                 result.update(reference_body_id=request.get("reference_body_id", ""),
                               view_reference_body_id=request.get("view_reference_body_id", ""),
@@ -415,17 +426,34 @@ def _child(connection: Any, snapshot: FrozenSnapshot | None = None, request: dic
             assert snapshot is not None and request is not None
             future_format = request.get("_future_packet")
             key = "future" if future_format is not None else ("reference" if request.get("command") == "maneuver.reference" else "preview")
+            # The persistent mailbox drains continuously, so a stalled frame is
+            # a failure. A disposable job is read only when its owner polls.
+            deadline = 2.0 if persistent else float(request.get("_send_timeout", 30))
+            def deliver(frame: dict) -> int:
+                return send_frame(connection, frame, timeout=deadline)
             try:
                 def progress(value: dict) -> None:
-                    connection.send({"ok": True, "progress": True, key: value})
+                    chunks.emit(value, key)
+                chunks = ChunkWriter(request.get("_job_id"), request.get("_generation"), deliver)
+                incremental = persistent and future_format is None
                 value = calculate(snapshot.restore(), request, cache=cache, array_output=True,
-                                  on_progress=progress if persistent and future_format is None else None)
+                                  on_progress=progress if incremental else None, incremental=incremental)
                 if future_format is not None:
                     from cde2.runtime.future_wire import packet_from_prediction
                     value = packet_from_prediction(value, **future_format)
-                connection.send({"ok": True, "progress": False, key: value})
+                if incremental:
+                    chunks.emit(value, key, terminal=True)
+                else:
+                    deliver({"ok": True, "progress": False, key: value})
+            except DeliveryLost:
+                # Never append a frame after a partial one; the owner reports
+                # the closed pipe as a crash and replaces this process.
+                return
             except Exception as exc:
-                connection.send({"ok": False, "code": getattr(exc, "code", "prediction_failed"), "error": str(exc)})
+                try:
+                    deliver({"ok": False, "code": getattr(exc, "code", "prediction_failed"), "error": str(exc)})
+                except DeliveryLost:
+                    return
             if not persistent:
                 return
             # IPC now owns the result. Keep only the bounded prefix cache while
@@ -459,14 +487,33 @@ class _ResultMailbox:
         self.messages: deque[dict] = deque()
         self.lock = threading.Lock()
         self.error: str | None = None
+        self.assembler: ChunkReader | None = None
+        self.pending_bytes = 0
         self.reader = threading.Thread(target=self._receive, name="cde2-prediction-results", daemon=True)
         self.reader.start()
 
     def _receive(self) -> None:
         try:
             while True:
-                result = self.connection.recv()
+                payload = self.connection.recv_bytes(MAX_BYTES)
+                result = pickle.loads(payload)
                 with self.lock:
+                    if result.get("schema") == CHUNK_SCHEMA:
+                        if self.assembler is None:
+                            raise ValueError("Prediction generation was not admitted")
+                        result = self.assembler.accept(result)
+                        if not result.get("progress"):
+                            # The validated final owns a complete baseline.
+                            # Undelivered deltas can be replaced only here;
+                            # service emits the suffix after its last wire cut.
+                            self.messages.clear()
+                            self.pending_bytes = 0
+                        self.pending_bytes += len(payload)
+                        if self.pending_bytes > MAX_BYTES or len(self.messages) >= 512:
+                            raise ValueError("Prediction mailbox exceeds budget")
+                        # Deltas are ordered and never latest-only coalesced.
+                        self.messages.append(result)
+                        continue
                     if result.get("progress"):
                         if self.messages and self.messages[-1].get("progress"):
                             self.messages[-1] = result
@@ -477,14 +524,17 @@ class _ResultMailbox:
                         # start until the owner consumes this terminal message.
                         # Therefore at most one progress and one final coexist.
                         self.messages.append(result)
-        except (EOFError, OSError, ValueError, pickle.UnpicklingError) as exc:
+        except (EOFError, OSError, ValueError, KeyError, TypeError, pickle.UnpicklingError) as exc:
             self.error = str(exc) or "Prediction process exited unexpectedly"
 
     def pop(self) -> dict | None:
         if not self.lock.acquire(blocking=False):
             return None
         try:
-            return self.messages.popleft() if self.messages else None
+            result = self.messages.popleft() if self.messages else None
+            if not self.messages:
+                self.pending_bytes = 0
+            return result
         finally:
             self.lock.release()
 
@@ -500,12 +550,19 @@ class PredictionWorker:
         self.active: PredictionJob | None = None
         self.reaper: threading.Thread | None = None
         self.mailbox = _ResultMailbox(self.connection)
+        self.generation = 0
 
     def submit(self, snapshot: dict | FrozenSnapshot, request: dict, timeout: float = 30) -> PredictionJob:
         if self.closed or self.active is not None:
             raise RuntimeError("Prediction worker is unavailable or busy")
         frozen = snapshot if isinstance(snapshot, FrozenSnapshot) else FrozenSnapshot.seal(snapshot)
-        request = {**request, "snapshot_id": frozen.identity}
+        if len(frozen.payload) > MAX_BYTES:
+            raise ValueError("Prediction snapshot exceeds byte budget")
+        self.generation += 1
+        request = {**request, "snapshot_id": frozen.identity, "_job_id": uuid.uuid4().hex,
+                   "_generation": self.generation}
+        with self.mailbox.lock:
+            self.mailbox.assembler = ChunkReader(request["_job_id"], self.generation)
         # Freeze both frames before returning: the caller may mutate its request
         # immediately while the pipe writer waits for the worker to import.
         request_bytes = pickle.dumps(request, protocol=5)
@@ -546,7 +603,7 @@ class PredictionJob:
         context = mp.get_context("spawn")
         self.connection, writer = context.Pipe(duplex=False)
         frozen = FrozenSnapshot.seal(snapshot)
-        request = {**copy.deepcopy(request), "snapshot_id": frozen.identity}
+        request = {**copy.deepcopy(request), "snapshot_id": frozen.identity, "_send_timeout": timeout}
         self.process = context.Process(target=_child, args=(writer, frozen, request), name="cde2-prediction", daemon=True)
         self.deadline = time.monotonic()+timeout
         self.process.start()

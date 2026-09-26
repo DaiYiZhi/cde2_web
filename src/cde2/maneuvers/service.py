@@ -15,6 +15,7 @@ from .dynamics import FlightDynamics
 from .model import ManeuverError, identifier, number, parse_plan
 from .preview import FrozenSnapshot, PredictionJob, PredictionWorker, reference_plan, trajectory_lists
 from .storage import PlanStore
+from .delivery import SCHEMA as CHUNK_SCHEMA
 
 
 class ManeuverService:
@@ -37,11 +38,15 @@ class ManeuverService:
         self.store = PlanStore(runtime_paths().data_root)
         self.now = 0.0
         self.outbox: list[dict] = []
+        self.event_sequence = 0
+        # One wire delivery at a time: (chunk generator, command, context).
+        self.delivery: tuple[Any, dict, int] | None = None
 
     def capabilities(self) -> dict:
         flight = self.get_flight()
         enabled = flight is not None and flight.sim.integrator == "ias15"
         return {"stream_instance_id": self.instance_id, "context_revision": self.context_revision,
+                "event_sequence": self.event_sequence,
                 "maneuver_capabilities": {"schema": "cde2.maneuver-capabilities.v1", "enabled": enabled,
                                           "reason": "" if enabled else (self.unavailable if flight is None else "integrator_required"),
                                           "scene_frame": flight.units.frame if flight else "simulation_inertial",
@@ -83,11 +88,13 @@ class ManeuverService:
             for tracks in (value.get("tracks_m", {}), value.get("velocities_m_s", {})):
                 size += sum(len(points)*192 for points in tracks.values())
             size += len(value.get("nodes", []))*4096
+        if size > 32*1024*1024:
+            return  # Result lookup explicitly reports resync_required after eviction.
         self.result_bytes -= self.result_sizes.get(request_id, 0)
         self.results[request_id] = (signature, copy.deepcopy(packet))
         self.result_sizes[request_id] = size
         self.result_bytes += size
-        while len(self.results) > 4096 or (self.result_bytes > 32*1024*1024 and len(self.results) > 1):
+        while len(self.results) > 4096 or self.result_bytes > 32*1024*1024:
             removed, _ = self.results.popitem(last=False)
             self.result_bytes -= self.result_sizes.pop(removed)
 
@@ -117,6 +124,14 @@ class ManeuverService:
                 raise ManeuverError("runtime_changed", "The runtime changed; reload its state and preview again")
             if name == "maneuver.status":
                 result = self._packet(command, state=self.state_packet())
+            elif name == "maneuver.result":
+                target = identifier(command.get("target_request_id"), "target_request_id")
+                previous = self.results.get(target)
+                # Absence never proves non-execution: the cache is bounded.
+                result = self._packet(command, state=self.state_packet(), target_request_id=target,
+                    delivery_status="known" if previous else "resync_required",
+                    result=copy.deepcopy(previous[1]) if previous else None)
+                return result  # Queries must not recursively cache copied results.
             elif name == "maneuver.save":
                 result = self._packet(command, saved=self.store.save(parse_plan(command.get("plan"))))
             elif name == "maneuver.list":
@@ -143,6 +158,9 @@ class ManeuverService:
                     raise ManeuverError("target_mismatch", "Prediction belongs to a different spacecraft")
                 job.close()
                 self.pending = None
+                if self.delivery is not None and self.delivery[1]["request_id"] == prediction_id:
+                    # The cancelled generation is closed; its unsent chunks are dropped.
+                    self.delivery = None
                 packet = self._packet(previous, ok=False, code="preview_superseded", error="Prediction cancelled after an edit",
                                       snapshot_id=job.request["snapshot_id"])
                 self.outbox.append(packet)
@@ -215,7 +233,7 @@ class ManeuverService:
                 request["work_budget_ms"] = number(command.get("work_budget_ms", 150), "work_budget_ms", minimum=1)
             if not reference and plan:
                 request["plan"] = plan.to_dict()
-            if reference and self.pending:
+            if reference and (self.pending or self.delivery is not None):
                 if self.waiting_reference:
                     _, _, previous, _ = self.waiting_reference
                     packet = self._packet(previous, ok=False, code="preview_superseded", error="A newer reference replaced this query")
@@ -223,7 +241,7 @@ class ManeuverService:
                     self._remember(previous, packet)
                 self.waiting_reference = (snapshot, request, copy.deepcopy(command), self.context_revision)
                 return self._packet(command, queued=True, snapshot_id=request["snapshot_id"])
-            if self.pending:
+            if self.pending or self.delivery is not None:
                 # Finish the active bounded job so continuous edits cannot
                 # starve every visible result. Retain only the latest waiter.
                 if self.waiting_preview:
@@ -268,11 +286,61 @@ class ManeuverService:
             self.worker = PredictionWorker()
         job = self.worker.submit(snapshot, request)
         job.request = request
+        job.wire_count = job.wire_sequence = 0
         self.pending = (job, command, context)
+
+    def _deliver(self, packet: dict, completed: dict, job: PredictionJob, command: dict):
+        """JSON at the edge: chunk-protocol clients receive only rows not yet on the wire."""
+        key = "reference" if command["command"] == "maneuver.reference" else "preview"
+        value = completed.get(key)
+        if not value or "_trajectory" not in value or command.get("progress_protocol") != CHUNK_SCHEMA:
+            if not completed.get("progress"):
+                yield packet
+            return
+        ids, required, states = value["_trajectory"]
+        offset = value.get("start_index", 0)
+        left = job.wire_count-offset
+        if left < 0:
+            raise ValueError("Prediction delivery lost a chunk")
+        times = value["times_s"]
+        # Bound each JSON chunk well below a full prediction frame. The TCP
+        # writer still accounts actual encoding and disconnects on overflow.
+        step = max(1, 256*1024 // max(1, 8+len(ids)*48))
+        base = {k: v for k, v in packet.items() if k not in {key, "preview_token"}}
+        while left < len(times):
+            right = min(len(times), left+step)
+            chunk = trajectory_lists({**value, "times_s": times[left:right],
+                "_trajectory": (ids, required, states[left:right]), "complete": False,
+                "coverage_start_s": times[left], "coverage_end_s": times[right-1]})
+            chunk.pop("start_index", None)
+            outgoing = {**base, "progress": True, key: chunk, "trajectory": {
+                "schema": CHUNK_SCHEMA, "job_id": command["request_id"], "generation": job.request["snapshot_id"],
+                "sequence": job.wire_sequence, "kind": "chunk", "start_index": job.wire_count,
+                "body_ids": ids, "required_ids": required, "coverage": [times[left], times[right-1]]}}
+            job.wire_count += right-left
+            job.wire_sequence += 1
+            left = right
+            yield outgoing
+        if not completed.get("progress"):
+            metadata = {k: v for k, v in value.items() if k not in {"_trajectory", "times_s", "start_index"}}
+            yield {**packet, key: metadata, "trajectory": {
+                "schema": CHUNK_SCHEMA, "job_id": command["request_id"], "generation": job.request["snapshot_id"],
+                "sequence": job.wire_sequence, "kind": "final", "body_ids": ids, "required_ids": required,
+                "total_points": len(times), "coverage": [times[0], times[-1]]}}
+
+    def _abandon(self, command: dict, code: str, error: str) -> dict:
+        """Close the active wire generation with one terminal failure."""
+        self.delivery = None
+        if self.pending and self.pending[1]["request_id"] == command["request_id"]:
+            self.pending[0].close()
+            self.pending = None
+        packet = self._packet(command, ok=False, code=code, error=error)
+        self._remember(command, packet)
+        return packet
 
     def poll(self) -> list[dict]:
         result, self.outbox = self.outbox, []
-        if self.pending:
+        if self.pending and self.delivery is None:
             job, command, context = self.pending
             completed = job.poll()
             if completed is not None:
@@ -284,9 +352,6 @@ class ManeuverService:
                     job.close()
                     self.pending = None
                     progress = False
-                for key in ("preview", "reference"):
-                    if key in completed:
-                        completed[key] = trajectory_lists(completed[key])
                 packet = self._packet(command, snapshot_id=job.request["snapshot_id"], **completed)
                 if (completed["ok"] and not progress and command["command"] == "maneuver.preview"
                         and job.request["purpose"] == "confirm" and completed["preview"].get("complete")):
@@ -297,9 +362,36 @@ class ManeuverService:
                     packet.update(preview_token=token, effective_time_s=command["effective_time_s"],
                                   plan_id=command["plan"]["id"], revision=command["plan"]["revision"])
                 if not progress:
-                    self._remember(command, packet)
-                result.append(packet)
-        if not self.pending and (self.waiting_preview or self.waiting_reference):
+                    stored = {**packet}
+                    for key in ("preview", "reference"):
+                        if key in stored:
+                            stored[key] = trajectory_lists(stored[key])
+                    self._remember(command, stored)
+                else:
+                    stored = packet
+                if command.get("progress_protocol") == CHUNK_SCHEMA:
+                    self.delivery = (self._deliver(packet, completed, job, command), command, context)
+                elif not progress:
+                    result.append(stored)
+        if self.delivery is not None:
+            chunks, command, context = self.delivery
+            if context != self.context_revision:
+                # A superseded scene must not keep flooding the stream.
+                result.append(self._abandon(command, "stale_preview", "Scene or control context changed during preview"))
+            else:
+                # A finite publishing opportunity keeps large final suffixes
+                # from flooding TCP before its writer has run. Controls are
+                # polled by the streamer between these opportunities.
+                for _ in range(4):
+                    try:
+                        result.append(next(chunks))
+                    except StopIteration:
+                        self.delivery = None
+                        break
+                    except (ValueError, KeyError, TypeError) as exc:
+                        result.append(self._abandon(command, "prediction_delivery_incomplete", str(exc)))
+                        break
+        if not self.pending and self.delivery is None and (self.waiting_preview or self.waiting_reference):
             if self.waiting_preview:
                 snapshot, request, command, context = self.waiting_preview
                 self.waiting_preview = None
@@ -308,7 +400,13 @@ class ManeuverService:
                 snapshot, request, command, context = self.waiting_reference
                 self.waiting_reference = None
             if context == self.context_revision:
-                self._start_prediction(snapshot, request, command, context)
+                try:
+                    self._start_prediction(snapshot, request, command, context)
+                except (OSError, ValueError, RuntimeError) as exc:
+                    # Never raise into the authoritative loop; the request fails.
+                    packet = self._packet(command, ok=False, code="prediction_failed", error=str(exc))
+                    self._remember(command, packet)
+                    result.append(packet)
             else:
                 packet = self._packet(command, ok=False, code="stale_preview", error="Reference context changed")
                 self._remember(command, packet)
@@ -316,12 +414,15 @@ class ManeuverService:
         flight = self.get_flight()
         if flight and flight.events:
             for event in flight.events:
-                result.append({"type": "maneuver_event", "stream_instance_id": self.instance_id, **event})
+                self.event_sequence += 1
+                result.append({"type": "maneuver_event", "stream_instance_id": self.instance_id,
+                               "event_sequence": self.event_sequence, **event})
             flight.events.clear()
             result.append(self.state_packet())
         return result
 
     def close(self, *, wait: bool = False) -> None:
+        self.delivery = None
         self.waiting_reference = None
         self.waiting_preview = None
         if self.pending:

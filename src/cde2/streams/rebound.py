@@ -37,6 +37,7 @@ from cde2.runtime.timing import (
     runtime_seek_packet,
 )
 from cde2.runtime.time_basis import time_basis_from_metadata, utcgregorian_at
+from cde2.runtime.delivery import TCPSink
 from cde2.runtime.paths import runtime_paths
 from cde2.maneuvers.future import ManeuverFuture
 from cde2.streams.native_maneuvers import attach_rebound, refresh_rebound
@@ -143,75 +144,6 @@ class FileSink(Sink):
         self._file.close()
 
 
-class TCPSink(Sink):
-    """TCP 输出 Sink。建立 TCP 连接到远程接收端，以流方式发送 JSONL。"""
-
-    def __init__(self, host: str, port: int):
-        self._socket = socket.create_connection((host, port))
-        self._commands: queue.Queue[dict[str, Any]] = queue.Queue()
-        self._closed = False
-        self._reader = threading.Thread(target=self._read_commands, daemon=True)
-        self._reader.start()
-
-    def write(self, packet: dict[str, Any]) -> None:
-        # JSONL 格式：每行一个 JSON + 换行符
-        payload = json.dumps(packet, separators=(",", ":")).encode("utf-8") + b"\n"
-        self._socket.sendall(payload)
-
-    def write_future(self, packet: dict[str, Any] | bytes, args: argparse.Namespace) -> None:
-        if isinstance(packet, bytes):
-            self._socket.sendall(binary_envelope(packet))
-            return
-        payload = maybe_encode_future_packet(
-            packet,
-            mode=getattr(args, "mode", "tcp"),
-            future_wire_format=getattr(args, "future_wire_format", "auto"),
-        )
-        if payload is None:
-            self.write(packet)
-            return
-        self._socket.sendall(binary_envelope(payload))
-
-    def _read_commands(self) -> None:
-        buf = bytearray()
-        while not self._closed:
-            try:
-                data = self._socket.recv(4096)
-            except OSError:
-                break
-            if not data:
-                break
-            buf.extend(data)
-            while True:
-                newline = buf.find(b"\n")
-                if newline < 0:
-                    break
-                line = bytes(buf[:newline])
-                del buf[:newline + 1]
-                try:
-                    packet = json.loads(line.decode("utf-8", errors="replace"))
-                except json.JSONDecodeError:
-                    continue
-                if isinstance(packet, dict):
-                    self._commands.put(packet)
-
-    def pop_commands(self) -> list[dict[str, Any]]:
-        out: list[dict[str, Any]] = []
-        while True:
-            try:
-                out.append(self._commands.get_nowait())
-            except queue.Empty:
-                return out
-
-    def close(self) -> None:
-        self._closed = True
-        try:
-            self._socket.shutdown(socket.SHUT_RDWR)
-        except OSError:
-            pass
-        self._socket.close()
-
-
 class UDPSink(Sink):
     """UDP 输出 Sink。通过 UDP 数据报发送，适合低延迟但不可靠传输的场景。"""
 
@@ -239,7 +171,7 @@ def make_sink(args: argparse.Namespace) -> Sink:
     if args.mode == "file":
         return FileSink(Path(args.output))
     if args.mode == "tcp":
-        return TCPSink(args.host, args.port)
+        return TCPSink(args.host, args.port, display=getattr(args, "tcp_delivery", "reliable") == "display")
     if args.mode == "udp":
         return UDPSink(args.host, args.port)
     raise ValueError(f"Unknown sink mode: {args.mode}")
@@ -475,6 +407,7 @@ def create_packet(sim: Any, args: argparse.Namespace) -> dict[str, Any]:
     每个粒子映射为一个球体形状的 kinematic 刚体。
     默认不包含粒子0（中心恒星），除非 --include-static-source 为真。
     """
+    args._metadata_revision = getattr(args, "_metadata_revision", 0)+1
     bodies = []
     for i, p in enumerate(sim.particles):
         # 默认跳过中心质量（索引0），除非用户显式要求包含
@@ -499,6 +432,7 @@ def create_packet(sim: Any, args: argparse.Namespace) -> dict[str, Any]:
         )
     packet = {
         "type": "create_bodies",
+        "metadata_revision": args._metadata_revision,
         "schema": SCHEMA,
         "G": float(sim.G) * float(args.position_scale or 1.0) ** 3,
         "position_scale": args.position_scale,
@@ -521,6 +455,11 @@ def body_state(index: int, particle: Any, args: argparse.Namespace) -> dict[str,
     rotation 固定为单位四元数（无旋转），angular_velocity 固定为零。
     """
     scale = args.position_scale
+    if getattr(args, "tcp_delivery", "reliable") == "display":
+        return {"body_id": particle_name(index, particle, args), "source_index": index,
+                "position": [float(particle.x)*scale, float(particle.y)*scale, float(particle.z)*scale],
+                "linear_velocity": [float(particle.vx)*scale, float(particle.vy)*scale, float(particle.vz)*scale],
+                "mass": float(particle.m)}
     meta = body_metadata(args, index)
     radius = (metadata_radius(args, index) or particle_radius(particle, args.default_radius)) * args.radius_scale
     return {
@@ -550,6 +489,7 @@ def snapshot_packet(sim: Any, args: argparse.Namespace) -> dict[str, Any]:
         bodies.append(body_state(i, p, args))
     return {
         "type": "snapshot",
+        "metadata_revision": getattr(args, "_metadata_revision", 0),
         "schema": SCHEMA,
         "time": float(sim.t),                        # 当前仿真时间
         "bodies": bodies,
@@ -1086,6 +1026,10 @@ def run(args: argparse.Namespace) -> None:
     pacer.reset(float(sim.t), timing_snapshot)
 
     with make_sink(args) as sink:
+        if isinstance(sink, TCPSink):
+            sink.set_baseline(lambda: [
+                {**create_packet(sim, args), **maneuver_service.capabilities()},
+                snapshot_packet(sim, args), maneuver_service.state_packet(), timing.snapshot().packet(ok=True)])
         def apply_timing_status(packet: dict[str, Any]) -> bool:
             sink.write(packet)
             if not packet.get("ok"):
@@ -1230,6 +1174,7 @@ def run(args: argparse.Namespace) -> None:
                     if future_worker is not None and future_worker.request(sim, args):
                         next_future_t = float(sim.t) + future_every
                 if visual_changed and not topology_changed:
+                    sink.write({**create_packet(sim, args), **maneuver_service.capabilities()})
                     sink.write(snapshot_packet(sim, args))
 
                 timing_snapshot = timing.snapshot()
@@ -1265,6 +1210,7 @@ def run(args: argparse.Namespace) -> None:
                     if future_worker is not None and future_worker.request(sim, args):
                         next_future_t = float(sim.t) + future_every
                 if visual_changed and not topology_changed:
+                    sink.write({**create_packet(sim, args), **maneuver_service.capabilities()})
                     sink.write(snapshot_packet(sim, args))
                 if future_worker is not None:
                     packet = future_worker.pop_ready()
@@ -1332,6 +1278,7 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--future-priority-indices", default="", help="Comma-separated source indices that should keep requested future sample density before background bodies.")
     parser.add_argument("--future-workers", type=int, default=1, help="Accepted for launcher parity; native REBOUND future prediction uses one simulation copy.")
     parser.add_argument("--future-wire-format", choices=("auto", "json", "binary"), default="json", help="Wire format for future_trails on TCP.")
+    parser.add_argument("--tcp-delivery", choices=("reliable", "display"), default="reliable", help="Display permits bounded telemetry coalescing and reconnect; reliable never drops physical samples.")
     parser.add_argument("--future-backend", choices=("native",), default="native")
     parser.add_argument("--input-units", choices=("auto", "cm", "m", "km"), default="auto", help="Physical source units; metadata wins and conflicts are rejected.")
     # --- 输出模式 ---

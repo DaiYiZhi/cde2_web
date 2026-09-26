@@ -73,7 +73,7 @@ function thrust(value:number):void{if(!s.value || !Number.isFinite(value) || val
 function append():void{const end=Math.max(0,...m.value.plan.segments.map(segment=>segment.start_s+segment.duration_s));void run({op:'add',time:m.value.effectiveTimeS+end+60,kind:m.value.placementKind});}
 </script>
 <style scoped>
-.maneuver-node-card{position:absolute;right:10px;top:56px;z-index:5;width:288px;max-width:46%;max-height:calc(100% - 96px);overflow:auto;padding:12px;border-radius:16px;font-size:11px;}
+.maneuver-node-card{position:absolute;right:10px;top:56px;z-index:5;width:288px;max-width:46%;max-height:max(240px, calc(100% - 96px));overflow:auto;padding:12px;border-radius:16px;font-size:11px;}
 /* The card scrolls, so its rim is an inset shadow rather than the shared ::after ring. */
 .maneuver-node-card.glass-surface::after{display:none;}.maneuver-node-card.glass-surface{box-shadow:var(--glass-shadow),inset 0 1px 0 var(--glass-highlight),inset 0 0 0 1px var(--glass-rim-lo);}
 .node-list{list-style:none;padding:0;margin:8px 0;max-height:112px;overflow:auto;}.node-list button{display:flex;justify-content:space-between;gap:6px;width:100%;margin:2px 0;text-align:left;}.node-list button[aria-pressed=true]{border-color:var(--accent);background:var(--cde-control-active);}.burn-curve{margin:8px 0;}.burn-curve summary{cursor:pointer;margin-bottom:6px;}

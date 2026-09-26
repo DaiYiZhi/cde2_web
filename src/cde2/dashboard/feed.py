@@ -41,6 +41,7 @@ class StreamCommandChannel:
             "reference_body_id", "view_reference_body_id", "before_segment_id",
             "purpose", "edit_revision", "selected_node_id", "prediction_request_id",
             "selected_segment_id", "work_budget_ms",
+            "progress_protocol", "target_request_id",
             "future_horizon",
             "future_samples",
             "future_every",
@@ -137,7 +138,7 @@ def convert_create_bodies(packet: dict) -> dict:
         init["radius_scale"] = packet.get("radius_scale")
     if isinstance(packet.get("time_basis"), dict):
         init["time_basis"] = packet["time_basis"]
-    for key in ("stream_instance_id", "context_revision", "maneuver_capabilities"):
+    for key in ("stream_instance_id", "context_revision", "maneuver_capabilities", "metadata_revision", "event_sequence"):
         if key in packet:
             init[key] = packet[key]
     return init
@@ -275,11 +276,15 @@ def _read_exact(sock: socket.socket, size: int, initial: bytes = b"") -> tuple[b
 def _read_jsonl_socket(sock: socket.socket, broadcast: Callable[[dict | bytes], None]) -> None:
     """Read newline-delimited CDE2 JSON packets from a connected socket."""
     buf = bytearray()
+    metadata_revision = None
+    announced = False
     while True:
         data = sock.recv(65536)
         if not data:
             break
         buf.extend(data)
+        if len(buf) > 16*1024*1024:
+            raise ValueError("Stream frame exceeds delivery budget")
         while True:
             newline = buf.find(b"\n")
             if newline < 0:
@@ -288,6 +293,8 @@ def _read_jsonl_socket(sock: socket.socket, broadcast: Callable[[dict | bytes], 
             del buf[:newline + 1]
             payload_size = binary_payload_length(line)
             if payload_size is not None:
+                if not 0 <= payload_size <= 16*1024*1024:
+                    raise ValueError("Binary frame exceeds delivery budget")
                 initial = bytes(buf[:payload_size])
                 del buf[:min(len(buf), payload_size)]
                 result = _read_exact(sock, payload_size, initial)
@@ -304,7 +311,17 @@ def _read_jsonl_socket(sock: socket.socket, broadcast: Callable[[dict | bytes], 
             packet = parse_jsonl_line(text)
             if packet is None:
                 continue
+            if packet.get("type") == "create_bodies":
+                metadata_revision = packet.get("metadata_revision")
+            elif packet.get("type") == "snapshot" and packet.get("metadata_revision") != metadata_revision:
+                raise ValueError("Telemetry metadata baseline is missing")
             dispatch_packet(packet, broadcast)
+            if packet.get("type") == "create_bodies" and not announced:
+                # The first baseline of a connection is the reconnect cut;
+                # later topology updates are not new delivery sessions.
+                announced = True
+                broadcast({"type": "stream_delivery", "connected": True,
+                           "stream_instance_id": packet.get("stream_instance_id")})
 
 
 def tcp_client(
@@ -330,6 +347,7 @@ def tcp_client(
         if command_channel is not None:
             command_channel.detach(sock)
         sock.close()
+        broadcast({"type": "stream_delivery", "connected": False})
         print("[dashboard] disconnected")
 
 
@@ -362,6 +380,7 @@ def tcp_server(
             finally:
                 if command_channel is not None:
                     command_channel.detach(client)
+                broadcast({"type": "stream_delivery", "connected": False})
                 print(f"[dashboard] CDE2 stream disconnected: {peer}")
     except KeyboardInterrupt:
         pass

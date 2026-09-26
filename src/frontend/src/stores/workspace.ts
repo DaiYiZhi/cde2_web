@@ -35,6 +35,18 @@ import type {
 } from "../types/dashboard";
 import { isRecord, plainClone, sameBodyIndex } from "../types/dashboard";
 import { maneuverOwnerId, maneuverSessionId } from "../domain/maneuverSession";
+import {
+  DEFAULT_SNAP_SIZE,
+  isLayoutMode,
+  normalizeSnapSize,
+  normalizeWindowLayout,
+  type LayoutMode,
+  type WindowRect,
+} from "../domain/windowLayout";
+
+const LAYOUT_MODE_STORAGE_KEY = "cde2.layoutMode";
+const SNAP_SIZE_STORAGE_KEY = "cde2.snapSize";
+const WINDOW_LAYOUT_STORAGE_KEY = "cde2.windowLayout.v1";
 
 const SYNC_THROTTLE_MS = 80;
 const SNAPSHOT_WAIT_MS = 1_500;
@@ -99,6 +111,10 @@ export const useWorkspaceStore = defineStore("workspace", () => {
   const sortAscending = ref(true);
   const groupCollapsed = ref<Record<string, boolean>>({});
   const panelLayout = ref<PanelLayoutNode[]>(defaultLayout());
+  const layoutMode = ref<LayoutMode>("tiles");
+  const snapSize = ref(DEFAULT_SNAP_SIZE);
+  // null until the user first enters window mode; then derived from the tiles.
+  const windowLayout = ref<WindowRect[] | null>(null);
   const cameraState = shallowRef<CameraState | null>(null);
   const isViewerWindow = new URLSearchParams(window.location.search).get("viewer") === "1";
 
@@ -198,6 +214,17 @@ export const useWorkspaceStore = defineStore("workspace", () => {
         setPanelLayout(JSON.parse(savedLayout));
       } catch {
         panelLayout.value = defaultLayout();
+      }
+    }
+    const savedMode = localStorage.getItem(LAYOUT_MODE_STORAGE_KEY);
+    if (isLayoutMode(savedMode)) layoutMode.value = savedMode;
+    snapSize.value = normalizeSnapSize(localStorage.getItem(SNAP_SIZE_STORAGE_KEY) ?? DEFAULT_SNAP_SIZE);
+    const savedWindows = localStorage.getItem(WINDOW_LAYOUT_STORAGE_KEY);
+    if (savedWindows) {
+      try {
+        windowLayout.value = normalizeWindowLayout(JSON.parse(savedWindows), PANEL_MANIFEST.map((panel) => panel.id));
+      } catch {
+        windowLayout.value = null;
       }
     }
   }
@@ -376,6 +403,29 @@ export const useWorkspaceStore = defineStore("workspace", () => {
   function setPanelLayout(value: unknown): void {
     panelLayout.value = normalizeLayout(value);
     localStorage.setItem(PANEL_LAYOUT_STORAGE_KEY, JSON.stringify(panelLayout.value));
+  }
+
+  function setLayoutMode(mode: LayoutMode): void {
+    if (!isLayoutMode(mode)) return;
+    layoutMode.value = mode;
+    localStorage.setItem(LAYOUT_MODE_STORAGE_KEY, mode);
+  }
+
+  function setSnapSize(size: number): void {
+    snapSize.value = normalizeSnapSize(size);
+    localStorage.setItem(SNAP_SIZE_STORAGE_KEY, String(snapSize.value));
+  }
+
+  /** Stores the floating windows; array order is the stacking order (last is frontmost). */
+  function setWindowLayout(value: unknown): void {
+    windowLayout.value = normalizeWindowLayout(value, PANEL_MANIFEST.map((panel) => panel.id));
+    if (windowLayout.value) localStorage.setItem(WINDOW_LAYOUT_STORAGE_KEY, JSON.stringify(windowLayout.value));
+    else localStorage.removeItem(WINDOW_LAYOUT_STORAGE_KEY);
+  }
+
+  function resetWindowLayout(): void {
+    windowLayout.value = null;
+    localStorage.removeItem(WINDOW_LAYOUT_STORAGE_KEY);
   }
 
   function resetPanelLayout(): void {
@@ -593,6 +643,9 @@ export const useWorkspaceStore = defineStore("workspace", () => {
     sortAscending,
     groupCollapsed,
     panelLayout,
+    layoutMode,
+    snapSize,
+    windowLayout,
     cameraState,
     isViewerWindow,
     selectedTimeSeconds,
@@ -622,6 +675,10 @@ export const useWorkspaceStore = defineStore("workspace", () => {
     sendFutureSettings,
     setPanelLayout,
     resetPanelLayout,
+    setLayoutMode,
+    setSnapSize,
+    setWindowLayout,
+    resetWindowLayout,
     setCameraState,
     initializeSync,
     broadcastSettings,

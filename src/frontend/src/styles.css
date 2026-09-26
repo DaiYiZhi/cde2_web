@@ -140,7 +140,7 @@ input[type="checkbox"] {
 }
 
 .dashboard-toolbar.glass-chrome {
-  box-shadow: var(--glass-shadow), inset 0 1px 0 var(--glass-highlight), inset 0 0 0 1px var(--glass-rim-lo);
+  box-shadow: var(--glass-shadow), var(--glass-liquid-edge);
 }
 
 .toolbar-brand-lane,
@@ -426,13 +426,21 @@ input[type="checkbox"] {
   container-type: inline-size;
 }
 
-/* Tiles floating over the scene are dense glass; panels nested in other glass stay flat. */
-.grid-stack-item-content > .panel {
+/* Panels floating over the scene (tiles or windows) are glass; panels nested in other glass stay flat. */
+.grid-stack-item-content > .panel,
+.floating-window > .panel {
   border-color: var(--glass-border);
   background: linear-gradient(180deg, var(--glass-sheen), transparent 38%), var(--glass-tint-strong);
-  box-shadow: var(--glass-shadow), inset 0 1px 0 var(--glass-highlight), inset 0 0 0 1px var(--glass-rim-lo);
-  -webkit-backdrop-filter: var(--glass-filter-dense);
-  backdrop-filter: var(--glass-filter-dense);
+  box-shadow: var(--glass-shadow), var(--glass-liquid-edge);
+  text-shadow: var(--glass-text-shadow);
+  -webkit-backdrop-filter: var(--glass-filter-dense) var(--glass-lens, );
+  backdrop-filter: var(--glass-filter-dense) var(--glass-lens, );
+}
+
+/* Inputs and controls on clear glass need their own soft fill to stay legible. */
+.grid-stack-item-content > .panel :is(input, select, button),
+.floating-window > .panel :is(input, select, button) {
+  text-shadow: none;
 }
 
 .panel-header {
@@ -1127,4 +1135,129 @@ dialog::backdrop {
     animation-duration: 0.01ms !important;
     animation-iteration-count: 1 !important;
   }
+}
+
+/* Window mode: freely stacked glass windows snapped to a workspace grid. */
+.window-workspace {
+  position: relative;
+  width: 100%;
+  height: 100%;
+  min-width: 0;
+  min-height: 0;
+  overflow: hidden;
+}
+
+/* The snap grid appears only while a window is being moved or resized. */
+.window-workspace::before {
+  position: absolute;
+  inset: 0;
+  background-image:
+    linear-gradient(to right, var(--cde-line) 1px, transparent 1px),
+    linear-gradient(to bottom, var(--cde-line) 1px, transparent 1px);
+  background-size: var(--snap-size) var(--snap-size);
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 140ms;
+  content: "";
+}
+
+.window-workspace.shows-grid::before {
+  opacity: 0.55;
+}
+
+.window-workspace.is-arranging {
+  cursor: grabbing;
+  user-select: none;
+}
+
+.window-workspace.is-arranging .floating-window {
+  transition: none;
+}
+
+.floating-window {
+  position: absolute;
+  min-width: 0;
+  min-height: 0;
+  pointer-events: auto;
+  container-type: size;
+  transition: left 90ms ease-out, top 90ms ease-out, width 90ms ease-out, height 90ms ease-out;
+}
+
+.floating-window > .panel {
+  box-shadow: var(--glass-shadow), var(--glass-liquid-edge);
+}
+
+.floating-window.is-active > .panel {
+  border-color: var(--glass-rim-lo);
+  box-shadow: var(--cde-shadow-pop), var(--glass-liquid-edge), 0 0 0 1px var(--cde-accent-soft);
+}
+
+.floating-window .panel-header {
+  cursor: grab;
+}
+
+.window-workspace.is-arranging .panel-header {
+  cursor: grabbing;
+}
+
+.floating-window.is-maximized .window-resize {
+  display: none;
+}
+
+.window-resize {
+  position: absolute;
+  z-index: 3;
+  touch-action: none;
+}
+
+.window-resize--n, .window-resize--s { right: 12px; left: 12px; height: 8px; cursor: ns-resize; }
+.window-resize--e, .window-resize--w { top: 12px; bottom: 12px; width: 8px; cursor: ew-resize; }
+.window-resize--n { top: -4px; }
+.window-resize--s { bottom: -4px; }
+.window-resize--e { right: -4px; }
+.window-resize--w { left: -4px; }
+.window-resize--ne, .window-resize--nw, .window-resize--se, .window-resize--sw { width: 16px; height: 16px; }
+.window-resize--ne { top: -4px; right: -4px; cursor: nesw-resize; }
+.window-resize--sw { bottom: -4px; left: -4px; cursor: nesw-resize; }
+.window-resize--nw { top: -4px; left: -4px; cursor: nwse-resize; }
+.window-resize--se { right: -4px; bottom: -4px; cursor: nwse-resize; }
+
+@media (prefers-reduced-motion: reduce) {
+  .floating-window { transition: none; }
+}
+
+/* Layout options inside the Glass popover (rendered in <body>). */
+.layout-settings {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  align-items: center;
+  gap: 8px 10px;
+  padding-top: 10px;
+  border-top: 1px solid var(--cde-line-soft);
+}
+
+.layout-settings__label,
+.layout-settings__snap > span {
+  color: var(--cde-muted);
+}
+
+.layout-settings .segmented-control {
+  justify-self: end;
+}
+
+.layout-settings__snap {
+  display: contents;
+}
+
+.layout-settings__snap select {
+  justify-self: end;
+  width: 96px;
+}
+
+.layout-settings__hint {
+  grid-column: 1 / -1;
+  margin: 0;
+  color: var(--cde-muted);
+  font-size: 11px;
+  line-height: 1.45;
 }

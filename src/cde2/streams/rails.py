@@ -36,6 +36,7 @@ from cde2.runtime.timing import (
     runtime_seek_packet,
 )
 from cde2.runtime.time_basis import time_basis_from_metadata
+from cde2.runtime.delivery import TCPSink
 from cde2.runtime.paths import runtime_paths
 
 
@@ -186,71 +187,6 @@ class FileSink(Sink):
         self._file.close()
 
 
-class TCPSink(Sink):
-    def __init__(self, host: str, port: int) -> None:
-        self._socket = socket.create_connection((host, port))
-        self._commands: queue.Queue[dict[str, Any]] = queue.Queue()
-        self._closed = False
-        self._reader = threading.Thread(target=self._read_commands, daemon=True)
-        self._reader.start()
-
-    def write(self, packet: dict[str, Any]) -> None:
-        self._socket.sendall(json.dumps(packet, separators=(",", ":")).encode("utf-8") + b"\n")
-
-    def write_future(self, packet: dict[str, Any] | bytes, args: argparse.Namespace) -> None:
-        if isinstance(packet, bytes):
-            self._socket.sendall(binary_envelope(packet))
-            return
-        payload = maybe_encode_future_packet(
-            packet,
-            mode=getattr(args, "mode", "tcp"),
-            future_wire_format=getattr(args, "future_wire_format", "auto"),
-        )
-        if payload is None:
-            self.write(packet)
-            return
-        self._socket.sendall(binary_envelope(payload))
-
-    def _read_commands(self) -> None:
-        buf = bytearray()
-        while not self._closed:
-            try:
-                data = self._socket.recv(4096)
-            except OSError:
-                break
-            if not data:
-                break
-            buf.extend(data)
-            while True:
-                newline = buf.find(b"\n")
-                if newline < 0:
-                    break
-                line = bytes(buf[:newline])
-                del buf[:newline + 1]
-                try:
-                    packet = json.loads(line.decode("utf-8", errors="replace"))
-                except json.JSONDecodeError:
-                    continue
-                if isinstance(packet, dict):
-                    self._commands.put(packet)
-
-    def pop_commands(self) -> list[dict[str, Any]]:
-        out: list[dict[str, Any]] = []
-        while True:
-            try:
-                out.append(self._commands.get_nowait())
-            except queue.Empty:
-                return out
-
-    def close(self) -> None:
-        self._closed = True
-        try:
-            self._socket.shutdown(socket.SHUT_RDWR)
-        except OSError:
-            pass
-        self._socket.close()
-
-
 class UDPSink(Sink):
     def __init__(self, host: str, port: int) -> None:
         self._socket = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
@@ -272,7 +208,7 @@ def make_sink(args: argparse.Namespace) -> Sink:
     if args.mode == "file":
         return FileSink(Path(args.output))
     if args.mode == "tcp":
-        return TCPSink(args.host, args.port)
+        return TCPSink(args.host, args.port, display=getattr(args, "tcp_delivery", "reliable") == "display")
     if args.mode == "udp":
         return UDPSink(args.host, args.port)
     raise ValueError(args.mode)
@@ -638,6 +574,7 @@ def advance_dynamic_bodies(
 
 
 def create_packet(table: RailTable, args: argparse.Namespace, dynamic_bodies: list[dict[str, Any]] | None = None) -> dict[str, Any]:
+    args._metadata_revision = getattr(args, "_metadata_revision", 0)+1
     bodies = []
     for i, body in enumerate(table.bodies):
         radius = float(body.get("radius", args.default_radius)) * args.radius_scale
@@ -682,6 +619,7 @@ def create_packet(table: RailTable, args: argparse.Namespace, dynamic_bodies: li
         )
     packet = {
         "type": "create_bodies",
+        "metadata_revision": args._metadata_revision,
         "schema": SCHEMA,
         "G": scaled_gravity_constant(table, args),
         "units": table.header.get("units", {}),
@@ -706,6 +644,11 @@ def snapshot_packet(
     bodies = []
     for i, state in enumerate(states):
         meta = table.bodies[i]
+        if getattr(args, "tcp_delivery", "reliable") == "display":
+            bodies.append({"body_id": meta.get("body_id", f"rail_{i}"), "source_index": i,
+                "position": [v*scale for v in state[:3]], "linear_velocity": [v*scale for v in state[3:]],
+                "mass": float(meta.get("mass_kg", 0.0))})
+            continue
         radius = float(meta.get("radius", args.default_radius)) * args.radius_scale
         tags = {
             "group": meta.get("group", "unknown"),
@@ -731,6 +674,11 @@ def snapshot_packet(
         )
     for body in dynamic_bodies or []:
         state = dynamic_state_at(body, t)
+        if getattr(args, "tcp_delivery", "reliable") == "display":
+            bodies.append({"body_id": body.get("body_id", f"dynamic_{body['source_index']}"),
+                "source_index": int(body["source_index"]), "position": [v*scale for v in state[:3]],
+                "linear_velocity": [v*scale for v in state[3:]], "mass": 0.0})
+            continue
         bodies.append(
             {
                 "body_id": body.get("body_id", f"dynamic_{body['source_index']}"),
@@ -749,7 +697,8 @@ def snapshot_packet(
                 "tags": body.get("tags", {}),
             }
         )
-    return {"type": "snapshot", "schema": SCHEMA, "time": t, "bodies": bodies}
+    return {"type": "snapshot", "schema": SCHEMA, "time": t, "bodies": bodies,
+            "metadata_revision": getattr(args, "_metadata_revision", 0)}
 
 
 def capped_future_samples(requested: int, body_count: int, max_points: int) -> int:
@@ -1562,6 +1511,11 @@ def run(args: argparse.Namespace) -> None:
         args._maneuver_service = maneuver_service
         dynamic_runtime = RailDrivenReboundRuntime(table, args, dynamic_bodies, 0.0) if dynamic_backend(args) == "rebound" else None
         with make_sink(args) as sink:
+            if isinstance(sink, TCPSink):
+                sink.set_baseline(lambda: [
+                    {**create_packet(table, args, dynamic_bodies), **maneuver_service.capabilities()},
+                    snapshot_packet(table, table.sample(t), t, args, dynamic_bodies),
+                    maneuver_service.state_packet(), timing.snapshot().packet(ok=True)])
             def apply_timing_status(packet: dict[str, Any]) -> bool:
                 nonlocal dt_out
                 sink.write(packet)
@@ -1801,6 +1755,7 @@ def run(args: argparse.Namespace) -> None:
 
 def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Stream CDE2TRK1 rails as dashboard/Jolt JSONL.")
+    parser.add_argument("--tcp-delivery", choices=("reliable", "display"), default="reliable")
     parser.add_argument("--input", default=str(DEFAULT_INPUT), help="CDE2TRK1 rail cache.")
     parser.add_argument("--t-end", type=float, help="End time in rail seconds; default uses rail duration.")
     parser.add_argument("--dt-out", type=float, help="Output interval in rail seconds; default uses rail sample dt.")

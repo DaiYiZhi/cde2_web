@@ -348,12 +348,13 @@ def test_worker_mailbox_coalesces_progress_without_losing_terminal_or_next_reque
     incoming = queue.Queue()
     received = threading.Event()
     class Receiver:
-        def recv(self):
+        def recv_bytes(self, maxlength):
+            import pickle
             received.set()
             value = incoming.get()
             if value is None:
                 raise EOFError
-            return value
+            return pickle.dumps(value)
     mailbox = _ResultMailbox(Receiver())
     try:
         assert received.wait(1)

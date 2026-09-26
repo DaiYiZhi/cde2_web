@@ -10,11 +10,16 @@
   --radius-control: 9px;
   --radius-chip: 6px;
   --radius-pill: 999px;
-  --glass-blur: 22px;
-  --glass-blur-dense: 16px;
-  --glass-saturate: 170%;
-  --glass-filter: blur(var(--glass-blur)) saturate(var(--glass-saturate));
-  --glass-filter-dense: blur(var(--glass-blur-dense)) saturate(var(--glass-saturate));
+  /* User-adjustable (appearance.ts): panel surface opacity 0..1 and blur radius. */
+  --glass-alpha: 0.35;
+  --glass-blur-user: 14px;
+  /* Inline --glass-alpha from appearance.ts would beat [data-transparency] rules, so read this instead. */
+  --glass-alpha-effective: var(--glass-alpha);
+  --glass-blur: calc(var(--glass-blur-user) * 1.4);
+  --glass-blur-dense: var(--glass-blur-user);
+  --glass-saturate: 180%;
+  --glass-filter: blur(var(--glass-blur)) saturate(var(--glass-saturate)) brightness(1.04);
+  --glass-filter-dense: blur(var(--glass-blur-dense)) saturate(var(--glass-saturate)) brightness(1.04);
   --cde-accent-highlight: rgb(255 255 255 / 22%);
   --cde-starfield-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='640' height='640'%3E%3Cg fill='white'%3E%3Ccircle cx='23' cy='41' r='.7' opacity='.8'/%3E%3Ccircle cx='97' cy='12' r='.5' opacity='.5'/%3E%3Ccircle cx='151' cy='88' r='1.1' opacity='.9'/%3E%3Ccircle cx='212' cy='37' r='.6' opacity='.6'/%3E%3Ccircle cx='287' cy='121' r='.5' opacity='.45'/%3E%3Ccircle cx='334' cy='19' r='.8' opacity='.7'/%3E%3Ccircle cx='401' cy='76' r='.5' opacity='.5'/%3E%3Ccircle cx='458' cy='143' r='1.3' opacity='.85'/%3E%3Ccircle cx='523' cy='54' r='.6' opacity='.55'/%3E%3Ccircle cx='601' cy='109' r='.7' opacity='.7'/%3E%3Ccircle cx='47' cy='176' r='.5' opacity='.5'/%3E%3Ccircle cx='118' cy='231' r='.8' opacity='.75'/%3E%3Ccircle cx='189' cy='198' r='.5' opacity='.4'/%3E%3Ccircle cx='246' cy='263' r='1' opacity='.8'/%3E%3Ccircle cx='312' cy='214' r='.6' opacity='.55'/%3E%3Ccircle cx='377' cy='281' r='.5' opacity='.45'/%3E%3Ccircle cx='436' cy='236' r='.7' opacity='.65'/%3E%3Ccircle cx='497' cy='302' r='.5' opacity='.5'/%3E%3Ccircle cx='566' cy='219' r='1.2' opacity='.9'/%3E%3Ccircle cx='622' cy='274' r='.5' opacity='.45'/%3E%3Ccircle cx='14' cy='318' r='.9' opacity='.75'/%3E%3Ccircle cx='79' cy='371' r='.5' opacity='.5'/%3E%3Ccircle cx='143' cy='344' r='.6' opacity='.6'/%3E%3Ccircle cx='205' cy='412' r='.5' opacity='.4'/%3E%3Ccircle cx='268' cy='357' r='.7' opacity='.7'/%3E%3Ccircle cx='331' cy='429' r='1.1' opacity='.85'/%3E%3Ccircle cx='392' cy='366' r='.5' opacity='.5'/%3E%3Ccircle cx='447' cy='418' r='.6' opacity='.55'/%3E%3Ccircle cx='518' cy='381' r='.5' opacity='.45'/%3E%3Ccircle cx='584' cy='443' r='.8' opacity='.7'/%3E%3Ccircle cx='38' cy='487' r='.5' opacity='.5'/%3E%3Ccircle cx='101' cy='532' r='1' opacity='.8'/%3E%3Ccircle cx='166' cy='476' r='.5' opacity='.45'/%3E%3Ccircle cx='228' cy='548' r='.7' opacity='.65'/%3E%3Ccircle cx='296' cy='503' r='.5' opacity='.5'/%3E%3Ccircle cx='354' cy='571' r='.6' opacity='.6'/%3E%3Ccircle cx='419' cy='522' r='1.2' opacity='.9'/%3E%3Ccircle cx='476' cy='589' r='.5' opacity='.4'/%3E%3Ccircle cx='541' cy='537' r='.7' opacity='.7'/%3E%3Ccircle cx='609' cy='596' r='.5' opacity='.5'/%3E%3Ccircle cx='61' cy='619' r='.6' opacity='.6'/%3E%3Ccircle cx='258' cy='627' r='.5' opacity='.45'/%3E%3Ccircle cx='447' cy='633' r='.8' opacity='.7'/%3E%3C/g%3E%3Cg%3E%3Ccircle cx='182' cy='141' r='.9' fill='rgb(180,205,255)' opacity='.8'/%3E%3Ccircle cx='489' cy='471' r='.9' fill='rgb(255,226,180)' opacity='.75'/%3E%3Ccircle cx='372' cy='168' r='.8' fill='rgb(200,190,255)' opacity='.7'/%3E%3Ccircle cx='86' cy='441' r='.8' fill='rgb(170,230,255)' opacity='.7'/%3E%3C/g%3E%3C/svg%3E");
 }
@@ -57,27 +62,30 @@
   --cde-control-hover: rgb(255 255 255 / 12%);
   --cde-control-active: rgb(110 162 255 / 20%);
   --cde-input: rgb(3 6 14 / 38%);
-  --cde-sticky: #121a2a;
-  --cde-table-head: #172033;
-  --cde-table-group: #0f1624;
+  --cde-sticky: color-mix(in srgb, #121a2a calc(82% + var(--glass-alpha-effective) * 18%), transparent);
+  --cde-table-head: color-mix(in srgb, #172033 calc(82% + var(--glass-alpha-effective) * 18%), transparent);
+  --cde-table-group: color-mix(in srgb, #0f1624 calc(25% + var(--glass-alpha-effective) * 60%), transparent);
   --cde-row-hover: rgb(110 162 255 / 8%);
   --cde-row-selected: rgb(110 162 255 / 17%);
   --cde-badge-bg: rgb(255 255 255 / 6%);
   --cde-badge-line: rgb(255 255 255 / 12%);
   --cde-badge-text: #a9b6cf;
-  --cde-inset: rgb(0 0 0 / 22%);
+  --cde-inset: color-mix(in srgb, rgb(0 0 0) calc(8% + var(--glass-alpha-effective) * 18%), transparent);
   --cde-scrim: rgb(2 4 10 / 55%);
   --cde-scrollbar: rgb(255 255 255 / 18%);
   --cde-shadow-panel: 0 16px 44px rgb(0 0 0 / 38%), 0 2px 6px rgb(0 0 0 / 28%);
   --cde-shadow-pop: 0 22px 60px rgb(0 0 0 / 55%), 0 2px 8px rgb(0 0 0 / 35%);
   --cde-shadow-control: 0 1px 2px rgb(0 0 0 / 30%);
-  --glass-tint: rgb(24 31 50 / 42%);
-  --glass-tint-strong: rgb(15 20 33 / 72%);
-  --glass-sheen: rgb(255 255 255 / 6%);
-  --glass-border: rgb(255 255 255 / 9%);
-  --glass-rim-hi: rgb(255 255 255 / 38%);
-  --glass-rim-lo: rgb(255 255 255 / 10%);
-  --glass-highlight: rgb(255 255 255 / 12%);
+  --glass-base: rgb(14 19 32);
+  --glass-tint: color-mix(in srgb, var(--glass-base) calc(var(--glass-alpha-effective) * 80%), transparent);
+  --glass-tint-strong: color-mix(in srgb, var(--glass-base) calc(var(--glass-alpha-effective) * 100%), transparent);
+  --glass-sheen: rgb(255 255 255 / 7%);
+  --glass-border: rgb(255 255 255 / 12%);
+  --glass-rim-hi: rgb(255 255 255 / 55%);
+  --glass-rim-lo: rgb(255 255 255 / 14%);
+  --glass-highlight: rgb(255 255 255 / 16%);
+  --glass-edge-light: rgb(150 180 255 / 16%);
+  --glass-text-shadow: 0 1px 2px rgb(0 0 0 / 55%);
   --glass-shadow: 0 18px 50px rgb(0 0 0 / 42%), 0 2px 8px rgb(0 0 0 / 30%);
 }
 
@@ -118,35 +126,41 @@
   --cde-control-hover: rgb(255 255 255 / 88%);
   --cde-control-active: rgb(47 111 228 / 13%);
   --cde-input: rgb(255 255 255 / 62%);
-  --cde-sticky: #f5f8fc;
-  --cde-table-head: #edf2f9;
-  --cde-table-group: #f1f5fa;
+  --cde-sticky: color-mix(in srgb, #f5f8fc calc(82% + var(--glass-alpha-effective) * 18%), transparent);
+  --cde-table-head: color-mix(in srgb, #edf2f9 calc(82% + var(--glass-alpha-effective) * 18%), transparent);
+  --cde-table-group: color-mix(in srgb, #f1f5fa calc(25% + var(--glass-alpha-effective) * 60%), transparent);
   --cde-row-hover: rgb(47 111 228 / 6%);
   --cde-row-selected: rgb(47 111 228 / 12%);
   --cde-badge-bg: rgb(255 255 255 / 60%);
   --cde-badge-line: rgb(29 52 94 / 14%);
   --cde-badge-text: #546d92;
-  --cde-inset: rgb(255 255 255 / 45%);
+  --cde-inset: color-mix(in srgb, rgb(255 255 255) calc(15% + var(--glass-alpha-effective) * 40%), transparent);
   --cde-scrim: rgb(28 45 73 / 24%);
   --cde-scrollbar: rgb(29 52 94 / 24%);
   --cde-shadow-panel: 0 14px 38px rgb(35 55 95 / 13%), 0 1px 3px rgb(35 55 95 / 8%);
   --cde-shadow-pop: 0 18px 48px rgb(35 55 95 / 20%), 0 1px 3px rgb(35 55 95 / 10%);
   --cde-shadow-control: 0 1px 2px rgb(35 55 95 / 6%);
-  --glass-tint: rgb(255 255 255 / 46%);
-  --glass-tint-strong: rgb(255 255 255 / 74%);
-  --glass-sheen: rgb(255 255 255 / 55%);
+  --glass-base: rgb(250 252 255);
+  --glass-tint: color-mix(in srgb, var(--glass-base) calc(var(--glass-alpha-effective) * 80%), transparent);
+  --glass-tint-strong: color-mix(in srgb, var(--glass-base) calc(var(--glass-alpha-effective) * 100%), transparent);
+  --glass-sheen: rgb(255 255 255 / 45%);
   --glass-border: rgb(255 255 255 / 70%);
   --glass-rim-hi: rgb(255 255 255 / 100%);
-  --glass-rim-lo: rgb(255 255 255 / 35%);
+  --glass-rim-lo: rgb(255 255 255 / 40%);
   --glass-highlight: rgb(255 255 255 / 90%);
+  --glass-edge-light: rgb(255 255 255 / 55%);
+  --glass-text-shadow: 0 1px 1px rgb(255 255 255 / 70%);
   --glass-shadow: 0 16px 44px rgb(35 55 95 / 14%), 0 1px 3px rgb(35 55 95 / 8%);
 }
 
 /* Solid surfaces: user choice, prefers-reduced-transparency/contrast, or no backdrop-filter support. */
 :root[data-transparency="reduced"] {
+  --glass-alpha-effective: 1;
   --glass-tint: var(--cde-surface);
   --glass-tint-strong: var(--cde-surface);
   --glass-sheen: transparent;
+  --glass-edge-light: transparent;
+  --glass-text-shadow: none;
   --glass-filter: none;
   --glass-filter-dense: none;
   --cde-control: var(--cde-surface-soft);
@@ -192,14 +206,14 @@
   border: 1px solid var(--glass-border);
   background: linear-gradient(180deg, var(--glass-sheen), transparent 42%), var(--glass-tint-strong);
   box-shadow: var(--glass-shadow), inset 0 1px 0 var(--glass-highlight);
-  -webkit-backdrop-filter: var(--glass-filter-dense);
-  backdrop-filter: var(--glass-filter-dense);
+  -webkit-backdrop-filter: var(--glass-filter-dense) var(--glass-lens, );
+  backdrop-filter: var(--glass-filter-dense) var(--glass-lens, );
 }
 
 .glass-chrome {
   background: linear-gradient(180deg, var(--glass-sheen), transparent 55%), var(--glass-tint);
-  -webkit-backdrop-filter: var(--glass-filter);
-  backdrop-filter: var(--glass-filter);
+  -webkit-backdrop-filter: var(--glass-filter) var(--glass-lens, );
+  backdrop-filter: var(--glass-filter) var(--glass-lens, );
 }
 
 /* Specular rim: a 1px gradient ring just inside the border. */
@@ -216,4 +230,23 @@
   -webkit-mask: linear-gradient(#000 0 0) content-box, linear-gradient(#000 0 0);
   -webkit-mask-composite: xor;
   mask-composite: exclude;
+}
+
+/*
+ * Liquid edge: light gathered at the rim of a thick glass slab. Pure inset
+ * shadows, so it also works on surfaces that scroll or clip their content.
+ */
+:root {
+  --glass-liquid-edge:
+    inset 0 1px 0 var(--glass-highlight),
+    inset 1px 0 0 var(--glass-rim-lo),
+    inset 0 -1px 0 var(--glass-rim-lo),
+    inset 0 0 0 1px var(--glass-rim-lo),
+    inset 0 10px 22px -14px var(--glass-edge-light),
+    inset 0 -14px 24px -18px var(--glass-edge-light);
+}
+
+/* Keep text crisp on clear glass over bright orbit lines. */
+.glass-text {
+  text-shadow: var(--glass-text-shadow);
 }

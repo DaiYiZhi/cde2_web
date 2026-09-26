@@ -112,7 +112,7 @@ async def measure(args, epoch, samples):
                     '--mode', 'tcp', '--host', '127.0.0.1', '--port', str(listener.getsockname()[1]),
                     '--t-end', str(args.duration), '--dt-out', str(args.time_scale / args.hz),
                     '--time-scale', str(args.time_scale), '--realtime', '--future-horizon', '0',
-                    '--future-wire-format', args.wire_format,
+                    '--future-wire-format', args.wire_format, '--tcp-delivery', args.tcp_delivery,
                 ], env=env, stdout=subprocess.DEVNULL, stderr=stderr, start_new_session=True)
                 try:
                     connection, _ = await asyncio.to_thread(listener.accept)
@@ -187,7 +187,7 @@ async def measure(args, epoch, samples):
                 'first_t': advancing[0][1] if advancing else None, 'last_t': advancing[-1][1] if advancing else None}
 
     return {'epoch': epoch, 'time_scale': args.time_scale, 'requested_hz': args.hz, 'samples': samples, 'horizon': args.horizon,
-            'wire_format': args.wire_format,
+            'wire_format': args.wire_format, 'tcp_delivery': args.tcp_delivery,
             'max_points': args.max_points, 'raw': intervals(raw_times), 'websocket': intervals(ws_times),
             'ws_packets': dict(ws_packets), 'dispatch_ms': {k: distribution(v) for k, v in dispatch_ms.items()},
             'payload_bytes_max': {k: max(v) for k, v in payload_bytes.items()}, 'failures': failures,
@@ -209,6 +209,8 @@ async def main():
     parser.add_argument('--wire-format', choices=('json', 'auto'), default='auto')
     parser.add_argument('--hz', type=int, choices=(10, 30, 60), default=30)
     parser.add_argument('--repeats', type=int, default=20)
+    parser.add_argument('--tcp-delivery', choices=('reliable', 'display'), default='reliable',
+                        help='Streamer TCP contract; Operator-managed Dashboard chains use display')
     args = parser.parse_args()
     epochs, samples = list(map(float, args.epochs.split(','))), list(map(int, args.samples.split(',')))
     if not all(math.isfinite(v) and v > 0 for v in [args.seconds, args.time_scale, args.horizon]) or args.crafts < 1:

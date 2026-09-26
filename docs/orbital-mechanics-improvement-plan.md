@@ -1,6 +1,6 @@
 # 轨道力学改进计划
 
-状态：P0 输入边界、诊断与冻结基准及 P1 复制与事务已实施，验证记录见 [P0 合同与基线](orbital-mechanics-p0.md)、[P1 实施与验证](orbital-mechanics-p1.md)；P2–P6 尚未实施。日期：2026-09-25。
+状态：P0 输入边界、诊断与冻结基准、P1 复制与事务及 P2 输出交付已实施，验证记录见 [P0 合同与基线](orbital-mechanics-p0.md)、[P1 实施与验证](orbital-mechanics-p1.md)、[P2 实施与验证](orbital-mechanics-p2.md)；P3–P6 尚未实施。日期：2026-09-26。
 
 本计划针对当前工作树的轨道预测慢、仿真时间推进慢，以及相关的数据复制、传输和显示采样耦合。它接续现有原生 IAS15 实现，不替代已经完成的 [原生性能迁移计划](native-performance-plan.md)，也不把历史基准当作当前性能测量。实施前须固定当前代码与数据身份，再建立基线。
 
@@ -252,4 +252,4 @@ IAS15 继续使用现有精度策略；不能通过放宽 epsilon、少算物理
 
 完整验收继续覆盖 Playwright、真实 Jolt TCP、REBOUND/Rail 机动 TCP、preview/live 一致性、revision 边界、燃料账本、预测崩溃隔离和 100 次预览/提交/执行；缺失或跳过不算通过。回退保留用户飞船数据、计划和已执行历史，不自动采用 Rail、不删除旧环境或运行状态。
 
-P0、P1 的实现、测量范围及验证结果分别见 [P0 合同与基线](orbital-mechanics-p0.md)、[P1 实施与验证](orbital-mechanics-p1.md)。P2–P6 及其性能收益不因前两阶段完成而视为已通过。
+P0、P1、P2 的实现、测量范围及验证结果分别见 [P0 合同与基线](orbital-mechanics-p0.md)、[P1 实施与验证](orbital-mechanics-p1.md)、[P2 实施与验证](orbital-mechanics-p2.md)。P3–P6 及其性能收益不因前三阶段完成而视为已通过。

@@ -24,7 +24,7 @@
       @camera-change="workspace.setCameraState"
     />
     <div class="scene-viewport" data-testid="scene-viewport" :style="viewportStyle">
-      <nav class="scene-dock glass-chrome" data-scene-occluder aria-label="Orbit view controls">
+      <nav v-glass-lens="{ radius: 16, bezel: 18, scale: 50 }" class="scene-dock glass-chrome" data-scene-occluder aria-label="Orbit view controls">
         <span class="scene-dock__title">Orbit View</span>
         <button type="button" :aria-pressed="interaction.state.visual" @click="toggleManeuvers">机动编辑</button>
         <button v-if="!workspace.isViewerWindow" type="button" title="Reset tile layout" @click="emit('reset-layout')">Layout</button>
@@ -41,6 +41,7 @@
 
 <script setup lang="ts">
 import { computed, ref } from "vue";
+import { vGlassLens } from "../domain/glassLens";
 import { scenePalette } from "../appearance";
 import { formatNumber } from "../domain/dashboard";
 import type { SceneRect } from "../domain/sceneSafeArea";
@@ -54,7 +55,7 @@ import { useManeuverInteractionStore } from "../stores/maneuverInteraction";
 // The floating view dock covers the top of the viewport; frame the scene below it.
 const DOCK_CLEARANCE_PX = 50;
 
-const props = withDefaults(defineProps<{ overlayActive?: boolean; safeArea?: SceneRect | null }>(), { overlayActive: false, safeArea: null });
+const props = withDefaults(defineProps<{ overlayActive?: boolean; safeArea?: SceneRect | null; dockArea?: SceneRect | null }>(), { overlayActive: false, safeArea: null, dockArea: null });
 const emit = defineEmits<{ (event: "reset-layout"): void }>();
 const stream = useStreamStore();
 const workspace = useWorkspaceStore();
@@ -63,7 +64,7 @@ function toggleManeuvers(): void { void interaction.port.execute({op:"visual",en
 const projections: Projection[] = ["xy", "xz", "yz"];
 const viewer = ref<{ fitAll: () => void } | null>(null);
 const viewportStyle = computed(() => {
-  const area = props.safeArea;
+  const area = props.dockArea ?? props.safeArea;
   if (!area) return {};
   return { left: `${area.x}px`, top: `${area.y}px`, width: `${area.width}px`, height: `${area.height}px` };
 });

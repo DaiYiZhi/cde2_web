@@ -2,8 +2,15 @@
   <div ref="shellElement" class="dashboard-shell cde-backdrop" :class="{ 'viewer-shell': workspace.isViewerWindow }">
     <DashboardToolbar v-if="!workspace.isViewerWindow" />
 
-    <main v-if="!workspace.isViewerWindow" ref="mainElement" class="dashboard-main" @scroll.passive="scheduleSafeAreaMeasure">
-      <section v-if="desktop" ref="gridElement" class="grid-stack dashboard-grid" aria-label="Dashboard panels">
+    <main v-if="!workspace.isViewerWindow" ref="mainElement" class="dashboard-main" :class="{ 'is-window-mode': windowMode }" @scroll.passive="scheduleSafeAreaMeasure">
+      <WindowWorkspace
+        v-if="windowMode"
+        :panels="panels"
+        :component-for="componentFor"
+        @overlay-change="setOverlayActive"
+        @arranged="scheduleSafeAreaMeasure"
+      />
+      <section v-else-if="desktop" ref="gridElement" class="grid-stack dashboard-grid" aria-label="Dashboard panels">
         <div
           v-for="panel in panels"
           :key="panel.id"
@@ -17,7 +24,7 @@
           :gs-min-w="panel.minW"
           :gs-min-h="panel.minH"
         >
-          <div class="grid-stack-item-content">
+          <div v-glass-lens="{ child: true, radius: 18 }" class="grid-stack-item-content">
             <component :is="componentFor(panel.component)" @overlay-change="setOverlayActive" />
           </div>
         </div>
@@ -50,7 +57,7 @@
     </main>
 
     <!-- Rendered once for every layout so breakpoint changes never recreate the WebGL context. -->
-    <OrbitPanel :overlay-active="sceneOverlayActive" :safe-area="safeArea" @reset-layout="resetPanelLayout" />
+    <OrbitPanel :overlay-active="sceneOverlayActive" :safe-area="safeArea" :dock-area="dockArea" @reset-layout="resetPanelLayout" />
   </div>
 </template>
 
@@ -60,6 +67,7 @@ import { GridStack, type GridStackNode } from "gridstack";
 import "gridstack/dist/gridstack.min.css";
 import { PANEL_MANIFEST } from "./domain/dashboard";
 import { largestEmptyRect, sameSceneRect, type SceneRect } from "./domain/sceneSafeArea";
+import { MAXIMIZED_TOP } from "./domain/windowLayout";
 import { useEventsStore } from "./stores/events";
 import { useRuntimeStore } from "./stores/runtime";
 import { useStreamStore } from "./stores/stream";
@@ -75,11 +83,14 @@ import OrbitPanel from "./components/OrbitPanel.vue";
 import ObjectListPanel from "./components/ObjectListPanel.vue";
 import SpawnPanel from "./components/SpawnPanel.vue";
 import TrajectoryPanel from "./components/TrajectoryPanel.vue";
+import WindowWorkspace from "./components/WindowWorkspace.vue";
+import { vGlassLens } from "./domain/glassLens";
 
 const GRID_COLUMNS = 12;
 // A panel-free area smaller than this cannot frame the scene usefully; the
 // camera then centers on the whole workspace behind the panels instead.
 const MIN_SAFE_AREA_PX = 240;
+const WINDOW_SAFE_AREA_ROWS = 18;
 
 const stream = useStreamStore();
 const maneuverInteraction = useManeuverInteractionStore();
@@ -112,7 +123,11 @@ const drawerOpen = ref(false);
 const overlayActive = ref(false);
 const activeGroup = ref<TabletPanelGroup>("data");
 const safeArea = shallowRef<SceneRect | null>(null);
+// Where the view dock and maneuver card float; differs from safeArea only when a window is maximized.
+const dockArea = shallowRef<SceneRect | null>(null);
 const sceneOverlayActive = computed(() => overlayActive.value || (!desktop.value && drawerOpen.value));
+// Floating windows are a desktop arrangement; narrow screens keep the drawer.
+const windowMode = computed(() => desktop.value && workspace.layoutMode === "windows");
 let mediaQuery: MediaQueryList | null = null;
 let grid: GridStack | null = null;
 let layoutSaveTimer: number | null = null;
@@ -162,6 +177,7 @@ function measureSafeArea(): SceneRect | null {
     if (tools && tools.height > 0) visible.height = Math.max(MIN_SAFE_AREA_PX / 2, Math.min(visible.height, tools.top - shellRect.top - 8 - visible.y));
     return visible;
   }
+  if (windowMode.value) return windowSafeArea(visible, shellRect);
   if (!grid || !gridElement.value) return visible;
   const gridRect = gridElement.value.getBoundingClientRect();
   const cellWidth = gridRect.width / GRID_COLUMNS;
@@ -183,12 +199,45 @@ function measureSafeArea(): SceneRect | null {
   return Math.min(area.width, area.height) >= MIN_SAFE_AREA_PX ? area : visible;
 }
 
+/** Window mode: rasterize the windows onto a coarse grid and frame the largest free region. */
+function windowSafeArea(visible: SceneRect, shellRect: DOMRect): SceneRect {
+  // A maximized window covers the scene; frame it on the whole workspace behind the glass.
+  if (mainElement.value?.querySelector(".floating-window.is-maximized")) return visible;
+  const cellWidth = visible.width / GRID_COLUMNS;
+  const cellHeight = visible.height / WINDOW_SAFE_AREA_ROWS;
+  if (!(cellWidth > 0) || !(cellHeight > 0)) return visible;
+  const nodes: PanelLayoutNode[] = [];
+  mainElement.value?.querySelectorAll<HTMLElement>(".floating-window").forEach((element, index) => {
+    const rect = element.getBoundingClientRect();
+    if (!(rect.width > 0) || !(rect.height > 0)) return;
+    const left = rect.left - shellRect.left - visible.x;
+    const top = rect.top - shellRect.top - visible.y;
+    const x = Math.max(0, Math.floor(left / cellWidth));
+    const y = Math.max(0, Math.floor(top / cellHeight));
+    nodes.push({
+      id: String(index), x, y,
+      w: Math.max(1, Math.ceil((left + rect.width) / cellWidth) - x),
+      h: Math.max(1, Math.ceil((top + rect.height) / cellHeight) - y),
+    });
+  });
+  const hole = largestEmptyRect(nodes, {
+    columns: GRID_COLUMNS, rowStart: 0, rowEnd: WINDOW_SAFE_AREA_ROWS, cellWidth, cellHeight, minColumns: 2, minRows: 2,
+  });
+  if (!hole) return visible;
+  const area = { x: visible.x + hole.x * cellWidth, y: visible.y + hole.y * cellHeight, width: hole.w * cellWidth, height: hole.h * cellHeight };
+  return Math.min(area.width, area.height) >= MIN_SAFE_AREA_PX ? area : visible;
+}
+
 function scheduleSafeAreaMeasure(): void {
   if (safeAreaFrame) return;
   safeAreaFrame = window.requestAnimationFrame(() => {
     safeAreaFrame = 0;
     const next = measureSafeArea();
     if (!sameSceneRect(next, safeArea.value)) safeArea.value = next;
+    const dock = next && windowMode.value && mainElement.value?.querySelector(".floating-window.is-maximized")
+      ? { ...next, height: MAXIMIZED_TOP }
+      : next;
+    if (!sameSceneRect(dock, dockArea.value)) dockArea.value = dock;
   });
 }
 
@@ -214,7 +263,7 @@ function destroyGrid(save = true): void {
 }
 
 async function initializeGrid(): Promise<void> {
-  if (!desktop.value || workspace.isViewerWindow || grid) return;
+  if (!desktop.value || windowMode.value || workspace.isViewerWindow || grid) return;
   await nextTick();
   if (!gridElement.value) return;
   grid = markRaw(GridStack.init({
@@ -236,9 +285,19 @@ async function initializeGrid(): Promise<void> {
 
 function resetPanelLayout(): void {
   workspace.resetPanelLayout();
+  // Windows are re-derived from the default tiles on the next window-mode render.
+  workspace.resetWindowLayout();
   if (grid) grid.load(workspace.panelLayout, false);
-  scheduleSafeAreaMeasure();
+  void nextTick(scheduleSafeAreaMeasure);
 }
+
+// Leaving tiles saves the grid first, so a new window layout starts from the current arrangement.
+watch(() => workspace.layoutMode, async (mode) => {
+  if (mode === "windows") destroyGrid(true);
+  await nextTick();
+  if (mode === "tiles") await initializeGrid();
+  scheduleSafeAreaMeasure();
+});
 
 function handleViewportChange(event: MediaQueryListEvent): void {
   if (!event.matches) destroyGrid(true);

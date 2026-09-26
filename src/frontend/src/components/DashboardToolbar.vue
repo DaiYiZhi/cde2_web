@@ -1,9 +1,24 @@
 <template>
-  <header class="dashboard-toolbar glass-chrome" data-testid="dashboard-toolbar" data-scene-occluder>
+  <header v-glass-lens="{ radius: 18, bezel: 22, scale: 60 }" class="dashboard-toolbar glass-chrome" data-testid="dashboard-toolbar" data-scene-occluder>
     <div class="toolbar-brand-lane">
       <div class="dashboard-brand"><span class="brand-orbit" aria-hidden="true"></span><h1>CDE2</h1><span class="development-badge">INDEV</span><span class="mission-label">MISSION CONTROL</span></div>
       <span class="workspace-description">Development workspace · 开发工作台</span>
-      <AppearanceControls />
+      <AppearanceControls>
+        <div class="layout-settings" role="group" aria-label="Panel layout">
+          <span class="layout-settings__label">Layout</span>
+          <div class="segmented-control" data-testid="layout-mode">
+            <button type="button" :class="{ active: workspace.layoutMode === 'tiles' }" @click="workspace.setLayoutMode('tiles')">Tiles</button>
+            <button type="button" :class="{ active: workspace.layoutMode === 'windows' }" @click="workspace.setLayoutMode('windows')">Windows</button>
+          </div>
+          <label class="layout-settings__snap">
+            <span>Snap grid</span>
+            <select data-testid="snap-size" :value="workspace.snapSize" :disabled="workspace.layoutMode !== 'windows'" @change="changeSnapSize">
+              <option v-for="size in SNAP_SIZES" :key="size" :value="size">{{ size ? `${size} px` : "Off" }}</option>
+            </select>
+          </label>
+          <p class="layout-settings__hint">Windows: drag title bars to stack windows freely; edges and corners resize. Positions snap to the grid — hold Alt to place freely. Double-click a title bar to maximize.</p>
+        </div>
+      </AppearanceControls>
     </div>
     <div class="toolbar-lane status-lane">
       <span class="status-pill" :data-state="stream.status">{{ stream.status }}</span>
@@ -77,7 +92,9 @@
 <script setup lang="ts">
 import { computed } from "vue";
 import AppearanceControls from "./AppearanceControls.vue";
+import { vGlassLens } from "../domain/glassLens";
 import NumericInput from "./NumericInput.vue";
+import { SNAP_SIZES } from "../domain/windowLayout";
 import { formatNumber } from "../domain/dashboard";
 import { useRuntimeStore } from "../stores/runtime";
 import { useStreamStore } from "../stores/stream";
@@ -130,5 +147,9 @@ function changeDistanceUnit(event: Event): void {
 
 function changeTimeUnit(event: Event): void {
   workspace.setTimeUnit((event.target as HTMLSelectElement).value as TimeUnit);
+}
+
+function changeSnapSize(event: Event): void {
+  workspace.setSnapSize(Number((event.target as HTMLSelectElement).value));
 }
 </script>

@@ -1026,3 +1026,106 @@ test("theme and transparency choices apply live, persist, and never allocate sce
   await expect(popup.getByTestId("three-viewer")).toHaveAttribute("data-scene-theme", "dark");
   await context.close();
 });
+
+test("glass opacity and blur sliders apply live and persist", async ({ page }) => {
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await seedDashboard(page);
+  const panel = page.locator(".grid-stack-item-content > .panel").first();
+  const alpha = () => panel.evaluate((element) => {
+    const match = /\/\s*([\d.]+)\)/.exec(getComputedStyle(element).backgroundColor);
+    return match ? Number(match[1]) : 1;
+  });
+  await page.getByTestId("glass-settings-toggle").click();
+  const settings = page.getByTestId("glass-settings");
+  await expect(settings).toBeVisible();
+  await settings.getByTestId("glass-opacity").fill("0");
+  await expect.poll(alpha).toBeLessThan(0.01);
+  await settings.getByTestId("glass-opacity").fill("80");
+  await expect.poll(alpha).toBeCloseTo(0.8, 2);
+  await settings.getByTestId("glass-blur").fill("30");
+  await expect.poll(() => panel.evaluate((element) => getComputedStyle(element).backdropFilter)).toContain("blur(30px)");
+  await page.reload();
+  await expect.poll(alpha).toBeCloseTo(0.8, 2);
+  await expect.poll(() => panel.evaluate((element) => getComputedStyle(element).backdropFilter)).toContain("blur(30px)");
+  // Solid overrides the chosen opacity without forgetting it.
+  await page.getByTestId("transparency-toggle").click();
+  await expect.poll(alpha).toBe(1);
+  await page.getByTestId("transparency-toggle").click();
+  await expect.poll(alpha).toBeCloseTo(0.8, 2);
+});
+
+test("window mode stacks freely with grid snapping, raising, resizing and maximize", async ({ page }) => {
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await seedDashboard(page);
+  await page.getByTestId("glass-settings-toggle").click();
+  await page.getByTestId("layout-mode").getByRole("button", { name: "Windows", exact: true }).click();
+  await page.keyboard.press("Escape");
+  const windows = page.locator(".floating-window");
+  await expect(windows).toHaveCount(7);
+  await expect(page.locator(".grid-stack")).toHaveCount(0);
+
+  const stored = () => page.evaluate(() => JSON.parse(localStorage.getItem("cde2.windowLayout.v1") || "[]") as Array<{ id: string; x: number; y: number; w: number; h: number; maximized?: boolean }>);
+  const events = page.locator(".floating-window[data-window-id='events']");
+  const objects = page.locator(".floating-window[data-window-id='objects']");
+  const z = (locator: typeof events) => locator.evaluate((element) => Number(getComputedStyle(element).zIndex));
+
+  // Drag by the title bar: the stored origin lands on the 24 px grid, not on another window's edge.
+  const title = (await objects.locator(".panel-header").boundingBox())!;
+  await page.mouse.move(title.x + 60, title.y + title.height / 2);
+  await page.mouse.down();
+  await page.mouse.move(title.x + 60 + 377, title.y + title.height / 2 + 213, { steps: 8 });
+  await expect(page.getByTestId("window-workspace")).toHaveClass(/shows-grid/);
+  await page.mouse.up();
+  await expect.poll(async () => (await stored()).find((rect) => rect.id === "objects")?.x).toBeGreaterThan(300);
+  const moved = (await stored()).find((rect) => rect.id === "objects")!;
+  expect(moved.x % 24).toBe(0);
+  expect(moved.y % 24).toBe(0);
+  // Windows may overlap; the last one touched is on top.
+  expect(await z(objects)).toBeGreaterThan(await z(events));
+  await events.locator(".panel-header").click({ position: { x: 40, y: 12 } });
+  await expect.poll(() => z(events)).toBeGreaterThan(await z(objects));
+
+  // Resize from the bottom-right corner, also snapped.
+  const before = (await stored()).find((rect) => rect.id === "events")!;
+  const corner = (await events.locator(".window-resize--se").boundingBox())!;
+  await page.mouse.move(corner.x + corner.width / 2, corner.y + corner.height / 2);
+  await page.mouse.down();
+  await page.mouse.move(corner.x - 101, corner.y - 53, { steps: 6 });
+  await page.mouse.up();
+  await expect.poll(async () => (await stored()).find((rect) => rect.id === "events")!.w).toBeLessThan(before.w);
+  const resized = (await stored()).find((rect) => rect.id === "events")!;
+  expect((resized.x + resized.w) % 24).toBe(0);
+  expect((resized.y + resized.h) % 24).toBe(0);
+
+  // Alt drags place freely, off the grid.
+  const freeTitle = (await objects.locator(".panel-header").boundingBox())!;
+  await page.mouse.move(freeTitle.x + 60, freeTitle.y + freeTitle.height / 2);
+  await page.keyboard.down("Alt");
+  await page.mouse.down();
+  await page.mouse.move(freeTitle.x + 60 + 13, freeTitle.y + freeTitle.height / 2 + 7, { steps: 4 });
+  await page.mouse.up();
+  await page.keyboard.up("Alt");
+  await expect.poll(async () => (await stored()).find((rect) => rect.id === "objects")!.x).toBe(moved.x + 13);
+
+  // Double-click the title bar to maximize, and again to restore.
+  await objects.locator(".panel-header").dblclick({ position: { x: 40, y: 12 } });
+  await expect(objects).toHaveClass(/is-maximized/);
+  const workspaceBox = (await page.getByTestId("window-workspace").boundingBox())!;
+  await expect.poll(async () => (await objects.boundingBox())!.width).toBeGreaterThan(workspaceBox.width - 20);
+  await objects.locator(".panel-header").dblclick({ position: { x: 40, y: 12 } });
+  await expect(objects).not.toHaveClass(/is-maximized/);
+
+  // The arrangement and mode survive reload; the scene still frames the largest free region.
+  const saved = await stored();
+  await page.reload();
+  await expect(page.locator(".floating-window")).toHaveCount(7);
+  expect(await stored()).toEqual(saved);
+  await expect(page.getByTestId("scene-viewport")).toBeVisible();
+
+  // Tiles mode returns the grid; the window arrangement is kept for next time.
+  await page.getByTestId("glass-settings-toggle").click();
+  await page.getByTestId("layout-mode").getByRole("button", { name: "Tiles", exact: true }).click();
+  await expect(page.locator(".grid-stack-item")).toHaveCount(7);
+  await expect(page.locator(".floating-window")).toHaveCount(0);
+  expect(await stored()).toEqual(saved);
+});

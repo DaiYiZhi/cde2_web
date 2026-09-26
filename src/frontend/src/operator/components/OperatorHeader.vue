@@ -1,5 +1,5 @@
 <template>
-  <header class="op-header glass-chrome" data-testid="operator-header">
+  <header v-glass-lens="{ radius: 18, bezel: 22, scale: 60 }" class="op-header glass-chrome" data-testid="operator-header">
     <div class="op-header__primary">
       <a class="op-brand" href="#run" @click.prevent="ui.setRoute('run')">
         <span class="op-brand__mark">C2</span>
@@ -31,6 +31,7 @@
 <script setup lang="ts">
 import { computed } from "vue";
 import AppearanceControls from "../../components/AppearanceControls.vue";
+import { vGlassLens } from "../../domain/glassLens";
 import { useOperatorConfigStore } from "../stores/config";
 import { useOperatorLogsStore } from "../stores/logs";
 import { useOperatorRuntimeStore } from "../stores/runtime";

@@ -141,6 +141,9 @@ class CommandFactory:
             argv += ["--output", self.path(c.output_path)]
         elif c.mode in ("tcp", "udp"):
             argv += ["--host", c.host, "--port", str(c.port)]
+            if (c.mode == "tcp" and config.dashboard.source == "listen"
+                    and (c.host, c.port) == (config.dashboard.listen_host, config.dashboard.listen_port)):
+                argv += ["--tcp-delivery", "display"]
         if c.epoch_utcgregorian:
             argv += ["--epoch-utcgregorian", c.epoch_utcgregorian]
         return self._spec("streamer", argv)

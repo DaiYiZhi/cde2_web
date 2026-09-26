@@ -144,8 +144,9 @@ samples 范围为 2–8192，所有天体合计最多 262144 个预览位置点�
 ### 连续编辑与分级预览
 
 `maneuver.preview` 支持 `purpose: "interactive" | "confirm"`；省略时仍按
-`confirm` 处理，并保留旧客户端单次终结回复的行为。显式指定用途的新客户端
-可以接收分段进度。拖动节点时，Dashboard 每 100 ms 至多派发一次交互请求，
+`confirm` 处理。声明 `progress_protocol: "cde2.prediction-chunks.v1"` 的客户端
+按[分块交付](#分块交付与结果查询)接收轨迹，显式指定用途时还会在计算期间收到
+已完成部分；未声明的旧客户端只收到一个完整终结回复，不接收中间进度。拖动节点时，Dashboard 每 100 ms 至多派发一次交互请求，
 保留一个在途任务和一份最新编辑需求；持续输入不会重置派发期限。停止输入
 250 ms 或松手后请求完整预览，手势结束前不能确认执行。
 如果完整预测尚在计算时重新编辑，前端取消对应的旧预测并立即调度最新需求，
@@ -189,6 +190,41 @@ vendored REBOUND IAS15。完整/参考/后台预测在无事件区间内批量�
 与两秒存活心跳不重复携带轨迹。公开编辑接口的 `snapshot/subscribe` 继续
 提供隔离副本，内部 `readonlyState` 供渲染共享只读数据。
 
+### 分块交付与结果查询
+
+预测结果不再以累计前缀反复复制。预测进程把连续 Float64 状态切成约 256 KiB 的
+有序块经 IPC 交给服务，服务再按相同行数切成 JSON 块写入 streamer。每次预测是
+一代：`job_id` 为原请求的 `request_id`，`generation` 为封存快照身份。中间回复带
+`progress: true` 和描述符：
+
+```json
+"trajectory": {"schema": "cde2.prediction-chunks.v1", "job_id": "preview-request-id",
+  "generation": "snapshot-sha256", "sequence": 0, "kind": "chunk", "start_index": 0,
+  "body_ids": ["ship", "earth"], "required_ids": ["ship", "earth"], "coverage": [120.0, 480.0]}
+```
+
+其 `preview`/`reference` 只含本块新增的 `times_s`、`tracks_m`、`velocities_m_s`
+以及覆盖、节点等元数据。终结回复为 `kind: "final"`，不再携带轨迹，只给出同一代的
+实体集合、`total_points` 与最终覆盖区间；完整正式预览的 `preview_token` 只出现在
+终结回复中。
+
+接收端逐块检查代、序号、起始索引、实体集合、时间单调、有限值与覆盖；终结清单
+与已收到的点数和覆盖完全一致时，才发布完整结果和确认资格。重复、缺块、乱序、
+提前终结、旧代片段或超过 262144 个位置点时，该请求以
+`prediction_delivery_incomplete` 失败并需要重新预览，不拼接也不外推。失败、取消
+和上下文变化都以一个失败终结关闭该代；此后迟到片段一律丢弃，服务也不再发送。
+参考查询只在完整后生效。按 request_id 重放已缓存结果时，返回一个完整的旧式终结
+回复。服务每次轮询最多发出 4 个块，控制命令在两次轮询之间处理。进程间单帧写入
+限时 2 秒且读端持续排空；无法写完整帧的预测进程直接退出，服务报告崩溃并重建，
+不会在半帧之后追加错误帧。
+
+`maneuver.result` 按 `target_request_id` 查询原请求的已缓存结果，不重新执行。
+结果仍在有界缓存中时返回 `delivery_status: "known"` 和原结果，否则返回
+`"resync_required"`；两者都附带当前 `maneuver_state`。缓存缺失不能证明命令未执行。
+确认、修改或终止的响应超时，或 streamer 连接中断时，Dashboard 把这些请求标为交付
+状态未知，恢复连接后只查询、不重发。`maneuver_event` 带递增的 `event_sequence`，
+重连基线 `create_bodies` 给出切点序号；断线期间未送达的事件不补发，以基线状态为准。
+
 ### 性能诊断
 
 [核心性能库调研与原生迁移计划](native-performance-plan.md) 记录现成库适配结论、
@@ -223,6 +259,7 @@ C++ 实施边界、分阶段验收与性能结果；Fortran 分支未启用。�
 | `maneuver.commit` | 用 preview_token 确认新方案 |
 | `maneuver.update` | 用 replace_active 预览的 token 确认未来修改 |
 | `maneuver.abort` | 终止目标的活动方案与待生效修改 |
+| `maneuver.result` | 按 `target_request_id` 查询原请求的已缓存结果；不重新执行 |
 | `maneuver.save/list/load` | 保存、列出或装载方案文件；不点火 |
 
 确认只携带 token、body_id 和相关请求/实例字段；运行时以预览中保留的完整
@@ -238,7 +275,7 @@ C++ 实施边界、分阶段验收与性能结果；Fortran 分支未启用。�
 
 实际状态通过 `maneuver_state` 和普通位置/速度数据帧回传；执行完成、失败、
 终止通过 `maneuver_event` 回传。连接中断后清除本地 token，重连查询状态，
-不自动重发结果不明的确认。关闭 Dashboard 不会自动终止已确认的运行时机动。
+不自动重发结果不明的确认，而是用 `maneuver.result` 按原 request_id 核对。关闭 Dashboard 不会自动终止已确认的运行时机动。
 
 ## 保存与迁移
 
@@ -396,6 +433,10 @@ REBOUND 场景的真实内部引力，也不能依据 `G == 0` 跳过外部回�
 - 浏览器表单、错误恢复、断线处理、节点 ID/时间/RTN Δv 与手势取消。
 - 浏览器经 Dashboard WebSocket、命令转发与真实 REBOUND/Rail TCP 完成参考查询、
   画布创建、RTN 拖动、预测和确认；参考天体、观察参考天体与前缀节点 ID 必须完整透传。
+- 预测分块缺最后块、提前终结、重复、乱序、旧代、实体或覆盖不符、非有限值时不发布
+  完整结果；取消或上下文变化后不再发送旧代片段；IPC 字节随输出量线性增长。
+- 展示 TCP 慢读端不阻塞推进且队列有界；REBOUND/Rail 断线后继续推进，重连先收到
+  基线；丢失的命令响应经 `maneuver.result` 找回，超出窗口时要求重同步。
 
 这些测试缺失或被跳过都不能满足完整门禁。`test -Quick` 是编辑循环检查，
 不替代完整测试。

@@ -16,6 +16,10 @@
           transparency = matchMedia("(prefers-reduced-transparency: reduce), (prefers-contrast: more)").matches ? "reduced" : "normal";
         }
         root.dataset.transparency = transparency;
+        var opacity = Number(localStorage.getItem("cde2.glassOpacity"));
+        if (localStorage.getItem("cde2.glassOpacity") && isFinite(opacity)) root.style.setProperty("--glass-alpha", String(Math.min(100, Math.max(0, opacity)) / 100));
+        var blur = Number(localStorage.getItem("cde2.glassBlur"));
+        if (localStorage.getItem("cde2.glassBlur") && isFinite(blur)) root.style.setProperty("--glass-blur-user", Math.min(40, Math.max(0, blur)) + "px");
       } catch (error) {}
     </script>
   </head>

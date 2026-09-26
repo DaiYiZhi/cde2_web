@@ -178,6 +178,8 @@ def test_workflow_preview_is_explicit_and_connectable() -> None:
     assert option(streamer, "--mode") == "tcp"
     assert option(streamer, "--host") == "127.0.0.1"
     assert option(streamer, "--time-scale") == "42.0"
+    # The Dashboard is a display consumer: bounded coalescing and reconnect.
+    assert option(streamer, "--tcp-delivery") == "display"
     kinds = [item["kind"] for item in preview.to_dict()["commands"]]
     assert kinds[-6:] == [
         "workflow.dashboard",
@@ -234,6 +236,8 @@ def test_complete_demo_commands_use_fixed_independent_data_chains() -> None:
     assert option(jsonl, "--input") == factory.path(DEMO_INPUT_PATH)
     assert option(jsonl, "--port") == str(DEMO_DASHBOARD_STREAM_PORT)
     assert option(jsonl, "--control-port") == str(DEMO_JSONL_CONTROL_PORT)
+    assert option(jsonl, "--tcp-delivery") == "display"
+    assert "--tcp-delivery" not in binary
     assert Path(jolt[0]).stem == "JoltConsumer"
     assert option(jolt, "--port") == str(DEMO_JOLT_STREAM_PORT)
     assert binary[1:3] == ("-m", "cde2.streams.binary")
@@ -244,6 +248,17 @@ def test_complete_demo_commands_use_fixed_independent_data_chains() -> None:
     assert option(user_rebound, "--input") == factory.path(
         "temp/ephemeris/outputs/not-generated.bin"
     )
+
+
+def test_tcp_streamer_outside_the_dashboard_listener_stays_reliable() -> None:
+    factory = CommandFactory(ROOT, python=Path(sys.executable))
+    base = default_config(ROOT)
+    config = dataclasses.replace(
+        base,
+        dashboard=dataclasses.replace(base.dashboard, source="listen", listen_port=7777),
+        streamer=dataclasses.replace(base.streamer, mode="tcp", host="127.0.0.1", port=7790),
+    )
+    assert "--tcp-delivery" not in factory.streamer(config).argv
 
 
 def test_validation_rejects_non_finite_and_boolean_numbers() -> None:
