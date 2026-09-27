@@ -24,18 +24,18 @@
           :gs-min-w="panel.minW"
           :gs-min-h="panel.minH"
         >
-          <div v-glass-lens="{ child: true, radius: 18 }" class="grid-stack-item-content">
+          <div v-liquid-glass="{ child: true }" class="grid-stack-item-content">
             <component :is="componentFor(panel.component)" @overlay-change="setOverlayActive" />
           </div>
         </div>
       </section>
 
       <section v-else class="tablet-workspace">
-        <nav class="tablet-tools glass-chrome" data-scene-occluder aria-label="Dashboard tools">
+        <nav v-liquid-glass="{ chrome: true, elastic: 1, interactive: true }" class="tablet-tools glass-chrome" data-scene-occluder aria-label="Dashboard tools">
           <button v-for="group in tabletGroups" :key="group.id" type="button" @click="openDrawer(group.id)">{{ group.label }}</button>
         </nav>
         <dialog ref="drawer" class="tablet-drawer" @close="handleDrawerClosed" @cancel="handleDrawerClosed">
-          <div class="drawer-card glass-surface">
+          <div v-liquid-glass class="drawer-card glass-surface">
             <div class="drawer-header">
               <strong>{{ activeGroupLabel }}</strong>
               <button type="button" @click="closeDrawer">Close</button>
@@ -84,7 +84,7 @@ import ObjectListPanel from "./components/ObjectListPanel.vue";
 import SpawnPanel from "./components/SpawnPanel.vue";
 import TrajectoryPanel from "./components/TrajectoryPanel.vue";
 import WindowWorkspace from "./components/WindowWorkspace.vue";
-import { vGlassLens } from "./domain/glassLens";
+import { vLiquidGlass } from "./domain/liquidGlass";
 
 const GRID_COLUMNS = 12;
 // A panel-free area smaller than this cannot frame the scene usefully; the

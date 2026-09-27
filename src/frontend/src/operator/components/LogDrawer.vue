@@ -1,5 +1,5 @@
 <template>
-  <section v-if="ui.logsOpen" class="op-log-drawer" data-testid="operator-log-drawer" aria-label="Operator logs">
+  <section v-if="ui.logsOpen" v-liquid-glass class="op-log-drawer" data-testid="operator-log-drawer" aria-label="Operator logs">
     <header class="op-log-drawer__header">
       <div><p class="op-eyebrow">PROCESS OUTPUT</p><h2>运行日志</h2></div>
       <div class="op-log-controls">
@@ -23,6 +23,7 @@
 import { nextTick, ref, watch } from "vue";
 import { useOperatorLogsStore } from "../stores/logs";
 import { useOperatorUiStore } from "../stores/ui";
+import { vLiquidGlass } from "../../domain/liquidGlass";
 const logs = useOperatorLogsStore(); const ui = useOperatorUiStore(); const scroller = ref<HTMLElement | null>(null);
 watch(() => logs.entries.length, async () => { await nextTick(); if (scroller.value) scroller.value.scrollTop = scroller.value.scrollHeight; });
 const formatTime = (value?: string) => { if (!value) return "--:--:--"; const date = new Date(value); return Number.isNaN(date.valueOf()) ? value : date.toLocaleTimeString([], { hour12: false }); };

@@ -11,7 +11,7 @@
       <div
         v-for="panel in panels"
         :key="panel.id"
-        v-glass-lens="{ child: true, radius: 18 }"
+        v-liquid-glass="{ child: true }"
         class="floating-window"
         :class="{ 'is-active': activeId === panel.id, 'is-maximized': rects[panel.id]?.maximized }"
         data-scene-occluder
@@ -54,7 +54,7 @@ import {
   type WorkspaceSize,
 } from "../domain/windowLayout";
 import { useWorkspaceStore } from "../stores/workspace";
-import { vGlassLens } from "../domain/glassLens";
+import { vLiquidGlass } from "../domain/liquidGlass";
 import type { PanelDefinition } from "../types/dashboard";
 
 interface Gesture {

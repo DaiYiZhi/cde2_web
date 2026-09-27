@@ -1,5 +1,5 @@
 <template>
-  <header v-glass-lens="{ radius: 18, bezel: 22, scale: 60 }" class="dashboard-toolbar glass-chrome" data-testid="dashboard-toolbar" data-scene-occluder>
+  <header v-liquid-glass="{ refraction: 0.6 }" class="dashboard-toolbar glass-chrome" data-testid="dashboard-toolbar" data-scene-occluder>
     <div class="toolbar-brand-lane">
       <div class="dashboard-brand"><span class="brand-orbit" aria-hidden="true"></span><h1>CDE2</h1><span class="development-badge">INDEV</span><span class="mission-label">MISSION CONTROL</span></div>
       <span class="workspace-description">Development workspace · 开发工作台</span>
@@ -92,7 +92,7 @@
 <script setup lang="ts">
 import { computed } from "vue";
 import AppearanceControls from "./AppearanceControls.vue";
-import { vGlassLens } from "../domain/glassLens";
+import { vLiquidGlass } from "../domain/liquidGlass";
 import NumericInput from "./NumericInput.vue";
 import { SNAP_SIZES } from "../domain/windowLayout";
 import { formatNumber } from "../domain/dashboard";

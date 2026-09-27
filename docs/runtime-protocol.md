@@ -465,14 +465,25 @@ directory.
   grid area (`domain/sceneSafeArea.ts`) through an orthographic view offset, and
   the canvas renders only when the scene, camera or maneuver overlay changes.
 - Appearance (`src/appearance.ts`) owns the dark/light theme, the
-  reduced-transparency choice, panel glass opacity and blur, and Chromium-only
-  edge refraction (`domain/glassLens.ts`, an SVG displacement map referenced
-  from `backdrop-filter`). They are stored per origin in `cde2.theme`,
-  `cde2.transparency`, `cde2.glassOpacity`, `cde2.glassBlur` and
-  `cde2.refraction` and followed by popouts through `storage` events. CSS
+  reduced-transparency choice and the glass settings (tint opacity, frost,
+  refraction on/off, strength, chromatic aberration, lens map, elasticity,
+  quality). They are stored per origin under `cde2.theme`, `cde2.transparency`
+  and `cde2.glass*` keys and followed by popouts through `storage` events. CSS
   tokens live in `src/theme.css`; canvas, WebGL, SVG and chart colors come from
   `SCENE_PALETTES` in `domain/visualTheme.ts`. Theme changes recolor existing
   materials and allocate no GPU buffers.
+- Glass surfaces use the `v-liquid-glass` directive (`domain/liquidGlass.ts`),
+  a Vue port of liquid-glass-react (MIT; lens maps and license in
+  `domain/liquidGlassMaps.ts`). Its SVG filter (lens-map displacement, split
+  per color channel) runs in each surface's own `backdrop-filter` and is
+  Chromium-only; other engines keep frost, tint and rims. Do not give an
+  ancestor of a glass surface `backdrop-filter` or rounded `overflow` clipping:
+  either makes it a backdrop root and the glass sees nothing behind it.
+- Refraction is re-filtered on every scene frame, which a GPU absorbs but a
+  software WebGL renderer cannot. Quality `auto` starts at `full` (`frost` when
+  WebGL reports a software rasterizer) and steps down to `chrome` (dock, HUD and
+  menus only) and then `frost` when scene frames are measurably slow; Glass
+  settings → Quality overrides it. Large panels split color only when enabled.
 - On desktop the panels are either gridstack tiles or free-floating windows
   (`cde2.layoutMode`). Windows (`WindowWorkspace.vue`, `domain/windowLayout.ts`)
   overlap in last-touched order, snap their position and edges to a workspace

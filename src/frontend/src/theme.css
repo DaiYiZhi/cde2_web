@@ -11,10 +11,12 @@
   --radius-chip: 6px;
   --radius-pill: 999px;
   /* User-adjustable (appearance.ts): panel surface opacity 0..1 and blur radius. */
-  --glass-alpha: 0.35;
-  --glass-blur-user: 14px;
+  --glass-alpha: 0.18;
+  --glass-blur-user: 6px;
   /* Inline --glass-alpha from appearance.ts would beat [data-transparency] rules, so read this instead. */
   --glass-alpha-effective: var(--glass-alpha);
+  /* Edge-line strength 0..1 (appearance.ts); scales every white border, rim and inset highlight. */
+  --glass-edge-k: 0.35;
   --glass-blur: calc(var(--glass-blur-user) * 1.4);
   --glass-blur-dense: var(--glass-blur-user);
   --glass-saturate: 180%;
@@ -80,16 +82,17 @@
   --glass-tint: color-mix(in srgb, var(--glass-base) calc(var(--glass-alpha-effective) * 80%), transparent);
   --glass-tint-strong: color-mix(in srgb, var(--glass-base) calc(var(--glass-alpha-effective) * 100%), transparent);
   --glass-sheen: rgb(255 255 255 / 7%);
-  --glass-border: rgb(255 255 255 / 12%);
-  --glass-rim-hi: rgb(255 255 255 / 55%);
-  --glass-rim-lo: rgb(255 255 255 / 14%);
-  --glass-highlight: rgb(255 255 255 / 16%);
-  --glass-edge-light: rgb(150 180 255 / 16%);
+  --glass-border: rgb(255 255 255 / calc(12% * var(--glass-edge-k)));
+  --glass-rim-hi: rgb(255 255 255 / calc(55% * var(--glass-edge-k)));
+  --glass-rim-lo: rgb(255 255 255 / calc(14% * var(--glass-edge-k)));
+  --glass-highlight: rgb(255 255 255 / calc(16% * var(--glass-edge-k)));
+  --glass-edge-light: rgb(150 180 255 / calc(16% * var(--glass-edge-k)));
   --glass-text-shadow: 0 1px 2px rgb(0 0 0 / 55%);
   --glass-shadow: 0 18px 50px rgb(0 0 0 / 42%), 0 2px 8px rgb(0 0 0 / 30%);
 }
 
 :root[data-theme="light"] {
+  --lg-rim-gain: 0.95;
   color-scheme: light;
   --cde-bg: #e9eef6;
   --cde-backdrop-image:
@@ -144,11 +147,11 @@
   --glass-tint: color-mix(in srgb, var(--glass-base) calc(var(--glass-alpha-effective) * 80%), transparent);
   --glass-tint-strong: color-mix(in srgb, var(--glass-base) calc(var(--glass-alpha-effective) * 100%), transparent);
   --glass-sheen: rgb(255 255 255 / 45%);
-  --glass-border: rgb(255 255 255 / 70%);
-  --glass-rim-hi: rgb(255 255 255 / 100%);
-  --glass-rim-lo: rgb(255 255 255 / 40%);
-  --glass-highlight: rgb(255 255 255 / 90%);
-  --glass-edge-light: rgb(255 255 255 / 55%);
+  --glass-border: rgb(255 255 255 / calc(70% * var(--glass-edge-k)));
+  --glass-rim-hi: rgb(255 255 255 / calc(100% * var(--glass-edge-k)));
+  --glass-rim-lo: rgb(255 255 255 / calc(40% * var(--glass-edge-k)));
+  --glass-highlight: rgb(255 255 255 / calc(90% * var(--glass-edge-k)));
+  --glass-edge-light: rgb(255 255 255 / calc(55% * var(--glass-edge-k)));
   --glass-text-shadow: 0 1px 1px rgb(255 255 255 / 70%);
   --glass-shadow: 0 16px 44px rgb(35 55 95 / 14%), 0 1px 3px rgb(35 55 95 / 8%);
 }
@@ -206,14 +209,14 @@
   border: 1px solid var(--glass-border);
   background: linear-gradient(180deg, var(--glass-sheen), transparent 42%), var(--glass-tint-strong);
   box-shadow: var(--glass-shadow), inset 0 1px 0 var(--glass-highlight);
-  -webkit-backdrop-filter: var(--glass-filter-dense) var(--glass-lens, );
-  backdrop-filter: var(--glass-filter-dense) var(--glass-lens, );
+  -webkit-backdrop-filter: var(--glass-filter-dense);
+  backdrop-filter: var(--glass-filter-dense);
 }
 
 .glass-chrome {
   background: linear-gradient(180deg, var(--glass-sheen), transparent 55%), var(--glass-tint);
-  -webkit-backdrop-filter: var(--glass-filter) var(--glass-lens, );
-  backdrop-filter: var(--glass-filter) var(--glass-lens, );
+  -webkit-backdrop-filter: var(--glass-filter);
+  backdrop-filter: var(--glass-filter);
 }
 
 /* Specular rim: a 1px gradient ring just inside the border. */
@@ -249,4 +252,96 @@
 /* Keep text crisp on clear glass over bright orbit lines. */
 .glass-text {
   text-shadow: var(--glass-text-shadow);
+}
+
+/*
+ * Liquid glass layers injected by domain/liquidGlass.ts (port of
+ * liquid-glass-react). The lens filter runs in the surface's own backdrop-filter;
+ * these layers add the pointer-following rims, edge light and hover sheen.
+ */
+.lg-host {
+  isolation: isolate;
+  --lg-angle: 135deg;
+  --lg-s1: 33%;
+  --lg-s2: 66%;
+  --lg-oa1: 0.32;
+  --lg-oa2: 0.6;
+  /* Rim brightness per theme; white on light glass needs more to read. */
+  --lg-rim-gain: 0.55;
+}
+
+
+/* The injected rims replace the static CSS rim. */
+.lg-host.lg-host::after {
+  display: none;
+}
+
+.lg-layer {
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  pointer-events: none;
+  translate: var(--lg-sx, 0) var(--lg-sy, 0);
+}
+
+/* The frost a surface refracts through (liquidGlass.ts appends the lens filter). */
+.lg-host {
+  --lg-backdrop: var(--glass-filter-dense);
+}
+
+.lg-host.glass-chrome,
+.lg-host.op-log-drawer {
+  --lg-backdrop: var(--glass-filter);
+}
+
+.lg-edge {
+  z-index: 40;
+  box-shadow: var(--glass-liquid-edge);
+}
+
+/*
+ * One ring stands in for liquid-glass-react's screen + overlay rim pair: on
+ * dark glass their combined highlight is close to plain white at these alphas,
+ * and a normal-blend layer avoids re-compositing an isolated blend group on
+ * every scene frame (about as costly as the frost itself in measurements).
+ */
+.lg-rim {
+  z-index: 41;
+  padding: 1.5px;
+  background: linear-gradient(var(--lg-angle), rgb(255 255 255 / 0) 0%, rgb(255 255 255 / calc(var(--lg-oa1) * var(--lg-rim-gain) * var(--glass-edge-k))) var(--lg-s1), rgb(255 255 255 / calc(var(--lg-oa2) * var(--lg-rim-gain) * var(--glass-edge-k))) var(--lg-s2), rgb(255 255 255 / 0) 100%);
+  box-shadow:
+    0 0 0 0.5px rgb(255 255 255 / calc(50% * var(--glass-edge-k))) inset,
+    0 1px 3px rgb(255 255 255 / calc(25% * var(--glass-edge-k))) inset,
+    0 1px 4px rgb(0 0 0 / 35%);
+  -webkit-mask: linear-gradient(#000 0 0) content-box, linear-gradient(#000 0 0);
+  -webkit-mask-composite: xor;
+  mask-composite: exclude;
+}
+
+.lg-hover {
+  z-index: 39;
+  opacity: 0;
+  background-image: radial-gradient(circle at 50% 0%, rgb(255 255 255 / 45%) 0%, rgb(255 255 255 / 0) 90%);
+  transition: opacity 0.2s ease-out;
+}
+
+.lg-interactive:hover > .lg-hover {
+  opacity: 0.4;
+}
+
+.lg-interactive:active > .lg-hover {
+  opacity: 0.8;
+}
+
+.lg-elastic {
+  transition: transform 0.2s ease-out;
+}
+
+:root[data-transparency="reduced"] .lg-rim,
+:root[data-transparency="reduced"] .lg-hover {
+  display: none;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .lg-elastic { transition: none; }
 }

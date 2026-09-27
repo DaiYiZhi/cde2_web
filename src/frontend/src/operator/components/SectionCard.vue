@@ -1,5 +1,5 @@
 <template>
-  <section class="op-card" :class="{ 'op-card--accent': accent }">
+  <section v-liquid-glass class="op-card" :class="{ 'op-card--accent': accent }">
     <header class="op-card__header">
       <div>
         <p v-if="eyebrow" class="op-eyebrow">{{ eyebrow }}</p>
@@ -14,5 +14,6 @@
 </template>
 
 <script setup lang="ts">
+import { vLiquidGlass } from "../../domain/liquidGlass";
 defineProps<{ title: string; description?: string; eyebrow?: string; accent?: boolean }>();
 </script>

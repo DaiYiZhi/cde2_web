@@ -1,5 +1,5 @@
 <template>
-  <article class="op-process" :data-state="snapshot?.state || 'stopped'">
+  <article v-liquid-glass class="op-process" :data-state="snapshot?.state || 'stopped'">
     <div class="op-process__icon">{{ short }}</div>
     <div class="op-process__text">
       <strong>{{ label }}</strong>
@@ -16,6 +16,7 @@
 <script setup lang="ts">
 import { computed } from "vue";
 import { useOperatorRuntimeStore } from "../stores/runtime";
+import { vLiquidGlass } from "../../domain/liquidGlass";
 const props = defineProps<{ processKey: string; label: string; short: string }>();
 const runtime = useOperatorRuntimeStore();
 const snapshot = computed(() => runtime.process(props.processKey));

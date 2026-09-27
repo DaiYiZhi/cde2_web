@@ -24,7 +24,7 @@
       @camera-change="workspace.setCameraState"
     />
     <div class="scene-viewport" data-testid="scene-viewport" :style="viewportStyle">
-      <nav v-glass-lens="{ radius: 16, bezel: 18, scale: 50 }" class="scene-dock glass-chrome" data-scene-occluder aria-label="Orbit view controls">
+      <nav v-liquid-glass="{ chrome: true, elastic: 1, interactive: true }" class="scene-dock glass-chrome" data-scene-occluder aria-label="Orbit view controls">
         <span class="scene-dock__title">Orbit View</span>
         <button type="button" :aria-pressed="interaction.state.visual" @click="toggleManeuvers">机动编辑</button>
         <button v-if="!workspace.isViewerWindow" type="button" title="Reset tile layout" @click="emit('reset-layout')">Layout</button>
@@ -41,7 +41,7 @@
 
 <script setup lang="ts">
 import { computed, ref } from "vue";
-import { vGlassLens } from "../domain/glassLens";
+import { vLiquidGlass } from "../domain/liquidGlass";
 import { scenePalette } from "../appearance";
 import { formatNumber } from "../domain/dashboard";
 import type { SceneRect } from "../domain/sceneSafeArea";

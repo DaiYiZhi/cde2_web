@@ -1,6 +1,6 @@
 <template>
   <div ref="root" class="three-viewer" data-testid="three-viewer">
-    <div class="orbit-hud glass-chrome" :style="hudStyle" :title="hudText">
+    <div v-liquid-glass="{ chrome: true, refraction: 0.5 }" class="orbit-hud glass-chrome" :style="hudStyle" :title="hudText">
       <span v-for="(item, index) in hudItems" :key="index">{{ item }}</span>
     </div>
   </div>
@@ -11,6 +11,7 @@ import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from "vue"
 import * as THREE from "three";
 import { OrbitControls } from "three/addons/controls/OrbitControls.js";
 import { createManeuverOverlay } from "../domain/maneuverOverlay";
+import { noteSceneFrame, setSoftwareRenderer, vLiquidGlass } from "../domain/liquidGlass";
 import type { SceneRect } from "../domain/sceneSafeArea";
 import { toSceneAxes, fromSceneAxes } from "../domain/viewCoordinates";
 import type { ManeuverInteractionPort } from "../types/maneuvers";
@@ -118,6 +119,14 @@ const AXIS_VECTORS: Record<string, THREE.Vector3> = {
 };
 
 type MaterialKind = "mesh" | "preview" | "line" | "maneuver";
+
+/** Software rasterizers (no GPU) cannot afford per-frame glass refraction; see liquidGlass.ts. */
+function isSoftwareRenderer(target: THREE.WebGLRenderer): boolean {
+  const gl = target.getContext();
+  const info = gl.getExtension("WEBGL_debug_renderer_info");
+  const name = String(gl.getParameter(info ? info.UNMASKED_RENDERER_WEBGL : gl.RENDERER) || "");
+  return /SwiftShader|llvmpipe|softpipe|Software|Basic Render|Microsoft Basic/i.test(name);
+}
 
 function requestRender(): void {
   renderRequested = true;
@@ -566,6 +575,7 @@ function animate(): void {
   renderRequested = false;
   renderer.render(scene, camera);
   renderCount += 1;
+  noteSceneFrame();
   if (root.value) root.value.dataset.renderCount = String(renderCount);
 }
 
@@ -645,6 +655,7 @@ onMounted(async () => {
   camera.up.set(0, 1, 0);
   renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true, powerPreference: "high-performance" });
   renderer.setClearColor(0x000000, 0);
+  setSoftwareRenderer(isSoftwareRenderer(renderer));
   root.value.appendChild(renderer.domElement);
   controls = new OrbitControls(camera, renderer.domElement);
   controls.enableDamping = true;

@@ -73,6 +73,12 @@ async function fixture(page:Page,context:ReturnType<Page["context"]>,options:{mo
   return {commands,hold(value:boolean){hold=value;},holdFormal(value:boolean){holdFormal=value;},queued:()=>queued.length,release(failure?:string){queued.splice(0).forEach(request=>request.send(failure));},
     advance(t:number){now=t;sinks.forEach(send=>send(JSON.stringify({...frame,t})));}};
 }
+/** Waits until the scene stops re-rendering (camera damping settled), at any frame rate. */
+async function sceneSettled(page:Page):Promise<void> {
+  const renders=async()=>Number(await page.getByTestId("three-viewer").getAttribute("data-render-count"));
+  let previous=-1;
+  await expect.poll(async()=>{const now=await renders();const still=now===previous;previous=now;return still;},{intervals:[250],timeout:20_000}).toBe(true);
+}
 async function snapshot(page:Page):Promise<Packet> {
   return page.evaluate(async()=>{const path="/static/src/stores/maneuverInteraction.ts";return (await import(path)).useManeuverInteractionStore().port.snapshot();});
 }
@@ -293,7 +299,7 @@ test("three projections keep end-on handles separated with Shift precision and z
   await expect.poll(hudZoom).toBeGreaterThan(zoomBefore);
   await expect.poll(async()=>page.getByTestId('three-viewer').getAttribute('data-controls-enabled')).toBe('true');
   // Wait for OrbitControls damping to settle before picking a moving billboard.
-  await page.waitForTimeout(400);
+  await sceneSettled(page);
   await dragAxis(page,'N',1,20);
   expect((await snapshot(page)).plan.segments[0].delta_v_m_s).toBeCloseTo(expected+20,3);
 });

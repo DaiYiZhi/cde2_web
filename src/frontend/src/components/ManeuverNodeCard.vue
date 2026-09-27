@@ -1,5 +1,5 @@
 <template>
-  <aside class="maneuver-node-card glass-surface" data-testid="maneuver-node-card" aria-label="轨道机动编辑器">
+  <aside v-liquid-glass class="maneuver-node-card glass-surface" data-testid="maneuver-node-card" aria-label="轨道机动编辑器">
     <div class="node-card-title"><strong>机动计划 · {{ m.plan.segments.length }} 个节点</strong><span>{{ predictionLabel }}</span></div>
     <fieldset :disabled="locked" @focusin="focus" @focusout="blur" @keydown="key">
       <label>飞船<select aria-label="节点目标飞船" :value="m.plan.body_id" @change="settings({body:value($event)})"><option value="">选择动态飞船</option><option v-for="body in m.targets" :key="body.id" :value="body.id">{{ body.label }}</option></select></label>
@@ -54,6 +54,7 @@ import NumericInput from "./NumericInput.vue";
 import NativeManeuverPanel from "./NativeManeuverPanel.vue";
 import ManeuverCurveEditor from "./ManeuverCurveEditor.vue";
 import { scenePalette } from "../appearance";
+import { vLiquidGlass } from "../domain/liquidGlass";
 import { axisColors } from "../domain/visualTheme";
 import type { ManeuverEditCommand,ThrustKey,Vector3 } from "../types/maneuvers";
 const {interaction,locked,editingLocation,predictionLabel,predictionCoverage,run,focus,blur,key}=useManeuverUi();
@@ -73,7 +74,7 @@ function thrust(value:number):void{if(!s.value || !Number.isFinite(value) || val
 function append():void{const end=Math.max(0,...m.value.plan.segments.map(segment=>segment.start_s+segment.duration_s));void run({op:'add',time:m.value.effectiveTimeS+end+60,kind:m.value.placementKind});}
 </script>
 <style scoped>
-.maneuver-node-card{position:absolute;right:10px;top:56px;z-index:5;width:288px;max-width:46%;max-height:max(240px, calc(100% - 96px));overflow:auto;padding:12px;border-radius:16px;font-size:11px;}
+.maneuver-node-card{position:absolute;right:10px;top:56px;z-index:5;width:288px;max-width:46%;max-height:max(240px, calc(100% - 96px));overflow:auto;padding:12px;border-radius:var(--radius-panel);font-size:11px;}
 /* The card scrolls, so its rim is an inset shadow rather than the shared ::after ring. */
 .maneuver-node-card.glass-surface::after{display:none;}.maneuver-node-card.glass-surface{box-shadow:var(--glass-shadow),inset 0 1px 0 var(--glass-highlight),inset 0 0 0 1px var(--glass-rim-lo);}
 .node-list{list-style:none;padding:0;margin:8px 0;max-height:112px;overflow:auto;}.node-list button{display:flex;justify-content:space-between;gap:6px;width:100%;margin:2px 0;text-align:left;}.node-list button[aria-pressed=true]{border-color:var(--accent);background:var(--cde-control-active);}.burn-curve{margin:8px 0;}.burn-curve summary{cursor:pointer;margin-bottom:6px;}

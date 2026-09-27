@@ -31,6 +31,7 @@
       <div
         v-if="open"
         ref="popover"
+        v-liquid-glass="{ chrome: true }"
         class="glass-popover glass-surface"
         role="dialog"
         aria-label="Glass settings"
@@ -51,7 +52,7 @@
           >
         </label>
         <label class="glass-popover__row">
-          <span>Blur <output>{{ appearance.glassBlur }} px</output></span>
+          <span>Frost <output>{{ appearance.glassBlur }} px</output></span>
           <input
             type="range"
             data-testid="glass-blur"
@@ -62,17 +63,142 @@
             @input="setGlassBlur(numberFrom($event))"
           >
         </label>
-        <label v-if="refractionSupported" class="glass-popover__check">
+        <label class="glass-popover__row">
+          <span>Corner radius <output>{{ appearance.glassRadius }} px</output></span>
           <input
-            type="checkbox"
-            data-testid="glass-refraction"
-            :disabled="appearance.transparency === 'reduced'"
-            :checked="appearance.refraction === 'on'"
-            @change="setRefraction(($event.target as HTMLInputElement).checked ? 'on' : 'off')"
+            type="range"
+            data-testid="glass-radius"
+            :min="GLASS_RADIUS_RANGE.min"
+            :max="GLASS_RADIUS_RANGE.max"
+            :value="appearance.glassRadius"
+            @input="setGlassRadius(numberFrom($event))"
           >
-          <span>Edge refraction <small>bends the scene at panel rims</small></span>
+        </label>
+        <label class="glass-popover__row">
+          <span>Edge lines <output>{{ appearance.glassEdge }}%</output></span>
+          <input
+            type="range"
+            data-testid="glass-edge"
+            :min="GLASS_EDGE_RANGE.min"
+            :max="GLASS_EDGE_RANGE.max"
+            :value="appearance.glassEdge"
+            @input="setGlassEdge(numberFrom($event))"
+          >
+        </label>
+        <template v-if="refractionSupported">
+          <label class="glass-popover__check">
+            <input
+              type="checkbox"
+              data-testid="glass-refraction"
+              :disabled="appearance.transparency === 'reduced'"
+              :checked="appearance.refraction === 'on'"
+              @change="setRefraction(($event.target as HTMLInputElement).checked ? 'on' : 'off')"
+            >
+            <span>Refraction <small>bends and color-splits the scene behind the glass</small></span>
+          </label>
+          <div class="glass-popover__modes" role="group" aria-label="Refraction lens" data-testid="glass-mode">
+            <button
+              v-for="mode in modes"
+              :key="mode.value"
+              type="button"
+              :title="mode.title"
+              :aria-pressed="appearance.glassMode === mode.value"
+              :disabled="!refractionEditable"
+              @click="setGlassMode(mode.value)"
+            >{{ mode.label }}</button>
+          </div>
+          <template v-if="appearance.glassMode === 'rim'">
+            <label class="glass-popover__row">
+              <span>Bevel width <output>{{ appearance.glassBevel }} px</output></span>
+              <input
+                type="range"
+                data-testid="glass-bevel"
+                :min="GLASS_BEVEL_RANGE.min"
+                :max="GLASS_BEVEL_RANGE.max"
+                :disabled="!refractionEditable"
+                :value="appearance.glassBevel"
+                @input="setGlassBevel(numberFrom($event))"
+              >
+            </label>
+            <label class="glass-popover__row">
+              <span>Edge curvature <output>{{ appearance.glassCurvature }}%</output></span>
+              <input
+                type="range"
+                data-testid="glass-curvature"
+                :min="GLASS_CURVATURE_RANGE.min"
+                :max="GLASS_CURVATURE_RANGE.max"
+                :disabled="!refractionEditable"
+                :value="appearance.glassCurvature"
+                @input="setGlassCurvature(numberFrom($event))"
+              >
+            </label>
+          </template>
+          <label class="glass-popover__row">
+            <span>Strength <output>{{ appearance.glassRefraction }}</output></span>
+            <input
+              type="range"
+              data-testid="glass-refraction-scale"
+              :min="GLASS_REFRACTION_RANGE.min"
+              :max="GLASS_REFRACTION_RANGE.max"
+              :disabled="!refractionEditable"
+              :value="appearance.glassRefraction"
+              @input="setGlassRefraction(numberFrom($event))"
+            >
+          </label>
+          <label class="glass-popover__row">
+            <span>Chromatic aberration <output>{{ appearance.glassAberration }}</output></span>
+            <input
+              type="range"
+              data-testid="glass-aberration"
+              :min="GLASS_ABERRATION_RANGE.min"
+              :max="GLASS_ABERRATION_RANGE.max"
+              :disabled="!refractionEditable"
+              :value="appearance.glassAberration"
+              @input="setGlassAberration(numberFrom($event))"
+            >
+          </label>
+          <label class="glass-popover__check">
+            <input
+              type="checkbox"
+              data-testid="glass-panel-aberration"
+              :disabled="!refractionEditable"
+              :checked="appearance.panelAberration"
+              @change="setPanelAberration(($event.target as HTMLInputElement).checked)"
+            >
+            <span>Color split on panels too <small>the dock, HUD and menus always split; large panels cost about twice as much</small></span>
+          </label>
+          <div class="glass-popover__row">
+            <span>Quality</span>
+            <div class="glass-popover__modes" role="group" aria-label="Glass quality" data-testid="glass-quality">
+              <button
+                v-for="option in qualities"
+                :key="option.value"
+                type="button"
+                :title="option.title"
+                :aria-pressed="appearance.glassQuality === option.value"
+                :disabled="!refractionEditable"
+                @click="setGlassQuality(option.value)"
+              >{{ option.label }}</button>
+            </div>
+          </div>
+          <p v-if="appearance.glassQuality === 'auto' && glassQualityState.autoLevel !== 'full'" class="glass-popover__note" data-testid="glass-quality-auto-note">
+            {{ autoQualityNote }}
+          </p>
+        </template>
+        <label class="glass-popover__row">
+          <span>Elasticity <output>{{ appearance.glassElasticity }}%</output></span>
+          <input
+            type="range"
+            data-testid="glass-elasticity"
+            :min="GLASS_ELASTICITY_RANGE.min"
+            :max="GLASS_ELASTICITY_RANGE.max"
+            :disabled="appearance.transparency === 'reduced'"
+            :value="appearance.glassElasticity"
+            @input="setGlassElasticity(numberFrom($event))"
+          >
         </label>
         <p v-if="appearance.transparency === 'reduced'" class="glass-popover__note">Solid is on — turn it off to see through the glass.</p>
+        <p v-else-if="!refractionSupported" class="glass-popover__note">Refraction needs a Chromium browser (Chrome or Edge).</p>
         <div class="glass-popover__actions"><button type="button" @click="resetGlass">Reset glass</button></div>
         <slot />
       </div>
@@ -81,25 +207,65 @@
 </template>
 
 <script setup lang="ts">
-import { nextTick, onBeforeUnmount, ref } from "vue";
+import { computed, nextTick, onBeforeUnmount, ref } from "vue";
 import {
+  GLASS_ABERRATION_RANGE,
+  GLASS_BEVEL_RANGE,
+  GLASS_CURVATURE_RANGE,
+  GLASS_EDGE_RANGE,
+  GLASS_RADIUS_RANGE,
   GLASS_BLUR_RANGE,
+  GLASS_ELASTICITY_RANGE,
   GLASS_OPACITY_RANGE,
+  GLASS_REFRACTION_RANGE,
   appearance,
   refractionSupported,
   resetGlass,
+  setGlassAberration,
+  setGlassBevel,
+  setGlassCurvature,
+  setGlassEdge,
+  setGlassRadius,
   setGlassBlur,
+  setGlassElasticity,
+  setGlassMode,
   setGlassOpacity,
+  setPanelAberration,
+  setGlassQuality,
+  setGlassRefraction,
   setRefraction,
   setTheme,
   setTransparency,
+  type GlassMode,
+  type GlassQuality,
   type ThemeName,
 } from "../appearance";
+import { glassQualityState, vLiquidGlass } from "../domain/liquidGlass";
 
 const themes: Array<{ value: ThemeName; label: string }> = [
   { value: "dark", label: "Dark" },
   { value: "light", label: "Light" },
 ];
+const modes: Array<{ value: GlassMode; label: string; title: string }> = [
+  { value: "rim", label: "Bevel", title: "Bend only in a bevel along the rounded edge, with adjustable width and curvature; flat glass inside" },
+  { value: "standard", label: "Lens", title: "Magnifying lens across the whole surface (liquid-glass-react standard)" },
+  { value: "polar", label: "Polar", title: "Radial lens (liquid-glass-react polar)" },
+  { value: "prominent", label: "Bold", title: "Strong, uneven lens (liquid-glass-react prominent)" },
+];
+const qualities: Array<{ value: GlassQuality; label: string; title: string }> = [
+  { value: "auto", label: "Auto", title: "Full refraction, lowered automatically if it slows the scene" },
+  { value: "full", label: "Full", title: "Refract on every glass surface" },
+  { value: "chrome", label: "Chrome", title: "Refract on the dock, HUD and menus; panels keep frost" },
+  { value: "frost", label: "Frost", title: "Frost and rims only, no refraction" },
+];
+const autoQualityNote = computed(() => {
+  if (glassQualityState.softwareRenderer && !glassQualityState.lastSlowFrameMs) {
+    return "Refraction is off: this browser renders WebGL in software (no GPU). Choose Full or Chrome to turn it on.";
+  }
+  const where = glassQualityState.autoLevel === "chrome" ? "Panels keep frost; the dock, HUD and menus still refract." : "Refraction is off.";
+  return `Lowered automatically: scene frames took ${Math.round(glassQualityState.lastSlowFrameMs)} ms. ${where}`;
+});
+const refractionEditable = computed(() => appearance.transparency !== "reduced" && appearance.refraction === "on");
 const open = ref(false);
 const trigger = ref<HTMLButtonElement | null>(null);
 const popover = ref<HTMLElement | null>(null);
@@ -201,9 +367,12 @@ button[aria-expanded="true"] {
   z-index: 1100;
   display: grid;
   gap: 10px;
-  width: 260px;
+  width: 272px;
+  max-height: calc(100dvh - 72px);
+  overflow: auto;
+  overscroll-behavior: contain;
   padding: 12px 14px;
-  border-radius: 16px;
+  border-radius: var(--radius-panel);
   color: var(--cde-text);
   font-family: var(--cde-font-sans);
   font-size: 12px;
@@ -253,6 +422,25 @@ button[aria-expanded="true"] {
   display: block;
   color: var(--cde-muted);
   font-size: 11px;
+}
+
+.glass-popover__modes {
+  display: grid;
+  grid-template-columns: repeat(4, 1fr);
+  gap: 2px;
+  padding: 2px;
+  border: 1px solid var(--cde-line);
+  border-radius: var(--radius-pill);
+  background: var(--cde-inset);
+}
+
+.glass-popover__modes button {
+  padding: 0 6px;
+}
+
+.glass-popover__modes button:disabled {
+  cursor: not-allowed;
+  opacity: 0.5;
 }
 
 .glass-popover__actions {

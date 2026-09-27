@@ -1129,3 +1129,218 @@ test("window mode stacks freely with grid snapping, raising, resizing and maximi
   await expect(page.locator(".floating-window")).toHaveCount(0);
   expect(await stored()).toEqual(saved);
 });
+
+test("liquid glass refracts the scene through the ported filter graph and reacts to the pointer", async ({ page }) => {
+  // Clear, unfrosted glass over a vivid pattern makes the displacement measurable.
+  await page.addInitScript(() => {
+    localStorage.setItem("cde2.glassOpacity", "0");
+    localStorage.setItem("cde2.glassBlur", "0");
+    // Auto quality is exercised separately; this test measures the lens itself.
+    localStorage.setItem("cde2.glassQuality", "full");
+    localStorage.setItem("cde2.glassMode", "standard");
+  });
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await seedDashboard(page);
+  await page.addStyleTag({ content: ".scene-layer::before { content: ''; position: absolute; inset: 0; z-index: 0; pointer-events: none; background: repeating-linear-gradient(90deg, #ff3399 0 4px, #001133 4px 30px), repeating-linear-gradient(0deg, #33ccff 0 4px, transparent 4px 30px); }" });
+  const panel = page.locator(".grid-stack-item-content > .bodies-panel");
+  const filterStateOf = (locator: typeof panel) => locator.evaluate((element) => {
+    const id = /#([\w-]+)/.exec(getComputedStyle(element).backdropFilter)?.[1] || "";
+    const filter = document.getElementById(id);
+    return {
+      backdrop: getComputedStyle(element).backdropFilter,
+      maps: filter ? filter.querySelectorAll("feDisplacementMap").length : 0,
+      scales: filter ? [...filter.querySelectorAll("feDisplacementMap")].map((node) => Number(node.getAttribute("scale"))) : [],
+      href: filter?.querySelector("feImage")?.getAttribute("href")?.slice(0, 22) || "",
+      rims: element.querySelectorAll(":scope > .lg-rim").length,
+      hostBackdropRoot: getComputedStyle(element.parentElement!).backdropFilter,
+    };
+  });
+  const filterState = () => filterStateOf(panel);
+
+  // Standard lens. Small chrome splits color (three per-channel displacements);
+  // large panels use one displacement unless color split on panels is enabled.
+  await expect.poll(async () => (await filterState()).maps).toBe(1);
+  expect((await filterStateOf(page.locator(".scene-dock"))).maps).toBe(3);
+  await page.evaluate(async () => {
+    const path = "/static/src/appearance.ts";
+    (await import(path)).setPanelAberration(true);
+  });
+  await expect.poll(async () => (await filterState()).maps).toBe(3);
+  const standard = await filterState();
+  expect(standard.backdrop).toMatch(/url\(/);
+  expect(standard.hostBackdropRoot).toBe("none");
+  expect(standard.rims).toBe(1);
+  expect(standard.href).toBe("data:image/jpeg;base64");
+  expect(standard.scales[0]).toBe(70);
+  expect(standard.scales[2]).toBeLessThan(standard.scales[0]!);
+
+  // The lens visibly bends the backdrop; the scene outside the glass is untouched.
+  const box = (await panel.boundingBox())!;
+  const inside = { x: box.x + 6, y: box.y + 40, width: 180, height: 60 };
+  // A patch of bare scene inside the unobstructed area (no glass surface covers it).
+  const view = (await page.getByTestId("scene-viewport").boundingBox())!;
+  const outside = { x: view.x + view.width / 2 - 60, y: view.y + view.height / 2 - 20, width: 120, height: 40 };
+  await page.waitForTimeout(300);
+  const [refractedInside, refractedOutside] = [await page.screenshot({ clip: inside }), await page.screenshot({ clip: outside })];
+  await page.evaluate(async () => {
+    const path = "/static/src/appearance.ts";
+    (await import(path)).setRefraction("off");
+  });
+  await expect.poll(async () => (await filterState()).backdrop).not.toMatch(/url\(/);
+  await page.waitForTimeout(300);
+  expect((await page.screenshot({ clip: inside })).equals(refractedInside)).toBe(false);
+  expect((await page.screenshot({ clip: outside })).equals(refractedOutside)).toBe(true);
+  await page.evaluate(async () => {
+    const path = "/static/src/appearance.ts";
+    (await import(path)).setRefraction("on");
+  });
+
+  // Popover controls rebuild the filter live.
+  await page.getByTestId("glass-settings-toggle").click();
+  const settings = page.getByTestId("glass-settings");
+  await settings.getByTestId("glass-aberration").fill("0");
+  await expect.poll(async () => (await filterState()).maps).toBe(1);
+  await settings.getByTestId("glass-refraction-scale").fill("120");
+  await expect.poll(async () => (await filterState()).scales).toEqual([120]);
+  await settings.getByTestId("glass-mode").getByRole("button", { name: "Bevel", exact: true }).click();
+  await expect.poll(async () => (await filterState()).href).toBe("data:image/png;base64,");
+  await settings.getByTestId("glass-mode").getByRole("button", { name: "Polar", exact: true }).click();
+  await expect.poll(async () => (await filterState()).href).toBe("data:image/jpeg;base64");
+  await page.reload();
+  await expect.poll(async () => (await filterState()).scales).toEqual([120]);
+  await page.keyboard.press("Escape");
+
+  // Rim highlights follow the pointer; the dock is elastic, data panels stay still.
+  const angle = () => panel.evaluate((element) => element.style.getPropertyValue("--lg-angle"));
+  await page.mouse.move(box.x + 20, box.y + 20);
+  await expect.poll(angle).not.toBe("");
+  const firstAngle = await angle();
+  await page.mouse.move(box.x + box.width - 20, box.y + box.height - 20, { steps: 4 });
+  await expect.poll(angle).not.toBe(firstAngle);
+  expect(await panel.evaluate((element) => getComputedStyle(element.parentElement!).transform)).toBe("none");
+  const dock = page.locator(".scene-dock");
+  const dockBox = (await dock.boundingBox())!;
+  await page.mouse.move(dockBox.x + dockBox.width + 80, dockBox.y + dockBox.height + 60, { steps: 3 });
+  await expect.poll(() => dock.evaluate((element) => getComputedStyle(element).transform)).not.toBe("none");
+  await page.evaluate(async () => {
+    const path = "/static/src/appearance.ts";
+    (await import(path)).setGlassElasticity(0);
+  });
+  await page.mouse.move(dockBox.x + dockBox.width + 70, dockBox.y + dockBox.height + 50);
+  await expect.poll(() => dock.evaluate((element) => getComputedStyle(element).transform)).toBe("none");
+
+  // Solid removes the lens and the pointer-driven rims.
+  await page.getByTestId("transparency-toggle").click();
+  await expect.poll(async () => (await filterState()).backdrop).toBe("none");
+  expect(await panel.locator(":scope > .lg-rim").first().evaluate((element) => getComputedStyle(element).display)).toBe("none");
+});
+
+test("auto glass quality steps down only when scene frames are slow, and a chosen level overrides it", async ({ page }) => {
+  // Start pinned so real (software-rendered) frames during seeding cannot move the level.
+  await page.addInitScript(() => localStorage.setItem("cde2.glassQuality", "full"));
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await seedDashboard(page);
+  const panel = page.locator(".grid-stack-item-content > .bodies-panel");
+  const dock = page.locator(".scene-dock");
+  const hasLens = (locator: typeof panel) => locator.evaluate((element) => /url\(/.test(getComputedStyle(element).backdropFilter));
+  await expect.poll(() => hasLens(panel)).toBe(true);
+  // With the scene idle, synthetic scene-frame timings make each step deterministic.
+  const renders = async (): Promise<number> => Number(await page.getByTestId("three-viewer").getAttribute("data-render-count"));
+  let previous = -1;
+  await expect.poll(async () => { const now = await renders(); const still = now === previous; previous = now; return still; }, { intervals: [250], timeout: 20_000 }).toBe(true);
+  const glass = async <T>(action: string, argument?: unknown): Promise<T> => page.evaluate(async ({ action, argument }) => {
+    const path = "/static/src/domain/liquidGlass.ts";
+    const module = await import(path);
+    if (action === "software") module.setSoftwareRenderer(argument as boolean);
+    if (action === "feed") {
+      // One evaluation window (the first interval after the time jump is ignored).
+      let now = performance.now() + 10_000;
+      for (let i = 0; i <= 24; i += 1) module.noteSceneFrame((now += argument as number));
+    }
+    return module.glassQualityState.autoLevel as T;
+  }, { action, argument });
+  // Behave like a GPU machine regardless of the test browser's renderer.
+  await glass("software", false);
+  await page.getByTestId("glass-settings-toggle").click();
+  const quality = page.getByTestId("glass-quality");
+  await quality.getByRole("button", { name: "Auto", exact: true }).click();
+  expect(await glass("level")).toBe("full");
+
+  // Fast frames keep everything; slow frames step full → chrome → frost.
+  expect(await glass("feed", 16)).toBe("full");
+  await expect.poll(() => hasLens(panel)).toBe(true);
+  expect(await glass("feed", 110)).toBe("chrome");
+  await expect.poll(() => hasLens(panel)).toBe(false);
+  expect(await hasLens(dock)).toBe(true);
+  await expect(page.locator("html")).toHaveAttribute("data-glass-quality", "chrome");
+  await expect(page.getByTestId("glass-quality-auto-note")).toContainText("110 ms");
+  expect(await glass("feed", 16)).toBe("chrome");
+  expect(await glass("feed", 90)).toBe("frost");
+  await expect.poll(() => hasLens(dock)).toBe(false);
+  // Frost keeps the glass itself.
+  expect(await panel.evaluate((element) => getComputedStyle(element).backdropFilter)).toContain("blur");
+
+  // A chosen level overrides auto; choosing auto again starts from the baseline.
+  await quality.getByRole("button", { name: "Full", exact: true }).click();
+  await expect.poll(() => hasLens(panel)).toBe(true);
+  await expect(page.getByTestId("glass-quality-auto-note")).toHaveCount(0);
+  await quality.getByRole("button", { name: "Chrome", exact: true }).click();
+  await expect.poll(() => hasLens(panel)).toBe(false);
+  expect(await hasLens(dock)).toBe(true);
+  await quality.getByRole("button", { name: "Auto", exact: true }).click();
+  await expect.poll(() => hasLens(panel)).toBe(true);
+
+  // A software WebGL renderer starts at frost and says why.
+  expect(await glass("software", true)).toBe("frost");
+  await expect.poll(() => hasLens(dock)).toBe(false);
+  await expect(page.getByTestId("glass-quality-auto-note")).toContainText("software");
+});
+
+test("corner radius, edge lines and bevel curvature are adjustable and persist", async ({ page }) => {
+  await page.addInitScript(() => localStorage.setItem("cde2.glassQuality", "full"));
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await seedDashboard(page);
+  const panel = page.locator(".grid-stack-item-content > .bodies-panel");
+  const dock = page.locator(".scene-dock");
+  const radius = (locator: typeof panel) => locator.evaluate((element) => getComputedStyle(element).borderTopLeftRadius);
+  const edgeAlpha = () => panel.evaluate((element) => {
+    // Chromium serializes rgb() alpha as "rgba(r, g, b, a)" or "rgb(r g b / a)"; opaque colors have none.
+    const color = getComputedStyle(element).borderTopColor;
+    const match = /(?:\/|,)\s*([\d.]+)\)$/.exec(color);
+    return color.startsWith("rgba(") || color.includes("/") ? Number(match?.[1] ?? 1) : 1;
+  });
+  const rimMap = () => panel.evaluate((element) => {
+    const id = /#([\w-]+)/.exec(getComputedStyle(element).backdropFilter)?.[1] || "";
+    return document.getElementById(id)?.querySelector("feImage")?.getAttribute("href") || "";
+  });
+  // Bevel is the default lens; its map is generated per surface.
+  await expect.poll(async () => (await rimMap()).slice(0, 22)).toBe("data:image/png;base64,");
+  await page.getByTestId("glass-settings-toggle").click();
+  const settings = page.getByTestId("glass-settings");
+
+  await settings.getByTestId("glass-radius").fill("6");
+  await expect.poll(() => radius(panel)).toBe("6px");
+  expect(await radius(dock)).toBe("6px");
+  await settings.getByTestId("glass-radius").fill("28");
+  await expect.poll(() => radius(panel)).toBe("28px");
+
+  // Edge lines scale every white border and rim; 0 removes the outline entirely.
+  const defaultEdge = await edgeAlpha();
+  await settings.getByTestId("glass-edge").fill("0");
+  await expect.poll(edgeAlpha).toBe(0);
+  await settings.getByTestId("glass-edge").fill("100");
+  await expect.poll(edgeAlpha).toBeGreaterThan(defaultEdge);
+
+  // Curvature and width reshape the bevel's displacement map.
+  const before = await rimMap();
+  await settings.getByTestId("glass-curvature").fill("100");
+  await expect.poll(rimMap).not.toBe(before);
+  const curved = await rimMap();
+  await settings.getByTestId("glass-bevel").fill("48");
+  await expect.poll(rimMap).not.toBe(curved);
+
+  await page.reload();
+  await expect.poll(() => radius(panel)).toBe("28px");
+  expect(await edgeAlpha()).toBeGreaterThan(defaultEdge);
+  expect(await page.evaluate(() => [localStorage.getItem("cde2.glassCurvature"), localStorage.getItem("cde2.glassBevel")])).toEqual(["100", "48"]);
+});
