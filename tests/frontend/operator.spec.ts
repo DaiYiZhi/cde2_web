@@ -302,6 +302,9 @@ test("rail lifecycle copy distinguishes generated candidates from the canonical 
   await expect(bspField).toContainText("也接受绝对 WSL POSIX 路径");
   await expect(page.getByText("临时生成输出（temp/ephemeris）", { exact: true })).toBeVisible();
   await expect(page.getByLabel("临时 Rail 候选", { exact: true })).toHaveValue("temp/ephemeris/rails/solar_system_de440.trk");
+  await expect(page.getByLabel("Rail 插值", { exact: true })).toHaveValue("linear-v1");
+  await page.getByLabel("Rail 插值", { exact: true }).selectOption("hermite-v1");
+  await expect(page.getByLabel("Rail 插值", { exact: true })).toHaveValue("hermite-v1");
   await expect(page.getByRole("button", { name: "将临时 REBOUND 设为当前输入", exact: true })).toHaveAttribute("title", "只更新 Streamer 输入路径，不会复制到 DataRoot");
   await expect(page.getByRole("button", { name: "提升生成 Rail 为标准输入", exact: true })).toBeVisible();
 

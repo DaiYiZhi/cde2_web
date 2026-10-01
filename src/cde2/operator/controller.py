@@ -5,17 +5,14 @@ from __future__ import annotations
 import asyncio
 import dataclasses
 from datetime import datetime, timezone
-import hashlib
 import json
 import math
 import os
 import platform
 import re
 import socket
-import struct
 import subprocess
 import sys
-import tempfile
 import urllib.error
 import urllib.request
 from pathlib import Path
@@ -48,6 +45,7 @@ from cde2.operator.models import (
     portable_config,
 )
 from cde2.operator.persistence import ConfigStore
+from cde2.operator.rail_adoption import RailAdoption
 from cde2.operator.supervisor import (
     ACTIVE_STATES,
     FINAL_STATES,
@@ -119,12 +117,15 @@ class OperatorController:
         self.root = root.resolve()
         self.events = events or EventHub()
         self.store = ConfigStore(self.root, config_path)
+        self.factory = CommandFactory(self.root)
+        self._rail_adoption = RailAdoption(self.store.path,
+            self._durable_data_path(default_config(self.root).streamer.rails_path))
+        self._rail_adoption.recover()
         loaded = self.store.load()
         self.config = loaded.config
         self.revision = loaded.revision
         self.updated_at = loaded.updated_at
         self.load_diagnostic = loaded.diagnostic
-        self.factory = CommandFactory(self.root)
         self.supervisor = ProcessSupervisor(self.events)
         self.shutdown_callback = shutdown_callback
         self.workflow_timeout = max(0.25, workflow_timeout)
@@ -999,6 +1000,7 @@ class OperatorController:
                 "command": "runtime_timing",
                 "time_scale": self._last_positive_scale,
                 "output_fps": max(0.001, runtime.output_fps),
+                "output_scope": "display",
                 "paused": runtime.paused or scale <= 0,
             }
             targets: list[tuple[str, int]] = []
@@ -1085,78 +1087,115 @@ class OperatorController:
 
     async def _use_ephemeris_output(self, *, rails: bool) -> None:
         async with self._config_lock:
-            await self._use_ephemeris_output_locked(rails=rails)
+            if rails:
+                await self._adopt_rail_locked()
+            else:
+                await self._use_ephemeris_output_locked(rails=False)
+
+    async def _adopt_rail_locked(self) -> None:
+        # Public actions (including every start workflow) share _command_lock.
+        # Also reject direct/internal adoption while a workflow is starting.
+        destination = self._durable_data_path(default_config(self.root).streamer.rails_path)
+        def uses_target(slot):
+            record = self.supervisor.record(slot)
+            if not record or record.state not in ACTIVE_STATES:
+                return False
+            if slot == "ephemeris_convert":
+                return True
+            settings = record.active_config.streamer if slot == "streamer" else record.active_config.jolt
+            mode = settings.source if slot == "streamer" else settings.mode
+            return mode == "rails" and Path(self.factory.path(settings.rails_path)).resolve() == destination.resolve()
+        if self._workflow_lock.locked() or any(uses_target(slot) for slot in ("streamer", "jolt", "ephemeris_convert")):
+            raise OperatorError(409, "rail_consumers_running", "Stop Rail consumers and generation before adoption")
+        source = Path(self.factory.path(self.config.ephemeris.rails_output_path))
+        self._require_file(self.config.ephemeris.rails_output_path, "ephemeris.railsOutputPath")
+        before = self.config, self.revision, self.updated_at
+
+        async def recover():
+            # Cancellation can arrive repeatedly while a filesystem worker is
+            # still restoring files. Keep both startup/config locks until done.
+            task = asyncio.create_task(asyncio.to_thread(self._rail_adoption.recover))
+            while True:
+                try:
+                    await asyncio.shield(task)
+                    return
+                except asyncio.CancelledError:
+                    if task.cancelled():
+                        raise
+
+        async def durable():
+            try:
+                header, _ = await asyncio.to_thread(self._rail_adoption.prepare, source)
+                sample = float(header["sample_dt_seconds"])
+                duration = float(header.get("duration_seconds", header.get("t_end_seconds", (header["frame_count"]-1)*sample)))
+                units = header.get("units", {}).get("position", "cm")
+                if units not in ("cm", "m", "km") or sample <= 0 or duration < 0:
+                    raise ValueError("Unsupported Rail units or coverage")
+                if header.get("version") == 2 and header.get("t_start_seconds") != 0:
+                    raise ValueError("Adopted Rail must cover runtime startup at relative time zero")
+                canonical = default_config(self.root).streamer.rails_path
+                future = dataclasses.replace(self.config.streamer.future, horizon=min(duration, 30*86400.0),
+                    samples=720, every=max(1.0, min(sample, 3600.0)), max_points=24000)
+                config = dataclasses.replace(self.config,
+                    runtime=dataclasses.replace(self.config.runtime, time_scale=sample),
+                    streamer=dataclasses.replace(self.config.streamer, source="rails", rails_path=canonical,
+                        t_end=duration, dt_out=max(1.0,sample/max(1.0,self.config.runtime.output_fps)),
+                        time_scale=sample, future=future),
+                    jolt=dataclasses.replace(self.config.jolt, mode="rails", rails_path=canonical,
+                        duration=duration, time_scale=sample, position_scale={"cm":1e-11,"m":1e-9,"km":1e-6}[units],
+                        radius_scale={"cm":1e-11,"m":1e-9,"km":1e-6}[units]))
+                config, issues = parse_config(portable_config(config, self.root).to_dict(), self.root)
+                if issues:
+                    raise ValueError("Rail-derived configuration is invalid")
+                await asyncio.to_thread(self._rail_adoption.promote)
+                return await asyncio.to_thread(self.store.save, config, self.revision+1)
+            except BaseException:
+                await recover()
+                raise
+
+        transaction = asyncio.create_task(durable(), name="operator-rail-adoption")
+        cancelled = False
+        try:
+            while True:
+                try:
+                    stored = await asyncio.shield(transaction)
+                    break
+                except asyncio.CancelledError:
+                    if transaction.cancelled():
+                        raise
+                    cancelled = True
+            if cancelled:
+                await recover()
+                raise asyncio.CancelledError
+            # No await between committing the journal and publishing memory.
+            self._rail_adoption.finish()
+            self.config, self.revision, self.updated_at = stored.config, stored.revision, stored.updated_at
+        except (ValueError, OSError) as exc:
+            await recover()
+            self.config, self.revision, self.updated_at = before
+            raise OperatorError(422 if isinstance(exc, ValueError) else 500,
+                "invalid_rail_output" if isinstance(exc, ValueError) else "rail_promotion_failed", str(exc)) from exc
+        await self.events.publish("config", {"revision": self.revision, "config": self.config.to_dict(),
+                                            "previews": self.current_preview().to_dict()})
 
     async def _use_ephemeris_output_locked(self, *, rails: bool) -> None:
+        assert not rails  # Rail uses the recoverable file/config transaction.
         e, s, j = self.config.ephemeris, self.config.streamer, self.config.jolt
-        self._require_file(
-            e.rails_output_path if rails else e.rebound_output_path,
-            "ephemeris.railsOutputPath" if rails else "ephemeris.reboundOutputPath",
-        )
-        canonical_rails_path = ""
-        promotion_cancelled = False
-        if rails:
-            canonical_rails_path = default_config(self.root).streamer.rails_path
-            generated = Path(self.factory.path(e.rails_output_path))
-            durable = self._durable_data_path(canonical_rails_path)
-            try:
-                promotion_cancelled = await _await_rail_promotion(generated, durable)
-            except ValueError as exc:
-                raise OperatorError(
-                    422,
-                    "invalid_rail_output",
-                    f"generated Rail output is invalid: {exc}",
-                    details={"path": "ephemeris.railsOutputPath"},
-                ) from exc
-            except OSError as exc:
-                raise OperatorError(
-                    500,
-                    "rail_promotion_failed",
-                    f"could not promote generated Rail output to {durable}: {exc}",
-                    details={"path": "ephemeris.railsOutputPath"},
-                ) from exc
-        duration_seconds = max(0.0, e.duration_days * 86400.0)
-        sample_seconds = max(1.0, e.sample_dt_hours * 3600.0)
-        fps = max(1.0, self.config.runtime.output_fps)
-        dt_out = max(1.0, sample_seconds / fps)
-        if rails:
-            horizon = min(duration_seconds, 30.0 * 86400.0)
-        else:
-            horizon = min(duration_seconds, max(sample_seconds * 24.0, dt_out * 8.0))
-        every = max(dt_out, min(sample_seconds, 3600.0))
-        future = dataclasses.replace(
-            s.future, horizon=horizon, samples=720, every=every, max_points=24000,
-            workers=default_config(self.root).streamer.future.workers,
-        )
-        s = dataclasses.replace(
-            s,
-            t_end=duration_seconds,
-            dt_out=dt_out,
-            future=future,
-            time_scale=sample_seconds,
-        )
-        j = dataclasses.replace(j, duration=duration_seconds, time_scale=sample_seconds)
-        if rails:
-            scale = {"cm": 1e-11, "m": 1e-9, "km": 1e-6}[e.rails_units]
-            s = dataclasses.replace(s, source="rails", rails_path=canonical_rails_path)
-            j = dataclasses.replace(
-                j, mode="rails", rails_path=canonical_rails_path,
-                position_scale=scale, radius_scale=scale,
-            )
-        else:
-            s = dataclasses.replace(
-                s, source="rebound", input_path=e.rebound_output_path,
-                snapshot=-1, integrator="whfast", dt=86400.0,
-            )
-        config = dataclasses.replace(
-            self.config,
-            runtime=dataclasses.replace(self.config.runtime, time_scale=sample_seconds),
-            streamer=s,
-            jolt=j,
-        )
+        self._require_file(e.rebound_output_path, "ephemeris.reboundOutputPath")
+        duration = max(0.0, e.duration_days * 86400.0)
+        sample = max(1.0, e.sample_dt_hours * 3600.0)
+        dt_out = max(1.0, sample / max(1.0, self.config.runtime.output_fps))
+        future = dataclasses.replace(s.future,
+            horizon=min(duration, max(sample * 24.0, dt_out * 8.0)), samples=720,
+            every=max(dt_out, min(sample, 3600.0)), max_points=24000,
+            workers=default_config(self.root).streamer.future.workers)
+        config = dataclasses.replace(self.config,
+            runtime=dataclasses.replace(self.config.runtime, time_scale=sample),
+            streamer=dataclasses.replace(s, source="rebound", input_path=e.rebound_output_path,
+                snapshot=-1, integrator="whfast", dt=86400.0, t_end=duration,
+                dt_out=dt_out, future=future, time_scale=sample),
+            jolt=dataclasses.replace(j, duration=duration, time_scale=sample))
         await self._commit_locked(config)
-        if promotion_cancelled:
-            raise asyncio.CancelledError
 
     def _durable_data_path(self, value: str) -> Path:
         """Resolve one canonical logical data path without following its leaf."""
@@ -1322,153 +1361,6 @@ class OperatorController:
             f"{host}:{port} is already in use",
             details={"path": field, "suggestedPort": replacement},
         )
-
-
-_RAIL_MAGIC = b"CDE2TRK1"
-_RAIL_HEADER_MAX_BYTES = 16 * 1024 * 1024
-_RAIL_STATE_BYTES = 6 * 8
-
-
-async def _await_rail_promotion(source: Path, destination: Path) -> bool:
-    """Finish the blocking promotion before honoring request cancellation."""
-
-    transaction = asyncio.create_task(
-        asyncio.to_thread(_promote_rail_file, source, destination),
-        name="operator-rail-promotion",
-    )
-    cancelled = False
-    while True:
-        try:
-            await asyncio.shield(transaction)
-        except asyncio.CancelledError:
-            if transaction.cancelled():
-                raise
-            cancelled = True
-            continue
-        break
-    return cancelled
-
-
-def _validate_rail_file(path: Path) -> None:
-    """Validate the shared Python/Jolt CDE2TRK1 structural contract."""
-
-    if path.is_symlink() or not path.is_file():
-        raise ValueError(f"Rail output is not a regular file: {path}")
-    size = path.stat().st_size
-    with path.open("rb") as handle:
-        if handle.read(len(_RAIL_MAGIC)) != _RAIL_MAGIC:
-            raise ValueError(f"unsupported CDE2TRK1 magic in {path}")
-        encoded_length = handle.read(4)
-        if len(encoded_length) != 4:
-            raise ValueError(f"truncated CDE2TRK1 header length in {path}")
-        header_length = struct.unpack("<I", encoded_length)[0]
-        if not 0 < header_length <= _RAIL_HEADER_MAX_BYTES:
-            raise ValueError(f"invalid CDE2TRK1 header length {header_length} in {path}")
-        encoded_header = handle.read(header_length)
-        if len(encoded_header) != header_length:
-            raise ValueError(f"truncated CDE2TRK1 header in {path}")
-
-    try:
-        header = json.loads(encoded_header.decode("utf-8"))
-    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-        raise ValueError(f"invalid CDE2TRK1 JSON header in {path}: {exc}") from exc
-    if not isinstance(header, dict):
-        raise ValueError(f"CDE2TRK1 header must be an object in {path}")
-
-    frame_count = header.get("frame_count")
-    body_count = header.get("body_count")
-    if (
-        not isinstance(frame_count, int)
-        or isinstance(frame_count, bool)
-        or frame_count <= 0
-    ):
-        raise ValueError(f"invalid CDE2TRK1 frame_count in {path}")
-    if (
-        not isinstance(body_count, int)
-        or isinstance(body_count, bool)
-        or body_count <= 0
-    ):
-        raise ValueError(f"invalid CDE2TRK1 body_count in {path}")
-    sample_dt = header.get("sample_dt_seconds")
-    if (
-        not isinstance(sample_dt, (int, float))
-        or isinstance(sample_dt, bool)
-        or not math.isfinite(float(sample_dt))
-        or float(sample_dt) <= 0.0
-    ):
-        raise ValueError(f"invalid CDE2TRK1 sample_dt_seconds in {path}")
-    bodies = header.get("bodies")
-    if not isinstance(bodies, list) or len(bodies) != body_count:
-        raise ValueError(f"CDE2TRK1 body metadata does not match body_count in {path}")
-
-    data_offset = len(_RAIL_MAGIC) + 4 + header_length
-    expected_size = data_offset + frame_count * body_count * _RAIL_STATE_BYTES
-    if size != expected_size:
-        raise ValueError(
-            f"CDE2TRK1 file size mismatch in {path}: {size} != {expected_size}"
-        )
-
-
-def _sha256_file(path: Path) -> str:
-    digest = hashlib.sha256()
-    with path.open("rb") as handle:
-        while chunk := handle.read(1024 * 1024):
-            digest.update(chunk)
-    return digest.hexdigest()
-
-
-def _promote_rail_file(source: Path, destination: Path) -> None:
-    """Copy a generated Rail candidate into durable data with atomic replace."""
-
-    source = source.resolve(strict=True)
-    _validate_rail_file(source)
-    if source == destination.resolve(strict=False):
-        return
-
-    source_before = source.stat()
-    destination.parent.mkdir(parents=True, exist_ok=True)
-    descriptor, temporary_name = tempfile.mkstemp(
-        prefix=f".{destination.name}.", suffix=".tmp", dir=destination.parent
-    )
-    temporary = Path(temporary_name)
-    descriptor_open = True
-    source_digest = hashlib.sha256()
-    try:
-        with source.open("rb") as reader, os.fdopen(descriptor, "wb") as writer:
-            descriptor_open = False
-            while chunk := reader.read(1024 * 1024):
-                source_digest.update(chunk)
-                writer.write(chunk)
-            writer.flush()
-            os.fsync(writer.fileno())
-
-        source_after = source.stat()
-        source_identity_before = (
-            source_before.st_dev,
-            source_before.st_ino,
-            source_before.st_size,
-            source_before.st_mtime_ns,
-        )
-        source_identity_after = (
-            source_after.st_dev,
-            source_after.st_ino,
-            source_after.st_size,
-            source_after.st_mtime_ns,
-        )
-        if source_identity_after != source_identity_before:
-            raise ValueError(f"Rail output changed while it was being promoted: {source}")
-
-        _validate_rail_file(temporary)
-        if _sha256_file(temporary) != source_digest.hexdigest():
-            raise OSError(f"copied Rail output failed SHA-256 verification: {source}")
-        os.replace(temporary, destination)
-    finally:
-        if descriptor_open:
-            os.close(descriptor)
-        try:
-            temporary.unlink(missing_ok=True)
-        except OSError:
-            pass
 
 
 async def _tcp_reachable(host: str, port: int) -> bool:

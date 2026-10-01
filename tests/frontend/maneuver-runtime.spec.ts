@@ -82,6 +82,7 @@ for (const backend of ["rebound", "rails"]) {
       await page.mouse.down();
       await expect.poll(async () => Boolean((await snapshot(page)).gestureOwner)).toBe(true);
       const visiblePaths = new Set<string>();
+      let localPreviewFrames = 0;
       const firstInteractive = commands.length;
       const dragStarted = performance.now();
       // Keep input active longer than the former 250 ms debounce. A successful
@@ -95,16 +96,24 @@ for (const backend of ["rebound", "rails"]) {
         expect(during.canConfirm).toBe(false);
         // Sampling must not wait for the first prediction: input must keep
         // arriving while the worker is preparing its initial result.
-        const path = await page.evaluate(() => document.querySelector('[data-testid="maneuver-candidate-track"]')?.getAttribute("d"));
-        if (path && during.displayPreview?.purpose === "interactive") visiblePaths.add(path);
+        const frame = await page.evaluate(() => ({
+          path: document.querySelector('[data-testid="maneuver-candidate-track"]')?.getAttribute("d"),
+          title: document.querySelector('[data-testid="maneuver-node-card"] .node-card-title')?.textContent,
+          coverage: document.querySelector('[data-testid="maneuver-prediction-coverage"]')?.textContent,
+        }));
+        if (frame.path && during.displayPreview?.purpose === "interactive") visiblePaths.add(frame.path);
+        if (frame.title?.includes("局部预览") && frame.coverage?.includes("已预测至 t=")) localPreviewFrames++;
       }
       expect(performance.now() - dragStarted).toBeGreaterThanOrEqual(5000);
       expect(visiblePaths.size, "candidate path must change repeatedly before releasing the handle").toBeGreaterThanOrEqual(3);
+      expect(localPreviewFrames, "local coverage must be visible while edits continue").toBeGreaterThanOrEqual(3);
       const interactiveCommands = commands.slice(firstInteractive).filter(p => p.command === "maneuver.preview" && p.purpose === "interactive");
       expect(interactiveCommands.length).toBeGreaterThanOrEqual(3);
       expect(results.filter(p => p.purpose === "interactive").every(p => !p.preview_token)).toBe(true);
       await expect(card.getByTestId("maneuver-prediction-coverage")).toContainText("已预测至 t=");
-      await expect(card.locator(".node-card-title")).toContainText("局部预览");
+      // After the last edit, the intentional 250 ms idle preview may already
+      // have finished. It still cannot confirm until the gesture is released.
+      expect((await snapshot(page)).canConfirm).toBe(false);
       await page.screenshot({ path: testInfo.outputPath("real-maneuver-during-drag.png") });
       const releaseTime = performance.now();
       await page.mouse.up();
@@ -171,7 +180,7 @@ for (const backend of ["rebound", "rails"]) {
         "cde2.maneuver.input-to-render", "cde2.maneuver.prediction-input-to-render",
       ].map(name => [name, performance.getEntriesByName(name).map(entry => entry.duration)])));
       await testInfo.attach("interactive-performance.json", { contentType: "application/json", body: JSON.stringify({
-        backend, dragMs: releaseTime - dragStarted, visiblePathVersions: visiblePaths.size,
+        backend, dragMs: releaseTime - dragStarted, visiblePathVersions: visiblePaths.size, localPreviewFrames,
         interactiveRequests: interactiveCommands.length, completeAfterReleaseMs,
         renderMeasurements,
         interactiveRequestToFirstResultMs: interactiveCommands.filter(p => responseTimes.has(p.request_id))

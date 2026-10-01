@@ -426,6 +426,49 @@ service reports it as a crash and replaces the worker. Rejected, duplicated,
 reordered, stale-generation or incomplete chunks never publish a complete
 result.
 
+### Accepted IAS15 trajectory sampling (P3)
+
+Native IAS15 JSONL display streams advance to deterministic simulation-time
+control windows, truncated at physical events. Real-time windows span
+`min(30, 0.05 * time_scale)` seconds; non-real-time and formal prediction windows
+span at most 300 seconds. Interactive prediction retains 30-second advancement
+checks and its cooperative work budget. Output counts, display FPS and camera
+changes do not select integration endpoints. Exact isolated reference queries
+and the explicitly labelled `exact-output-stops` compatibility policy retain
+their previous behavior. Compatibility mode is not P3 structural acceptance.
+
+`sampling_kind: ias15-accepted-trajectory-v1` identifies the accepted-step
+polynomial policy. Predictions carry a `trajectory_id` derived from their full
+physical snapshot, plan, interval and numerical policy. Live block identities
+are scoped to the stream instance, context revision and accepted-step sequence.
+`sample_kinds` identifies each prediction-grid row: 0 = exact accepted state,
+1 = display polynomial query, 2 = exact event, 3 = isolated exact/reference or
+compatibility query. Live snapshots use the singular `sample_kind` field.
+`authoritative_time_s` identifies committed physics time; JSONL `time` and
+Dashboard `t` remain the requested display time. Maneuver freshness uses the
+authoritative time.
+
+`trajectory_events` contains ordered `{time_s, kind: "exact-event", continuous,
+left, right}` records. Each side maps body IDs to `[position, velocity]` vectors,
+in SI for maneuver predictions and stream-scaled units for snapshot/future
+packets. Both sides are mandatory and count against point/byte budgets separately
+from the requested display grid. Insufficient budget fails the request. Native
+sampling does not extrapolate outside its sealed coverage. Event snapshots are
+reliable ordering barriers through both TCP and WebSocket delivery; historical
+and predicted geometry split at the two sides, including continuous force or
+revision boundaries. History compaction preserves retained event-side points.
+
+Dashboard and Operator timing commands add `output_scope: "display"`. Binary
+physical producers ignore `output_fps` in that scope while still applying time
+scale, pause and seek. Direct unscoped physical controls keep their existing
+behavior. Responses with `output_role: "physical"` do not overwrite Dashboard
+display FPS. `CDE2BIN1`, `CDE2FT1`, P2 generation/sequence/coverage validation,
+preview confirmation, fuel commitment, revision boundaries and Jolt contact
+authority remain unchanged. Partial prediction chunks never acquire a token.
+
+Implementation and measured acceptance are recorded in
+[orbital-mechanics-p3.md](orbital-mechanics-p3.md).
+
 ## Maintainer diagnostics
 
 The root commands remain preferred. When isolating a stream module, run it in
@@ -495,6 +538,77 @@ directory.
 
 Production frontend assets are served only from the selected immutable
 payload. There is no tracked root `static/`.
+
+## Versioned Rail ephemeris (P4)
+
+Interpolation is part of the file's physical identity. `CDE2TRK1` retains each
+legacy consumer's linear interpolation and boundary behavior. Missing policy,
+`linear_or_hermite_runtime`, and `linear-v1` mean the same legacy policy; other
+policy names fail explicitly. There is no per-consumer interpolation override.
+
+Hermite files use `CDE2TRK2`, JSON `schema: cde2.trajectory_rails.v2`, `version: 2`,
+and `interpolation: hermite-v1`. Old readers reject the distinct magic. Both
+formats have eight magic bytes, a little-endian uint32 JSON byte length, UTF-8
+JSON, and little-endian Float64 data in `[frame][body][x,y,z,vx,vy,vz]` order.
+The header is bounded to 4 MiB. V2 requires two or more knots, positive finite
+representable intervals, finite states, consistent counts/coverage, unique body
+IDs, explicit position/velocity/time/mass units, frame/observer/aberration mode,
+absolute epoch and ET/TDB epoch, and source provenance. The last knot is exactly
+`t_end_seconds`; the preceding knots are `t_start_seconds + i*sample_dt_seconds`.
+`duration_seconds` equals end minus start. Outside-coverage queries fail, and
+runtime startup and complete predictions validate their requested coverage first.
+
+The opt-in SPICE generator records the **actual representable ET offsets** for
+the interval and final time; `requested_sample_dt_seconds` and
+`requested_duration_seconds` retain the requested values. A shortened final
+interval uses its actual endpoint difference. If uniform knot offsets cease to
+be representable at that absolute ET, generation fails explicitly. The legacy
+generator's timing and linear interpretation remain unchanged.
+
+For an interval of length `h`, use `u=(t-t0)/h`, `d=p1-p0`, `c1=h*v0`,
+`c2=3*d-2*c1-h*v1`, and `c3=-2*d+c1+h*v1`. Then
+`p=p0+u*(c1+u*(c2+u*c3))` and `v=(c1+u*(2*c2+3*u*c3))/h`.
+Exact knots return the stored state. Local time and position differences reduce
+cancellation; velocity is the derivative of the same position polynomial.
+The result is C1, with no claim of C2 continuity. See the
+[NAIF Hermite definition](https://naif.jpl.nasa.gov/pub/naif/toolkit_docs/C/cspice/hrmint_c.html)
+and [CSPICE ET/state conventions](https://naif.jpl.nasa.gov/pub/naif/toolkit_docs/C/cspice/spkezr_c.html).
+
+`streams/rail_table.py` owns Python parsing, validation and reference evaluation.
+Jolt and flight core share `rail_interpolation.h` and strict v2 metadata parsing.
+The existing C ABI remains; `cde2_fc_rail_v2` adds the versioned coverage contract,
+and the old entry rejects new magic. Every simulation owns its writable state
+and current-interval coefficient cache; read-only file mappings share OS pages.
+Selected-body display/reference reads do not alter the force callback cache.
+Reverse, repeated and non-monotonic IAS15 trial queries have the same semantics.
+
+One opened descriptor supplies the header, full content SHA-256, validated data
+and native mapping. A sealed descriptor includes digest, format/policy, coverage,
+time basis, units and frame. Workers compare the expected descriptor after
+opening a file; snapshots and force calls do not repeatedly hash a live Rail.
+Private frozen-snapshot transport carries the access path outside the physical
+identity, with a `CDR4` length-prefixed UTF-8 access envelope. Changing a path to
+identical bytes does not change the physics identity. Content or policy changes
+invalidate prefix/preview/future/trajectory generations; confirmation of a token
+from an old physical context fails.
+
+Generation defaults to `--rail-interpolation linear-v1`; the explicit alternative
+is `hermite-v1`. Operator persists the same choice as
+`ephemeris.railInterpolation`, filling missing old configuration with `linear-v1`.
+The choice applies only when generating a candidate in logical `temp/ephemeris/`.
+
+Adoption and managed starts share the command lock. An active streamer or Jolt
+using the target Rail, or active generation, causes a stop-before-adoption error.
+Adoption validates the whole candidate and derives time/units from its header,
+stages and verifies it inside DataRoot, and commits the Rail plus configuration.
+The adjacent `*.rail-transaction.json` journal retains the old configuration and
+a checked backup of the old Rail. Pending transactions roll both files back;
+committed transactions finish cleanup. Rollback completion is journaled before
+removing its backup, so recovery itself is repeatable. Cancellation waits for
+filesystem work and rollback before releasing startup/config locks. Startup
+recovers the journal before loading configuration. No running hot switch or
+automatic adoption is provided. P4 measurements and limitations are recorded in
+[orbital-mechanics-p4.md](orbital-mechanics-p4.md).
 
 ## Troubleshooting
 

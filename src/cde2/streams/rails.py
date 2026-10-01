@@ -37,6 +37,7 @@ from cde2.runtime.timing import (
 )
 from cde2.runtime.time_basis import time_basis_from_metadata
 from cde2.runtime.delivery import TCPSink
+from cde2.runtime.trajectory import TrajectorySchedule, publish_trajectory, display_metadata
 from cde2.runtime.paths import runtime_paths
 
 
@@ -85,63 +86,7 @@ def load_rebound_module() -> Any:
     return rebound_module
 
 
-class RailTable:
-    def __init__(self, path: Path) -> None:
-        self.path = path
-        with path.open("rb") as f:
-            magic = f.read(len(MAGIC))
-            if magic != MAGIC:
-                raise ValueError(f"Unsupported rail cache magic in {path}")
-            header_len = struct.unpack("<I", f.read(4))[0]
-            self.header = json.loads(f.read(header_len).decode("utf-8"))
-            self.data_offset = len(MAGIC) + 4 + header_len
-
-        self.frame_count = int(self.header["frame_count"])
-        self.body_count = int(self.header["body_count"])
-        self.sample_dt = float(self.header["sample_dt_seconds"])
-        self.bodies = list(self.header["bodies"])
-        expected = self.frame_count * self.body_count * 6 * 8
-        actual = path.stat().st_size - self.data_offset
-        if actual != expected:
-            raise ValueError(f"Rail data size mismatch: {actual} != {expected}")
-        self._file = path.open("rb")
-        self._frame_cache: dict[int, list[tuple[float, float, float, float, float, float]]] = {}
-        self._frame_cache_order: list[int] = []
-
-    def close(self) -> None:
-        self._file.close()
-
-    def _read_frame(self, frame_index: int) -> list[tuple[float, float, float, float, float, float]]:
-        frame_index = max(0, min(frame_index, self.frame_count - 1))
-        cached = self._frame_cache.get(frame_index)
-        if cached is not None:
-            return cached
-        offset = self.data_offset + frame_index * self.body_count * 6 * 8
-        self._file.seek(offset)
-        raw = self._file.read(self.body_count * 6 * 8)
-        values = struct.unpack("<" + "6d" * self.body_count, raw)
-        frame = [tuple(values[i * 6:(i + 1) * 6]) for i in range(self.body_count)]
-        self._frame_cache[frame_index] = frame
-        self._frame_cache_order.append(frame_index)
-        while len(self._frame_cache_order) > RAIL_FRAME_CACHE_SIZE:
-            old = self._frame_cache_order.pop(0)
-            self._frame_cache.pop(old, None)
-        return frame
-
-    def sample(self, t_seconds: float) -> list[tuple[float, float, float, float, float, float]]:
-        if self.frame_count <= 1 or self.sample_dt <= 0:
-            return self._read_frame(0)
-        position = max(0.0, min(t_seconds / self.sample_dt, self.frame_count - 1))
-        left = int(position)
-        if left >= self.frame_count - 1:
-            return self._read_frame(self.frame_count - 1)
-        alpha = position - left
-        a = self._read_frame(left)
-        b = self._read_frame(left + 1)
-        out = []
-        for av, bv in zip(a, b):
-            out.append(tuple(av[i] + (bv[i] - av[i]) * alpha for i in range(6)))
-        return out
+from cde2.streams.rail_table import RailTable
 
 
 def stream_time_basis(table: RailTable, args: argparse.Namespace) -> dict[str, Any] | None:
@@ -698,6 +643,7 @@ def snapshot_packet(
             }
         )
     return {"type": "snapshot", "schema": SCHEMA, "time": t, "bodies": bodies,
+            "authoritative_time_s": t, "sampling_kind": "exact-output-stops",
             "metadata_revision": getattr(args, "_metadata_revision", 0)}
 
 
@@ -1494,6 +1440,7 @@ def run(args: argparse.Namespace) -> None:
             except ReboundUnavailableError as exc:
                 raise SystemExit(str(exc))
         t_end = args.t_end if args.t_end is not None else float(table.header["duration_seconds"])
+        table.require_coverage(0.0, float(t_end))
         dt_out = args.dt_out if args.dt_out is not None else table.sample_dt
         timing = RuntimeTimingState(time_scale=args.time_scale, dt_out=dt_out)
         timing_snapshot = timing.snapshot()
@@ -1504,6 +1451,7 @@ def run(args: argparse.Namespace) -> None:
         control_server.start()
         pacer = RealtimePacer()
         pacer.reset(0.0, timing_snapshot)
+        trajectory_schedule = TrajectorySchedule(0.0)
         dynamic_bodies: list[dict[str, Any]] = []
         args._maneuver_flight = None
         maneuver_service = ManeuverService(lambda: args._maneuver_flight, end_time=min(float(t_end), float(table.header["duration_seconds"])),
@@ -1511,10 +1459,19 @@ def run(args: argparse.Namespace) -> None:
         args._maneuver_service = maneuver_service
         dynamic_runtime = RailDrivenReboundRuntime(table, args, dynamic_bodies, 0.0) if dynamic_backend(args) == "rebound" else None
         with make_sink(args) as sink:
+            def authority_snapshot():
+                flight = args._maneuver_flight
+                at = float(flight.sim.t) if flight is not None else t
+                bodies = dynamic_bodies
+                if flight is not None:
+                    bodies = [{**body, "t0": at, "state": (p.x, p.y, p.z, p.vx, p.vy, p.vz)}
+                              for body, p in zip(dynamic_bodies, flight.sim.particles)]
+                return snapshot_packet(table, table.sample(at), at, args, bodies)
+
             if isinstance(sink, TCPSink):
                 sink.set_baseline(lambda: [
                     {**create_packet(table, args, dynamic_bodies), **maneuver_service.capabilities()},
-                    snapshot_packet(table, table.sample(t), t, args, dynamic_bodies),
+                    authority_snapshot(),
                     maneuver_service.state_packet(), timing.snapshot().packet(ok=True)])
             def apply_timing_status(packet: dict[str, Any]) -> bool:
                 nonlocal dt_out
@@ -1627,7 +1584,8 @@ def run(args: argparse.Namespace) -> None:
                 next_future_t = effective_future_every(args, dt_out)
 
             def refresh_future_after_seek(t: float) -> None:
-                nonlocal future_worker, next_future_t
+                nonlocal future_worker, next_future_t, trajectory_schedule
+                trajectory_schedule = TrajectorySchedule(t)
                 if future_worker is not None:
                     future_worker.close()
                 future_worker = FutureTrailWorker(args.input) if args.future_horizon > 0.0 else None
@@ -1641,15 +1599,32 @@ def run(args: argparse.Namespace) -> None:
                 t = 0.0
                 while t <= t_end + 1.0e-12:
                     states = table.sample(t)
-                    dynamic_runtime = advance_dynamic_bodies(
-                        table,
-                        args,
-                        dynamic_bodies,
-                        last_dynamic_t,
-                        t,
-                        dynamic_runtime,
-                    )
-                    sink.write(snapshot_packet(table, states, t, args, dynamic_bodies))
+                    flight = args._maneuver_flight
+                    dense_display = (flight is not None
+                                     and flight.native is not None and dynamic_runtime is not None)
+                    if dense_display:
+                        from cde2.maneuvers.native import NativeSampler
+                        sampler = NativeSampler(flight, [str(body["body_id"]) for body in dynamic_bodies])
+                        sampler.meters = 1.0
+
+                        def emit(sample_t, rows, authority, *, sample_kind, step_hash, event=None):
+                            sampled = [{**body, "state": tuple(row), "t0": sample_t}
+                                       for body, row in zip(dynamic_bodies, rows)]
+                            packet = snapshot_packet(table, table.sample(sample_t), sample_t, args, sampled)
+                            packet.update(authoritative_time_s=authority)
+                            packet.update(display_metadata(maneuver_service, sample_kind, step_hash, event,
+                                args.position_scale/flight.units.meters_per_unit))
+                            if args.realtime:
+                                pacer.wait(sample_t, timing)
+                            sink.write(packet)
+
+                        publish_trajectory(flight, t, trajectory_schedule, sampler, emit,
+                            event_body_ids=[body.get("body_id", f"rail_{i}") for i, body in enumerate(table.bodies)])
+                        dynamic_runtime.write_back(dynamic_bodies, t)
+                    else:
+                        dynamic_runtime = advance_dynamic_bodies(table, args, dynamic_bodies, last_dynamic_t, t, dynamic_runtime)
+                    if not dense_display or t == 0:
+                        sink.write(snapshot_packet(table, states, t, args, dynamic_bodies))
                     sink.write(maneuver_service.state_packet())
                     maneuver_changed = False
                     timing_changed = drain_control_statuses()
@@ -1738,7 +1713,12 @@ def run(args: argparse.Namespace) -> None:
                         time.sleep(0.05)
                     if t >= t_end:
                         break
-                    t = min(t + timing.snapshot().dt_out, t_end)
+                    current_timing = timing.snapshot()
+                    if dense_display:
+                        trajectory_schedule.configure_output(t, current_timing)
+                        t = trajectory_schedule.boundary(t, current_timing, t_end, realtime=args.realtime)
+                    else:
+                        t = min(t + current_timing.dt_out, t_end)
             finally:
                 drain_control_statuses()
                 maneuver_service.close()

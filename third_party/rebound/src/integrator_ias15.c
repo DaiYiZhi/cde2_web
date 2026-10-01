@@ -649,6 +649,14 @@ static int reb_integrator_ias15_step_try(struct reb_simulation* r) {
         r->dt = dt_new;
     }
 
+    // Read-only capture of ACCEPTED coefficients, before x0/v0 and b change.
+    const struct reb_ias15_trajectory_step trajectory_step = {
+        .t = t_beginning, .dt = dt_done, .count = N, .map = map,
+        .x = x0, .v = v0, .a = a0, .cx = csx, .cv = csv,
+        .b = {b.p0, b.p1, b.p2, b.p3, b.p4, b.p5, b.p6}
+    };
+    int trajectory_stop = reb_simulation_trajectory_observe(r, &trajectory_step, 0);
+
     // Find new position and velocity values at end of the sequence
     for(int k=0;k<N3;++k) {
         // Note: dt_done*dt_done is not precalculated to avoid 
@@ -691,7 +699,9 @@ static int reb_integrator_ias15_step_try(struct reb_simulation* r) {
         particles[mk].vy = v0[3*k+1];
         particles[mk].vz = v0[3*k+2];
     }
-    copybuffers(e,er,N3);       
+    trajectory_stop |= reb_simulation_trajectory_observe(r, &trajectory_step, 1);
+    if (trajectory_stop) r->status = REB_STATUS_USER;
+    copybuffers(e,er,N3);
     copybuffers(b,br,N3);       
     double ratio = r->dt/dt_done;
     predict_next_step(ratio, N3, e, b, e, b);

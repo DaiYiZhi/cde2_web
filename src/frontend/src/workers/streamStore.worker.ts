@@ -1,4 +1,5 @@
 import { toSceneAxes } from "../domain/viewCoordinates";
+import { sealTrajectoryEvents } from "../domain/trajectoryChunks";
 
 type AnyRecord = Record<string, any>;
 type TrailPoint = AnyRecord;
@@ -13,6 +14,7 @@ interface WorkerState {
   futureTrails: Map<string, AnyRecord>;
   maneuverTrails: Map<string, AnyRecord>;
   simTime: number;
+  authoritativeTime: number;
   G: number;
   streamInfo: AnyRecord;
   runtimeTiming: AnyRecord;
@@ -96,6 +98,7 @@ const state: WorkerState = {
   futureTrails: new Map(),
   maneuverTrails: new Map(),
   simTime: 0,
+  authoritativeTime: 0,
   G: 1.0,
   streamInfo: {},
   runtimeTiming: { time_scale: 1, output_fps: 30, dt_out: 1 / 30, paused: false },
@@ -849,7 +852,7 @@ function visibleFuturePoints(idx: any) {
   const trail = futureTrailForBody(idx);
   const settings = trajectorySettingsForBody(idx);
   const length = futureTrailLength(trail);
-  if (length <= 0 || settings.futureHorizon <= 0) return [];
+  if (!trail || length <= 0 || settings.futureHorizon <= 0) return [];
   if (futurePointTime(trail, 0) == null) return sampleWindow(trail, 0, length - 1, settings.futureSamples);
   const start = num(state.simTime);
   const end = start + num(settings.futureHorizon);
@@ -861,7 +864,15 @@ function visibleFuturePoints(idx: any) {
     last = anchor;
   }
   const current = currentBodyPoint(idx);
-  const windowPoints = sampleWindow(trail, first, last, settings.futureSamples);
+  let windowPoints = sampleWindow(trail, first, last, settings.futureSamples);
+  const events = (trail.events || []).filter((event: any) => event.time_s >= start && event.time_s <= end);
+  const eventTimes = new Set(events.map((event: any) => event.time_s));
+  windowPoints = windowPoints.filter((point: any) => !eventTimes.has(point.t));
+  for (const event of events) for (const side of ["left", "right"]) {
+    const point = event[side][trail.id]?.[0];
+    if (point) windowPoints.push({ t: event.time_s, x: point[0], y: point[1], z: point[2] });
+  }
+  windowPoints.sort((a: any, b: any) => a.t-b.t);
   if (!current) return windowPoints;
   const currentTime = num(state.simTime);
   const tolerance = Math.max(1, Math.abs(currentTime)) * 1.0e-9;
@@ -971,6 +982,7 @@ function applyFutureTrailsBinary(buffer: any) {
   const decoded = decodeFutureTrailsBinary(buffer);
   if (!decoded) return false;
   const { header, data } = decoded;
+  const events = sealTrajectoryEvents(header.trajectory_events, (header.trails || []).map((t: any) => t.id), data.length/4);
   state.futureTrails.clear();
   for (const trail of header.trails || []) {
     let idx = Number(trail.idx != null ? trail.idx : (trail.source_index != null ? trail.source_index : trail.sourceIndex));
@@ -986,6 +998,7 @@ function applyFutureTrailsBinary(buffer: any) {
       offset: Math.max(0, Math.floor(num(trail.offset))),
       count: Math.max(0, Math.floor(num(trail.count))),
       data,
+      events,
     });
   }
   applyFutureMetadata(header);
@@ -1008,7 +1021,7 @@ function appendTrailPoint(idx: any, trail: any, point: any) {
     trail.push(next);
     state.totalHistoryPoints += 1;
   };
-  if (!Number.isFinite(currentT) || interval <= 0 || trail.length === 0) {
+  if (point.event_side || !Number.isFinite(currentT) || interval <= 0 || trail.length === 0) {
     point.sampled = true;
     pushPoint(point);
     if (Number.isFinite(currentT)) trail._lastSampleT = currentT;
@@ -1066,7 +1079,7 @@ function compactTrailByAge(idx: any, trail: any, now: any, force: any) {
   const tail = trail[trail.length - 1];
   for (const point of trail) {
     if (!point) continue;
-    if (point === tail || point.t == null || point.sampled === false) {
+    if (point.event_side || point === tail || point.t == null || point.sampled === false) {
       out.push(point);
       continue;
     }
@@ -1189,7 +1202,10 @@ function applyInit(packet: any) {
 }
 
 function applyState(packet: any) {
+  const events = sealTrajectoryEvents(packet.trajectory_events,
+    (packet.bodies || []).map((body: any) => body.body_id || body.id), (packet.bodies || []).length);
   state.simTime = num(packet.t, state.simTime);
+  state.authoritativeTime = num(packet.authoritative_time_s, state.simTime);
   for (const raw of packet.bodies || []) {
     upsertBodyMeta(raw);
     state.bodyState.set(String(raw.idx), raw);
@@ -1198,7 +1214,11 @@ function applyState(packet: any) {
     state.trails.set(String(raw.idx), trail);
     const point = point3D(raw);
     point.t = state.simTime;
-    appendTrailPoint(raw.idx, trail, point);
+    for (const event of events) for (const side of ["left", "right"] as const) {
+      const vector = event[side][raw.body_id || raw.id]![0];
+      appendTrailPoint(raw.idx, trail, { t: event.time_s, x: vector[0], y: vector[1], z: vector[2], event_side: side });
+    }
+    if (!events.some(event => event.time_s === state.simTime)) appendTrailPoint(raw.idx, trail, point);
   }
   rebuildBodiesFromMeta();
   maybeCompactHistory(state.simTime);
@@ -1212,6 +1232,8 @@ function applyState(packet: any) {
 }
 
 function applyFutureTrails(packet: any) {
+  const events = sealTrajectoryEvents(packet.trajectory_events, (packet.trails || []).map((t: any) => t.id || t.body_id),
+    (packet.trails || []).reduce((sum: number, trail: any) => sum+(trail.points || []).length, 0));
   state.futureTrails.clear();
   for (const trail of packet.trails || []) {
     let idx = Number(trail.idx != null ? trail.idx : (trail.source_index != null ? trail.source_index : trail.sourceIndex));
@@ -1225,6 +1247,7 @@ function applyFutureTrails(packet: any) {
       id: id || bodyName(idx),
       kind: trail.kind || "prediction",
       points: (trail.points || []).map(normalizeFuturePoint).filter(Boolean),
+      events,
     });
   }
   applyFutureMetadata(packet);
@@ -1270,6 +1293,7 @@ function handleBinaryPacket(buffer: any) {
 }
 
 function applyRuntimeTiming(packet: any) {
+  if (packet.output_role === "physical") return;
   const scale = num(packet.time_scale, state.runtimeTiming.time_scale);
   const fps = num(packet.output_fps, state.runtimeTiming.output_fps);
   const dt = num(packet.dt_out, state.runtimeTiming.dt_out);
@@ -1285,7 +1309,7 @@ function applyRuntimeTiming(packet: any) {
 
 function applyRuntimeSeek(packet: any) {
   const target = num(packet.target_time, NaN);
-  if (packet.ok !== false && Number.isFinite(target)) state.simTime = target;
+  if (packet.ok !== false && Number.isFinite(target)) state.simTime = state.authoritativeTime = target;
   if (packet.ok !== false && "paused" in packet) {
     state.runtimeTiming = { ...state.runtimeTiming, paused: Boolean(packet.paused) };
   }
@@ -1398,16 +1422,32 @@ function buildViewerFrame() {
     }
 
     if (trail.length >= 2) {
-      const points = buildLineArray(trail, (trailPoint: any, index: any) => toViewPoint(trailPoint, trail, index), scale);
-      transfers.push(points.buffer);
-      historySegments.push({ idx: meta.idx, group, points });
+      let first = 0, part = 0;
+      for (let end = 1; end <= trail.length; end++) {
+        if (end < trail.length && !(trail[end].event_side === "right" && trail[end].t === trail[end-1].t)) continue;
+        if (end-first >= 2) {
+          const points = buildLineArray(trail.slice(first, end),
+            (point: any, index: any) => toViewPoint(point, trail, first+index), scale);
+          transfers.push(points.buffer);
+          historySegments.push({ idx: meta.idx, group, part: part++, points });
+        }
+        first = end;
+      }
     }
 
     const futurePoints = visibleFuturePoints(meta.idx);
     if (futurePoints.length >= 2) {
-      const points = buildLineArray(futurePoints, (futurePoint: any) => toFutureViewPoint(futurePoint), scale);
-      transfers.push(points.buffer);
-      futureSegments.push({ idx: meta.idx, group, points });
+      // The two exact sides have equal time. Each begins a distinct line.
+      let first = 0, part = 0;
+      for (let end = 1; end <= futurePoints.length; end++) {
+        if (end < futurePoints.length && futurePoints[end].t > futurePoints[end-1].t) continue;
+        if (end-first >= 2) {
+          const points = buildLineArray(futurePoints.slice(first, end), (p: any) => toFutureViewPoint(p), scale);
+          transfers.push(points.buffer);
+          futureSegments.push({ idx: meta.idx, group, part: part++, points });
+        }
+        first = end;
+      }
     }
 
     const maneuverPoints = visibleManeuverPoints(meta.idx);
@@ -1445,6 +1485,7 @@ function buildViewerFrame() {
     focusOrigin: [focusCenterPoint().x, focusCenterPoint().y, focusCenterPoint().z],
     version: state.version,
     simTime: state.simTime,
+    authoritativeTime: state.authoritativeTime,
     G: state.G,
     fitExtent,
     scale,
@@ -1508,6 +1549,7 @@ function exportFutureTrailMap() {
       id: trail?.id || bodyName(key),
       kind: trail?.kind || "prediction",
       points,
+      events: trail?.events,
     };
   }
   return out;
@@ -1545,6 +1587,7 @@ function exportState(requestId: any = null) {
       futureTrails: exportFutureTrailMap(),
       maneuverTrails: exportManeuverTrailMap(),
       simTime: state.simTime,
+      authoritativeTime: state.authoritativeTime,
       G: state.G,
       streamInfo: state.streamInfo,
       runtimeTiming: state.runtimeTiming,
@@ -1589,6 +1632,7 @@ function importFutureTrails(source: any) {
       id: trail?.id || bodyName(key),
       kind: trail?.kind || "prediction",
       points: Array.isArray(trail?.points) ? trail.points.map((point: any) => ({ ...point })) : [],
+      events: trail?.events || [],
     });
   }
 }
@@ -1619,6 +1663,7 @@ function importState(snapshot: any) {
   importFutureTrails(snapshot.futureTrails);
   importManeuverTrails(snapshot.maneuverTrails);
   state.simTime = num(snapshot.simTime, state.simTime);
+  state.authoritativeTime = num(snapshot.authoritativeTime, state.simTime);
   state.G = num(snapshot.G, state.G);
   state.streamInfo = snapshot.streamInfo && typeof snapshot.streamInfo === "object" ? { ...snapshot.streamInfo } : {};
   if (snapshot.runtimeTiming && typeof snapshot.runtimeTiming === "object") state.runtimeTiming = { ...state.runtimeTiming, ...snapshot.runtimeTiming };
@@ -1670,6 +1715,7 @@ function postTable(force: any = false) {
     displayBodyOrbit: displayMaps.displayBodyOrbit,
     displayFrames: displayMaps.displayFrames,
     simTime: state.simTime,
+    authoritativeTime: state.authoritativeTime,
     G: state.G,
     streamInfo: state.streamInfo,
     runtimeTiming: state.runtimeTiming,

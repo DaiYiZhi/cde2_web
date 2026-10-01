@@ -58,7 +58,7 @@ def attach_rail_flight(runtime: Any, bodies: list[dict]) -> None:
     table_indices = {str(body.get("body_id", f"rail_{i}")): i for i, body in enumerate(runtime.table.bodies)}
 
     def external(body_id: str, t: float) -> Any:
-        return runtime.table.sample(t)[table_indices[body_id]] if body_id in table_indices else None
+        return runtime.table.sample_selected(t, [table_indices[body_id]])[0] if body_id in table_indices else None
 
     old = getattr(args, "_maneuver_flight", None)
     native = runtime.native
@@ -79,7 +79,8 @@ def attach_rail_flight(runtime: Any, bodies: list[dict]) -> None:
 
 def rail_snapshot(args: Any, table: Any, bodies: list[dict]) -> dict:
     snapshot = args._maneuver_flight.snapshot()
-    snapshot["rail"] = {"path": str(table.path), "softening": float(getattr(args, "dynamic_softening", 0))}
+    snapshot["rail"] = {"path": str(table.path), "softening": float(getattr(args, "dynamic_softening", 0)),
+                        "descriptor": table.descriptor.to_dict()}
     snapshot["render_indices"] = {str(body.get("body_id", f"rail_{i}")): i for i, body in enumerate(table.bodies)}
     snapshot["render_indices"].update({str(body["body_id"]): int(body["source_index"]) for body in bodies})
     return snapshot

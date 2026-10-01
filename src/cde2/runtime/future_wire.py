@@ -4,7 +4,7 @@ import json
 import sys
 import struct
 from array import array
-from typing import Any
+from typing import Any, Iterable
 
 
 BINARY_HEADER_MAGIC = b"CDE2BIN1"
@@ -70,6 +70,7 @@ def encode_future_trails_packet(packet: dict[str, Any]) -> bytes:
         "dt": packet.get("dt", 0.0),
         "source": packet.get("source", "unknown"),
         "trails": trails,
+        **{key: packet[key] for key in ("sampling_kind", "trajectory_id", "trajectory_events", "sample_kinds") if key in packet},
     }
     return _encode_future_header_and_data(header, data)
 
@@ -82,6 +83,11 @@ def packet_from_prediction(preview: dict[str, Any], indices: dict[str, int], fac
     Do not build nested point lists on the authoritative flight loop.
     """
     times = preview["times_s"]
+    metadata = {key: preview[key] for key in ("sampling_kind", "trajectory_id", "sample_kinds") if key in preview}
+    metadata["trajectory_events"] = [{**event, **{side: {
+        body: [[float(v)*factor for v in vector] for vector in state]
+        for body, state in event[side].items() if body in indices
+    } for side in ("left", "right")}} for event in preview.get("trajectory_events", [])]
     horizon = times[-1] - times[0]
     dt = horizon / (len(times) - 1)
     if "_trajectory" in preview:
@@ -103,7 +109,7 @@ def packet_from_prediction(preview: dict[str, Any], indices: dict[str, int], fac
                 data.extend(chunk)
             return _encode_future_header_and_data({"type": "future_trails", "schema": "rebound.jolt.kinematic.v1",
                 "t": times[0], "t0": times[0], "horizon": horizon, "dt": dt,
-                "source": "native", "trails": trails}, data)
+                "source": "native", "trails": trails, **metadata}, data)
         preview = {**preview, "tracks_m": {body: states[:, i, :3] for i, body in enumerate(ids)}}
     if binary:
         def arrays():
@@ -113,12 +119,12 @@ def packet_from_prediction(preview: dict[str, Any], indices: dict[str, int], fac
                     values.extend((t, point[0]*factor, point[1]*factor, point[2]*factor))
                 yield {"id": body_id, "idx": index, "kind": "native", "values": values}
         return encode_future_trails_arrays(schema="rebound.jolt.kinematic.v1", source="native",
-            time_value=times[0], t0=times[0], horizon=horizon, dt=dt, trail_arrays=arrays())
+            time_value=times[0], t0=times[0], horizon=horizon, dt=dt, trail_arrays=arrays(), metadata=metadata)
     trails = [{"body_id": body_id, "idx": index, "source_index": index, "kind": "native",
                "points": [[t, *(v*factor for v in point)] for t, point in zip(times, preview["tracks_m"].get(body_id, []))]}
               for body_id, index in indices.items()]
     return {"type": "future_trails", "schema": "rebound.jolt.kinematic.v1", "source": "native",
-            "time": times[0], "t0": times[0], "horizon": horizon, "dt": dt, "trails": trails}
+            "time": times[0], "t0": times[0], "horizon": horizon, "dt": dt, "trails": trails, **metadata}
 
 
 def encode_future_trails_arrays(
@@ -130,6 +136,7 @@ def encode_future_trails_arrays(
     horizon: float,
     dt: float,
     trail_arrays: Iterable[dict[str, Any]],
+    metadata: dict[str, Any] | None = None,
 ) -> bytes:
     data = array("d")
     trails = []
@@ -158,6 +165,7 @@ def encode_future_trails_arrays(
             "dt": dt,
             "source": source,
             "trails": trails,
+            **(metadata or {}),
         },
         data,
     )

@@ -245,7 +245,7 @@ def run(args: argparse.Namespace) -> None:
     if args.dt is not None:
         sim.dt = args.dt
 
-    timing = RuntimeTimingState(time_scale=args.time_scale, dt_out=args.dt_out)
+    timing = RuntimeTimingState(time_scale=args.time_scale, dt_out=args.dt_out, output_role="physical")
     timing_snapshot = timing.snapshot()
     args.time_scale = timing_snapshot.time_scale
     args.dt_out = timing_snapshot.dt_out

@@ -1,0 +1,18 @@
+{
+  "schema": "cde2.orbital-p4-profile.v1",
+  "frozen": "2026-09-29",
+  "policy": {"default": "linear-v1", "candidate": "hermite-v1", "integrator": "vendored IAS15", "epsilon": 1e-9, "adoption": "stopped consumers only"},
+  "spice": {"epoch": "2026-05-21 00:00:00 UTC", "duration_s": 31536000, "frame": "ECLIPJ2000", "observer": "SSB", "abcorr": "NONE", "body_selection": "28 bodies from the frozen adopted Rail", "intervals_s": [3600, 1800, 900, 300, 120, 60, 30], "fractions": [0.21132486540518713, 0.5, 0.7886751345948129], "stratified_intervals": 4096, "seed": 20260929, "knot_side_fraction": 1e-7, "windows": ["year", "mercury-perihelion", "fast-satellites", "first", "last", "short-final"]},
+  "budgets": {
+    "earth": {"position_max_m": 0.01, "position_p95_m": 0.005, "velocity_max_m_s": 1e-5, "velocity_p95_m_s": 5e-6},
+    "moon": {"position_max_m": 0.01, "position_p95_m": 0.005, "velocity_max_m_s": 1e-5, "velocity_p95_m_s": 5e-6},
+    "other_each": {"position_max_m": 1, "position_p95_m": 0.5, "velocity_max_m_s": 1e-3, "velocity_p95_m_s": 5e-4},
+    "spacecraft": {"position_max_m": 0.1, "velocity_max_m_s": 1e-4}
+  },
+  "spacecraft": [
+    {"id": "earth-circular", "center": "earth", "periapsis_m": 7000000, "eccentricity": 0, "horizon_s": 3600},
+    {"id": "earth-eccentric", "center": "earth", "periapsis_m": 7000000, "eccentricity": 0.7, "horizon_s": 3600},
+    {"id": "moon-flyby", "center": "moon", "altitude_m": 100000, "v_infinity_m_s": 1000, "horizon_s": 3600}
+  ],
+  "performance": {"target_cases": ["rail-near-periapsis", "adopted-earth"], "additional_cases": ["moving-moon", "moon-flyby"], "median_ratio_max": 0.8, "p95_ratio_max": 1, "light_cases": ["earth-64", "rail-1-ships"], "light_ratio_max": 1.1, "rounds": 2, "warm_repetitions_min": 20, "noise_ratio": 1.25, "note": "rail-near-periapsis is a constant-source regression control; still report its original performance target independently"}
+}

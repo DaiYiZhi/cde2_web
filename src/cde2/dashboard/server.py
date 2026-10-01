@@ -153,7 +153,7 @@ class DashboardServer:
         binary = isinstance(data, bytes)
         kind = "future_trails" if binary else data.get("type", "")
         payload = data if binary else json.dumps(_json_safe(data), ensure_ascii=False, allow_nan=False)
-        message = _Message.create(payload, kind)
+        message = _Message.create(payload, "trajectory_event" if not binary and data.get("trajectory_events") else kind)
         with self._lock:
             if kind == "init":
                 self._last_init = payload

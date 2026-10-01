@@ -373,13 +373,27 @@ def write_rebound_input(path: Path, args: argparse.Namespace, et_start: float, s
 def write_rails(path: Path, args: argparse.Namespace, spice: Any, bodies: list[BodyDef], et_start: float) -> None:
     duration = args.duration_days * SECONDS_PER_DAY
     sample_dt = args.sample_dt_hours * 3600.0
+    hermite = getattr(args, "rail_interpolation", "linear-v1") == "hermite-v1"
+    if not math.isfinite(duration) or not math.isfinite(sample_dt) or hermite and duration <= 0:
+        raise SystemExit("Hermite Rail needs finite positive duration and interval")
     if duration < 0.0:
         raise SystemExit("--duration-days must be >= 0")
     if sample_dt <= 0.0:
         raise SystemExit("--sample-dt-hours must be > 0")
 
+    requested_duration, requested_sample_dt = duration, sample_dt
+    if hermite:
+        # CSPICE accepts one Float64 absolute ET. The stored time geometry must
+        # describe those actual evaluation epochs, especially the short tail.
+        # Recording the unrounded requested duration produces a spurious slope
+        # of roughly orbital_velocity * ET_roundoff / tail_length.
+        duration = (et_start + duration) - et_start
+        sample_dt = (et_start + sample_dt) - et_start
+        if not math.isfinite(duration) or duration <= 0 or not math.isfinite(sample_dt) or sample_dt <= 0:
+            raise SystemExit("Hermite Rail interval is not representable at the requested ET epoch")
+
     frame_count = int(math.floor(duration / sample_dt)) + 1
-    if abs((frame_count - 1) * sample_dt - duration) > 1e-9:
+    if ((frame_count-1)*sample_dt != duration if hermite else abs((frame_count - 1) * sample_dt - duration) > 1e-9):
         frame_count += 1
 
     scale = UNIT_SCALE_FROM_KM[args.rails_units]
@@ -400,8 +414,8 @@ def write_rails(path: Path, args: argparse.Namespace, spice: Any, bodies: list[B
             rail_body["parent_body_id"] = body.raw["parent_body_id"]
         rail_bodies.append(rail_body)
     header = {
-        "schema": RAILS_SCHEMA,
-        "version": 1,
+        "schema": "cde2.trajectory_rails.v2" if hermite else RAILS_SCHEMA,
+        "version": 2 if hermite else 1,
         "source": source_metadata(args),
         "epoch": normalize_epoch(args.epoch),
         "et_start_seconds_tdb": et_start,
@@ -413,27 +427,35 @@ def write_rails(path: Path, args: argparse.Namespace, spice: Any, bodies: list[B
         "observer": args.observer,
         "abcorr": args.abcorr,
         "units": {
+            "time": "s",
             "position": args.rails_units,
             "velocity": f"{args.rails_units}/s",
             "mass": "kg",
             "radius": args.rails_units,
         },
         "state_components": ["x", "y", "z", "vx", "vy", "vz"],
-        "interpolation": "linear_or_hermite_runtime",
+        "interpolation": "hermite-v1" if hermite else "linear-v1",
         "bodies": rail_bodies,
     }
     time_basis = spice_time_basis(args, et_start)
     if time_basis is not None:
         header["time_basis"] = time_basis
 
+    if hermite:
+        header.update(t_start_seconds=0.0, t_end_seconds=duration,
+                      requested_duration_seconds=requested_duration,
+                      requested_sample_dt_seconds=requested_sample_dt)
+
     header_bytes = json.dumps(header, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open("wb") as f:
-        f.write(RAILS_MAGIC)
+        f.write(b"CDE2TRK2" if hermite else RAILS_MAGIC)
         f.write(struct.pack("<I", len(header_bytes)))
         f.write(header_bytes)
         for frame in range(frame_count):
             offset = min(frame * sample_dt, duration)
+            if hermite and (et_start + offset) - et_start != offset:
+                raise SystemExit("Hermite Rail knot interval loses representability over the requested coverage")
             states = sample_states(spice, bodies, et_start + offset, args.frame, args.observer, args.abcorr)
             for state in states:
                 values = (
@@ -449,7 +471,10 @@ def write_rails(path: Path, args: argparse.Namespace, spice: Any, bodies: list[B
                 print(f"[spice-convert] rail frame {frame + 1}/{frame_count}", flush=True)
 
     mib = path.stat().st_size / (1024 * 1024)
-    print(f"[spice-convert] wrote CDE2TRK1 rails: {path} ({mib:.2f} MiB)")
+    from cde2.streams.rail_table import RailTable
+    validated = RailTable(path, verify_all=True)
+    validated.close()
+    print(f"[spice-convert] wrote {header['interpolation']} rails: {path} ({mib:.2f} MiB)")
 
 
 def parse_args() -> argparse.Namespace:
@@ -476,6 +501,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--duration-days", type=float, default=365.0, help="Rail bake duration in days.")
     parser.add_argument("--sample-dt-hours", type=float, default=1.0, help="Rail sample interval in hours.")
     parser.add_argument("--rails-units", choices=sorted(UNIT_SCALE_FROM_KM), default="cm", help="Rail position/velocity units.")
+    parser.add_argument("--rail-interpolation", choices=("linear-v1", "hermite-v1"), default="linear-v1",
+                        help="Explicit physical Rail policy; Hermite writes CDE2TRK2.")
     parser.add_argument("--progress", type=int, default=24, help="Print rail progress every N frames; 0 disables periodic progress.")
     return parser.parse_args()
 

@@ -38,7 +38,9 @@ class BurnInput(ct.Structure):
 def error_message(code):
     return {5: "Non-finite Rail state or thrust acceleration", 6: "Direction or orbital reference axes are undefined",
             7: "Opposite direction keys require an intermediate key", 8: "Reference body is unavailable",
-            9: "Non-finite state during thrust integration", 10: "REBOUND checkpoint could not be restored"}.get(
+            9: "Non-finite state during thrust integration", 10: "REBOUND checkpoint could not be restored",
+            12: "Accepted-step trajectory exceeds its bounded workspace",
+            13: "Requested time is outside sealed trajectory coverage"}.get(
                 code, f"Native propagation failed (code {code})")
 
 
@@ -65,6 +67,14 @@ def library():
         "contexts": (ct.c_uint64, []),
         "calls": (ct.c_uint64, [ct.POINTER(rebound.Simulation)]),
         "diagnostics_api": (ct.c_int, [ct.POINTER(ct.c_void_p), ct.c_size_t]),
+        "trajectory_api": (ct.c_int, [ct.POINTER(ct.c_void_p), ct.c_size_t]),
+        "trajectory_advance": (ct.c_int, [ct.POINTER(rebound.Simulation), ct.c_double]),
+        "trajectory_info": (ct.c_int, [ct.POINTER(rebound.Simulation), ct.POINTER(ct.c_uint64), ct.c_size_t]),
+        "trajectory_intervals": (ct.c_int, [ct.POINTER(rebound.Simulation), ct.POINTER(ct.c_double), ct.c_size_t]),
+        "trajectory_kinds": (ct.c_int, [ct.POINTER(rebound.Simulation), ct.POINTER(ct.c_double), ct.c_size_t,
+                             ct.POINTER(ct.c_uint8), ct.c_size_t]),
+        "trajectory_sample": (ct.c_int, [ct.POINTER(rebound.Simulation), ct.POINTER(ct.c_double), ct.c_size_t,
+                             ct.POINTER(ct.c_int32), ct.c_size_t, ct.c_double, ct.POINTER(ct.c_double), ct.c_size_t]),
         "diagnostics": (ct.c_int, [ct.POINTER(rebound.Simulation), ct.c_int]),
         "metrics": (ct.c_int, [ct.POINTER(rebound.Simulation), ct.POINTER(ct.c_uint64), ct.c_size_t]),
         "rail": (ct.c_int, [ct.POINTER(rebound.Simulation), ct.c_int, ct.c_size_t, ct.c_size_t,
@@ -72,6 +82,12 @@ def library():
                             ct.POINTER(ct.c_int32), ct.POINTER(ct.c_double), ct.c_size_t]),
         "rail_sample": (ct.c_int, [ct.POINTER(rebound.Simulation), ct.c_double,
                                    ct.POINTER(ct.c_double), ct.c_size_t]),
+        "rail_v2": (ct.c_int, [ct.POINTER(rebound.Simulation), ct.c_int, ct.c_size_t, ct.c_size_t,
+                               ct.c_size_t, ct.c_double, ct.c_double, ct.c_double,
+                               ct.POINTER(ct.c_int32), ct.POINTER(ct.c_double), ct.c_size_t,
+                               ct.c_double, ct.c_double]),
+        "rail_selected": (ct.c_int, [ct.POINTER(rebound.Simulation), ct.c_double, ct.c_size_t,
+                                    ct.POINTER(ct.c_double), ct.c_size_t]),
         "bind": (ct.c_int, [ct.POINTER(rebound.Simulation), ct.c_void_p]),
         "error": (ct.c_int, [ct.POINTER(rebound.Simulation), ct.c_int]),
         "rebound_api": (ct.c_int, [ct.POINTER(ct.c_void_p), ct.c_size_t]),
@@ -124,6 +140,10 @@ def library():
         raise RuntimeError("Vendored REBOUND diagnostics missing; rebuild/install the matching vendored package") from exc
     if lib.cde2_fc_diagnostics_api(diagnostic_symbols, len(diagnostic_symbols)):
         raise RuntimeError("Flight core refused mismatched REBOUND diagnostics")
+    trajectory_symbols = (ct.c_void_p*2)(*(ct.cast(getattr(rebound.clibrebound, name), ct.c_void_p).value
+        for name in ("reb_simulation_trajectory_begin", "reb_simulation_trajectory_end")))
+    if lib.cde2_fc_trajectory_api(trajectory_symbols, len(trajectory_symbols)):
+        raise RuntimeError("Flight core refused mismatched REBOUND trajectory adapter")
     return lib
 
 
@@ -200,11 +220,14 @@ class NativeContext:
         return result
 
     def configure_rail(self, table, g, sources, softening):
+        if table._stat_key(os.fstat(table._file.fileno())) != table.file_stat:
+            raise ValueError("Rail changed after validation")
         indices = (ct.c_int32*len(sources))(*(i for i, _ in sources))
         masses = (ct.c_double*len(sources))(*(mass for _, mass in sources))
-        self.check(self.lib.cde2_fc_rail(ct.byref(self.sim), table._file.fileno(), table.data_offset,
+        configure = self.lib.cde2_fc_rail_v2 if table.hermite else self.lib.cde2_fc_rail
+        self.check(configure(ct.byref(self.sim), table._file.fileno(), table.data_offset,
             table.frame_count, table.body_count, table.sample_dt, float(g or 0), max(0., softening),
-            indices, masses, len(sources)))
+            indices, masses, len(sources), *((table.start, table.end) if table.hermite else ())))
         self._rail_buffer = (ct.c_double*(table.body_count*6))()
         self.rail_indices = {str(body.get("body_id", f"rail_{i}")): i for i, body in enumerate(table.bodies)}
         self.has_gravity = bool(g and g > 0 and sources)
@@ -220,7 +243,9 @@ class NativeContext:
         index = self.rail_indices.get(body_id)
         if index is None:
             return None
-        return tuple(self.rail_sample(t)[6*index:6*index+6])
+        output = (ct.c_double*6)()
+        self.check(self.lib.cde2_fc_rail_selected(ct.byref(self.sim), t, index, output, 6))
+        return tuple(output)
 
     def bind(self, callback=None):
         if callback != self._callback_owner:
@@ -257,6 +282,23 @@ class NativeContext:
         """Opt-in counters for this context; enabling resets, disabling retains."""
         self.check(self.lib.cde2_fc_diagnostics(ct.byref(self.sim), int(enabled)))
 
+    def advance_to_boundary(self, target):
+        code = self.lib.cde2_fc_trajectory_advance(ct.byref(self.sim), target)
+        self.sim.process_messages()
+        return code
+
+    def trajectory_info(self):
+        values = (ct.c_uint64*4)()
+        self.check(self.lib.cde2_fc_trajectory_info(ct.byref(self.sim), values, len(values)))
+        return dict(zip(("accepted_steps", "step_hash", "cache_bytes", "cache_steps"), values))
+
+    def trajectory_intervals(self):
+        import numpy as np
+        out = np.empty((self.trajectory_info()["cache_steps"], 2), dtype=np.float64)
+        self.check(self.lib.cde2_fc_trajectory_intervals(ct.byref(self.sim),
+            out.ctypes.data_as(ct.POINTER(ct.c_double)), out.size))
+        return out
+
     def metrics(self):
         output = (ct.c_uint64*len(METRIC_NAMES))()
         self.check(self.lib.cde2_fc_metrics(ct.byref(self.sim), output, len(output)))
@@ -276,8 +318,9 @@ class NativeSampler:
     def __init__(self, flight, body_ids):
         self.core = flight.native
         self.meters = flight.units.meters_per_unit
+        self.body_ids = tuple(body_ids)
         ids = []
-        for body_id in body_ids:
+        for body_id in self.body_ids:
             if body_id in flight.body_indices:
                 ids.append(flight.body_indices[body_id])
             elif body_id in self.core.rail_indices:
@@ -306,3 +349,19 @@ class NativeSampler:
             self.meters, output.ctypes.data_as(ct.POINTER(ct.c_double)), output.size, ct.byref(completed))
         self.core.sim.process_messages()
         return output[:completed.value], code
+
+    def sample_trajectory(self, times, *, with_kinds=False):
+        """Read sealed accepted steps; arbitrary order, no extrapolation."""
+        import numpy as np
+        targets = np.ascontiguousarray(times, dtype=np.float64)
+        output = np.empty((len(targets), len(self.ids), 6), dtype=np.float64)
+        self.core.check(self.core.lib.cde2_fc_trajectory_sample(ct.byref(self.core.sim),
+            targets.ctypes.data_as(ct.POINTER(ct.c_double)), len(targets), self.ids, len(self.ids), self.meters,
+            output.ctypes.data_as(ct.POINTER(ct.c_double)), output.size))
+        if not with_kinds:
+            return output
+        kinds = np.empty(len(targets), dtype=np.uint8)
+        self.core.check(self.core.lib.cde2_fc_trajectory_kinds(ct.byref(self.core.sim),
+            targets.ctypes.data_as(ct.POINTER(ct.c_double)), len(targets),
+            kinds.ctypes.data_as(ct.POINTER(ct.c_uint8)), len(kinds)))
+        return output, kinds

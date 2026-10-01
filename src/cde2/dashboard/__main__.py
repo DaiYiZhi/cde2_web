@@ -227,6 +227,8 @@ def main():
 
     def handle_command(packet: dict) -> bool:
         command_name = packet.get("command")
+        if command_name == "runtime_timing":
+            packet = {**packet, "output_scope": "display"}
         if command_name in {"runtime_timing", "runtime_seek"} and control_targets:
             accepted = False
             last_error = None
@@ -236,7 +238,8 @@ def main():
                 except Exception as exc:
                     last_error = str(exc)
                     continue
-                server.broadcast(response)
+                if response.get("output_role") != "physical":
+                    server.broadcast(response)
                 accepted = bool(response.get("ok")) or accepted
                 if response.get("ok"):
                     last_error = None

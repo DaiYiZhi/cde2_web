@@ -29,6 +29,7 @@
         <TextField v-model="draft.ephemeris.durationDays" label="Duration (days)" path="ephemeris.durationDays" numeric />
         <TextField v-model="draft.ephemeris.sampleDtHours" label="Sample dt (hours)" path="ephemeris.sampleDtHours" numeric />
         <TextField v-model="draft.ephemeris.railsUnits" label="Rail units" path="ephemeris.railsUnits" :options="['cm', 'm', 'km']" />
+        <TextField v-model="draft.ephemeris.railInterpolation" label="Rail 插值" path="ephemeris.railInterpolation" :options="['linear-v1', 'hermite-v1']" hint="线性为默认；Hermite 改变物理插值，生成后须停止使用该 Rail 的进程再显式采用。" />
         <label class="op-toggle"><input v-model="draft.ephemeris.moveToCom" type="checkbox"><span><strong>Move snapshot to COM</strong><small>只影响生成的 REBOUND snapshot</small></span></label>
       </div>
     </SectionCard>
@@ -41,7 +42,7 @@
           <PathField v-if="draft.ephemeris.writeRebound" v-model="draft.ephemeris.reboundOutputPath" label="临时 REBOUND output" path="ephemeris.reboundOutputPath" kind="save" default-extension=".bin" />
         </div>
         <div class="op-output-block">
-          <label class="op-toggle"><input v-model="draft.ephemeris.writeRails" type="checkbox"><span><strong>生成临时 CDE2TRK1 Rail 候选</strong></span></label>
+          <label class="op-toggle"><input v-model="draft.ephemeris.writeRails" type="checkbox"><span><strong>生成临时 Rail 候选</strong></span></label>
           <PathField v-if="draft.ephemeris.writeRails" v-model="draft.ephemeris.railsOutputPath" label="临时 Rail 候选" path="ephemeris.railsOutputPath" kind="save" default-extension=".trk" />
         </div>
       </div>

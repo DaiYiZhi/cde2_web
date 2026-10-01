@@ -16,6 +16,28 @@ MAX_BYTES = 32 * 1024 * 1024
 CHUNK_BYTES = 256 * 1024
 
 
+def validate_events(value, ids, grid_points, grid_bytes):
+    events = value.get("trajectory_events", [])
+    if not isinstance(events, list):
+        raise ValueError("Invalid trajectory event list")
+    points, previous = grid_points, -math.inf
+    for event in events:
+        if (event.get("kind") != "exact-event" or not isinstance(event.get("continuous"), bool)
+                or not math.isfinite(event["time_s"]) or event["time_s"] <= previous):
+            raise ValueError("Invalid trajectory event boundary")
+        previous = event["time_s"]
+        for side in ("left", "right"):
+            states = event[side]
+            if not isinstance(states, dict) or not set(ids) <= set(states):
+                raise ValueError("Missing trajectory event entity")
+            for state in states.values():
+                if len(state) != 2 or any(len(vector) != 3 or not all(map(math.isfinite, vector)) for vector in state):
+                    raise ValueError("Invalid trajectory event state")
+            points += len(states)
+    if points > MAX_POINTS or grid_bytes+len(pickle.dumps(events, protocol=5)) > MAX_BYTES:
+        raise ValueError("Trajectory events exceed assembly budget")
+
+
 class DeliveryLost(Exception):
     """A frame may be partially written; nothing can follow it on this pipe."""
 
@@ -67,6 +89,8 @@ class ChunkWriter:
             right = min(left + step, len(times))
             block = {**value, "times_s": times[left:right], "start_index": self.count,
                      "_trajectory": (ids, required, states[left:right]), "complete": False}
+            if "sample_kinds" in value:
+                block["sample_kinds"] = value["sample_kinds"][left:right]
             block["coverage_start_s"], block["coverage_end_s"] = times[left], times[right-1]
             if self.start is None:
                 self.start = times[left]
@@ -79,11 +103,14 @@ class ChunkWriter:
             if self.bytes > MAX_BYTES:
                 raise ValueError("Prediction generation exceeds IPC byte budget")
         if terminal:
-            metadata = {k: v for k, v in value.items() if k not in {"_trajectory", "times_s", "start_index"}}
-            self.send({"schema": SCHEMA, "job_id": self.job_id, "generation": self.generation,
+            metadata = {k: v for k, v in value.items() if k not in {"_trajectory", "times_s", "start_index", "sample_kinds"}}
+            final = {"schema": SCHEMA, "job_id": self.job_id, "generation": self.generation,
                        "sequence": self.sequence, "kind": "final", "key": key, "value": metadata,
                        "body_ids": ids, "required_ids": required, "total_points": self.count,
-                       "coverage": [self.start, self.end], "ipc_bytes": self.bytes})
+                       "coverage": [self.start, self.end], "ipc_bytes": self.bytes}
+            if self.bytes+len(pickle.dumps(final, protocol=5)) > MAX_BYTES:
+                raise ValueError("Prediction terminal exceeds IPC byte budget")
+            self.send(final)
 
 
 class ChunkReader:
@@ -93,6 +120,8 @@ class ChunkReader:
         self.ids = self.required = self.key = None
         self.parts = []
         self.times = []
+        self.sample_kinds = []
+        self.physics = None
         self.closed = False
 
     def accept(self, frame):
@@ -104,10 +133,17 @@ class ChunkReader:
         if self.key is not None and key != self.key:
             raise ValueError("Prediction result kind changed")
         self.key = key
+        physics = (value.get("trajectory_id"), value.get("sampling_kind"))
+        if self.physics is not None and physics != self.physics:
+            raise ValueError("Prediction physical trajectory changed")
+        self.physics = physics
         if frame["kind"] == "chunk":
             ids, required, states = value["_trajectory"]
             ids, required = tuple(ids), tuple(required)
             times = value["times_s"]
+            kinds = value.get("sample_kinds", [3]*len(times))
+            if len(kinds) != len(times) or any(kind not in (0, 1, 2, 3) for kind in kinds):
+                raise ValueError("Invalid trajectory sample kinds")
             if self.ids is None:
                 self.ids, self.required = ids, required
             if (ids, required) != (self.ids, self.required) or len(set(ids)) != len(ids) or not set(required) <= set(ids):
@@ -121,10 +157,12 @@ class ChunkReader:
             self.bytes += states.nbytes + len(times)*8
             if self.bytes > MAX_BYTES or (self.count+len(times))*max(1, len(ids)) > MAX_POINTS:
                 raise ValueError("Prediction assembly exceeds budget")
+            validate_events(value, ids, (self.count+len(times))*max(1, len(ids)), self.bytes)
             # Own sealed bytes, never mutable unpickled numpy storage.
             states = np.frombuffer(states.tobytes(), dtype=np.float64).reshape(states.shape)
             self.parts.append(states)
             self.times.extend(times)
+            self.sample_kinds.extend(kinds)
             self.count += len(times)
             self.sequence += 1
             return {"ok": True, "progress": True, key: {**value, "_trajectory": (ids, required, states)}}
@@ -133,8 +171,10 @@ class ChunkReader:
                 or frame["coverage"] != [self.times[0], self.times[-1]]):
             raise ValueError("Incomplete prediction terminal manifest")
         self.closed = True
+        validate_events(value, self.ids, self.count*max(1, len(self.ids)), self.bytes)
         shape = (self.count, len(self.ids), 6)
         states = np.frombuffer(b"".join(part.tobytes() for part in self.parts), dtype=np.float64).reshape(shape)
         self.parts.clear()
         return {"ok": True, "progress": False, key: {**value, "times_s": self.times,
+                "sample_kinds": self.sample_kinds,
                 "_trajectory": (self.ids, self.required, states), "ipc_bytes": frame["ipc_bytes"]}}

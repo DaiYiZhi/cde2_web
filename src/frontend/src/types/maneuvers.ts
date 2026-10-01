@@ -48,6 +48,10 @@ export interface ManeuverNode {
   editable: { time: boolean; delta_v: boolean; direction: boolean };
 }
 export interface ManeuverPreview {
+  trajectory_chunks?: import("../domain/trajectoryChunks").TrajectoryChunk[];
+  trajectory_events?: import("../domain/trajectoryChunks").TrajectoryEvent[];
+  sampling_kind?: string;
+  authoritative_time_s?: number;
   purpose?: ManeuverPredictionPurpose;
   edit_revision?: number;
   snapshot_id?: string;
@@ -75,6 +79,8 @@ export interface ManeuverPredictionFeedback {
   requestLatencyMs: number | null;
 }
 export interface ManeuverReference {
+  trajectory_chunks?: import("../domain/trajectoryChunks").TrajectoryChunk[];
+  trajectory_events?: import("../domain/trajectoryChunks").TrajectoryEvent[];
   time_s: number;
   times_s: number[];
   tracks_m: Record<string, Vector3[]>;

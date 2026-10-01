@@ -3,6 +3,7 @@ import { defineStore } from "pinia";
 import { clonePlan, importDraft, newPlan, newSegment, remainingPlan, resizeSegment, unitVector, validatePlacement } from "../domain/maneuvers";
 import { nodeBasis, dot } from "../domain/maneuverGeometry";
 import { PredictionAssembly, predictionProtocol } from "../domain/predictionDelivery";
+import { copyTrajectoryView } from "../domain/trajectoryChunks";
 import type { CraftManeuverState, ManeuverCapabilities, ManeuverEditorPort, ManeuverEditorSnapshot, ManeuverPlan, ManeuverPreview, ManeuverReference, ManeuverInteractionSnapshot, ManeuverEditCommand, ManeuverPredictionPurpose, ManeuverPredictionFeedback } from "../types/maneuvers";
 import type { InboundPacket, UnknownRecord } from "../types/dashboard";
 import { isRecord, sameBodyIndex } from "../types/dashboard";
@@ -253,8 +254,8 @@ export const useManeuversStore = defineStore("maneuvers", () => {
       reference.value = packet.reference as unknown as ManeuverReference; referenceSignature.value = request.signature; failedReference = "";
     } else if (request.command === "maneuver.preview") {
       if (!isRecord(packet.preview)) return;
-      const result = { ...packet.preview, purpose: request.purpose || "confirm", edit_revision: request.revision,
-        snapshot_id: String(packet.snapshot_id || "") } as unknown as ManeuverPreview;
+      const result = copyTrajectoryView(packet.preview, { purpose: request.purpose || "confirm", edit_revision: request.revision,
+        snapshot_id: String(packet.snapshot_id || "") }) as unknown as ManeuverPreview;
       const coverage = result.coverage_end_s ?? result.times_s.at(-1) ?? -Infinity;
       // Cumulative chunks replace geometry; delayed/duplicate chunks can never
       // restore an older edit or shorten coverage already shown for this edit.
@@ -302,7 +303,7 @@ export const useManeuversStore = defineStore("maneuvers", () => {
       notice.value = unknownDeliveries.size ? "命令交付状态未知；连接恢复后按请求编号核对，不会自动重发" : "连接恢复后将查询运行时；未确认的请求不会自动重发";
     }
   });
-  watch(() => stream.tableFrame.simTime, (t) => {
+  watch(() => stream.tableFrame.authoritativeTime ?? stream.tableFrame.simTime, (t) => {
     runtimeTime.value = Math.max(runtimeTime.value, t);
   });
   watch(runtimeTime, (time) => { if (time > effectiveTime.value) { clearPreview(false); stopScheduling(); feedback({ phase: "idle" }); } }, { flush: "sync" });

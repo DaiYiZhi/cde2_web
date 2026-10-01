@@ -38,6 +38,7 @@ from cde2.runtime.timing import (
 )
 from cde2.runtime.time_basis import time_basis_from_metadata, utcgregorian_at
 from cde2.runtime.delivery import TCPSink
+from cde2.runtime.trajectory import TrajectorySchedule, publish_trajectory, display_metadata
 from cde2.runtime.paths import runtime_paths
 from cde2.maneuvers.future import ManeuverFuture
 from cde2.streams.native_maneuvers import attach_rebound, refresh_rebound
@@ -492,6 +493,8 @@ def snapshot_packet(sim: Any, args: argparse.Namespace) -> dict[str, Any]:
         "metadata_revision": getattr(args, "_metadata_revision", 0),
         "schema": SCHEMA,
         "time": float(sim.t),                        # 当前仿真时间
+        "authoritative_time_s": float(sim.t),
+        "sampling_kind": "exact-output-stops",  # Dense publishers replace this policy label.
         "bodies": bodies,
     }
 
@@ -1024,6 +1027,7 @@ def run(args: argparse.Namespace) -> None:
     control_server.start()
     pacer = RealtimePacer()
     pacer.reset(float(sim.t), timing_snapshot)
+    trajectory_schedule = TrajectorySchedule(float(sim.t))
 
     with make_sink(args) as sink:
         if isinstance(sink, TCPSink):
@@ -1045,6 +1049,7 @@ def run(args: argparse.Namespace) -> None:
             return changed
 
         def apply_seek_command(command: dict[str, Any]) -> tuple[dict[str, Any] | None, bool]:
+            nonlocal trajectory_schedule
             try:
                 seek = resolve_runtime_seek_command(command, current_time=float(sim.t), t_end=args.t_end)
             except Exception as exc:
@@ -1075,6 +1080,7 @@ def run(args: argparse.Namespace) -> None:
             sink.write(snapshot_packet(sim, args))
             sink.write(packet)
             pacer.reset(float(sim.t), timing_snapshot)
+            trajectory_schedule = TrajectorySchedule(float(sim.t))
             return packet, True
 
         def process_commands() -> tuple[bool, bool, bool, bool, bool]:
@@ -1183,13 +1189,38 @@ def run(args: argparse.Namespace) -> None:
                     time.sleep(0.05)
                     continue
 
-                target_t = min(float(sim.t) + timing_snapshot.dt_out, args.t_end)
-                if args._maneuver_flight is not None:
+                flight = args._maneuver_flight
+                dense_display = flight is not None and flight.native is not None
+                if dense_display:
+                    from cde2.maneuvers.native import NativeSampler
+                    trajectory_schedule.configure_output(float(sim.t), timing_snapshot)
+                    target_t = trajectory_schedule.boundary(float(sim.t), timing_snapshot, args.t_end, realtime=args.realtime)
+                    sampler = NativeSampler(flight, [particle_name(i, p, args) for i, p in enumerate(sim.particles)])
+                    sampler.meters = 1.0  # Stream coordinates remain in source units.
+
+                    def emit(t, rows, authority, *, sample_kind, step_hash, event=None):
+                        packet = snapshot_packet(sim, args)
+                        packet.update(time=t, authoritative_time_s=authority)
+                        packet.update(display_metadata(maneuver_service, sample_kind, step_hash, event,
+                            args.position_scale/flight.units.meters_per_unit))
+                        for body in packet["bodies"]:
+                            row = rows[body["source_index"]]
+                            body["position"] = (row[:3]*args.position_scale).tolist()
+                            body["linear_velocity"] = (row[3:]*args.position_scale).tolist()
+                        if args.realtime:
+                            pacer.wait(t, timing)
+                        sink.write(packet)
+
+                    publish_trajectory(flight, target_t, trajectory_schedule, sampler, emit)
+                elif flight is not None:
+                    target_t = min(float(sim.t) + timing_snapshot.dt_out, args.t_end)
                     args._maneuver_flight.advance(target_t)
                 else:
+                    target_t = min(float(sim.t) + timing_snapshot.dt_out, args.t_end)
                     sim.integrate(target_t)
                 sink.write(maneuver_service.state_packet())
-                sink.write(snapshot_packet(sim, args))    # 输出该时间步状态
+                if not dense_display:
+                    sink.write(snapshot_packet(sim, args))
                 timing_changed = drain_control_statuses()
                 settings_changed, topology_changed, visual_changed, command_timing_changed, seek_changed = process_commands()
                 timing_changed = timing_changed or command_timing_changed

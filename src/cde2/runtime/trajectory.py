@@ -1,0 +1,75 @@
+"""Independent physical control windows and display output times.
+
+The schedule owns no physical state. Windows are anchored to simulation time;
+display FPS and output queries cannot move those boundaries.
+"""
+from __future__ import annotations
+
+import math
+
+
+class TrajectorySchedule:
+    def __init__(self, start: float):
+        self.start = float(start)
+        self.window_end = float(start)
+        self.window_scale = None
+        self.output_dt = None
+        self.output_anchor = float(start)
+        self.output_index = 1
+
+    def boundary(self, current: float, timing, end: float, *, realtime=True) -> float:
+        if self.window_scale != timing.time_scale:
+            self.window_scale = timing.time_scale
+            self.window_end = float(current)
+        span = min(30.0, .05*timing.time_scale) if realtime else 300.0
+        if self.window_end <= current:
+            self.window_end = max(math.nextafter(current, math.inf), self.window_end+span)
+        return min(end, self.window_end)
+
+    def configure_output(self, current: float, timing) -> None:
+        if self.output_dt != timing.dt_out:
+            self.output_dt = timing.dt_out
+            self.output_anchor = float(current)
+            self.output_index = 1
+
+    def times(self, reached: float, limit=8192) -> list[float]:
+        result = []
+        if self.output_dt is None:
+            return result
+        while True:
+            target = self.output_anchor+self.output_index*self.output_dt
+            if target > reached:
+                break
+            result.append(target)
+            self.output_index += 1
+            if len(result) >= limit:
+                break
+        return result
+
+
+def publish_trajectory(flight, target, schedule, sampler, emit, *, event_body_ids=()):
+    """Consume each bounded sealed window before allowing its cache replacement."""
+    while float(flight.sim.t) < target:
+        event = flight.advance_to_boundary(target, event_body_ids=(*sampler.body_ids, *event_body_ids))
+        reached = float(flight.sim.t)
+        identity = flight.native.trajectory_info()["step_hash"]
+        while times := schedule.times(reached, min(8192, 262144//max(1, len(sampler.ids)))):
+            states, kinds = sampler.sample_trajectory(times, with_kinds=True)
+            for t, rows, kind in zip(times, states, kinds):
+                # The exact event frame below owns both sides of this time.
+                if event is None or t != event["time_s"]:
+                    emit(t, rows, reached, sample_kind=int(kind), step_hash=identity)
+        if event is not None:
+            rows = sampler.sample_trajectory([reached])[0]
+            emit(reached, rows, reached, sample_kind=2, step_hash=identity, event=event)
+
+
+def display_metadata(service, sample_kind, step_hash, event, factor):
+    """Scope a live block to its authority and scale its independent event sides."""
+    result = {"sampling_kind": "ias15-accepted-trajectory-v1", "sample_kind": sample_kind,
+              "trajectory_id": f"{service.instance_id}:{service.context_revision}:{step_hash:016x}"}
+    if event is not None:
+        result["trajectory_events"] = [{**event, **{side: {
+            body: [[value*factor for value in vector] for vector in state]
+            for body, state in event[side].items()} for side in ("left", "right")}}]
+    return result

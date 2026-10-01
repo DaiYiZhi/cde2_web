@@ -57,6 +57,7 @@ using socklen_t = int;
 #include <thread>
 #include <utility>
 #include <vector>
+#include "rail_metadata.h"
 
 JPH_SUPPRESS_WARNINGS
 
@@ -363,7 +364,7 @@ static string RuntimeTimingPacket(const RuntimeTiming &timing, bool ok = true, c
     double scale = timing.time_scale.load();
     double fps = timing.output_fps;
     double dt_out = fps > 0.0 ? scale / fps : 0.0;
-    string packet = string("{\"type\":\"runtime_timing\",\"ok\":") + (ok ? "true" : "false") +
+    string packet = string("{\"type\":\"runtime_timing\",\"output_role\":\"physical\",\"ok\":") + (ok ? "true" : "false") +
                     ",\"time_scale\":" + to_string(scale) +
                     ",\"output_fps\":" + to_string(fps) +
                     ",\"dt_out\":" + to_string(dt_out) +
@@ -573,26 +574,46 @@ public:
 
         char magic[8] = {};
         mFile.read(magic, 8);
-        if (strncmp(magic, RAIL_MAGIC, 8) != 0)
+        mHermite = memcmp(magic, "CDE2TRK2", 8) == 0;
+        if (!mHermite && memcmp(magic, RAIL_MAGIC, 8) != 0)
             throw runtime_error("Unsupported rail cache magic: " + path);
 
         uint32_t header_len = 0;
         mFile.read(reinterpret_cast<char *>(&header_len), sizeof(header_len));
-        if (!mFile || header_len == 0)
+        if (!mFile || header_len == 0 || header_len > 4*1024*1024)
             throw runtime_error("Invalid rail header length: " + path);
 
         mHeader.resize(header_len);
         mFile.read(mHeader.data(), header_len);
+        if (!mFile) throw runtime_error("Truncated Rail header");
         mDataOffset = 8 + sizeof(uint32_t) + header_len;
 
-        mFrameCount = (uint32_t)JsonNumber(mHeader, "frame_count", 0);
-        mBodyCount = (uint32_t)JsonNumber(mHeader, "body_count", 0);
+        const double frames=JsonNumber(mHeader,"frame_count"), bodies=JsonNumber(mHeader,"body_count");
+        for(double value:{frames,bodies}) if(!isfinite(value) || value<1 || value>numeric_limits<uint32_t>::max() || floor(value)!=value)
+            throw runtime_error("Invalid Rail dimensions");
+        mFrameCount = (uint32_t)frames;
+        mBodyCount = (uint32_t)bodies;
         mSampleDt = JsonNumber(mHeader, "sample_dt_seconds", 0.0);
         mDuration = JsonNumber(mHeader, "duration_seconds", (mFrameCount > 0 ? (mFrameCount - 1) * mSampleDt : 0.0));
-        if (mFrameCount == 0 || mBodyCount == 0 || mSampleDt <= 0.0)
+        const string policy = JsonString(mHeader,"interpolation");
+        if (mHermite) {
+            cde2_rail::Metadata meta(mHeader);
+            mFrameCount=uint32_t(meta.frames);mBodyCount=uint32_t(meta.bodies);
+            mSampleDt=meta.dt;mStart=meta.start;mEnd=meta.end;mDuration=mEnd-mStart;
+            for(const auto& obj:meta.json.at("bodies").array) {
+                BodyDesc body;body.id=obj.at("body_id").string();
+                body.display_name=obj.object.count("display_name")?obj.at("display_name").string():body.id;
+                body.radius=obj.object.count("radius")?float(obj.at("radius").numeric()):1.f;
+                body.mass=obj.object.count("mass_kg")?float(obj.at("mass_kg").numeric()):1.f;
+                mBodies.push_back(body);
+            }
+        } else if (!policy.empty() && policy!="linear-v1" && policy!="linear_or_hermite_runtime") {
+            throw runtime_error("Unsupported legacy Rail policy");
+        }
+        if (mFrameCount == 0 || mBodyCount == 0 || !isfinite(mSampleDt) || mSampleDt <= 0.0)
             throw runtime_error("Invalid rail header values");
 
-        for (const string &obj : JsonBodyObjects(mHeader))
+        if(!mHermite) for (const string &obj : JsonBodyObjects(mHeader))
         {
             BodyDesc body;
             body.id = JsonString(obj, "body_id", "rail_body");
@@ -606,16 +627,40 @@ public:
 
         mFile.seekg(0, ios::end);
         const uint64_t actual = (uint64_t)mFile.tellg() - mDataOffset;
-        const uint64_t expected = (uint64_t)mFrameCount * (uint64_t)mBodyCount * sizeof(RailState);
+        const uint64_t rows = (uint64_t)mFrameCount * (uint64_t)mBodyCount;
+        if (rows > numeric_limits<uint64_t>::max() / sizeof(RailState))
+            throw runtime_error("Rail dimensions overflow file size");
+        const uint64_t expected = rows * sizeof(RailState);
         if (actual != expected)
             throw runtime_error("Rail data size mismatch");
+        if (mHermite) {
+            for(uint32_t f=0;f<mFrameCount;++f) for(const auto& row: ReadFrame(f)) {
+                const double* values=reinterpret_cast<const double*>(&row);
+                for(size_t j=0;j<6;++j) if(!isfinite(values[j])) throw runtime_error("Non-finite Rail state");
+            }
+        }
     }
 
     const vector<BodyDesc> &Bodies() const { return mBodies; }
     double Duration() const { return mDuration; }
+    void RequireCoverage(double start,double end) const {
+        if(mHermite && (!isfinite(start) || !isfinite(end) || start>end || start<mStart || end>mEnd))
+            throw runtime_error("Requested runtime exceeds Rail coverage");
+    }
 
     vector<RailState> Sample(double time_seconds)
     {
+        if (mHermite) {
+            cde2_rail::Interval q;
+            if(!cde2_rail::interval(time_seconds,mFrameCount,mSampleDt,true,mStart,mEnd,q))
+                throw runtime_error("Rail query outside coverage");
+            auto a=ReadFrame(uint32_t(q.left)), b=ReadFrame(uint32_t(q.left+1));
+            vector<RailState> out(mBodyCount);
+            for(uint32_t i=0;i<mBodyCount;++i)
+                if(!cde2_rail::evaluate(reinterpret_cast<const double*>(&a[i]),reinterpret_cast<const double*>(&b[i]),
+                    q,true,reinterpret_cast<double*>(&out[i]))) throw runtime_error("Non-finite Rail state");
+            return out;
+        }
         if (time_seconds < 0.0)
             time_seconds = 0.0;
         if (time_seconds > mDuration)
@@ -661,6 +706,8 @@ private:
     uint32_t mBodyCount = 0;
     double mSampleDt = 0.0;
     double mDuration = 0.0;
+    bool mHermite = false;
+    double mStart = 0, mEnd = 0;
     vector<BodyDesc> mBodies;
 };
 
@@ -760,6 +807,7 @@ static int RunRailMode(const Options &options)
     JoltFoundation foundation;
     PhysicsRuntime runtime(options.threads);
     RailEphemerisProvider rails(options.rails_path);
+    rails.RequireCoverage(0,options.duration_seconds>=0?options.duration_seconds:rails.Duration());
 
     vector<BodyID> ids = CreateKinematicBodies(runtime, rails.Bodies(), options.radius_scale);
     int origin_index = FindBodyIndex(rails.Bodies(), options.origin_body);
@@ -1103,6 +1151,25 @@ int main(int argc, char **argv)
 {
     try
     {
+        // Read-only numerical diagnostic before Jolt's display scaling/contact.
+        if (argc>=4 && string(argv[1])=="--rail-query") {
+            RailEphemerisProvider rails(argv[2]);
+            cout << setprecision(17);
+            for(int i=3;i<argc;++i) {
+                char* end=nullptr;
+                double t=strtod(argv[i],&end);
+                if(!end || *end) throw runtime_error("Invalid Rail query time");
+                auto rows=rails.Sample(t);
+                cout << "[";
+                for(size_t j=0;j<rows.size();++j) {
+                    if(j) cout << ",";
+                    const auto& r=rows[j];
+                    cout << "[" << r.x << "," << r.y << "," << r.z << "," << r.vx << "," << r.vy << "," << r.vz << "]";
+                }
+                cout << "]\n";
+            }
+            return 0;
+        }
         Options options = ParseArgs(argc, argv);
         if (!options.rails_path.empty())
             return RunRailMode(options);

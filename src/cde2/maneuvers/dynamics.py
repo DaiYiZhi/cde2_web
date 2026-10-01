@@ -391,8 +391,49 @@ class FlightDynamics:
         # REBOUND's pickling protocol preserves integrator state but cannot
         # preserve function pointers. Workers always reconstruct/bind them.
         return {"simulation": self.sim.__reduce__()[1][0], "time_s": float(self.sim.t), "units": self.units,
+                "numerical_policy": "ias15-accepted-trajectory-v1",
                 "body_indices": dict(self.body_indices), "crafts": copy.deepcopy(self.crafts),
                 "executions": copy.deepcopy(self.executions), "replacements": copy.deepcopy(self.replacements)}
+
+    def advance_to_boundary(self, target: float, *, event_body_ids=()) -> dict | None:
+        """One sealed native transaction, ending no later than the next event.
+
+        Callers consume the sealed coverage before continuing. Display requests
+        never select a target. Fuel/events are committed only after native success.
+        """
+        if self.native is None:
+            raise ManeuverError("sampling_unavailable", "Accepted trajectories require native IAS15")
+        if not math.isfinite(target) or target < self.sim.t:
+            raise ManeuverError("backward_seek", "Invalid trajectory boundary")
+        self._due()
+        if target == self.sim.t:
+            return None
+        event_time = self._next_boundary(math.inf)
+        boundary = min(target, event_time)
+        code = self.native.advance_to_boundary(boundary)
+        if code:
+            from .native import error_message
+            if not self._forces or code >= 10 or (self.native.failed_particle < 0 and code != 9):
+                raise ManeuverError("propagation_failed", error_message(code))
+            for body_id in tuple(self._forces):
+                if self.crafts[body_id].index == self.native.failed_particle or code == 9:
+                    self.abort(body_id, error_message(code))
+            self._due()
+            return self.advance_to_boundary(target, event_body_ids=event_body_ids)
+        now = float(self.sim.t)
+        event = None
+        if now == event_time:
+            ids = tuple(dict.fromkeys((*self.crafts, *event_body_ids)))
+            event = {"time_s": now, "kind": "exact-event", "left": {body: self.state(body, now) for body in ids}}
+        for body_id, execution in self.executions.items():
+            if execution.status in {"scheduled", "running"}:
+                craft = self.crafts[body_id]
+                craft.fuel_mass_kg = execution.fuel_at(now, craft.dry_mass_kg)
+        self._due()
+        if event is not None:
+            event["right"] = {body: self.state(body, now) for body in event["left"]}
+            event["continuous"] = event["left"] == event["right"]
+        return event
 
     def status(self) -> list[dict[str, Any]]:
         result = []

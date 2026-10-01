@@ -348,7 +348,7 @@ function updateMeshes(frame: ViewerFrame, preview: boolean): void {
 function updateLineMap(map: Map<string, THREE.Line>, segments: TrailSegment[], opacity: number, maneuver = false): void {
   const live = new Set<string>();
   for (const segment of segments || []) {
-    const key = String(segment.idx);
+    const key = String(segment.idx) + (segment.part === undefined ? "" : ":" + segment.part);
     live.add(key);
     const line = ensureLine(map, key, maneuver ? "maneuver" : segment.group, opacity, maneuver);
     updateLine(line, segment.points);

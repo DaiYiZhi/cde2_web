@@ -41,6 +41,8 @@ class TimingSnapshot:
     dt_out: float
     paused: bool
     version: int
+    clock_version: int = 0
+    output_role: str = "display"
 
     def packet(self, ok: bool = True, error: str | None = None) -> dict[str, Any]:
         packet: dict[str, Any] = {
@@ -50,6 +52,7 @@ class TimingSnapshot:
             "output_fps": self.output_fps,
             "dt_out": self.dt_out,
             "paused": self.paused,
+            "output_role": self.output_role,
         }
         if error:
             packet["error"] = error
@@ -98,6 +101,7 @@ class RuntimeTimingState:
         dt_out: float | None = None,
         output_fps: float | None = None,
         paused: bool = False,
+        output_role: str = "display",
     ) -> None:
         scale = _finite_float(time_scale, "time_scale")
         if scale <= 0.0:
@@ -111,10 +115,12 @@ class RuntimeTimingState:
         if fps <= 0.0:
             raise ValueError("output_fps must be positive")
         self._lock = threading.Lock()
+        self.output_role = output_role
         self._time_scale = scale
         self._output_fps = max(MIN_OUTPUT_FPS, fps)
         self._paused = bool(paused)
         self._version = 0
+        self._clock_version = 0
 
     def snapshot(self) -> TimingSnapshot:
         with self._lock:
@@ -128,6 +134,8 @@ class RuntimeTimingState:
             dt_out=dt_out,
             paused=self._paused,
             version=self._version,
+            clock_version=self._clock_version,
+            output_role=self.output_role,
         )
 
     def apply_command(self, command: dict[str, Any]) -> dict[str, Any]:
@@ -136,6 +144,7 @@ class RuntimeTimingState:
 
         with self._lock:
             changed = False
+            old_clock = (self._time_scale, self._paused)
             requested_pause = command.get("paused")
             pause_set = "paused" in command
             next_paused = self._paused
@@ -150,7 +159,7 @@ class RuntimeTimingState:
                     if not pause_set:
                         next_paused = False
 
-            if "output_fps" in command:
+            if "output_fps" in command and not (self.output_role == "physical" and command.get("output_scope") == "display"):
                 requested_fps = _finite_float(command.get("output_fps"), "output_fps")
                 if requested_fps <= 0.0:
                     raise ValueError("output_fps must be positive")
@@ -167,7 +176,9 @@ class RuntimeTimingState:
 
             if changed:
                 self._version += 1
-            return self._snapshot_locked().packet(ok=True)
+            if old_clock != (self._time_scale, self._paused):
+                self._clock_version += 1
+            return {**self._snapshot_locked().packet(ok=True), "output_role": self.output_role}
 
     def set_paused(self, paused: bool) -> TimingSnapshot:
         with self._lock:
@@ -175,11 +186,13 @@ class RuntimeTimingState:
             if next_paused != self._paused:
                 self._paused = next_paused
                 self._version += 1
+                self._clock_version += 1
             return self._snapshot_locked()
 
     def touch(self) -> TimingSnapshot:
         with self._lock:
             self._version += 1
+            self._clock_version += 1
             return self._snapshot_locked()
 
 
@@ -191,11 +204,13 @@ class RealtimePacer:
         self.anchor_sim = 0.0
         self.anchor_wall = time.perf_counter()
         self.version = -1
+        self.clock_key = None
 
     def reset(self, sim_time: float, snapshot: TimingSnapshot | None = None) -> None:
         self.anchor_sim = float(sim_time)
         self.anchor_wall = time.perf_counter()
         self.version = -1 if snapshot is None else snapshot.version
+        self.clock_key = None if snapshot is None else snapshot.clock_version
 
     def wait(self, sim_time: float, timing: RuntimeTimingState) -> float:
         """Sleep until `sim_time` should be visible.
@@ -206,14 +221,14 @@ class RealtimePacer:
         if snapshot.paused:
             self.reset(sim_time, snapshot)
             return 0.0
-        if snapshot.version != self.version:
+        if snapshot.clock_version != self.clock_key:
             self.reset(sim_time, snapshot)
             return 0.0
 
         desired = max(0.0, (float(sim_time) - self.anchor_sim) / snapshot.time_scale)
         while True:
             latest = timing.snapshot()
-            if latest.paused or latest.version != snapshot.version:
+            if latest.paused or latest.clock_version != snapshot.clock_version:
                 self.reset(sim_time, latest)
                 return 0.0
             elapsed = time.perf_counter() - self.anchor_wall

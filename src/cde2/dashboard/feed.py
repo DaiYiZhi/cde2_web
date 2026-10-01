@@ -77,6 +77,7 @@ class StreamCommandChannel:
             "burn_id",
             "time_scale",
             "output_fps",
+            "output_scope",
             "paused",
             "delta_seconds",
             "target_time",
@@ -186,6 +187,7 @@ def convert_snapshot(packet: dict) -> dict:
         "type": "state",
         "t": packet.get("time", 0.0),
         "bodies": bodies,
+        **{key: packet[key] for key in ("authoritative_time_s", "sampling_kind", "sample_kind", "trajectory_id", "trajectory_events") if key in packet},
     }
 
 
@@ -210,6 +212,7 @@ def convert_future_trails(packet: dict) -> dict:
         "dt": packet.get("dt", 0.0),
         "source": packet.get("source", "unknown"),
         "trails": trails,
+        **{key: packet[key] for key in ("sampling_kind", "trajectory_id", "trajectory_events", "sample_kinds") if key in packet},
     }
 
 

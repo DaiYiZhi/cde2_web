@@ -134,6 +134,8 @@ class TCPSink(AbstractContextManager):
             return
         kind = "future_trails" if isinstance(owned, bytes) else owned.get("type")
         key = kind if self.display and kind in REPLACEABLE else None
+        if isinstance(owned, dict) and owned.get("trajectory_events"):
+            key = None  # Exact sides are reliable ordering barriers, even in display mode.
         overflow = False
         with self.lock:
             if self._socket is None or self.needs_baseline:

@@ -21,6 +21,8 @@ from .dynamics import FlightDynamics
 from .model import ManeuverError, parse_plan
 from .delivery import SCHEMA as CHUNK_SCHEMA, ChunkReader, ChunkWriter, DeliveryLost, MAX_BYTES, MAX_POINTS, send_frame
 
+SAMPLING_POLICY = "ias15-accepted-trajectory-v1"
+
 
 def reference_plan(request: dict[str, Any]) -> dict | None:
     """Private prediction plan: execute the prefix, then coast. Never persisted."""
@@ -44,9 +46,15 @@ def reference_plan(request: dict[str, Any]) -> dict | None:
 def rail_identity(snapshot: dict[str, Any]) -> tuple | None:
     if not snapshot.get("rail"):
         return None
-    path = Path(snapshot["rail"]["path"])
-    stat = path.stat()
-    return str(path.resolve()), stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns
+    descriptor = snapshot["rail"].get("descriptor")
+    if descriptor is None:
+        from cde2.streams.rail_table import RailTable
+        table = RailTable(Path(snapshot["rail"]["path"]))
+        try:
+            descriptor = table.descriptor.to_dict()
+        finally:
+            table.close()
+    return (json.dumps(descriptor, sort_keys=True, separators=(",", ":")),)
 
 
 @dataclass(frozen=True)
@@ -57,10 +65,27 @@ class FrozenSnapshot:
 
     @classmethod
     def seal(cls, snapshot: dict[str, Any], instance: str = "", context: int = 0) -> FrozenSnapshot:
-        payload = pickle.dumps((instance, context, snapshot, rail_identity(snapshot)), protocol=5)
-        return cls(payload, hashlib.sha256(payload).hexdigest())
+        identity = rail_identity(snapshot)
+        access = b""
+        if identity is not None:
+            rail = {key:value for key,value in snapshot['rail'].items() if key != 'path'}
+            rail['descriptor'] = json.loads(identity[0])
+            access = str(snapshot['rail']['path']).encode('utf-8')
+            snapshot = {**snapshot, 'rail':rail}
+        payload = pickle.dumps((instance, context, snapshot, identity), protocol=5)
+        digest = hashlib.sha256(payload).hexdigest()
+        if identity is not None:
+            # One physics encoding. Access information travels beside it but
+            # does not make byte-identical Rails different physical contexts.
+            payload = b'CDR4'+len(access).to_bytes(4,'little')+access+payload
+        return cls(payload, digest)
 
     def restore(self) -> dict[str, Any]:
+        if self.payload[:4] == b'CDR4':
+            end = 8+int.from_bytes(self.payload[4:8],'little')
+            snapshot = pickle.loads(memoryview(self.payload)[end:])[2]
+            snapshot['rail']['path'] = self.payload[8:end].decode('utf-8')
+            return snapshot
         return pickle.loads(self.payload)[2]
 
 
@@ -79,14 +104,17 @@ class PredictionCache:
 
     def rail(self, snapshot: dict) -> Any:
         key = rail_identity(snapshot)
-        if key != self.rail_key:
+        path = Path(snapshot["rail"]["path"]) if key is not None else None
+        changed = self.table is not None and (path != self.table.path or
+            self.table._stat_key(path.stat()) != self.table.file_stat)
+        if key != self.rail_key or changed:
             if self.table is not None:
                 self.table.close()
             self.table = None
             self.rail_key = key
         if key is not None and self.table is None:
             from cde2.streams.rails import RailTable
-            self.table = RailTable(Path(snapshot["rail"]["path"]))
+            self.table = RailTable(path, expected=json.loads(key[0]))
         return self.table
 
     def put_prefix(self, key: str, flight: FlightDynamics, source: dict) -> None:
@@ -117,7 +145,7 @@ def restore(snapshot: dict[str, Any], cache: PredictionCache | None = None,
     if snapshot.get("rail"):
         from cde2.streams.rails import RailTable, gravity_sources, source_gravity_constant
         rail = snapshot["rail"]
-        table = cache.rail(snapshot) if cache is not None else RailTable(Path(rail["path"]))
+        table = cache.rail(snapshot) if cache is not None else RailTable(Path(rail["path"]), expected=rail.get("descriptor"))
         ids = {str(body.get("body_id", f"rail_{i}")): i for i, body in enumerate(table.bodies)}
         sources = gravity_sources(table)
         g = float(source_gravity_constant(table) or 0)
@@ -137,7 +165,7 @@ def restore(snapshot: dict[str, Any], cache: PredictionCache | None = None,
             return sampled_states
 
         def external(body_id: str, t: float) -> Any:
-            return states_at(t)[ids[body_id]] if body_id in ids else None
+            return table.sample_selected(t, [ids[body_id]])[0] if body_id in ids else None
 
         def gravity(ptr: Any) -> None:
             began = time.perf_counter()
@@ -212,6 +240,7 @@ def calculate(snapshot: dict[str, Any], request: dict[str, Any], *, cache: Predi
         if cache is not None and local_start > initial_t:
             prefix = {**plan.to_dict(), "segments": plan.to_dict()["segments"][:index]}
             prefix_key = hashlib.sha256(json.dumps({"snapshot": request.get("snapshot_id") or snapshot_identity(snapshot),
+                "numerical_policy": SAMPLING_POLICY,
                 "plan": prefix, "effective": start, "boundary": local_start,
                 "required_body_ids": request.get("required_body_ids", []),
                 "replace": bool(request.get("replace_active"))}, sort_keys=True).encode()).hexdigest()
@@ -248,18 +277,27 @@ def calculate(snapshot: dict[str, Any], request: dict[str, Any], *, cache: Predi
             flight.schedule(plan, start, replace=bool(request.get("replace_active")))
         end = local_start+horizon if interactive else max(initial_t+horizon, start+plan.duration_s if plan else initial_t)
         end = min(end, float(request.get("end_time_s", end)))
+        if table is not None:
+            table.require_coverage(initial_t, end)
         samples = max(2, min(64 if interactive else 8192, int(request.get("samples", 256))))
         required = list(dict.fromkeys(request.get("required_body_ids", [])))
         if interactive and plan and plan.body_id not in required:
             required.insert(0, plan.body_id)
         flight.node_reference_ids = required
         body_ids = required if reference or interactive else list(dict.fromkeys([*snapshot.get("render_indices", flight.body_indices), *required]))
-        if (samples+2)*max(1, len(body_ids)) > MAX_POINTS+2*max(1, len(body_ids)):
+        point_budget = min(MAX_POINTS, int(request.get("_max_points", MAX_POINTS)))
+        if samples*max(1, len(body_ids)) > point_budget:
             raise ManeuverError("preview_too_large", "Prediction output exceeds point budget")
         states = np.empty((samples+2, len(body_ids), 6), dtype=np.float64)
         from .native import NativeSampler
         sampler = NativeSampler(flight, body_ids) if flight.native is not None else None
+        dense = sampler is not None and not reference and request.get("_sampling_policy") != "exact-output-stops"
+        trajectory_id = hashlib.sha256(pickle.dumps((request.get("snapshot_id") or snapshot_identity(snapshot),
+            raw, start, end, SAMPLING_POLICY if dense else "exact-output-stops"), protocol=5)).hexdigest()
+        trajectory_events: list[dict] = []
+        accepted_intervals: list[list[float]] = []
         times: list[float] = []
+        sample_kinds: list[int] = []  # 0 accepted, 1 display polynomial, 2 event, 3 exact reference/compatibility.
         budget_s = min(.5, max(.01, float(request.get("work_budget_ms", 150))/1000)) if interactive else math.inf
         last_progress = time.perf_counter()
         published = 0
@@ -280,6 +318,7 @@ def calculate(snapshot: dict[str, Any], request: dict[str, Any], *, cache: Predi
                     states[len(times), j, :3] = position
                     states[len(times), j, 3:] = velocity
             times.append(t)
+            sample_kinds.append(2 if any(e["time_s"] == t for e in trajectory_events) else 0 if dense else 3)
             timings["sampling"] += (time.perf_counter()-sampling)*1000
 
         def packet(complete: bool) -> dict:
@@ -297,10 +336,15 @@ def calculate(snapshot: dict[str, Any], request: dict[str, Any], *, cache: Predi
             if array_output:
                 rows = np.frombuffer(rows.tobytes(), dtype=np.float64).reshape(rows.shape)
             result = {"time_s": initial_t, "times_s": list(times[offset:]),
+                      "sample_kinds": sample_kinds[offset:] if dense else [3]*len(times[offset:]),
                       "_trajectory": (tuple(body_ids), tuple(required), rows), "purpose": purpose,
                       "coverage_start_s": times[0] if times else float(flight.sim.t),
                       "coverage_end_s": coverage_end, "requested_end_s": end, "complete": complete,
                       "snapshot_id": request.get("snapshot_id", ""), "prefix_cache_hit": cache_hit,
+                      "sampling_kind": SAMPLING_POLICY if dense else "exact-output-stops",
+                      "trajectory_id": trajectory_id,
+                      "authoritative_time_s": float(flight.sim.t),
+                      "trajectory_events": copy.deepcopy(trajectory_events),
                       "timings_ms": {**timings, "total": (time.perf_counter()-began)*1000}}
             if incremental:
                 result["start_index"] = offset
@@ -311,7 +355,7 @@ def calculate(snapshot: dict[str, Any], request: dict[str, Any], *, cache: Predi
                               before_segment_id=request.get("before_segment_id", ""))
             else:
                 result.update(nodes=copy.deepcopy(flight.nodes),
-                              final_states={body_id: flight.state(body_id, coverage_end) for body_id in flight.crafts},
+                              final_states={body_id: flight.state(body_id, float(flight.sim.t)) for body_id in flight.crafts},
                               crafts=flight.status())
             if not array_output:
                 result = trajectory_lists(result)
@@ -322,8 +366,10 @@ def calculate(snapshot: dict[str, Any], request: dict[str, Any], *, cache: Predi
                     "native": flight.native.metrics() if flight.native is not None else None,
                     "output_points": len(times)*len(body_ids),
                     "packet_copy_ms": (time.perf_counter()-constructing)*1000,
-                    "sampling_kind": "exact-output-stops",
-                    "integration_timing_includes_batch_sampling": True,
+                    "sampling_kind": SAMPLING_POLICY if dense else "exact-output-stops",
+                    "trajectory": flight.native.trajectory_info() if dense else None,
+                    "accepted_intervals": accepted_intervals.copy() if dense else None,
+                    "integration_timing_includes_batch_sampling": not dense,
                 }
             return result
 
@@ -340,8 +386,12 @@ def calculate(snapshot: dict[str, Any], request: dict[str, Any], *, cache: Predi
             if prefix_key is not None and cache is not None:
                 cache.put_prefix(prefix_key, flight, snapshot)
             times.clear()
+            sample_kinds.clear()
         output_times = [local_start+(end-local_start)*i/(samples-1) for i in range(samples)]
-        if interactive and plan and end > local_start:
+        if interactive:
+            # Sub-ULP interior requests coincide; preserve both representable endpoints.
+            output_times = list(dict.fromkeys(output_times))
+        if interactive and plan and end > local_start and not dense:
             events = {local_start, end}
             for segment in plan.segments:
                 offsets = [segment.start_s, segment.end_s,
@@ -359,6 +409,68 @@ def calculate(snapshot: dict[str, Any], request: dict[str, Any], *, cache: Predi
                 chosen = [candidates[min(len(candidates)-1, int(i*len(candidates)/remaining))]
                           for i in range(remaining)] if remaining and candidates else []
                 output_times = sorted(events | set(chosen))
+        if dense:
+            # Samples do not enter event/window selection. The native cache is
+            # consumed before advancing another bounded transaction.
+            event_bytes = event_points = 0
+
+            def retain_event(event):
+                nonlocal event_bytes, event_points
+                if event is None:
+                    return
+                event_bytes += len(pickle.dumps(event, protocol=5))
+                event_points += 2*len(event["left"])
+                if event_bytes+states.nbytes+len(output_times)*8 > MAX_BYTES or event_points+len(output_times)*len(body_ids) > point_budget:
+                    raise ManeuverError("preview_too_large", "Required event states exceed prediction budget")
+                trajectory_events.append(event)
+
+            if float(flight.sim.t) == local_start:
+                left = {body: flight.state(body, local_start) for body in body_ids}
+                old_nodes = len(flight.nodes)
+                advance(local_start)
+                if len(flight.nodes) != old_nodes:
+                    right = {body: flight.state(body, local_start) for body in body_ids}
+                    retain_event({"time_s": local_start, "kind": "exact-event", "left": left,
+                                  "right": right, "continuous": left == right})
+            i = 0
+            while i < len(output_times) and output_times[i] <= float(flight.sim.t):
+                sample(output_times[i]); i += 1
+            window = 30.0 if interactive else 300.0
+            window_end = min(end, float(flight.sim.t)+window)
+            while float(flight.sim.t) < end:
+                integration = time.perf_counter()
+                event = flight.advance_to_boundary(window_end, event_body_ids=body_ids)
+                if diagnostic:
+                    accepted_intervals.extend(flight.native.trajectory_intervals().tolist())
+                timings["integration"] += (time.perf_counter()-integration)*1000
+                retain_event(event)
+                reached = float(flight.sim.t)
+                stop = i
+                while stop < len(output_times) and output_times[stop] <= reached:
+                    stop += 1
+                if stop > i:
+                    sampling = time.perf_counter()
+                    rows, kinds = sampler.sample_trajectory(output_times[i:stop], with_kinds=True)
+                    if event is not None:
+                        kinds[np.asarray(output_times[i:stop]) == event["time_s"]] = 2
+                    states[len(times):len(times)+len(rows)] = rows
+                    times.extend(output_times[i:stop])
+                    sample_kinds.extend(kinds.tolist())
+                    timings["sampling"] += (time.perf_counter()-sampling)*1000
+                    i = stop
+                if reached >= window_end:
+                    window_end = min(end, window_end+window)
+                current = time.perf_counter()
+                if reached < end and interactive and current-began >= budget_s:
+                    if not times or times[-1] != reached:
+                        sample(reached)
+                    return packet(False)
+                progress_enabled = interactive or (request.get("command") == "maneuver.preview"
+                    and request.get("_progress_enabled", request.get("purpose") == "confirm"))
+                if reached < end and len(times) >= 2 and progress_enabled and on_progress is not None and current-last_progress >= .05:
+                    on_progress(packet(False)); last_progress = current
+            return packet(True)
+
         i = 0
         while i < len(output_times):
             t = output_times[i]

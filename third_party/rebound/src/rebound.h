@@ -787,6 +787,24 @@ DLLEXPORT int reb_simulation_diagnostics_begin(const struct reb_simulation* r, u
 DLLEXPORT void reb_simulation_diagnostics_end(const struct reb_simulation* r);
 DLLEXPORT uint64_t* reb_simulation_diagnostics_current(const struct reb_simulation* r);
 
+/* CDE2 accepted IAS15 trajectory observer v1. No simulation/archive fields.
+ * phase 0: accepted coefficients BEFORE endpoint accumulation (borrowed until
+ * callback returns); phase 1: exact accepted particles, BEFORE next prediction.
+ * Return nonzero to stop after this accepted step. Trials never call this API.
+ * The observer must not modify r or the borrowed arrays. */
+struct reb_ias15_trajectory_step {
+    double t, dt;
+    int count;
+    const int* map;
+    const double *x, *v, *a, *cx, *cv;
+    const double* b[7];
+};
+typedef int (*reb_ias15_trajectory_callback)(const struct reb_simulation*,
+    const struct reb_ias15_trajectory_step*, int phase, void* user);
+DLLEXPORT int reb_simulation_trajectory_begin(const struct reb_simulation*, reb_ias15_trajectory_callback, void*);
+DLLEXPORT void reb_simulation_trajectory_end(const struct reb_simulation*);
+DLLEXPORT int reb_simulation_trajectory_observe(const struct reb_simulation*, const struct reb_ias15_trajectory_step*, int);
+
 // Advance simulation by N_steps timesteps.
 DLLEXPORT void reb_simulation_steps(struct reb_simulation* const r, unsigned int N_steps);
 // Integrate simulation to at least time tmax (see exact_finish_time).

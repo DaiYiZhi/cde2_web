@@ -405,6 +405,27 @@ uint64_t* reb_simulation_diagnostics_current(const struct reb_simulation* r){
     return diagnostics_owner == r ? diagnostics_counters : NULL;
 }
 
+static __thread const struct reb_simulation* trajectory_owner = NULL;
+static __thread reb_ias15_trajectory_callback trajectory_callback = NULL;
+static __thread void* trajectory_user = NULL;
+int reb_simulation_trajectory_begin(const struct reb_simulation* r, reb_ias15_trajectory_callback callback, void* user){
+    if (!r || !callback || trajectory_owner || r->integrator != REB_INTEGRATOR_IAS15) return 1;
+    trajectory_owner = r;
+    trajectory_callback = callback;
+    trajectory_user = user;
+    return 0;
+}
+void reb_simulation_trajectory_end(const struct reb_simulation* r){
+    if (trajectory_owner == r){
+        trajectory_owner = NULL;
+        trajectory_callback = NULL;
+        trajectory_user = NULL;
+    }
+}
+int reb_simulation_trajectory_observe(const struct reb_simulation* r, const struct reb_ias15_trajectory_step* step, int phase){
+    return trajectory_owner == r ? trajectory_callback(r, step, phase, trajectory_user) : 0;
+}
+
 void reb_simulation_copy_with_messages(struct reb_simulation* r_copy,  struct reb_simulation* r, enum reb_simulation_binary_error_codes* warnings){
     char* bufp;
     size_t sizep;

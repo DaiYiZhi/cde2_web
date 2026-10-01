@@ -13,7 +13,10 @@ const frozen = new WeakSet<object>();
 export function freezeManeuverSnapshot<T>(value: T): T {
   if (value && typeof value === "object" && !frozen.has(value)) {
     frozen.add(value);
-    for (const child of Object.values(value)) freezeManeuverSnapshot(child);
+    // Lazy flat trajectory getters materialize only at a public/serialization
+    // boundary; all captured chunks have already been deeply sealed.
+    for (const descriptor of Object.values(Object.getOwnPropertyDescriptors(value)))
+      if ("value" in descriptor) freezeManeuverSnapshot(descriptor.value);
     Object.freeze(value);
   }
   return value;

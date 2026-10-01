@@ -105,6 +105,7 @@ export interface DisplayFrame extends UnknownRecord {
 }
 
 export interface TableFrame {
+  authoritativeTime?: number;
   catalogVersion: number;
   bodies?: BodyMetadata[];
   bodyState: Record<string, BodyState>;
@@ -124,6 +125,7 @@ export interface TableFrame {
 }
 
 export interface TrailSegment {
+  part?: number;
   idx: BodyIndex;
   group: string;
   kind?: string;

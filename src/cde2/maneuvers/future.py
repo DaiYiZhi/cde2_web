@@ -32,14 +32,44 @@ class ManeuverFuture:
         budget = min(262144, configured) if configured > 0 else 262144
         if budget < 2 or not indices:
             return False
-        # Every displayed trail needs at least two points. Restrict only the
+        # Keep the requested grid for each admitted entity. Restrict only the
         # rendered set; all gravitational bodies remain in the simulation.
-        self.indices = dict(list(indices.items())[:budget//2])
+        configured_priority = getattr(args, "future_priority_indices", "")
+        if isinstance(configured_priority, str):
+            configured_priority = [int(value) for value in configured_priority.split(",") if value.strip()]
+        priority_indices = set(configured_priority or ())
+        required = list(snapshot.get("crafts", {}))
+        plans = [(execution.start_time_s, execution.plan) for execution in snapshot.get("executions", {}).values()
+                 if execution.status in {"scheduled", "running"}]
+        plans.extend(snapshot.get("replacements", {}).values())
+        start = snapshot["time_s"]
+        end = min(service.end_time, start+float(args.future_horizon))
+        event_times = set()
+        for epoch, plan in plans:
+            required.extend(segment.direction.reference_body_id for segment in plan.segments
+                            if segment.direction.reference_body_id)
+            for segment in plan.segments:
+                offsets = (segment.start_s, segment.end_s,
+                           *(segment.start_s+t for t, _ in segment.thrust_curve),
+                           *(segment.start_s+t for t, _ in segment.direction.keys))
+                event_times.update(epoch+t for t in offsets if start <= epoch+t <= end)
+            if start <= epoch <= end:
+                event_times.add(epoch)
+        required.extend(body for body, index in indices.items() if index in priority_indices)
+        required = list(dict.fromkeys(required))
+        cost_per_body = requested+2*len(event_times)
+        if any(body not in indices for body in required) or max(1, len(required))*cost_per_body > budget:
+            print("[prediction] required future entities exceed point budget", file=sys.stderr)
+            return False
+        ordered = [*required, *(body for body in indices if body not in required)]
+        self.indices = {body: indices[body] for body in ordered[:budget//cost_per_body]}
         snapshot["render_indices"] = self.indices
-        samples = min(requested, budget // len(self.indices))
+        samples = requested
         if self.worker is None or self.worker.closed:
             self.worker = PredictionWorker(name="cde2-future")
         self.job = self.worker.submit(snapshot, {"horizon_s": float(args.future_horizon), "samples": samples,
+            "required_body_ids": required,
+            "_max_points": budget,
             "end_time_s": service.end_time,
             "_future_packet": {"indices": self.indices, "factor": self.factor,
                 "binary": getattr(args, "mode", "stdout") == "tcp" and should_write_binary_future(

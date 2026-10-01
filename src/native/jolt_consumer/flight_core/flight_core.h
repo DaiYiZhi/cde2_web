@@ -37,6 +37,12 @@ CDE2_API int cde2_fc_rail(struct reb_simulation* sim, int fd, size_t offset,
                         const int32_t* indices, const double* masses, size_t count);
 CDE2_API int cde2_fc_rail_sample(struct reb_simulation* sim, double t,
                                double* output, size_t capacity);
+/* Rail extension v2: CDE2TRK2/hermite-v1, strict closed coverage. */
+CDE2_API int cde2_fc_rail_v2(struct reb_simulation*, int fd, size_t offset,
+    size_t frames, size_t bodies, double dt, double g, double softening,
+    const int32_t* indices, const double* masses, size_t count, double start, double end);
+CDE2_API int cde2_fc_rail_selected(const struct reb_simulation*, double t, size_t body,
+    double* output, size_t capacity);
 CDE2_API int cde2_fc_bind(struct reb_simulation* sim, void (*after)(struct reb_simulation*));
 CDE2_API int cde2_fc_error(struct reb_simulation* sim, int clear);
 struct FCSegment;
@@ -55,6 +61,21 @@ CDE2_API int cde2_fc_burns(struct reb_simulation*, const struct FCBurnInput*, si
 CDE2_API int cde2_fc_kick(struct reb_simulation*, void* plan, int32_t segment, int32_t particle, double meters);
 CDE2_API int cde2_fc_advance(struct reb_simulation*, double target);
 CDE2_API int32_t cde2_fc_error_particle(const struct reb_simulation*);
+/* Trajectory extension v1. Advance records only accepted IAS15 steps, with one
+ * complete checkpoint. A resource boundary may return an accepted reached<t.
+ * Query never integrates or modifies the simulation. Error leaves output alone.
+ * Bound samples to 262144 position rows. Empty/missing coverage is error 13.
+ * info: committed accepted count, step-time FNV64, cache bytes, cache steps. */
+CDE2_API int cde2_fc_trajectory_api(void* const*, size_t);
+CDE2_API int cde2_fc_trajectory_advance(struct reb_simulation*, double target);
+CDE2_API int cde2_fc_trajectory_sample(const struct reb_simulation*, const double* times, size_t samples,
+    const int32_t* ids, size_t bodies, double meters, double* output, size_t capacity);
+CDE2_API int cde2_fc_trajectory_info(const struct reb_simulation*, uint64_t* output, size_t capacity);
+CDE2_API int cde2_fc_trajectory_intervals(const struct reb_simulation*, double* output, size_t capacity);
+/* v1 sample nature: 0 exact accepted state, 1 polynomial display query.
+ * Event sides are assigned by the event owner after its discrete commit. */
+CDE2_API int cde2_fc_trajectory_kinds(const struct reb_simulation*, const double* times, size_t count,
+                                     uint8_t* output, size_t capacity);
 /* Mixed state indices: dynamic >= 0, rail = -2-index. Batch output is
  * [time][body][6], scaled by meters. No event may occur within this batch;
  * the caller owns event admission. At most 8 samples form one transaction.

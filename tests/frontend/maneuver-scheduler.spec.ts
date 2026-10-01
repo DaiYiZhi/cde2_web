@@ -78,6 +78,17 @@ for (const latency of [50, 150, 500]) test(`maneuver throttle keeps updating thr
   const result = await page.evaluate(async () => {
     const path = "/static/src/stores/maneuvers.ts", core = (await import(path)).useManeuversStore();
     const id = core.selectedSegmentId, seen: Array<{ revision: number; desired: number; at: number; latency: number }> = [];
+    // Measure dispatch in the browser clock. Node's route callback can receive
+    // queued frames together after a scheduling delay and compress their gaps.
+    const dispatched: Array<{ requestId: string; at: number }> = [];
+    const send = WebSocket.prototype.send;
+    WebSocket.prototype.send = function (data) {
+      if (typeof data === "string") {
+        const packet = JSON.parse(data);
+        if (packet.command === "maneuver.preview") dispatched.push({ requestId: packet.request_id, at: performance.now() });
+      }
+      return send.call(this, data);
+    };
     core.editor.beginGesture();
     const start = performance.now(); let value = 1, last = -1, confirmedDuringGesture = false;
     await new Promise<void>(resolve => {
@@ -93,7 +104,8 @@ for (const latency of [50, 150, 500]) test(`maneuver throttle keeps updating thr
       }, 20);
     });
     core.editor.endGesture();
-    return { seen, confirmedDuringGesture, finishedAt: Date.now(), desired: core.interactionRenderSnapshot().predictionFeedback.desiredRevision };
+    WebSocket.prototype.send = send;
+    return { seen, dispatched, confirmedDuringGesture, finishedAt: Date.now(), desired: core.interactionRenderSnapshot().predictionFeedback.desiredRevision };
   });
   await expect.poll(async () => (await state(page)).canConfirm).toBe(true);
   const sent = mock.requests.slice(first), interactive = sent.filter(c => c.purpose === "interactive");
@@ -103,14 +115,16 @@ for (const latency of [50, 150, 500]) test(`maneuver throttle keeps updating thr
   expect(result.confirmedDuringGesture).toBe(false);
   expect(result.seen.filter(s => s.at < 4500 && s.at > 500).length).toBeGreaterThanOrEqual(latency === 500 ? 6 : 15);
   expect(result.seen.some(s => s.revision < s.desired && s.at > 500)).toBe(true);
-  for (let i = 1; i < interactive.length; i++) expect(interactive[i]!.receivedAt - interactive[i - 1]!.receivedAt).toBeGreaterThanOrEqual(85);
+  const dispatchTimes = new Map(result.dispatched.map(item => [item.requestId, item.at]));
+  expect(interactive.every(request => dispatchTimes.has(request.request_id))).toBe(true);
+  for (let i = 1; i < interactive.length; i++) expect(dispatchTimes.get(interactive[i]!.request_id)! - dispatchTimes.get(interactive[i - 1]!.request_id)!).toBeGreaterThanOrEqual(85);
   for (let i = 1; i < result.seen.length; i++) expect(result.seen[i]!.revision).toBeGreaterThan(result.seen[i - 1]!.revision);
   const final = sent.at(-1)!;
   expect(final.purpose).toBe("confirm"); expect(final.samples).toBe(256); expect(final.horizon_s).toBe(1800);
   expect(final.edit_revision).toBe(result.desired);
   expect(final.receivedAt - result.finishedAt).toBeLessThan(latency + 150);
   expect((await state(page)).predictionFeedback.displayedRevision).toBe(result.desired);
-  await testInfo.attach("prediction-latency", { body: JSON.stringify({ latency, sent: sent.length, maximumInFlight: mock.maximumInFlight(), updates: result.seen }), contentType: "application/json" });
+  await testInfo.attach("prediction-latency", { body: JSON.stringify({ latency, sent: sent.length, maximumInFlight: mock.maximumInFlight(), dispatched: result.dispatched, updates: result.seen }), contentType: "application/json" });
 });
 
 test("maneuver cumulative progress retains its slot and cancel rejects all canceled results", async ({ page }) => {

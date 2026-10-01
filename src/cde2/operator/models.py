@@ -157,6 +157,7 @@ class EphemerisConfig:
     duration_days: float = 365.0
     sample_dt_hours: float = 1.0
     rails_units: str = "cm"
+    rail_interpolation: str = "linear-v1"
     move_to_com: bool = False
 
 
@@ -256,6 +257,7 @@ class OperatorConfig:
                 "durationDays": _json_number(self.ephemeris.duration_days),
                 "sampleDtHours": _json_number(self.ephemeris.sample_dt_hours),
                 "railsUnits": self.ephemeris.rails_units,
+                "railInterpolation": self.ephemeris.rail_interpolation,
                 "moveToCom": self.ephemeris.move_to_com,
             },
         }
@@ -507,6 +509,8 @@ def parse_config(value: Any, root: Path) -> tuple[OperatorConfig, tuple[Validati
             duration_days=r.number(ephemeris, "durationDays", defaults.ephemeris.duration_days, "ephemeris.durationDays", minimum=0),
             sample_dt_hours=r.number(ephemeris, "sampleDtHours", defaults.ephemeris.sample_dt_hours, "ephemeris.sampleDtHours", positive=True),
             rails_units=r.choice(ephemeris, "railsUnits", defaults.ephemeris.rails_units, "ephemeris.railsUnits", ("cm", "m", "km")),
+            rail_interpolation=r.choice(ephemeris, "railInterpolation", defaults.ephemeris.rail_interpolation,
+                                        "ephemeris.railInterpolation", ("linear-v1", "hermite-v1")),
             move_to_com=r.boolean(ephemeris, "moveToCom", defaults.ephemeris.move_to_com, "ephemeris.moveToCom"),
         ),
     )

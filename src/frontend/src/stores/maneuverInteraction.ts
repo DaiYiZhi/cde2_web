@@ -41,7 +41,7 @@ export const useManeuverInteractionStore = defineStore("maneuver-interaction", (
     editSnapshot = encoded.state;
     // Prediction messages precede references on this ordered channel. A new
     // window receives the active payloads once even if no edit is pending.
-    for (const payload of encoded.payloads) post({kind:"prediction",payload});
+    if (peers.size || target) for (const payload of encoded.payloads) post({kind:"prediction",payload});
     if (target) for (const payload of publisher.current()) post({kind:"prediction",payload,target});
     post({kind:"snapshot",sequence:++sequence,state:editSnapshot,...target ? {target} : {}});
   }

@@ -13,7 +13,7 @@ from typing import Any, Callable
 from cde2.runtime.paths import runtime_paths
 from .dynamics import FlightDynamics
 from .model import ManeuverError, identifier, number, parse_plan
-from .preview import FrozenSnapshot, PredictionJob, PredictionWorker, reference_plan, trajectory_lists
+from .preview import FrozenSnapshot, PredictionJob, PredictionWorker, rail_identity, reference_plan, trajectory_lists
 from .storage import PlanStore
 from .delivery import SCHEMA as CHUNK_SCHEMA
 
@@ -27,6 +27,7 @@ class ManeuverService:
         self.unavailable = unavailable
         self.instance_id = uuid.uuid4().hex
         self.context_revision = 0
+        self._rail_identity = None
         self.previews: OrderedDict[str, dict] = OrderedDict()
         self.results: OrderedDict[str, tuple[str, dict]] = OrderedDict()
         self.result_sizes: dict[str, int] = {}
@@ -102,7 +103,13 @@ class ManeuverService:
         flight = self.get_flight()
         if flight is None:
             raise ManeuverError(self.unavailable, "Set physical input units and an IAS15 dynamic backend to enable maneuvers")
-        return self.snapshot_factory() if self.snapshot_factory else flight.snapshot()
+        snapshot = self.snapshot_factory() if self.snapshot_factory else flight.snapshot()
+        identity = rail_identity(snapshot)
+        if identity != self._rail_identity:
+            if self._rail_identity is not None:
+                self.invalidate()
+            self._rail_identity = identity
+        return snapshot
 
     def handle(self, command: dict, now: float) -> dict | None:
         self.now = now
@@ -256,6 +263,8 @@ class ManeuverService:
         if name in {"maneuver.commit", "maneuver.update"}:
             token = str(command.get("preview_token", ""))
             preview = self.previews.get(token)
+            if self.snapshot_factory is not None:
+                self.snapshot()  # A changed physical Rail context revokes tokens.
             if not preview or preview["context_revision"] != self.context_revision:
                 raise ManeuverError("stale_preview", "Preview is missing or stale; preview again")
             plan = parse_plan(preview["command"]["plan"])
@@ -313,6 +322,8 @@ class ManeuverService:
                 "_trajectory": (ids, required, states[left:right]), "complete": False,
                 "coverage_start_s": times[left], "coverage_end_s": times[right-1]})
             chunk.pop("start_index", None)
+            if "sample_kinds" in value:
+                chunk["sample_kinds"] = value["sample_kinds"][left:right]
             outgoing = {**base, "progress": True, key: chunk, "trajectory": {
                 "schema": CHUNK_SCHEMA, "job_id": command["request_id"], "generation": job.request["snapshot_id"],
                 "sequence": job.wire_sequence, "kind": "chunk", "start_index": job.wire_count,
@@ -322,7 +333,7 @@ class ManeuverService:
             left = right
             yield outgoing
         if not completed.get("progress"):
-            metadata = {k: v for k, v in value.items() if k not in {"_trajectory", "times_s", "start_index"}}
+            metadata = {k: v for k, v in value.items() if k not in {"_trajectory", "times_s", "start_index", "sample_kinds"}}
             yield {**packet, key: metadata, "trajectory": {
                 "schema": CHUNK_SCHEMA, "job_id": command["request_id"], "generation": job.request["snapshot_id"],
                 "sequence": job.wire_sequence, "kind": "final", "body_ids": ids, "required_ids": required,

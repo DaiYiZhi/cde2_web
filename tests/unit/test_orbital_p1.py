@@ -102,11 +102,12 @@ def test_submission_freezes_snapshot_and_request_before_async_send():
 def test_array_progress_remains_detached_while_prediction_continues(monkeypatch):
     runtime = flight()
     clock = [0.]
-    original = preview.FlightDynamics.advance
-    def advance(self, target):
-        original(self, target)
+    original = preview.FlightDynamics.advance_to_boundary
+    def advance(self, target, **kwargs):
+        event = original(self, target, **kwargs)
         clock[0] += .025
-    monkeypatch.setattr(preview.FlightDynamics, "advance", advance)
+        return event
+    monkeypatch.setattr(preview.FlightDynamics, "advance_to_boundary", advance)
     monkeypatch.setattr(preview.time, "perf_counter", lambda: clock[0])
     chunks = []
     def receive(value):

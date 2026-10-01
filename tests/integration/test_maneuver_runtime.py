@@ -31,7 +31,7 @@ def plan(frame, revision=1):
 def streamer(tmp_path, backend, *, command_channel=None, broadcast=None, input_path=None, rail_body_count=1,
              delivery="reliable"):
     input_path = input_path or ROOT / "examples/inputs/maneuver_earth_orbit.json"
-    if backend == "rails":
+    if backend in ("rails", "hermite"):
         input_path = tmp_path / "earth.trk"
         header = {"frame_count": 2, "body_count": rail_body_count, "sample_dt_seconds": 10000, "duration_seconds": 10000,
                   "frame": "Earth-centered demonstration inertial",
@@ -41,8 +41,13 @@ def streamer(tmp_path, backend, *, command_channel=None, broadcast=None, input_p
         for index in range(1, rail_body_count):
             header["bodies"].append({"body_id": f"source_{index}", "mass_kg": 1e22, "radius": 1e5, "group": "planet"})
             states.extend([1e9 * index, 2e8 * index, 0, 0, 0, 0])
+        if backend == "hermite":
+            header.update(schema="cde2.trajectory_rails.v2", version=2, interpolation="hermite-v1",
+                          t_start_seconds=0., t_end_seconds=10000., epoch="2026-05-21 UTC",
+                          et_start_seconds_tdb=832593669.1851524, observer="SSB", abcorr="NONE",
+                          source={"test": "stationary Earth"})
         encoded = json.dumps(header).encode()
-        input_path.write_bytes(b"CDE2TRK1" + struct.pack("<I", len(encoded)) + encoded
+        input_path.write_bytes((b"CDE2TRK2" if backend == "hermite" else b"CDE2TRK1") + struct.pack("<I", len(encoded)) + encoded
                                + struct.pack(f"<{len(states) * 2}d", *(states * 2)))
     packets = queue.Queue()
     with socket.socket() as server, (tmp_path / "stderr.log").open("w+") as stderr:
@@ -50,7 +55,7 @@ def streamer(tmp_path, backend, *, command_channel=None, broadcast=None, input_p
         server.listen()
         server.settimeout(20)
         env = dict(os.environ, PYTHONPATH=str(ROOT / "src"), CDE2_DATA_ROOT=str(tmp_path / "data"))
-        args = [sys.executable, "-m", f"cde2.streams.{backend}", "--input", str(input_path),
+        args = [sys.executable, "-m", f"cde2.streams.{'rails' if backend == 'hermite' else backend}", "--input", str(input_path),
                 "--mode", "tcp", "--host", "127.0.0.1", "--port", str(server.getsockname()[1]),
                 "--t-end", "10000", "--dt-out", ".1", "--realtime", "--future-horizon", "0"]
         args += ["--tcp-delivery", delivery]
@@ -110,7 +115,7 @@ def streamer(tmp_path, backend, *, command_channel=None, broadcast=None, input_p
                 connection.close()
 
 
-@pytest.mark.parametrize("backend", ["rebound", "rails"])
+@pytest.mark.parametrize("backend", ["rebound", "rails", "hermite"])
 def test_display_reconnect_continues_physics_and_recovers_lost_command_result(tmp_path, backend):
     class ReconnectingChannel(StreamCommandChannel):
         pass
@@ -122,7 +127,7 @@ def test_display_reconnect_continues_physics_and_recovers_lost_command_result(tm
         instance = initial["stream_instance_id"]
         send("runtime_timing", paused=True)
         receive(lambda p: p["type"] == "runtime_timing" and p.get("paused"))
-        if backend == "rails":
+        if backend in ("rails", "hermite"):
             send("add_body", body_id="ship", group="ship", x=7000000, vy=7546.053)
             receive(lambda p: p["type"] == "create_bodies" and "ship" in p["maneuver_capabilities"]["target_ids"])
         send("maneuver.abort", request_id="lost-response", body_id="ship", stream_instance_id=instance)
@@ -157,7 +162,7 @@ def test_display_reconnect_continues_physics_and_recovers_lost_command_result(tm
         assert receive(lambda p: p.get("request_id") == "expired")["delivery_status"] == "resync_required"
 
 
-@pytest.mark.parametrize("backend", ["rebound", "rails"])
+@pytest.mark.parametrize("backend", ["rebound", "rails", "hermite"])
 def test_preview_commit_updates_authoritative_stream_while_paused(tmp_path, backend):
     with streamer(tmp_path, backend) as (send, receive, process):
         initial = receive(lambda p: p["type"] == "create_bodies")
@@ -165,7 +170,7 @@ def test_preview_commit_updates_authoritative_stream_while_paused(tmp_path, back
         instance = initial["stream_instance_id"]
         send("runtime_timing", paused=True)
         assert receive(lambda p: p["type"] == "runtime_timing" and p.get("paused"))["ok"]
-        if backend == "rails":
+        if backend in ("rails", "hermite"):
             send("add_body", body_id="ship", group="ship", x=7000000, y=0, z=0, vx=0, vy=7546.053, vz=0)
             created = receive(lambda p: p["type"] == "create_bodies" and "ship" in p["maneuver_capabilities"]["target_ids"])
             assert created["stream_instance_id"] == instance
@@ -213,14 +218,14 @@ def test_preview_commit_updates_authoritative_stream_while_paused(tmp_path, back
         assert process.poll() is None
 
 
-@pytest.mark.parametrize("backend", ["rebound", "rails"])
+@pytest.mark.parametrize("backend", ["rebound", "rails", "hermite"])
 def test_running_revision_keeps_old_thrust_until_confirmed_future_boundary(tmp_path, backend):
     with streamer(tmp_path, backend) as (send, receive, process):
         initial = receive(lambda p: p["type"] == "create_bodies")
         instance = initial["stream_instance_id"]
         send("runtime_timing", paused=True)
         receive(lambda p: p["type"] == "runtime_timing" and p.get("paused"))
-        if backend == "rails":
+        if backend in ("rails", "hermite"):
             send("add_body", body_id="ship", group="ship", x=7000000, y=0, z=0, vx=0, vy=7546.053, vz=0)
             receive(lambda p: p["type"] == "create_bodies" and "ship" in p["maneuver_capabilities"]["target_ids"])
 
@@ -263,14 +268,14 @@ def test_running_revision_keeps_old_thrust_until_confirmed_future_boundary(tmp_p
         assert process.poll() is None
 
 
-@pytest.mark.parametrize("backend,rail_body_count", [("rebound", 1), ("rails", 1), ("rails", 32)])
+@pytest.mark.parametrize("backend,rail_body_count", [("rebound", 1), ("rails", 1), ("rails", 32), ("hermite",32)])
 def test_interactive_local_prediction_remains_isolated_before_full_confirmation(tmp_path, backend, rail_body_count):
     with streamer(tmp_path, backend, rail_body_count=rail_body_count) as (send, receive, process):
         initial = receive(lambda p: p["type"] == "create_bodies")
         instance = initial["stream_instance_id"]
         send("runtime_timing", paused=True)
         receive(lambda p: p["type"] == "runtime_timing" and p.get("paused"))
-        if backend == "rails":
+        if backend in ("rails", "hermite"):
             send("add_body", body_id="ship", group="ship", x=7000000, y=0, z=0, vx=0, vy=7546.053, vz=0)
             receive(lambda p: p["type"] == "create_bodies" and "ship" in p["maneuver_capabilities"]["target_ids"])
 
@@ -328,6 +333,36 @@ def test_interactive_local_prediction_remains_isolated_before_full_confirmation(
         assert ship["linear_velocity"] == pytest.approx(expected[1], abs=1e-4)
         craft = command("maneuver.status")["state"]["crafts"][0]
         assert craft["fuel_mass_kg"] == pytest.approx(100-4000/(300*9.80665), abs=1e-7)
+        assert process.poll() is None
+
+
+def test_hermite_tcp_one_hundred_preview_commit_execution_cycles(tmp_path):
+    with streamer(tmp_path,'hermite') as (send,receive,process):
+        initial=receive(lambda p:p['type']=='create_bodies')
+        send('runtime_timing',paused=True)
+        receive(lambda p:p['type']=='runtime_timing' and p.get('paused'))
+        send('add_body',body_id='ship',group='ship',x=7000000,vy=7546.053)
+        receive(lambda p:p['type']=='create_bodies' and 'ship' in p['maneuver_capabilities']['target_ids'])
+        def command(name,**fields):
+            request_id=uuid.uuid4().hex
+            send(name,request_id=request_id,stream_instance_id=initial['stream_instance_id'],body_id='ship',**fields)
+            return receive(lambda p:p.get('request_id')==request_id and not p.get('queued') and not p.get('progress'))
+        for index in range(100):
+            now=command('maneuver.status')['state']['time_s']
+            raw=plan(initial['maneuver_capabilities']['scene_frame'],index+1)
+            raw['segments'][0].update(duration_s=.5,thrust_curve=[{'t_s':0,'thrust_n':1},{'t_s':.5,'thrust_n':1}])
+            preview=command('maneuver.preview',plan=raw,effective_time_s=now,horizon_s=1,samples=3)
+            assert preview['ok'],preview
+            expected=preview['preview']['final_states']['ship']
+            assert command('maneuver.commit',preview_token=preview['preview_token'])['ok']
+            send('runtime_seek',target_time=now+1,pause_after=True)
+            state=receive(lambda p:p['type']=='snapshot' and p['time']>=now+1)
+            ship=next(b for b in state['bodies'] if b['body_id']=='ship')
+            assert ship['position']==pytest.approx(expected[0],abs=.1)
+            assert ship['linear_velocity']==pytest.approx(expected[1],abs=1e-4)
+        craft=command('maneuver.status')['state']['crafts'][0]
+        assert craft['status']=='completed' and craft['plan']['revision']==100
+        assert craft['fuel_mass_kg']==pytest.approx(100-50/(300*9.80665),abs=1e-8)
         assert process.poll() is None
 
 

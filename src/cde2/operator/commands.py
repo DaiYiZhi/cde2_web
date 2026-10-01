@@ -315,6 +315,7 @@ class CommandFactory:
             "--duration-days", _number(c.duration_days),
             "--sample-dt-hours", _number(c.sample_dt_hours),
             "--rails-units", c.rails_units,
+            "--rail-interpolation", c.rail_interpolation,
         ]
         for bsp in c.bsp_paths:
             argv += ["--bsp", self.path(bsp)]

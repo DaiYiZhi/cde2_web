@@ -55,7 +55,8 @@ def test_reference_excludes_selected_node_and_suffix_without_mutating_snapshot()
     result = calculate(snapshot, request)
     prefix = copy.deepcopy(raw)
     prefix["segments"] = prefix["segments"][:1]
-    expected = calculate(snapshot, {**request, "command": "maneuver.preview", "plan": prefix})
+    expected = calculate(snapshot, {**request, "command": "maneuver.preview", "plan": prefix,
+                                    "_sampling_policy": "exact-output-stops"})
     assert result["tracks_m"] == expected["tracks_m"]
     assert result["velocities_m_s"] == expected["velocities_m_s"]
     assert "nodes" not in result and "crafts" not in result
@@ -159,7 +160,8 @@ def test_interactive_is_local_bounded_and_preserves_event_samples_and_physics():
         "samples": 8192, "required_body_ids": ["ship", "reference"], "work_budget_ms": 500})
     assert result["purpose"] == "interactive" and result["complete"]
     assert result["coverage_start_s"] == 10 and result["coverage_end_s"] == 310
-    assert len(result["times_s"]) <= 64 and 30 in result["times_s"]
+    assert len(result["times_s"]) == 64
+    assert 30 in [event["time_s"] for event in result["trajectory_events"]]
     assert set(result["tracks_m"]) == {"ship", "reference"}
     assert [node["node_id"] for node in result["nodes"]] == ["node1"]
     assert runtime.sim.N == 3 and runtime.sim.t == 0 and not runtime.executions
@@ -218,11 +220,12 @@ def test_interactive_budget_returns_partial_cumulative_progress(monkeypatch):
     from cde2.maneuvers import preview
     runtime = flight()
     clock = [0.0]
-    original = FlightDynamics.advance
-    def advance(self, target):
-        original(self, target)
+    original = FlightDynamics.advance_to_boundary
+    def advance(self, target, **kwargs):
+        event = original(self, target, **kwargs)
         clock[0] += .025
-    monkeypatch.setattr(FlightDynamics, "advance", advance)
+        return event
+    monkeypatch.setattr(FlightDynamics, "advance_to_boundary", advance)
     monkeypatch.setattr(preview.time, "perf_counter", lambda: clock[0])
     chunks = []
     request = {"command": "maneuver.preview", "purpose": "interactive", "plan": definition(kind="impulse"),
@@ -663,7 +666,8 @@ def test_native_future_obeys_total_point_budget_without_removing_gravity_bodies(
     service = ManeuverService(lambda: runtime, end_time=100)
     future = ManeuverFuture()
     try:
-        assert future.request(service, SimpleNamespace(position_scale=1, future_samples=1000, future_max_points=3, future_horizon=10))
+        assert not future.request(service, SimpleNamespace(position_scale=1, future_samples=1000, future_max_points=3, future_horizon=10))
+        assert future.request(service, SimpleNamespace(position_scale=1, future_samples=3, future_max_points=3, future_horizon=10))
         packet = future.pop_ready(wait=True)
         assert sum(len(trail["points"]) for trail in packet["trails"]) <= 3
         assert runtime.sim.N == 10 and runtime.sim.t == 0
