@@ -89,6 +89,7 @@ class FlightDynamics:
             if enabled():
                 native = NativeContext(sim)
         self.native = native
+        self.grouping_policy = "single-v1"
         self.crafts: dict[str, Craft] = {}
         self.executions: dict[str, Execution] = {}
         self.replacements: dict[str, tuple[float, Plan]] = {}
@@ -229,6 +230,11 @@ class FlightDynamics:
         execution.observed.add(segment.id)
 
     def _due(self) -> None:
+        if self.native is not None and self.native.groups is not None:
+            self.native.groups.prepare()
+            # Event order is independent of insertion order and worker count.
+            self.executions = dict(sorted(self.executions.items()))
+            self.replacements = dict(sorted(self.replacements.items()))
         now = float(self.sim.t)
         previous_forces = {key: segment.id for key, segment in self._forces.items()}
         for body_id, (start, plan) in list(self.replacements.items()):
@@ -390,10 +396,14 @@ class FlightDynamics:
         """
         # REBOUND's pickling protocol preserves integrator state but cannot
         # preserve function pointers. Workers always reconstruct/bind them.
-        return {"simulation": self.sim.__reduce__()[1][0], "time_s": float(self.sim.t), "units": self.units,
-                "numerical_policy": "ias15-accepted-trajectory-v1",
+        result = {"simulation": self.sim.__reduce__()[1][0], "time_s": float(self.sim.t), "units": self.units,
+                "numerical_policy": "ias15-accepted-trajectory-v1" if self.native is not None else "exact-output-stops",
                 "body_indices": dict(self.body_indices), "crafts": copy.deepcopy(self.crafts),
                 "executions": copy.deepcopy(self.executions), "replacements": copy.deepcopy(self.replacements)}
+        result["rail_grouping"] = self.grouping_policy
+        if self.native is not None and self.native.groups is not None:
+            result["group_states"] = self.native.groups.snapshot()
+        return result
 
     def advance_to_boundary(self, target: float, *, event_body_ids=()) -> dict | None:
         """One sealed native transaction, ending no later than the next event.

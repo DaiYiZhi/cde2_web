@@ -88,6 +88,7 @@ Jolt 原生碰撞链，以及基于 vendored REBOUND IAS15 的原生机动规划
 - [Windows + WSL2 手工安装](docs/windows-wsl-install.md)
 - [构建与测试合同](docs/build-test.md)
 - [运行时与协议](docs/runtime-protocol.md)
+- [轨道力学优化 P0–P6 收尾报告](docs/orbital-mechanics-optimization-report.md)
 - [星历 raw、metadata 与 cache 合同](third_party/ephemeris/README.md)
 - [本地源码发布](docs/source-release.md)
 - [Windows/WSL 开发边界](docs/wsl_development.md)

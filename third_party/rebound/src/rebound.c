@@ -807,12 +807,15 @@ void reb_sigint_handler(int signum) {
 struct reb_thread_info {
     struct reb_simulation* r;
     double tmax;
+    int owns_signal;
 };
 
 static void* reb_simulation_integrate_raw(void* args){
-    reb_sigint = 0;
-    signal(SIGINT, reb_sigint_handler);
     struct reb_thread_info* thread_info = (struct reb_thread_info*)args;
+    if (thread_info->owns_signal){
+        reb_sigint = 0;
+        signal(SIGINT, reb_sigint_handler);
+    }
     struct reb_simulation* const r = thread_info->r;
 #ifdef MPI
     // Distribute particles
@@ -874,7 +877,7 @@ static void* reb_simulation_integrate_raw(void* args){
         if (r->simulationarchive_filename){ reb_simulationarchive_heartbeat(r);}
         reb_simulation_step(r); 
         reb_run_heartbeat(r);
-        if (reb_sigint){
+        if (thread_info->owns_signal && reb_sigint){
             r->status = REB_STATUS_SIGINT;
         }
 #ifdef OPENGL
@@ -910,6 +913,7 @@ enum REB_STATUS reb_simulation_integrate(struct reb_simulation* const r, double 
     struct reb_thread_info thread_info = {
         .r = r,
         .tmax = tmax, 
+        .owns_signal = 1,
     };
 
 #ifdef OPENGL
@@ -942,6 +946,22 @@ enum REB_STATUS reb_simulation_integrate(struct reb_simulation* const r, double 
 #else // OPENGL
     reb_simulation_integrate_raw(&thread_info);
 #endif // OPENGL
+    return r->status;
+}
+
+/* CDE2 P5: only isolated Rail IAS15 sessions enter this narrow adapter.
+ * The supervisor owns signals/cancellation. Same integration loop/algorithm,
+ * without process-global signal writes/reads in numerical worker threads. */
+enum REB_STATUS reb_simulation_integrate_independent(struct reb_simulation* const r, double tmax){
+    if (!r || r->integrator != REB_INTEGRATOR_IAS15 || r->gravity != REB_GRAVITY_NONE ||
+        r->G != 0. || r->collision != REB_COLLISION_NONE || r->N_var || r->N_odes ||
+        r->heartbeat || r->pre_timestep_modifications || r->post_timestep_modifications ||
+        r->simulationarchive_filename || r->display_data || r->server_data ||
+        r->status == REB_STATUS_PAUSED || r->status == REB_STATUS_SCREENSHOT){
+        return REB_STATUS_GENERIC_ERROR;
+    }
+    struct reb_thread_info thread_info = {.r=r, .tmax=tmax, .owns_signal=0};
+    reb_simulation_integrate_raw(&thread_info);
     return r->status;
 }
 

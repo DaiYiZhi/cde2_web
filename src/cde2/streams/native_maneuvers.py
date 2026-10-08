@@ -73,6 +73,19 @@ def attach_rail_flight(runtime: Any, bodies: list[dict]) -> None:
     for index, body in enumerate(bodies):
         tags = body.get("tags", {})
         flight.register_input(craft_input(str(body["body_id"]), index, tags))
+    # A new/deleted craft rebuilds only at this accepted runtime boundary.
+    # Keep the outer fuel/history ledger; deleted IDs cannot remain eligible.
+    ids = {str(body["body_id"]) for body in bodies}
+    flight.crafts = {body: craft for body, craft in flight.crafts.items() if body in ids}
+    flight.executions = {body: execution for body, execution in flight.executions.items() if body in ids}
+    flight.replacements = {body: plan for body, plan in flight.replacements.items() if body in ids}
+    from cde2.maneuvers.groups import enable
+    enable(flight, getattr(args, "rail_grouping", None), workers=getattr(args, "rail_group_workers", None))
+    if (old is not None and old.native is not None and old.native.groups is not None
+            and flight.native is not None and flight.native.groups is not None):
+        if old.sim.t != runtime.sim.t:
+            raise ManeuverError("group_boundary", "Rail topology changes require a common accepted boundary")
+        flight.native.groups.inherit(old.native.groups.snapshot())
     args._maneuver_flight = flight
     runtime.flight = flight
 

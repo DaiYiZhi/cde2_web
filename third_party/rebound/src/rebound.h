@@ -809,6 +809,8 @@ DLLEXPORT int reb_simulation_trajectory_observe(const struct reb_simulation*, co
 DLLEXPORT void reb_simulation_steps(struct reb_simulation* const r, unsigned int N_steps);
 // Integrate simulation to at least time tmax (see exact_finish_time).
 DLLEXPORT enum REB_STATUS reb_simulation_integrate(struct reb_simulation* const r, double tmax);
+// CDE2 isolated Rail IAS15 integration; supervisor owns signals (P5).
+DLLEXPORT enum REB_STATUS reb_simulation_integrate_independent(struct reb_simulation* const r, double tmax);
 // Synchronize simulation if safe_mode is turned off by integrator to get physical coordinates.
 DLLEXPORT void reb_simulation_synchronize(struct reb_simulation* r);
 

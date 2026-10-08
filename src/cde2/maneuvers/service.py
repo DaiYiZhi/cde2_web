@@ -104,7 +104,7 @@ class ManeuverService:
         if flight is None:
             raise ManeuverError(self.unavailable, "Set physical input units and an IAS15 dynamic backend to enable maneuvers")
         snapshot = self.snapshot_factory() if self.snapshot_factory else flight.snapshot()
-        identity = rail_identity(snapshot)
+        identity = (rail_identity(snapshot), snapshot.get("numerical_policy"), snapshot.get("rail_grouping", "single-v1"))
         if identity != self._rail_identity:
             if self._rail_identity is not None:
                 self.invalidate()

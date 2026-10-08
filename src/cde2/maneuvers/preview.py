@@ -22,6 +22,7 @@ from .model import ManeuverError, parse_plan
 from .delivery import SCHEMA as CHUNK_SCHEMA, ChunkReader, ChunkWriter, DeliveryLost, MAX_BYTES, MAX_POINTS, send_frame
 
 SAMPLING_POLICY = "ias15-accepted-trajectory-v1"
+EXACT_POLICY = "exact-output-stops"
 
 
 def reference_plan(request: dict[str, Any]) -> dict | None:
@@ -95,12 +96,54 @@ def snapshot_identity(snapshot: dict[str, Any] | FrozenSnapshot, instance: str =
 
 
 class PredictionCache:
-    """Worker-local read-only rails and independently restorable prefix states."""
+    """Bounded dependency nodes: restorable prefixes and read-only trajectories."""
 
-    def __init__(self) -> None:
+    def __init__(self, *, reuse_trajectories: bool = True, max_bytes: int = 32*1024*1024) -> None:
         self.rail_key: tuple | None = None
         self.table: Any = None
         self.prefixes: OrderedDict[str, bytes] = OrderedDict()
+        self.branches: OrderedDict[str, Any] = OrderedDict()
+        self.reuse_trajectories = reuse_trajectories
+        self.max_bytes = max_bytes
+        self.recent_branches: OrderedDict[str, None] = OrderedDict()
+        self.branch_misses = 0
+
+    @property
+    def nbytes(self) -> int:
+        return (sum(len(value)+1024 for value in self.prefixes.values())
+                +sum(value.nbytes for value in self.branches.values())+256*len(self.recent_branches))
+
+    def record_branch(self, key: str) -> bool:
+        """Stop retaining churn after four distinct misses; repetition reopens admission.
+
+        Existing branches remain usable. Only a bounded 16-key history is needed
+        to recognize a return to comparisons after a continuous parameter drag.
+        """
+        limit = min(16, self.max_bytes//1024)
+        if not limit:
+            return False
+        repeated = key in self.recent_branches
+        self.recent_branches[key] = None
+        self.recent_branches.move_to_end(key)
+        while len(self.recent_branches) > limit:
+            self.recent_branches.popitem(last=False)
+        self.branch_misses = 0 if repeated else min(5, self.branch_misses+1)
+        self.trim()
+        return self.branch_misses <= 4
+
+    def trim(self) -> None:
+        while self.branches and (len(self.branches) > 4 or self.nbytes > self.max_bytes):
+            self.branches.popitem(last=False)[1].close()
+        while self.prefixes and (len(self.prefixes) > 4 or self.nbytes > self.max_bytes):
+            self.prefixes.popitem(last=False)
+
+    def put_branch(self, key, branch) -> None:
+        if branch is not None:
+            old = self.branches.pop(key, None)
+            if old is not None:
+                old.close()
+            self.branches[key] = branch
+            self.trim()
 
     def rail(self, snapshot: dict) -> Any:
         key = rail_identity(snapshot)
@@ -108,92 +151,81 @@ class PredictionCache:
         changed = self.table is not None and (path != self.table.path or
             self.table._stat_key(path.stat()) != self.table.file_stat)
         if key != self.rail_key or changed:
+            for branch in self.branches.values():
+                branch.close()
+            self.branches.clear()
             if self.table is not None:
                 self.table.close()
             self.table = None
             self.rail_key = key
         if key is not None and self.table is None:
-            from cde2.streams.rails import RailTable
+            from cde2.streams.rail_table import RailTable
             self.table = RailTable(path, expected=json.loads(key[0]))
         return self.table
 
     def put_prefix(self, key: str, flight: FlightDynamics, source: dict) -> None:
         snapshot = {**source, **flight.snapshot()}
         payload = pickle.dumps((snapshot, flight.nodes), protocol=5)
-        if len(payload) > 32*1024*1024:
+        if len(payload)+1024 > self.max_bytes:
             return
         self.prefixes[key] = payload
         self.prefixes.move_to_end(key)
-        while len(self.prefixes) > 4 or sum(map(len, self.prefixes.values())) > 32*1024*1024:
-            self.prefixes.popitem(last=False)
+        self.trim()
 
     def close(self) -> None:
+        for branch in self.branches.values():
+            branch.close()
+        self.branches.clear()
         if self.table is not None:
             self.table.close()
         self.table = None
         self.prefixes.clear()
+        self.recent_branches.clear()
+        self.branch_misses = 0
 
 
 def restore(snapshot: dict[str, Any], cache: PredictionCache | None = None,
             timings: dict[str, float] | None = None) -> tuple[FlightDynamics, Any]:
+    if snapshot.get("numerical_policy") not in (None, SAMPLING_POLICY, EXACT_POLICY):
+        raise ManeuverError("invalid_numerical_policy", "Unknown snapshot numerical policy")
     import rebound
     table = None
     with warnings.catch_warnings():
         warnings.filterwarnings("ignore", message=".*function pointers.*")
         sim = rebound.Simulation(snapshot["simulation"])
-    external = gravity = None
+    from .native import NativeContext, enabled
+    external = gravity = native = None
     if snapshot.get("rail"):
-        from cde2.streams.rails import RailTable, gravity_sources, source_gravity_constant
+        from cde2.streams.rail_table import RailTable
+        from cde2.streams.rail_gravity import RailForces, gravity_sources, source_gravity_constant
         rail = snapshot["rail"]
         table = cache.rail(snapshot) if cache is not None else RailTable(Path(rail["path"]), expected=rail.get("descriptor"))
-        ids = {str(body.get("body_id", f"rail_{i}")): i for i, body in enumerate(table.bodies)}
         sources = gravity_sources(table)
         g = float(source_gravity_constant(table) or 0)
         softening = float(rail.get("softening", 0))
-        sampled_t: float | None = None
-        sampled_states: Any = None
-
-        def states_at(t: float) -> Any:
-            # Every body lookup at one instant shares one complete rail sample.
-            nonlocal sampled_t, sampled_states
-            if sampled_t != t:
-                began = time.perf_counter()
-                sampled_states = table.sample(t)
-                sampled_t = t
-                if timings is not None:
-                    timings["rail_sampling"] += (time.perf_counter()-began)*1000
-            return sampled_states
-
-        def external(body_id: str, t: float) -> Any:
-            return table.sample_selected(t, [ids[body_id]])[0] if body_id in ids else None
-
-        def gravity(ptr: Any) -> None:
-            began = time.perf_counter()
-            current = ptr.contents if hasattr(ptr, "contents") else ptr
-            states = states_at(float(current.t))
-            for p in current.particles:
-                for i, mass in sources:
-                    sx, sy, sz = states[i][:3]
-                    dx, dy, dz = sx-p.x, sy-p.y, sz-p.z
-                    r2 = dx*dx+dy*dy+dz*dz+softening*softening
-                    if r2 > 0:
-                        factor = g*mass/r2**1.5
-                        p.ax += dx*factor
-                        p.ay += dy*factor
-                        p.az += dz*factor
-            if timings is not None:
-                timings["gravity_callback"] += (time.perf_counter()-began)*1000
-    from .native import NativeContext, enabled
-    native = None
-    if table is not None and enabled():
-        native = NativeContext(sim)
-        native.configure_rail(table, g, sources, softening)
-        external, gravity = native.external_state, None
+        if enabled():
+            native = NativeContext(sim)
+            native.configure_rail(table, g, sources, softening)
+            external = native.external_state
+        else:
+            gravity = RailForces(table, g, sources, softening, timings)
+            external = gravity.external_state
     flight = FlightDynamics(sim, snapshot["units"], dict(snapshot["body_indices"]),
                             external_state=external, gravity=gravity, native=native)
     flight.crafts = copy.deepcopy(snapshot["crafts"])
     flight.executions = copy.deepcopy(snapshot["executions"])
     flight.replacements = copy.deepcopy(snapshot["replacements"])
+    policy = snapshot.get("rail_grouping", "single-v1")
+    if policy != "single-v1" or snapshot.get("group_states"):
+        from .groups import enable
+        try:
+            enable(flight, policy, saved=snapshot.get("group_states"))
+            if flight.native.groups is not None:
+                flight.native.groups.prepare()
+        except Exception:
+            if table is not None and cache is None:
+                table.close()
+            raise
     return flight, table
 
 
@@ -212,6 +244,17 @@ def calculate(snapshot: dict[str, Any], request: dict[str, Any], *, cache: Predi
               on_progress: Callable[[dict], None] | None = None, array_output: bool = False,
               incremental: bool = False) -> dict[str, Any]:
     import numpy as np
+    from .native import enabled
+    if snapshot.get("numerical_policy") not in (None, SAMPLING_POLICY, EXACT_POLICY):
+        raise ManeuverError("invalid_numerical_policy", "Unknown snapshot numerical policy")
+    requested_policy = request.get("_sampling_policy")
+    if requested_policy not in (None, SAMPLING_POLICY, EXACT_POLICY):
+        raise ManeuverError("invalid_numerical_policy", "Unknown prediction sampling policy")
+    native_backend = enabled()
+    reference = request.get("command") == "maneuver.reference"
+    if requested_policy == SAMPLING_POLICY and not native_backend:
+        raise ManeuverError("sampling_unavailable", "Accepted trajectories require native IAS15")
+    sampling_policy = EXACT_POLICY if reference or not native_backend else requested_policy or SAMPLING_POLICY
     began = time.perf_counter()
     timings = {key: 0.0 for key in ("restoration", "integration", "sampling", "rail_sampling", "gravity_callback")}
     timings["queue"] = max(0.0, (time.monotonic()-request.get("_queued_at", time.monotonic()))*1000)
@@ -222,11 +265,12 @@ def calculate(snapshot: dict[str, Any], request: dict[str, Any], *, cache: Predi
     if initial_t is None:
         flight, table = restore(snapshot, cache, timings)
         initial_t = float(flight.sim.t)
-    reference = request.get("command") == "maneuver.reference"
+    base_identity = request.get("snapshot_id") or snapshot_identity(snapshot)
     purpose = request.get("purpose", "confirm")
     interactive = purpose == "interactive" and not reference
     raw = reference_plan(request) if reference else request.get("plan")
     plan = parse_plan(raw) if raw else None
+    plan_value = plan.to_dict() if plan else None
     start = float(request.get("effective_time_s", initial_t))
     horizon = float(request.get("horizon_s", 3600))
     local_start = initial_t
@@ -238,14 +282,36 @@ def calculate(snapshot: dict[str, Any], request: dict[str, Any], *, cache: Predi
         local_start = max(initial_t, start+plan.segments[index].start_s)
         horizon = min(300.0, horizon)
         if cache is not None and local_start > initial_t:
-            prefix = {**plan.to_dict(), "segments": plan.to_dict()["segments"][:index]}
-            prefix_key = hashlib.sha256(json.dumps({"snapshot": request.get("snapshot_id") or snapshot_identity(snapshot),
-                "numerical_policy": SAMPLING_POLICY,
+            prefix = {**plan_value, "segments": plan_value["segments"][:index]}
+            prefix_key = hashlib.sha256(json.dumps({"snapshot": base_identity,
+                "numerical_policy": sampling_policy, "backend": "native" if native_backend else "python",
                 "plan": prefix, "effective": start, "boundary": local_start,
                 "required_body_ids": request.get("required_body_ids", []),
                 "replace": bool(request.get("replace_active"))}, sort_keys=True).encode()).hexdigest()
             cached = cache.prefixes.get(prefix_key)
     cache_hit = cached is not None
+    from .reuse import physical_key, BranchBuilder
+    branch_key = None
+    builder = None
+    if (cache is not None and cache.reuse_trajectories and native_backend and not reference
+            and request.get("command") == "maneuver.preview" and sampling_policy == SAMPLING_POLICY
+            and snapshot.get("rail_grouping", "single-v1") == "single-v1" and not snapshot.get("group_states")):
+        branch_end = local_start+horizon if interactive else max(initial_t+horizon, start+plan.duration_s if plan else initial_t)
+        branch_end = min(branch_end, float(request.get("end_time_s", branch_end)))
+        branch_key = physical_key(base_identity, request, plan_value,
+                                  sampling_policy, start, local_start, branch_end)
+        # Revalidate the external resource before a hit can bypass restoration.
+        if branch_key in cache.branches and snapshot.get("rail"):
+            cache.rail(snapshot)
+        branch = cache.branches.get(branch_key)
+        if branch is not None:
+            cache.branches.move_to_end(branch_key)
+            cache.branch_misses = 0
+            timings["restoration"] = (time.perf_counter()-began)*1000
+            return branch.replay(request, array_output=array_output, incremental=incremental, began=began,
+                                 timings=timings, prefix_hit=cache_hit, cache_bytes=cache.nbytes)
+        if cache.record_branch(branch_key):
+            builder = BranchBuilder(cache.max_bytes)
     if cached is not None:
         selected_snapshot, nodes = pickle.loads(cached)
         flight, table = restore(selected_snapshot, cache, timings)
@@ -291,11 +357,16 @@ def calculate(snapshot: dict[str, Any], request: dict[str, Any], *, cache: Predi
         states = np.empty((samples+2, len(body_ids), 6), dtype=np.float64)
         from .native import NativeSampler
         sampler = NativeSampler(flight, body_ids) if flight.native is not None else None
-        dense = sampler is not None and not reference and request.get("_sampling_policy") != "exact-output-stops"
-        trajectory_id = hashlib.sha256(pickle.dumps((request.get("snapshot_id") or snapshot_identity(snapshot),
-            raw, start, end, SAMPLING_POLICY if dense else "exact-output-stops"), protocol=5)).hexdigest()
+        if sampler is None and requested_policy == SAMPLING_POLICY:
+            raise ManeuverError("sampling_unavailable", "Accepted trajectories require native IAS15")
+        dense = sampler is not None and sampling_policy == SAMPLING_POLICY
+        sampling_policy = SAMPLING_POLICY if dense else EXACT_POLICY
+        trajectory_id = branch_key or physical_key(base_identity, request, plan_value,
+            sampling_policy, start, local_start, end, backend="native" if native_backend else "python",
+            samples=None if dense else samples)
         trajectory_events: list[dict] = []
         accepted_intervals: list[list[float]] = []
+        recomputed_intervals: list[list[float]] = []
         times: list[float] = []
         sample_kinds: list[int] = []  # 0 accepted, 1 display polynomial, 2 event, 3 exact reference/compatibility.
         budget_s = min(.5, max(.01, float(request.get("work_budget_ms", 150))/1000)) if interactive else math.inf
@@ -341,7 +412,8 @@ def calculate(snapshot: dict[str, Any], request: dict[str, Any], *, cache: Predi
                       "coverage_start_s": times[0] if times else float(flight.sim.t),
                       "coverage_end_s": coverage_end, "requested_end_s": end, "complete": complete,
                       "snapshot_id": request.get("snapshot_id", ""), "prefix_cache_hit": cache_hit,
-                      "sampling_kind": SAMPLING_POLICY if dense else "exact-output-stops",
+                      "trajectory_cache_hit": False,
+                      "sampling_kind": sampling_policy,
                       "trajectory_id": trajectory_id,
                       "authoritative_time_s": float(flight.sim.t),
                       "trajectory_events": copy.deepcopy(trajectory_events),
@@ -366,11 +438,15 @@ def calculate(snapshot: dict[str, Any], request: dict[str, Any], *, cache: Predi
                     "native": flight.native.metrics() if flight.native is not None else None,
                     "output_points": len(times)*len(body_ids),
                     "packet_copy_ms": (time.perf_counter()-constructing)*1000,
-                    "sampling_kind": SAMPLING_POLICY if dense else "exact-output-stops",
+                    "sampling_kind": sampling_policy,
                     "trajectory": flight.native.trajectory_info() if dense else None,
                     "accepted_intervals": accepted_intervals.copy() if dense else None,
                     "integration_timing_includes_batch_sampling": not dense,
+                    "reuse": {"windows": 0, "cache_bytes": cache.nbytes if cache else 0,
+                              "recomputed_intervals": recomputed_intervals.copy()},
                 }
+            if complete and builder is not None:
+                cache.put_branch(branch_key, builder.finish(result, body_ids, required, states[0], local_start, end))
             return result
 
         if interactive and local_start > float(flight.sim.t):
@@ -439,9 +515,13 @@ def calculate(snapshot: dict[str, Any], request: dict[str, Any], *, cache: Predi
             window_end = min(end, float(flight.sim.t)+window)
             while float(flight.sim.t) < end:
                 integration = time.perf_counter()
+                before = float(flight.sim.t)
                 event = flight.advance_to_boundary(window_end, event_body_ids=body_ids)
+                if builder is not None:
+                    builder.append(sampler)
                 if diagnostic:
                     accepted_intervals.extend(flight.native.trajectory_intervals().tolist())
+                    recomputed_intervals.append([before, float(flight.sim.t)])
                 timings["integration"] += (time.perf_counter()-integration)*1000
                 retain_event(event)
                 reached = float(flight.sim.t)
@@ -519,6 +599,8 @@ def calculate(snapshot: dict[str, Any], request: dict[str, Any], *, cache: Predi
             i += 1
         return packet(True)
     finally:
+        if builder is not None:
+            builder.close()
         if table is not None and cache is None:
             table.close()
 
@@ -568,8 +650,8 @@ def _child(connection: Any, snapshot: FrozenSnapshot | None = None, request: dic
                     return
             if not persistent:
                 return
-            # IPC now owns the result. Keep only the bounded prefix cache while
-            # idle, not a second completed trajectory and input snapshot.
+            # IPC owns sampled arrays. Retain only bounded dependency nodes,
+            # never another expanded trajectory or writable solver workspace.
             snapshot = request = value = None
             payload = b""
     finally:

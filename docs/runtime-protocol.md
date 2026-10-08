@@ -287,6 +287,21 @@ read-only and translates an explicit old `future.gmatUnits` to `inputUnits`.
 The protocol, persistence and renderer-independent KSP-style node interface
 are specified in [native-maneuvers.md](native-maneuvers.md).
 
+## Adopted orbital policies (P6)
+
+The accepted default combination is native IAS15 with accepted-step display
+sampling, `linear-v1` Rail and `single-v1` grouping. Hermite and dependency
+grouping remain explicit experiments: P4/P5 passed correctness checks but failed
+their frozen performance exits. See [P6 adoption and rollback](orbital-mechanics-p6.md).
+
+Internal prediction requests may explicitly select `exact-output-stops` for
+compatibility; physical reference queries always use isolated exact propagation.
+Unknown request or snapshot numerical policies fail explicitly. Prefix caches
+include sampling policy and backend; a native failure never silently switches
+to Python, another interpolator, or another grouping policy. Numerical context
+changes invalidate old previews and require fresh confirmation. Existing JSON,
+`CDE2BIN1/CDE2FT1`, legacy Rail reads and C ABI v1 remain supported.
+
 ## JSONL stream protocol
 
 The visualization protocol contains one JSON object per line.
@@ -341,7 +356,7 @@ epochs use `UTCGregorian` in `epoch_utcgregorian`.
 
 Physical `future_trails` use the same native IAS15 snapshot model as maneuver
 preview and include confirmed future burns and revisions. Prediction runs
-asynchronously in a disposable process, bounded by `future_max_points`.
+asynchronously in a separate supervised persistent worker, bounded by `future_max_points`.
 Unitless demonstration scenes retain ordinary copied-REBOUND future trails.
 Large planetary and satellite Rail bodies remain kinematic and are sampled
 from their validated rail instead of receiving maneuvers.
@@ -405,7 +420,7 @@ the immutable payload, and source releases.
 
 For rail streams, `--dynamic-backend rebound` is the normal overlay backend.
 Rail bodies provide external gravity but remain kinematic. `rk4` and `constant`
-are fallback/debug modes. See
+are explicitly selected debug modes; native failures never select them automatically. See
 [resources/ephemeris/README.md](../resources/ephemeris/README.md) for data
 preparation.
 
@@ -468,6 +483,46 @@ authority remain unchanged. Partial prediction chunks never acquire a token.
 
 Implementation and measured acceptance are recorded in
 [orbital-mechanics-p3.md](orbital-mechanics-p3.md).
+
+### Independent Rail groups (P5, opt-in)
+
+The default is `single-v1`. Maintainer Rail-stream diagnostics can explicitly
+select `--rail-grouping rail-dependencies-v1 --rail-group-workers 1` (or 2/4
+workers); the corresponding WSL process environment overrides are
+`CDE2_RAIL_GROUPING` and `CDE2_RAIL_GROUP_WORKERS`. These are numerical diagnostic
+settings, not new root runner commands or an Operator adoption action. A
+Windows-shell environment variable is not implicitly forwarded into WSL.
+
+Only native IAS15 Rail sessions with zero internal gravitational mass and no
+foreign force callback qualify. Stable-ID dependency components include active
+and pending-plan dynamic references; shared kinematic Rail sources create no
+edge. Unknown dependencies and pairwise distance termination conservatively
+join the bodies. Ordinary coupled REBOUND sessions retain their shared solver.
+Each component owns its full integrator, force workspace and Rail query cache;
+only read-only file pages are shared. More than 256 components coalesce into
+one group, and the grouped numerical session rejects more than 4096 particles.
+
+All components checkpoint and commit at the same existing control/event boundary.
+Any failure restores every complete integrator; the parent accepted-state mirror,
+fuel ledger, history and previously sealed trajectory remain unchanged. Reaching
+a per-group trajectory resource bound before the common endpoint fails the
+transaction instead of publishing mixed epochs. Staged trajectory quotas sum
+to at most 16 MiB, with another 16 MiB for the previous sealed window. Each group
+also retains at most 4096 accepted steps. Snapshots carry `rail_grouping` and
+complete `group_states`, stable particle mappings and force signatures. Policy
+changes invalidate preview context; topology changes happen only at accepted
+boundaries and preserve unaffected complete workspaces. Queries require all
+groups' accepted coverage and never advance a group for a display timestamp.
+
+An opt-in process reuses at most three native background threads plus its caller.
+Workers own distinct simulations; invocations of that pool serialize. The
+existing isolated preview and future processes each stay on one numerical lane,
+so a runtime reserves at most four live plus two prediction lanes. This is a
+fixed concurrency reservation, not OS scheduler priority or a global budget for
+multiple runtime instances. Prediction process supervision remains responsible
+for cancellation/crash isolation. Parallel correctness is tested, but parallel
+performance promotion requires a demonstrated sequential grouping benefit.
+See [P5 implementation and acceptance](orbital-mechanics-p5.md).
 
 ## Maintainer diagnostics
 

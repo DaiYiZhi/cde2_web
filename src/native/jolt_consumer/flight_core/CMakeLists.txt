@@ -11,6 +11,8 @@ file(STRINGS "${REBOUND_SOURCE}/rebound.c" REBOUND_VERSION_LINE REGEX "^const ch
 string(REGEX MATCH "\"([^\"]+)\"" REBOUND_VERSION_MATCH "${REBOUND_VERSION_LINE}")
 set(REBOUND_VERSION "${CMAKE_MATCH_1}")
 add_library(cde2_flight_core SHARED flight_core.cpp)
+find_package(Threads REQUIRED)
+target_link_libraries(cde2_flight_core PRIVATE Threads::Threads)
 target_compile_features(cde2_flight_core PRIVATE cxx_std_17)
 target_include_directories(cde2_flight_core PRIVATE "${REBOUND_SOURCE}")
 target_compile_definitions(cde2_flight_core PRIVATE

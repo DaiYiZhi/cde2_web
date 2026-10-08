@@ -30,6 +30,7 @@ struct Trajectory {
     static constexpr size_t MAX_STEPS=4096;
     std::vector<TrajectoryStep> steps;
     size_t bytes=0;
+    size_t max_bytes=MAX_BYTES;
     int error=0;
     bool stopped=false;
     double resume_dt=0;
@@ -40,7 +41,7 @@ struct Trajectory {
             // Include vector spare capacity and its transient reallocation.
             const size_t cost=3*sizeof(TrajectoryStep)+size_t(input->count)*sizeof(std::array<double,42>);
             if (!phase) {
-                if (input->count<0 || size_t(input->count)!=sim->N || cost>MAX_BYTES-self.bytes) {
+                if (input->count<0 || size_t(input->count)!=sim->N || cost>self.max_bytes-self.bytes) {
                     self.error=12; return 1;
                 }
                 TrajectoryStep step;
@@ -70,7 +71,7 @@ struct Trajectory {
                 }
                 // The next call resumes from this accepted state, independent
                 // of sample requests, query order, and display cache eviction.
-                self.stopped=self.steps.size()>=MAX_STEPS || cost>MAX_BYTES-self.bytes;
+                self.stopped=self.steps.size()>=MAX_STEPS || cost>self.max_bytes-self.bytes;
                 self.resume_dt=sim->dt;
             }
             return self.stopped;

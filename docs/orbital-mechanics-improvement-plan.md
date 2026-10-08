@@ -1,6 +1,8 @@
 # 轨道力学改进计划
 
-状态：P0 输入边界、诊断与冻结基准、P1 复制与事务、P2 输出交付及 P3 积分/显示采样解耦已实施，验证记录见 [P0 合同与基线](orbital-mechanics-p0.md)、[P1 实施与验证](orbital-mechanics-p1.md)、[P2 实施与验证](orbital-mechanics-p2.md)、[P3 实施与验证](orbital-mechanics-p3.md)；P4–P6 尚未实施。日期：2026-09-28。
+状态：P0–P3 已实施并通过相应验证；P6 已完成采用路径的收敛、完整门禁、性能及兼容/回退验收。P4 插值与 P5 依赖分组的实现、正确性和完整工程门禁已完成，但两阶段冻结性能出口均未通过，全部阶段总验收仍未通过。默认保持接受步显示采样、线性 Rail 与单组 IAS15。记录见 [P0](orbital-mechanics-p0.md)、[P1](orbital-mechanics-p1.md)、[P2](orbital-mechanics-p2.md)、[P3](orbital-mechanics-p3.md)、[P4](orbital-mechanics-p4.md)、[P5](orbital-mechanics-p5.md)、[P6](orbital-mechanics-p6.md)。更新：2026-10-04。
+
+本轮已于 2026-10-04 收尾，结果、采用状态、性能证据和未达到的目标统一见 [P0–P6 收尾报告](orbital-mechanics-optimization-report.md)。下一轮优化方向待定。
 
 本计划针对当前工作树的轨道预测慢、仿真时间推进慢，以及相关的数据复制、传输和显示采样耦合。它接续现有原生 IAS15 实现，不替代已经完成的 [原生性能迁移计划](native-performance-plan.md)，也不把历史基准当作当前性能测量。实施前须固定当前代码与数据身份，再建立基线。
 
@@ -254,4 +256,8 @@ IAS15 继续使用现有精度策略；不能通过放宽 epsilon、少算物理
 
 P0、P1、P2、P3 的实现、测量范围及验证结果分别见 [P0 合同与基线](orbital-mechanics-p0.md)、[P1 实施与验证](orbital-mechanics-p1.md)、[P2 实施与验证](orbital-mechanics-p2.md)、[P3 实施与验证](orbital-mechanics-p3.md)。P3 采用已验证的 IAS15 接受步多项式读取，完整门禁、冻结性能出口及实际前台 Ctrl+C 验收通过。
 
-[P4 实施与验证](orbital-mechanics-p4.md) 已完成显式 Hermite、新格式/计算身份、停止后采用事务及验证工具。2026-10-02 的独立 CSPICE 验证选出 120 s 为合格阶梯中的最粗间隔，旧线性逐位兼容、完整工程门禁与实际前台 Ctrl+C/两次 stop 通过；冻结性能出口未通过，因此 P4 总验收未通过。默认仍为线性，候选未采用。P5/P6 和相应性能收益尚未实施或验收。
+[P4 实施与验证](orbital-mechanics-p4.md) 已完成显式 Hermite、新格式/计算身份、停止后采用事务及验证工具。2026-10-02 的独立 CSPICE 验证选出 120 s 为合格阶梯中的最粗间隔，旧线性逐位兼容、完整工程门禁与实际前台 Ctrl+C/两次 stop 通过；冻结性能出口未通过，因此 P4 总验收未通过。默认仍为线性，候选未采用。
+
+[P5 实施与验证](orbital-mechanics-p5.md) 已完成稳定 ID 依赖图、完整独立 IAS15 工作区、共同事务回滚、覆盖查询、快照/重分组，以及有界原生池的确定性验证。2026-10-03 完整门禁为 412 项 Python、75 项 Playwright、3 项 Jolt TCP 全部通过，实际 Ctrl+C/两次 stop 通过。顺序分组在冻结 16/128 艘及混合场景仍慢约 3.8–4.4 倍，P5 性能及总验收未通过；默认保持 `single-v1`，并行收益未作为验收结论。
+
+[P6 收敛与采用结果](orbital-mechanics-p6.md) 于 2026-10-04 完成。统一 Rail Python 参考力与 future 数组封包，隔离采样策略/后端缓存并拒绝未知策略，保留有调用方的精确/JSON/旧 Rail/ABI 兼容面。完整门禁为 425 项 Python、75 项 Playwright、3 项 Jolt TCP 全部通过，真实 Ctrl+C 与两次幂等 stop 通过。采用组合相对 P3 前冻结基线，三项慢目标 median 降低 94.67% / 87.31% / 76.80%，16 个冻结场景均通过；纯收敛物理输出逐位一致，噪声场景扩大复测后通过不超过 10% 回归的出口。原失败报告保留，P4/P5 不进入默认，全部阶段总验收状态不变。

@@ -20,6 +20,9 @@ from typing import Any, Sequence
 from cde2.maneuvers.service import ManeuverService
 from cde2.maneuvers.future import ManeuverFuture
 from cde2.streams.native_maneuvers import attach_rail_flight, rail_snapshot
+from cde2.streams.rail_gravity import (
+    G_BY_DISTANCE_UNIT, RailForces, source_gravity_constant, gravity_sources, dynamic_acceleration,
+)
 from cde2.runtime.future_wire import (
     binary_envelope,
     encode_future_trails_arrays,
@@ -51,11 +54,6 @@ SCHEMA = "rebound.jolt.kinematic.v1"
 MIN_FUTURE_EVERY = 60.0
 MAX_FUTURE_WORKERS = 128
 RAIL_FRAME_CACHE_SIZE = 8
-G_BY_DISTANCE_UNIT = {
-    "cm": 6.67430e-5,
-    "m": 6.67430e-11,
-    "km": 6.67430e-20,
-}
 rebound = None
 class ReboundUnavailableError(RuntimeError):
     pass
@@ -255,55 +253,11 @@ def dynamic_backend(args: argparse.Namespace) -> str:
     return backend
 
 
-def source_gravity_constant(table: RailTable) -> float | None:
-    units = table.header.get("units", {})
-    source_unit = str(units.get("position", "")).lower() if isinstance(units, dict) else ""
-    return G_BY_DISTANCE_UNIT.get(source_unit)
-
-
 def scaled_gravity_constant(table: RailTable, args: argparse.Namespace) -> float | None:
     source_g = source_gravity_constant(table)
     if source_g is None:
         return None
     return source_g * float(args.position_scale or 1.0) ** 3
-
-
-def gravity_sources(table: RailTable) -> list[tuple[int, float]]:
-    sources: list[tuple[int, float]] = []
-    for i, body in enumerate(table.bodies):
-        try:
-            mass = float(body.get("mass_kg", 0.0))
-        except (TypeError, ValueError):
-            mass = 0.0
-        if mass > 0.0:
-            sources.append((i, mass))
-    return sources
-
-
-def dynamic_acceleration(
-    position: tuple[float, float, float],
-    rail_states: list[tuple[float, float, float, float, float, float]],
-    sources: list[tuple[int, float]],
-    G: float,
-    softening: float,
-) -> tuple[float, float, float]:
-    x, y, z = position
-    ax = ay = az = 0.0
-    eps2 = max(0.0, softening) ** 2
-    for source_index, mass in sources:
-        sx, sy, sz = rail_states[source_index][:3]
-        dx = sx - x
-        dy = sy - y
-        dz = sz - z
-        r2 = dx * dx + dy * dy + dz * dz + eps2
-        if r2 <= 0.0:
-            continue
-        inv_r = r2 ** -0.5
-        factor = G * mass * inv_r * inv_r * inv_r
-        ax += dx * factor
-        ay += dy * factor
-        az += dz * factor
-    return ax, ay, az
 
 
 def rk4_dynamic_step(
@@ -383,36 +337,11 @@ class RailDrivenReboundRuntime:
         self.native = NativeContext(self.sim) if enabled() else None
         if self.native is not None:
             self.native.configure_rail(table, self.G, self.sources, self.softening)
-        elif self.G is not None and self.G > 0.0 and self.sources:
+        else:
+            self._additional_forces = RailForces(table, self.G, self.sources, self.softening)
             self.sim.additional_forces = self._additional_forces
         self.flight = None
         attach_rail_flight(self, dynamic_bodies)
-
-    def _additional_forces(self, reb_sim: Any) -> None:
-        sim = reb_sim.contents if hasattr(reb_sim, "contents") else reb_sim
-        particles = sim.particles
-        rail_states = self.table.sample(float(sim.t))
-        eps2 = max(0.0, self.softening) ** 2
-        G = float(self.G or 0.0)
-        for p in particles:
-            ax = ay = az = 0.0
-            px, py, pz = float(p.x), float(p.y), float(p.z)
-            for source_index, mass in self.sources:
-                sx, sy, sz = rail_states[source_index][:3]
-                dx = sx - px
-                dy = sy - py
-                dz = sz - pz
-                r2 = dx * dx + dy * dy + dz * dz + eps2
-                if r2 <= 0.0:
-                    continue
-                inv_r = r2 ** -0.5
-                factor = G * mass * inv_r * inv_r * inv_r
-                ax += dx * factor
-                ay += dy * factor
-                az += dz * factor
-            p.ax += ax
-            p.ay += ay
-            p.az += az
 
     def matches(self, dynamic_bodies: list[dict[str, Any]]) -> bool:
         return self.body_ids == [int(body["source_index"]) for body in dynamic_bodies]
@@ -1758,6 +1687,10 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--dynamic-backend", choices=("rebound", "rk4", "constant"), default="rebound", help="Backend for web-created dynamic bodies in rail mode.")
     parser.add_argument("--dynamic-max-step", type=float, default=60.0, help="Maximum integration step for web-created dynamic bodies, in seconds.")
     parser.add_argument("--dynamic-softening", type=float, default=0.0, help="Gravity softening length for dynamic bodies, in rail distance units.")
+    parser.add_argument("--rail-grouping", choices=("single-v1", "rail-dependencies-v1"), default=None,
+                        help="Explicit numerical policy; default CDE2_RAIL_GROUPING or single-v1.")
+    parser.add_argument("--rail-group-workers", type=int, choices=range(1, 5), default=None,
+                        help="Live numerical lanes, 1..4; preview/future each reserve one separate lane.")
     parser.add_argument("--no-dynamic-gravity", dest="dynamic_gravity", action="store_false", help="Use constant-velocity overlays for web-created bodies.")
     parser.add_argument("--input-units", choices=("auto", "cm", "m", "km"), default="auto", help="Physical source units; metadata wins and conflicts are rejected.")
     parser.set_defaults(dynamic_gravity=True)

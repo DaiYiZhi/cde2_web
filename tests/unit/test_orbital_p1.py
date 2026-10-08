@@ -44,6 +44,9 @@ def test_prefix_hit_restores_one_workspace_and_revalidates_suffix(monkeypatch):
     try:
         snapshot = runtime.snapshot()
         preview.calculate(snapshot, request, cache=cache)
+        # Exercise a real suffix edit. An identical completed H1 branch now
+        # correctly needs zero restores; that path is covered by test_orbital_h1.
+        request["plan"]["segments"][1]["delta_v_m_s"] += 1
         original = preview.restore
         calls = []
         def counted(*args, **kwargs):
@@ -52,6 +55,7 @@ def test_prefix_hit_restores_one_workspace_and_revalidates_suffix(monkeypatch):
         monkeypatch.setattr(preview, "restore", counted)
         result = preview.calculate(snapshot, request, cache=cache)
         assert result["prefix_cache_hit"] and len(calls) == 1 and calls[0] > 0
+        assert not result["trajectory_cache_hit"]
         assert all(isinstance(value, bytes) for value in cache.prefixes.values())
         result["nodes"].clear()
         assert preview.calculate(snapshot, request, cache=cache)["nodes"]

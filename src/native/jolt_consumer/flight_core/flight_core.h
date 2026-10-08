@@ -60,6 +60,13 @@ CDE2_API int cde2_fc_plan_due(void* plan, double now, double start, int32_t* out
 CDE2_API int cde2_fc_burns(struct reb_simulation*, const struct FCBurnInput*, size_t);
 CDE2_API int cde2_fc_kick(struct reb_simulation*, void* plan, int32_t segment, int32_t particle, double meters);
 CDE2_API int cde2_fc_advance(struct reb_simulation*, double target);
+/* P5 extension. Distinct Rail contexts, common initial/target time, stable
+ * caller order. All integrator states and trajectory caches commit together.
+ * Total staged trajectory <=16 MiB, 1..256 groups, 1..4 execution lanes.
+ * Failed index is in caller order; -1 denotes admission/resource failure. */
+CDE2_API int cde2_fc_group_api(void* independent_integrate);
+CDE2_API int cde2_fc_group_advance(struct reb_simulation* const*, size_t count,
+    double target, int trajectory, size_t workers, int32_t* failed_group);
 CDE2_API int32_t cde2_fc_error_particle(const struct reb_simulation*);
 /* Trajectory extension v1. Advance records only accepted IAS15 steps, with one
  * complete checkpoint. A resource boundary may return an accepted reached<t.
@@ -76,6 +83,15 @@ CDE2_API int cde2_fc_trajectory_intervals(const struct reb_simulation*, double* 
  * Event sides are assigned by the event owner after its discrete commit. */
 CDE2_API int cde2_fc_trajectory_kinds(const struct reb_simulation*, const double* times, size_t count,
                                      uint8_t* output, size_t capacity);
+/* H1: retain a read-only sealed window, including its post-event endpoint.
+ * The handle owns coefficients and a read-only Rail mapping, never a solver.
+ * Caller frees exactly once. Cost excludes immutable file-backed Rail pages.
+ * Sampling is transactional and uses the same FP64 evaluator as the live view. */
+CDE2_API int cde2_fc_trajectory_retain(const struct reb_simulation*, void** handle, size_t* bytes);
+CDE2_API void cde2_fc_trajectory_free(void* handle);
+CDE2_API uint64_t cde2_fc_trajectory_handles(void);
+CDE2_API int cde2_fc_trajectory_read(const void* handle, const double* times, size_t samples,
+    const int32_t* ids, size_t bodies, double meters, double* output, size_t capacity, uint8_t* kinds);
 /* Mixed state indices: dynamic >= 0, rail = -2-index. Batch output is
  * [time][body][6], scaled by meters. No event may occur within this batch;
  * the caller owns event admission. At most 8 samples form one transaction.

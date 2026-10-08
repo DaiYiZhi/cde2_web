@@ -70,6 +70,12 @@ def library():
         "trajectory_api": (ct.c_int, [ct.POINTER(ct.c_void_p), ct.c_size_t]),
         "trajectory_advance": (ct.c_int, [ct.POINTER(rebound.Simulation), ct.c_double]),
         "trajectory_info": (ct.c_int, [ct.POINTER(rebound.Simulation), ct.POINTER(ct.c_uint64), ct.c_size_t]),
+        "trajectory_retain": (ct.c_int, [ct.POINTER(rebound.Simulation), ct.POINTER(ct.c_void_p), ct.POINTER(ct.c_size_t)]),
+        "trajectory_free": (None, [ct.c_void_p]),
+        "trajectory_handles": (ct.c_uint64, []),
+        "trajectory_read": (ct.c_int, [ct.c_void_p, ct.POINTER(ct.c_double), ct.c_size_t,
+                             ct.POINTER(ct.c_int32), ct.c_size_t, ct.c_double, ct.POINTER(ct.c_double),
+                             ct.c_size_t, ct.POINTER(ct.c_uint8)]),
         "trajectory_intervals": (ct.c_int, [ct.POINTER(rebound.Simulation), ct.POINTER(ct.c_double), ct.c_size_t]),
         "trajectory_kinds": (ct.c_int, [ct.POINTER(rebound.Simulation), ct.POINTER(ct.c_double), ct.c_size_t,
                              ct.POINTER(ct.c_uint8), ct.c_size_t]),
@@ -101,6 +107,9 @@ def library():
         "burns": (ct.c_int, [ct.POINTER(rebound.Simulation), ct.POINTER(BurnInput), ct.c_size_t]),
         "kick": (ct.c_int, [ct.POINTER(rebound.Simulation), ct.c_void_p, ct.c_int32, ct.c_int32, ct.c_double]),
         "advance": (ct.c_int, [ct.POINTER(rebound.Simulation), ct.c_double]),
+        "group_api": (ct.c_int, [ct.c_void_p]),
+        "group_advance": (ct.c_int, [ct.POINTER(ct.POINTER(rebound.Simulation)), ct.c_size_t,
+                                   ct.c_double, ct.c_int, ct.c_size_t, ct.POINTER(ct.c_int32)]),
         "error_particle": (ct.c_int32, [ct.POINTER(rebound.Simulation)]),
         "sample": (ct.c_int, [ct.POINTER(rebound.Simulation), ct.POINTER(ct.c_int32), ct.c_size_t,
                               ct.c_double, ct.POINTER(ct.c_double), ct.c_size_t]),
@@ -144,6 +153,8 @@ def library():
         for name in ("reb_simulation_trajectory_begin", "reb_simulation_trajectory_end")))
     if lib.cde2_fc_trajectory_api(trajectory_symbols, len(trajectory_symbols)):
         raise RuntimeError("Flight core refused mismatched REBOUND trajectory adapter")
+    if lib.cde2_fc_group_api(ct.cast(rebound.clibrebound.reb_simulation_integrate_independent, ct.c_void_p)):
+        raise RuntimeError("Flight core refused mismatched REBOUND group adapter")
     return lib
 
 
@@ -207,6 +218,9 @@ class NativeContext:
         self.rail_indices = {}
         self.has_gravity = False
         self._burn_key = None
+        self.groups = None
+        self._rail_settings = None
+        self._diagnostics_enabled = False
 
     @staticmethod
     def check(code):
@@ -231,6 +245,7 @@ class NativeContext:
         self._rail_buffer = (ct.c_double*(table.body_count*6))()
         self.rail_indices = {str(body.get("body_id", f"rail_{i}")): i for i, body in enumerate(table.bodies)}
         self.has_gravity = bool(g and g > 0 and sources)
+        self._rail_settings = (table, g, sources, softening)
 
     def rail_sample(self, t):
         output = self._rail_buffer
@@ -274,6 +289,8 @@ class NativeContext:
             raise ManeuverError("undefined_direction", error_message(code))
 
     def advance(self, target):
+        if self.groups is not None:
+            return self.groups.advance(target, record=False)
         code = self.lib.cde2_fc_advance(ct.byref(self.sim), target)
         self.sim.process_messages()
         return code
@@ -281,19 +298,31 @@ class NativeContext:
     def diagnostics(self, enabled=True):
         """Opt-in counters for this context; enabling resets, disabling retains."""
         self.check(self.lib.cde2_fc_diagnostics(ct.byref(self.sim), int(enabled)))
+        self._diagnostics_enabled = enabled
+        if self.groups is not None:
+            if enabled:
+                self.groups.retired_metrics.clear()
+            for group in self.groups.sessions:
+                group.native.diagnostics(enabled)
 
     def advance_to_boundary(self, target):
+        if self.groups is not None:
+            return self.groups.advance(target, record=True)
         code = self.lib.cde2_fc_trajectory_advance(ct.byref(self.sim), target)
         self.sim.process_messages()
         return code
 
     def trajectory_info(self):
+        if self.groups is not None and self.groups.sessions:
+            return self.groups.trajectory_info()
         values = (ct.c_uint64*4)()
         self.check(self.lib.cde2_fc_trajectory_info(ct.byref(self.sim), values, len(values)))
         return dict(zip(("accepted_steps", "step_hash", "cache_bytes", "cache_steps"), values))
 
     def trajectory_intervals(self):
         import numpy as np
+        if self.groups is not None and self.groups.sessions:
+            return np.concatenate([group.native.trajectory_intervals() for group in self.groups.sessions])
         out = np.empty((self.trajectory_info()["cache_steps"], 2), dtype=np.float64)
         self.check(self.lib.cde2_fc_trajectory_intervals(ct.byref(self.sim),
             out.ctypes.data_as(ct.POINTER(ct.c_double)), out.size))
@@ -302,20 +331,66 @@ class NativeContext:
     def metrics(self):
         output = (ct.c_uint64*len(METRIC_NAMES))()
         self.check(self.lib.cde2_fc_metrics(ct.byref(self.sim), output, len(output)))
-        return dict(zip(METRIC_NAMES, output))
+        result = dict(zip(METRIC_NAMES, output))
+        result["particle_force_evaluations"] = result["force_calls"]*self.sim.N
+        if self.groups is not None:
+            for key, value in self.groups.retired_metrics.items():
+                result[key] += value
+            for group in self.groups.sessions:
+                for key, value in group.native.metrics().items():
+                    result[key] += value
+        return result
 
     @property
     def failed_particle(self):
+        if self.groups is not None:
+            return self.groups.failed_particle
         return self.lib.cde2_fc_error_particle(ct.byref(self.sim))
 
     @property
     def calls(self):
+        if self.groups is not None:
+            return sum(group.native.calls for group in self.groups.sessions)
         return self.lib.cde2_fc_calls(ct.byref(self.sim))
+
+
+class SealedTrajectory:
+    """Own a native read-only window without retaining FlightDynamics/Simulation."""
+    def __init__(self, sampler):
+        self.lib = sampler.core.lib
+        self.ids = sampler.ids
+        self.meters = sampler.meters
+        self.handle = ct.c_void_p()
+        size = ct.c_size_t()
+        NativeContext.check(self.lib.cde2_fc_trajectory_retain(
+            ct.byref(sampler.core.sim), ct.byref(self.handle), ct.byref(size)))
+        self.nbytes = size.value
+        self.end = float(sampler.core.sim.t)
+
+    def close(self):
+        if self.handle:
+            self.lib.cde2_fc_trajectory_free(self.handle)
+            self.handle = ct.c_void_p()
+
+    def __del__(self):
+        self.close()
+
+    def sample(self, times):
+        import numpy as np
+        targets = np.ascontiguousarray(times, dtype=np.float64)
+        output = np.empty((len(targets), len(self.ids), 6), dtype=np.float64)
+        kinds = np.empty(len(targets), dtype=np.uint8)
+        NativeContext.check(self.lib.cde2_fc_trajectory_read(self.handle,
+            targets.ctypes.data_as(ct.POINTER(ct.c_double)), len(targets), self.ids, len(self.ids), self.meters,
+            output.ctypes.data_as(ct.POINTER(ct.c_double)), output.size,
+            kinds.ctypes.data_as(ct.POINTER(ct.c_uint8))))
+        return output, kinds
 
 
 class NativeSampler:
     """Stable body mapping and owned contiguous results, never shared scratch."""
     def __init__(self, flight, body_ids):
+        self.flight = flight
         self.core = flight.native
         self.meters = flight.units.meters_per_unit
         self.body_ids = tuple(body_ids)
@@ -340,6 +415,10 @@ class NativeSampler:
     def batch(self, times):
         """At most eight event-free stops; failure returns no committed rows."""
         import numpy as np
+        if self.core.groups is not None:
+            # The compatibility caller falls back to event-bounded advance.
+            # Never integrate the parent mirror with a stale single workspace.
+            return np.empty((0, len(self.ids), 6)), 14
         if len(times) > 8:
             raise ValueError("A native trajectory transaction supports at most 8 samples")
         targets = (ct.c_double*len(times))(*times)
@@ -353,6 +432,8 @@ class NativeSampler:
     def sample_trajectory(self, times, *, with_kinds=False):
         """Read sealed accepted steps; arbitrary order, no extrapolation."""
         import numpy as np
+        if self.core.groups is not None and self.core.groups.sessions:
+            return self.core.groups.sample(self.body_ids, times, meters=self.meters, with_kinds=with_kinds)
         targets = np.ascontiguousarray(times, dtype=np.float64)
         output = np.empty((len(targets), len(self.ids), 6), dtype=np.float64)
         self.core.check(self.core.lib.cde2_fc_trajectory_sample(ct.byref(self.core.sim),

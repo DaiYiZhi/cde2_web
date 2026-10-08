@@ -97,6 +97,7 @@ explicit adopt action validates and atomically promotes a candidate Rail into
 - [Build and test contract](docs/build-test.md)
 - [Runtime and protocol guide](docs/runtime-protocol.md)
 - [Orbital mechanics improvement plan (Chinese)](docs/orbital-mechanics-improvement-plan.md)
+- [Orbital mechanics P0–P6 completion report (Chinese)](docs/orbital-mechanics-optimization-report.md)
 - [Ephemeris raw/metadata/cache contract](third_party/ephemeris/README.md)
 - [Local source release guide](docs/source-release.md)
 - [Windows/WSL development boundaries](docs/wsl_development.md)

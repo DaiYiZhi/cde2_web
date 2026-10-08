@@ -29,7 +29,7 @@ def plan(frame, revision=1):
 
 @contextmanager
 def streamer(tmp_path, backend, *, command_channel=None, broadcast=None, input_path=None, rail_body_count=1,
-             delivery="reliable"):
+             delivery="reliable", grouped=False):
     input_path = input_path or ROOT / "examples/inputs/maneuver_earth_orbit.json"
     if backend in ("rails", "hermite"):
         input_path = tmp_path / "earth.trk"
@@ -59,6 +59,8 @@ def streamer(tmp_path, backend, *, command_channel=None, broadcast=None, input_p
                 "--mode", "tcp", "--host", "127.0.0.1", "--port", str(server.getsockname()[1]),
                 "--t-end", "10000", "--dt-out", ".1", "--realtime", "--future-horizon", "0"]
         args += ["--tcp-delivery", delivery]
+        if grouped:
+            args += ["--rail-grouping", "rail-dependencies-v1", "--rail-group-workers", "4"]
         if backend == "rebound":
             args.append("--include-static-source")
         process = subprocess.Popen(args, cwd=ROOT, env=env, stdout=subprocess.DEVNULL, stderr=stderr)
@@ -81,6 +83,11 @@ def streamer(tmp_path, backend, *, command_channel=None, broadcast=None, input_p
             thread.start()
             def send(command, **fields):
                 assert channel.send({"type": "command", "target": "streamer", "command": command, **fields})
+                if grouped and command == "add_body" and fields.get("body_id") == "ship":
+                    for i in (1, 2):
+                        assert channel.send({"type": "command", "target": "streamer", "command": "add_body",
+                                             "body_id": f"coast_{i}", "group": "ship", "x": 8000000+i*1000,
+                                             "vy": 7058.686})
             def reconnect():
                 nonlocal connection, thread
                 channel.detach(connection)
@@ -162,9 +169,10 @@ def test_display_reconnect_continues_physics_and_recovers_lost_command_result(tm
         assert receive(lambda p: p.get("request_id") == "expired")["delivery_status"] == "resync_required"
 
 
-@pytest.mark.parametrize("backend", ["rebound", "rails", "hermite"])
-def test_preview_commit_updates_authoritative_stream_while_paused(tmp_path, backend):
-    with streamer(tmp_path, backend) as (send, receive, process):
+@pytest.mark.parametrize("backend,grouped", [("rebound", False), ("rails", False), ("hermite", False),
+                                            ("rails", True), ("hermite", True)])
+def test_preview_commit_updates_authoritative_stream_while_paused(tmp_path, backend, grouped):
+    with streamer(tmp_path, backend, grouped=grouped) as (send, receive, process):
         initial = receive(lambda p: p["type"] == "create_bodies")
         assert initial["maneuver_capabilities"]["enabled"]
         instance = initial["stream_instance_id"]
@@ -218,9 +226,10 @@ def test_preview_commit_updates_authoritative_stream_while_paused(tmp_path, back
         assert process.poll() is None
 
 
-@pytest.mark.parametrize("backend", ["rebound", "rails", "hermite"])
-def test_running_revision_keeps_old_thrust_until_confirmed_future_boundary(tmp_path, backend):
-    with streamer(tmp_path, backend) as (send, receive, process):
+@pytest.mark.parametrize("backend,grouped", [("rebound", False), ("rails", False), ("hermite", False),
+                                            ("rails", True), ("hermite", True)])
+def test_running_revision_keeps_old_thrust_until_confirmed_future_boundary(tmp_path, backend, grouped):
+    with streamer(tmp_path, backend, grouped=grouped) as (send, receive, process):
         initial = receive(lambda p: p["type"] == "create_bodies")
         instance = initial["stream_instance_id"]
         send("runtime_timing", paused=True)
@@ -336,8 +345,9 @@ def test_interactive_local_prediction_remains_isolated_before_full_confirmation(
         assert process.poll() is None
 
 
-def test_hermite_tcp_one_hundred_preview_commit_execution_cycles(tmp_path):
-    with streamer(tmp_path,'hermite') as (send,receive,process):
+@pytest.mark.parametrize('backend,grouped', [('hermite', False), ('rails', True), ('hermite', True)])
+def test_hermite_tcp_one_hundred_preview_commit_execution_cycles(tmp_path, backend, grouped):
+    with streamer(tmp_path,backend,grouped=grouped) as (send,receive,process):
         initial=receive(lambda p:p['type']=='create_bodies')
         send('runtime_timing',paused=True)
         receive(lambda p:p['type']=='runtime_timing' and p.get('paused'))

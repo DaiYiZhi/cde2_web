@@ -16,8 +16,10 @@
 #include "display.h"
 #include "trajectory.h"
 
+
 namespace {
 std::atomic<uint64_t> context_count{0};
+std::atomic<uint64_t> trajectory_handle_count{0};
 using PlanHandle = std::shared_ptr<const Plan>;
 struct Burn { PlanHandle plan; int32_t particle,segment; double start,meters; };
 struct ReboundAPI {
@@ -25,6 +27,7 @@ struct ReboundAPI {
     decltype(&reb_simulation_copy_with_messages) copy = nullptr;
     decltype(&reb_simulation_free) free = nullptr;
     decltype(&reb_simulation_integrate) integrate = nullptr;
+    decltype(&reb_simulation_integrate_independent) independent = nullptr;
     decltype(&reb_orbit_from_particle_err) orbit = nullptr;
     decltype(&reb_simulation_diagnostics_begin) diagnostics_begin = nullptr;
     decltype(&reb_simulation_diagnostics_end) diagnostics_end = nullptr;
@@ -39,17 +42,25 @@ struct Context {
     uint64_t calls = 0;
     bool diagnostics = false;
     uint64_t metrics[16] = {};
-    std::unique_ptr<Rail> rail;
+    std::shared_ptr<Rail> rail;
     void (*after)(reb_simulation*) = nullptr;
     int error = 0;
     int32_t failed_particle = -1;
     std::vector<Burn> burns;
-    std::unique_ptr<Trajectory> trajectory;
+    std::shared_ptr<const Trajectory> trajectory;
     uint64_t trajectory_hash=1469598103934665603ULL;
     uint64_t trajectory_steps=0;
     decltype(reb_simulation::gravity) original_gravity = reb_simulation::REB_GRAVITY_BASIC;
     Context() { ++context_count; }
     ~Context() { --context_count; }
+};
+struct SealedTrajectory {
+    std::shared_ptr<const Trajectory> trajectory;
+    std::shared_ptr<const Rail> rail;
+    std::vector<std::array<double,6>> endpoint;
+    double time=0;
+    SealedTrajectory() { ++trajectory_handle_count; }
+    ~SealedTrajectory() { --trajectory_handle_count; }
 };
 void cleanup(reb_simulation* sim) noexcept {
     delete static_cast<Context*>(sim->extras);
@@ -431,7 +442,7 @@ struct Transaction {
         return error;
     }
 };
-int advance_unchecked(reb_simulation* sim,Context* ctx,double target) {
+int advance_unchecked(reb_simulation* sim,Context* ctx,double target,bool independent=false) {
     ctx->error=0;
     ctx->failed_particle=-1;
     if (!sim->N) { sim->t=target; return 0; }
@@ -442,7 +453,7 @@ int advance_unchecked(reb_simulation* sim,Context* ctx,double target) {
     {
         Timer timer(ctx->diagnostics ? &ctx->metrics[13] : nullptr);
         uint64_t cpu=ctx->diagnostics ? cpu_ns() : 0;
-        status=api.integrate(sim,target);
+        status=(independent ? api.independent : api.integrate)(sim,target);
         if (ctx->diagnostics) ctx->metrics[14]+=cpu_ns()-cpu;
     }
     int error=ctx->error;
@@ -493,7 +504,7 @@ int cde2_fc_trajectory_advance(reb_simulation* sim,double target) {
     Observer observer(sim,ctx);
     if (observer.error) return 11;
     try {
-        auto staged=std::make_unique<Trajectory>();
+        auto staged=std::make_shared<Trajectory>();
         const double initial_time=sim->t;
         Transaction transaction(sim,ctx);
         if (int code=transaction.save()) return code;
@@ -547,6 +558,62 @@ int cde2_fc_trajectory_kinds(const reb_simulation* sim,const double* times,size_
             kinds[i]=times[i]==sim->t || (step && (times[i]==step->begin || times[i]==step->end)) ? 0 : 1;
         }
         std::copy(kinds.begin(),kinds.end(),out);
+        return 0;
+    } catch (...) { return 3; }
+}
+
+int cde2_fc_trajectory_retain(const reb_simulation* sim,void** handle,size_t* bytes) {
+    const auto* ctx=context(sim);
+    if (!ctx || !ctx->trajectory || !handle || !bytes) return 1;
+    try {
+        auto value=std::make_unique<SealedTrajectory>();
+        value->trajectory=ctx->trajectory; value->rail=ctx->rail; value->time=sim->t;
+        value->endpoint.resize(sim->N);
+        for (size_t i=0;i<sim->N;++i) {
+            const auto& p=sim->particles[i];
+            value->endpoint[i]={p.x,p.y,p.z,p.vx,p.vy,p.vz};
+        }
+        // Charge shared window/rail scratch conservatively on every handle.
+        *bytes=sizeof(SealedTrajectory)+ctx->trajectory->bytes+value->endpoint.capacity()*48+4096+
+            (ctx->rail ? ctx->rail->bodies()*256 : 0);
+        *handle=value.release(); return 0;
+    } catch (...) { return 3; }
+}
+void cde2_fc_trajectory_free(void* handle) { delete static_cast<SealedTrajectory*>(handle); }
+uint64_t cde2_fc_trajectory_handles(void) { return trajectory_handle_count; }
+int cde2_fc_trajectory_read(const void* handle,const double* times,size_t samples,
+    const int32_t* ids,size_t bodies,double meters,double* out,size_t capacity,uint8_t* kinds) {
+    const auto* value=static_cast<const SealedTrajectory*>(handle);
+    if (!value || !std::isfinite(meters) || meters<=0 || (samples && (!times || !kinds)) ||
+        bodies>262144 || samples>262144/std::max(size_t(1),bodies) || bodies>capacity/6 ||
+        (bodies && (!ids || samples>capacity/(6*bodies))) || (samples && bodies && !out)) return 1;
+    for (size_t j=0;j<bodies;++j) {
+        int64_t id=ids[j];
+        if (id>=0 ? size_t(id)>=value->endpoint.size() :
+            (id==-1 || !value->rail || size_t(-id-2)>=value->rail->bodies())) return 1;
+    }
+    try {
+        std::vector<double> staged(samples*bodies*6);
+        std::vector<uint8_t> flags(samples);
+        for (size_t i=0;i<samples;++i) {
+            const auto* step=value->trajectory->at(times[i]);
+            if (!std::isfinite(times[i]) || (times[i]!=value->time && !step)) return 13;
+            flags[i]=times[i]==value->time || (step && (times[i]==step->begin || times[i]==step->end)) ? 0 : 1;
+            for (size_t j=0;j<bodies;++j) {
+                double* row=staged.data()+(i*bodies+j)*6;
+                if (ids[j]<0) {
+                    if (!value->rail->selected(times[i],size_t(-int64_t(ids[j])-2),row)) return 5;
+                } else if (times[i]==value->time) {
+                    std::copy(value->endpoint[ids[j]].begin(),value->endpoint[ids[j]].end(),row);
+                } else {
+                    if (size_t(ids[j])>=step->rows.size()) return 13;
+                    step->sample(ids[j],times[i],row);
+                }
+                for (int k=0;k<6;++k) { row[k]*=meters; if (!std::isfinite(row[k])) return 9; }
+            }
+        }
+        if (!staged.empty()) std::copy(staged.begin(),staged.end(),out);
+        if (!flags.empty()) std::copy(flags.begin(),flags.end(),kinds);
         return 0;
     } catch (...) { return 3; }
 }
@@ -654,6 +721,8 @@ int cde2_fc_batch(reb_simulation* sim,const double* times,size_t samples,const i
         return 3;
     }
 }
+
+#include "groups.h"
 
 int cde2_fc_display(const double* states,const int32_t* ids,size_t count,double g,double softening,
                     int32_t primary,unsigned flags,double* output,size_t capacity) {

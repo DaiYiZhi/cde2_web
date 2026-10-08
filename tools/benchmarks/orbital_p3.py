@@ -65,6 +65,8 @@ def main():
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--repeats", type=int, default=20)
     parser.add_argument("--case", action="append")
+    parser.add_argument("--acceptance", choices=("P3", "P6", "convergence"), default="P3",
+                        help="P6 checks all frozen slow targets; convergence requires unchanged physics and <=10%% regression")
     parser.add_argument("--service", action="store_true", help="Also measure actual worker IPC with the P2 harness")
     args = parser.parse_args()
     if args.repeats < 20 or args.output.exists() or not args.output.resolve().is_relative_to((ROOT/"temp/reports").resolve()):
@@ -82,9 +84,13 @@ def main():
     specs = [spec for spec in profile["cases"] if not args.case or spec["id"] in args.case]
     if not specs or args.case and set(args.case)-{spec["id"] for spec in specs}:
         parser.error("Unknown workload")
-    report = {"schema": "cde2.orbital-p3.v1", "installations": identities,
+    report = {"schema": "cde2.orbital-p3.v1" if args.acceptance == "P3" else "cde2.orbital-p6.v1",
+              "acceptance": args.acceptance, "installations": identities,
               "baseline_report_sha256": args.baseline_sha256, "profile_sha256": p1.digest(p1.PROFILE),
-              "script_sha256": p1.digest(__file__), "source_manifest_sha256": p1.digest(ROOT.parent/"source-manifest.json"),
+              "script_sha256": p1.digest(__file__),
+              "code_sha256": {name: p1.digest(Path(__file__).with_name(name)) for name in
+                              ("orbital_p0.py", "orbital_p1.py", "orbital_p2.py", "orbital_p3.py", "maneuver_preview.py")},
+              "source_manifest_sha256": p1.digest(ROOT.parent/"source-manifest.json"),
               "machine": {"platform": platform.platform(), "python": platform.python_version(),
                           "affinity": sorted(os.sched_getaffinity(0)), "cpu_count": os.cpu_count()},
               "scope": "Two order-reversed rounds, independent processes, 20+ warm repetitions, cold separate.",
@@ -121,9 +127,14 @@ def main():
         median = after["median_ms"]/before["median_ms"]
         p95 = after["p95_ms"]/before["p95_ms"]
         passed = after["p95_ms"] <= base["frozen_p95_ceiling_ms"]
-        if name in limits["slow_cases"]:
+        if args.acceptance == "convergence":
+            passed &= median <= limits["light_ratio_max"] and p95 <= limits["light_ratio_max"]
+            # Cleanup must preserve every physical bit, including nodes and fuel.
+            passed &= len({digest for row in rows for digest in row["physical_sha256"]}) == 1
+        elif name in limits["slow_cases"]:
             passed &= after["median_ms"] <= base["warm"]["median_ms"]
-        if name == "earth-8192":
+        targets = limits["slow_cases"] if args.acceptance == "P6" else ["earth-8192"] if args.acceptance == "P3" else []
+        if name in targets:
             passed &= median <= limits["median_ratio_max"] and p95 <= limits["p95_ratio_max"]
         if name in limits["light_cases"]:
             passed &= median <= limits["light_ratio_max"] and p95 <= limits["light_ratio_max"]

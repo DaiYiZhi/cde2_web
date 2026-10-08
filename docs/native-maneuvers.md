@@ -394,32 +394,23 @@ owner/session BroadcastChannel 代理编辑。读取使用镜像 snapshot/subscr
 主窗口离线后弹窗禁用写入和确认，不自动接管；持锁弹窗离线时取消未结束事务。
 重新连接只拉取状态，不重放未确认操作，也不终止已确认的运行时计划。
 
-## 待办：Rail 动态体的零内部引力开销
+## Rail 外力与当前数值默认
 
-状态：仅记录优化方向，尚未实现或测量收益。
+Rail native context 已关闭零质量动态体之间的无效内部成对引力，绑定及
+`reset_integrator()` 后恢复 `gravity=none`；外部 Rail 引力和机动附加力继续生效。
+普通 REBOUND 场景保留真实内部引力。相关恢复与实时/预览一致性由
+`tests/native/test_flight_core.py` 和完整机动门禁验证。
 
-[`RailDrivenReboundRuntime`](../src/cde2/streams/rails.py) 将 REBOUND 的 `G`
-设为零，动态体的引力质量也全部为零；真实外部引力由 Rail 采样和
-`additional_forces` 回调提供。当前仍使用默认 `BASIC` 内部引力，所有粒子默认
-为 active。vendored [`gravity.c`](../third_party/rebound/src/gravity.c) 的该路径
-没有 `G == 0` 快速退出，仍执行粒子对循环、开方和除法，可能产生无贡献的
-`O(N²)` 开销；这里的 N 是动态体数量，不是 Rail 天体数量。
+当前采用默认是 native IAS15 接受步轨迹采样、`linear-v1` Rail 和 `single-v1`
+动态体组。P4 Hermite 与 P5 分组的冻结性能出口未通过，保持显式实验选项。
+正式 reference 仍从隔离快照精确推进；内部 `exact-output-stops` 与
+`CDE2_FLIGHT_BACKEND=python` 保留用于回归/诊断，不作为原生失败的自动回退。
+Python 参考与实时 Rail 适配共用源/单位及力规则，燃料和执行记录仍由外层唯一提交。
 
-后续调查限定在上述 Rail 动态体模型，候选方案为关闭 REBOUND 内部成对引力
-（例如 `sim.gravity = "none"`），保留 IAS15、外部 Rail 引力和全部机动附加力。
-`none` 路径仍清零加速度，之后执行 `additional_forces`。不能推广为关闭普通
-REBOUND 场景的真实内部引力，也不能依据 `G == 0` 跳过外部回调。
-
-- 不能只在构造时设置一次：vendored
-  [`reset_integrator()`](../third_party/rebound/src/integrator.c) 会把引力模式重置为
-  `BASIC`。机动脉冲、推力段切换和失败回滚都可能触发重置；实现时须明确每次
-  重置后的模式恢复，以及构造、拓扑重建、实时执行、预览/参考查询快照恢复的统一行为。
-- 正确性验证须覆盖无推力滑行、脉冲、有限燃烧、未来方案修改、失败回滚及重复
-  预览/提交循环；确认外部引力持续生效、燃料与事件边界一致，预览/实际执行满足
-  既有数值验收，并确认普通 REBOUND 场景不受影响。
-- 性能验证须分别测量内部引力、Rail 插值/外部力、IAS15 与完整预览延迟，比较不同
-  动态体数量下的修改前后结果；记录实际安装版本和并行配置，不预先承诺加速比。
-  实现后仍须经 Windows 公共入口重新 `build` 并完成全量 `test`。
+策略切换须在共同已接受边界完成并使旧 preview/token 失效。分组退回单组保存
+已消耗燃料、历史和未来 revision；Hermite 退回线性必须明确采用已验证的旧文件，
+不能修改文件标签来重新解释相同数据。P6 的采用范围和实测见
+[收敛与回退记录](orbital-mechanics-p6.md)。
 
 ## 验收合同
 
