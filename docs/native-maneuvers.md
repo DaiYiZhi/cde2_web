@@ -221,6 +221,11 @@ vendored REBOUND IAS15。完整/参考/后台预测在无事件区间内批量�
 `maneuver.result` 按 `target_request_id` 查询原请求的已缓存结果，不重新执行。
 结果仍在有界缓存中时返回 `delivery_status: "known"` 和原结果，否则返回
 `"resync_required"`；两者都附带当前 `maneuver_state`。缓存缺失不能证明命令未执行。
+服务端将已验证的 Float64 块和封存元数据保留到消费者边界：终结时不重新拼接
+完整数组，分块客户端只物化尚未交付的 JSON 行。缓存同时限于 4096 条和 32 MiB，
+按不可变块、封存元数据及所有权对象计费；结果重放、`maneuver.result` 和旧客户端
+按需获得完整的独立列表。修改这些列表不会改变缓存，超预算结果移除原排队回复，
+查询明确要求重新同步。物理采样、事件两侧和确认资格保持原合同。
 确认、修改或终止的响应超时，或 streamer 连接中断时，Dashboard 把这些请求标为交付
 状态未知，恢复连接后只查询、不重发。`maneuver_event` 带递增的 `event_sequence`，
 重连基线 `create_bodies` 给出切点序号；断线期间未送达的事件不补发，以基线状态为准。

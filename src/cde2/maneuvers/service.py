@@ -16,6 +16,7 @@ from .model import ManeuverError, identifier, number, parse_plan
 from .preview import FrozenSnapshot, PredictionJob, PredictionWorker, rail_identity, reference_plan, trajectory_lists
 from .storage import PlanStore
 from .delivery import SCHEMA as CHUNK_SCHEMA
+from .trajectory_blocks import SealedPrediction
 
 
 class ManeuverService:
@@ -79,25 +80,43 @@ class ManeuverService:
     def _remember(self, command: dict, packet: dict) -> None:
         request_id = command["request_id"]
         signature = json.dumps(command, sort_keys=True, allow_nan=False)
-        # Bound resident output as well as request count. The estimate includes
-        # Python list/float overhead, without serializing a second large payload
-        # on the authoritative loop. Eviction retains existing bounded replay
-        # semantics; committed flight state remains the execution authority.
+        # Keep sealed blocks through the cache boundary. Metadata is detached
+        # once; block storage is immutable and can be shared with delivery.
+        # JSON replay materializes independent lists only when requested.
         size = len(signature.encode("utf-8"))+2048
+        stored = dict(packet)
         for field in ("preview", "reference"):
             value = packet.get(field, {})
+            if "_trajectory" in value:
+                sealed = SealedPrediction.seal(value)
+                stored[field] = sealed
+                size += sealed.resident_bytes
+                continue
             for tracks in (value.get("tracks_m", {}), value.get("velocities_m_s", {})):
                 size += sum(len(points)*192 for points in tracks.values())
             size += len(value.get("nodes", []))*4096
         if size > 32*1024*1024:
+            self.results.pop(request_id, None)
+            self.result_bytes -= self.result_sizes.pop(request_id, 0)
             return  # Result lookup explicitly reports resync_required after eviction.
         self.result_bytes -= self.result_sizes.get(request_id, 0)
-        self.results[request_id] = (signature, copy.deepcopy(packet))
+        self.results[request_id] = (signature, copy.deepcopy(stored))
         self.result_sizes[request_id] = size
         self.result_bytes += size
         while len(self.results) > 4096 or self.result_bytes > 32*1024*1024:
             removed, _ = self.results.popitem(last=False)
             self.result_bytes -= self.result_sizes.pop(removed)
+
+    @staticmethod
+    def _public_result(packet: dict) -> dict:
+        result = copy.deepcopy(packet)
+        for key in ("preview", "reference"):
+            value = result.get(key)
+            if isinstance(value, SealedPrediction):
+                result[key] = value.materialize()
+            elif isinstance(value, dict):
+                result[key] = trajectory_lists(value)
+        return result
 
     def snapshot(self) -> dict:
         flight = self.get_flight()
@@ -126,7 +145,7 @@ class ManeuverService:
                 previous_signature, packet = self.results[request_id]
                 if previous_signature != signature:
                     raise ManeuverError("request_conflict", "This request_id was already used with different content")
-                return copy.deepcopy(packet)
+                return self._public_result(packet)
             if name != "maneuver.status" and command.get("stream_instance_id") != self.instance_id:
                 raise ManeuverError("runtime_changed", "The runtime changed; reload its state and preview again")
             if name == "maneuver.status":
@@ -137,7 +156,7 @@ class ManeuverService:
                 # Absence never proves non-execution: the cache is bounded.
                 result = self._packet(command, state=self.state_packet(), target_request_id=target,
                     delivery_status="known" if previous else "resync_required",
-                    result=copy.deepcopy(previous[1]) if previous else None)
+                    result=self._public_result(previous[1]) if previous else None)
                 return result  # Queries must not recursively cache copied results.
             elif name == "maneuver.save":
                 result = self._packet(command, saved=self.store.save(parse_plan(command.get("plan"))))
@@ -292,7 +311,7 @@ class ManeuverService:
                 self.worker.mailbox.error is not None or not self.worker.process.is_alive()):
             self.worker.close()
         if self.worker is None or self.worker.closed:
-            self.worker = PredictionWorker()
+            self.worker = PredictionWorker(retain_blocks=True)
         job = self.worker.submit(snapshot, request)
         job.request = request
         job.wire_count = job.wire_sequence = 0
@@ -319,8 +338,8 @@ class ManeuverService:
         while left < len(times):
             right = min(len(times), left+step)
             chunk = trajectory_lists({**value, "times_s": times[left:right],
-                "_trajectory": (ids, required, states[left:right]), "complete": False,
-                "coverage_start_s": times[left], "coverage_end_s": times[right-1]})
+                "complete": False, "coverage_start_s": times[left], "coverage_end_s": times[right-1]},
+                start=left, stop=right)
             chunk.pop("start_index", None)
             if "sample_kinds" in value:
                 chunk["sample_kinds"] = value["sample_kinds"][left:right]
@@ -373,17 +392,11 @@ class ManeuverService:
                     packet.update(preview_token=token, effective_time_s=command["effective_time_s"],
                                   plan_id=command["plan"]["id"], revision=command["plan"]["revision"])
                 if not progress:
-                    stored = {**packet}
-                    for key in ("preview", "reference"):
-                        if key in stored:
-                            stored[key] = trajectory_lists(stored[key])
-                    self._remember(command, stored)
-                else:
-                    stored = packet
+                    self._remember(command, packet)
                 if command.get("progress_protocol") == CHUNK_SCHEMA:
                     self.delivery = (self._deliver(packet, completed, job, command), command, context)
                 elif not progress:
-                    result.append(stored)
+                    result.append(self._public_result(packet))
         if self.delivery is not None:
             chunks, command, context = self.delivery
             if context != self.context_revision:
@@ -441,3 +454,7 @@ class ManeuverService:
             self.pending = None
         if self.worker is not None:
             self.worker.close(wait=wait)
+        self.results.clear()
+        self.result_sizes.clear()
+        self.result_bytes = 0
+        self.previews.clear()

@@ -229,12 +229,17 @@ def restore(snapshot: dict[str, Any], cache: PredictionCache | None = None,
     return flight, table
 
 
-def trajectory_lists(value: dict) -> dict:
+def trajectory_lists(value: dict, *, start=0, stop=None) -> dict:
     """Materialize caller-owned JSON lists only at the public result boundary."""
     if "_trajectory" not in value:
         return value
     result = dict(value)
     ids, required, states = result.pop("_trajectory")
+    from .trajectory_blocks import TrajectoryBlocks
+    if isinstance(states, TrajectoryBlocks):
+        result["tracks_m"], result["velocities_m_s"] = states.lists(ids, required, start, stop)
+        return result
+    states = states[start:stop]
     result["tracks_m"] = {body: states[:, i, :3].tolist() for i, body in enumerate(ids)}
     result["velocities_m_s"] = {body: states[:, i, 3:].tolist() for i, body in enumerate(ids) if body in required}
     return result
@@ -734,7 +739,7 @@ class _ResultMailbox:
 
 
 class PredictionWorker:
-    def __init__(self, *, name: str = "cde2-prediction") -> None:
+    def __init__(self, *, name: str = "cde2-prediction", retain_blocks: bool = False) -> None:
         context = mp.get_context("spawn")
         self.connection, writer = context.Pipe()
         self.process = context.Process(target=_child, args=(writer,), name=name, daemon=True)
@@ -745,6 +750,7 @@ class PredictionWorker:
         self.reaper: threading.Thread | None = None
         self.mailbox = _ResultMailbox(self.connection)
         self.generation = 0
+        self.retain_blocks = retain_blocks
 
     def submit(self, snapshot: dict | FrozenSnapshot, request: dict, timeout: float = 30) -> PredictionJob:
         if self.closed or self.active is not None:
@@ -756,7 +762,7 @@ class PredictionWorker:
         request = {**request, "snapshot_id": frozen.identity, "_job_id": uuid.uuid4().hex,
                    "_generation": self.generation}
         with self.mailbox.lock:
-            self.mailbox.assembler = ChunkReader(request["_job_id"], self.generation)
+            self.mailbox.assembler = ChunkReader(request["_job_id"], self.generation, retain_blocks=self.retain_blocks)
         # Freeze both frames before returning: the caller may mutate its request
         # immediately while the pipe writer waits for the worker to import.
         request_bytes = pickle.dumps(request, protocol=5)

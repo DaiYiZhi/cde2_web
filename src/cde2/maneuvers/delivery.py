@@ -10,6 +10,8 @@ import time
 
 import numpy as np
 
+from .trajectory_blocks import TrajectoryBlocks
+
 SCHEMA = "cde2.prediction-chunks.v1"
 MAX_POINTS = 262144
 MAX_BYTES = 32 * 1024 * 1024
@@ -114,8 +116,9 @@ class ChunkWriter:
 
 
 class ChunkReader:
-    def __init__(self, job_id, generation):
+    def __init__(self, job_id, generation, *, retain_blocks=False):
         self.identity = (job_id, generation)
+        self.retain_blocks = retain_blocks
         self.sequence = self.count = self.bytes = 0
         self.ids = self.required = self.key = None
         self.parts = []
@@ -148,7 +151,9 @@ class ChunkReader:
                 self.ids, self.required = ids, required
             if (ids, required) != (self.ids, self.required) or len(set(ids)) != len(ids) or not set(required) <= set(ids):
                 raise ValueError("Prediction entities changed")
-            if value["start_index"] != self.count or not times or states.shape != (len(times), len(ids), 6):
+            if (value["start_index"] != self.count or not times or not ids
+                    or not isinstance(states, np.ndarray) or states.dtype != np.float64
+                    or states.shape != (len(times), len(ids), 6)):
                 raise ValueError("Prediction coverage gap")
             if (not all(math.isfinite(t) for t in times) or any(b < a for a, b in zip(times, times[1:]))
                     or self.times and times[0] < self.times[-1] or not np.isfinite(states).all()
@@ -159,8 +164,9 @@ class ChunkReader:
                 raise ValueError("Prediction assembly exceeds budget")
             validate_events(value, ids, (self.count+len(times))*max(1, len(ids)), self.bytes)
             # Own sealed bytes, never mutable unpickled numpy storage.
-            states = np.frombuffer(states.tobytes(), dtype=np.float64).reshape(states.shape)
-            self.parts.append(states)
+            buffer = states.tobytes()
+            self.parts.append(buffer)
+            states = np.frombuffer(buffer, dtype=np.float64).reshape(states.shape)
             self.times.extend(times)
             self.sample_kinds.extend(kinds)
             self.count += len(times)
@@ -172,8 +178,8 @@ class ChunkReader:
             raise ValueError("Incomplete prediction terminal manifest")
         self.closed = True
         validate_events(value, self.ids, self.count*max(1, len(self.ids)), self.bytes)
-        shape = (self.count, len(self.ids), 6)
-        states = np.frombuffer(b"".join(part.tobytes() for part in self.parts), dtype=np.float64).reshape(shape)
+        blocks = TrajectoryBlocks(tuple(self.parts), len(self.ids))
+        states = blocks if self.retain_blocks else blocks.array()
         self.parts.clear()
         return {"ok": True, "progress": False, key: {**value, "times_s": self.times,
                 "sample_kinds": self.sample_kinds,
