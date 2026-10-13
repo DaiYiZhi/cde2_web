@@ -179,6 +179,8 @@ class GroupSession:
             if sim.t != parent.t or sim.N != len(ids) or set(indices) != set(ids) or set(indices.values()) != set(range(sim.N)):
                 raise ValueError("Grouped snapshot has inconsistent epoch or particle mapping")
             native = NativeContext(sim)
+            if self.core._force_specialization_enabled:
+                native.force_specialization()
             native.configure_rail(*self.core._rail_settings)
             native.bind()
             if self.core._diagnostics_enabled:

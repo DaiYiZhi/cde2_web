@@ -192,6 +192,25 @@ artifact，也不能通过手工编辑 build manifest 绕过。
 
 ## Test 合同
 
+### 扩展轨道验证档位
+
+`test -OrbitalValidation Standard|Nightly` 在完整 gate 成功后继续运行版本化
+轨道验证，不能和 `-Quick` 合用。`-ValidationBudgetMinutes` 只在指定扩展档位时
+有效；默认分别为 30/360 分钟，接受有限正值至 480 分钟。扩展预算不缩减完整
+Release gate，也不把完整 gate 放进夜间预算。每个场景有独立进程组、截止时间、
+资源上限和持久部分证据；只清理此次创建的进程。
+
+一次公共命令仍只有一次初始源码同步。扩展测试使用已验证 immutable 安装，
+记录运行时加载路径、安装身份、profile/测试源码摘要和参考依赖版本；不修改
+产品默认或采用任何 Rail。报告目录遵守 `-TempRoot`，输入发现遵守 `-DataRoot`
+与 `-EphemerisRoot`。完整定义见[轨道验证程序](orbital-validation.md)。
+
+完整 gate 新增验证程序的短回归；高精度参考依赖按安装文档的
+`bootstrap-validation` 精确 wheel lock 安装。小时级测试仅由显式扩展档位启动。
+扩展程序内部退出码：0 表示所选完整档位执行完成且无失败/不可信参考，1 表示
+检查或执行失败，2 表示不完整。公共 PowerShell 层保证非零失败传播，但不承诺
+保留内部数值退出码。完成执行不等于全部场景取得精度认证，更不等于性能采用。
+
 ### 完整 gate
 
 ```powershell

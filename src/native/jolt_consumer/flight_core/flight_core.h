@@ -32,6 +32,17 @@ CDE2_API uint64_t cde2_fc_calls(const struct reb_simulation* sim);
 CDE2_API int cde2_fc_diagnostics_api(void* const* symbols, size_t count);
 CDE2_API int cde2_fc_diagnostics(struct reb_simulation*, int enabled);
 CDE2_API int cde2_fc_metrics(const struct reb_simulation*, uint64_t* output, size_t capacity);
+/* H3 opt-in, default disabled. Cache only immutable burn inputs; stage-dependent
+ * fuel and orbital frames retain their original evaluation and arithmetic order.
+ * A transaction rollback retains the context's mode. New contexts must opt in.
+ * Mode must be 0 or 1. Disabled mode without diagnostics selects the original
+ * callback; experiments/diagnostics use a separate owned hook. Foreign callbacks
+ * are never replaced. Preparation failure leaves mode and force inputs intact.
+ * Extra diagnostics share the existing enable/reset switch: prepare_calls,
+ * prepare_wall_ns, force_calls, force_wall_ns, rail_wall_ns, burn_wall_ns.
+ * Diagnostic wall timings include instrumentation cost; disable for benchmarks. */
+CDE2_API int cde2_fc_force_specialization(struct reb_simulation*, int enabled);
+CDE2_API int cde2_fc_force_metrics(const struct reb_simulation*, uint64_t* output, size_t capacity);
 CDE2_API int cde2_fc_rail(struct reb_simulation* sim, int fd, size_t offset,
                         size_t frames, size_t bodies, double dt, double g, double softening,
                         const int32_t* indices, const double* masses, size_t count);

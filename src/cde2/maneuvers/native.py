@@ -82,6 +82,8 @@ def library():
         "trajectory_sample": (ct.c_int, [ct.POINTER(rebound.Simulation), ct.POINTER(ct.c_double), ct.c_size_t,
                              ct.POINTER(ct.c_int32), ct.c_size_t, ct.c_double, ct.POINTER(ct.c_double), ct.c_size_t]),
         "diagnostics": (ct.c_int, [ct.POINTER(rebound.Simulation), ct.c_int]),
+        "force_specialization": (ct.c_int, [ct.POINTER(rebound.Simulation), ct.c_int]),
+        "force_metrics": (ct.c_int, [ct.POINTER(rebound.Simulation), ct.POINTER(ct.c_uint64), ct.c_size_t]),
         "metrics": (ct.c_int, [ct.POINTER(rebound.Simulation), ct.POINTER(ct.c_uint64), ct.c_size_t]),
         "rail": (ct.c_int, [ct.POINTER(rebound.Simulation), ct.c_int, ct.c_size_t, ct.c_size_t,
                             ct.c_size_t, ct.c_double, ct.c_double, ct.c_double,
@@ -221,6 +223,7 @@ class NativeContext:
         self.groups = None
         self._rail_settings = None
         self._diagnostics_enabled = False
+        self._force_specialization_enabled = False
 
     @staticmethod
     def check(code):
@@ -304,6 +307,21 @@ class NativeContext:
                 self.groups.retired_metrics.clear()
             for group in self.groups.sessions:
                 group.native.diagnostics(enabled)
+
+    def force_specialization(self, enabled=True):
+        """Select the experimental force kernel for this context only."""
+        self.check(self.lib.cde2_fc_force_specialization(ct.byref(self.sim), int(enabled)))
+        self._force_specialization_enabled = bool(enabled)
+        if self.groups is not None:
+            for group in self.groups.sessions:
+                group.native.force_specialization(enabled)
+
+    def force_metrics(self):
+        """H3 exclusive sections; force wall time contains Rail and burn time."""
+        output = (ct.c_uint64*6)()
+        self.check(self.lib.cde2_fc_force_metrics(ct.byref(self.sim), output, len(output)))
+        return dict(zip(("prepare_calls", "prepare_wall_ns", "force_calls", "force_wall_ns",
+                         "rail_wall_ns", "burn_wall_ns"), output))
 
     def advance_to_boundary(self, target):
         if self.groups is not None:

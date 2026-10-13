@@ -417,6 +417,15 @@ Python 参考与实时 Rail 适配共用源/单位及力规则，燃料和执行
 不能修改文件标签来重新解释相同数据。P6 的采用范围和实测见
 [收敛与回退记录](orbital-mechanics-p6.md)。
 
+分组事务成功要求所有子 IAS15 会话实际接受到精确共同 `target`，再更新父镜像，
+由外层唯一事件所有者提交该时间的冲量、燃料与 revision。事件左侧的子积分器
+状态和右侧父镜像各自保持含义；展示查询不得修改子求解器。失败仍回滚所有子组，
+目标之前的 USER/资源停止不能提交部分 epoch。2026-10-12 的
+[终点修复记录](orbital-mechanics-grouped-endpoint.md)明确了 strict independent
+入口、真实剩余区间积分、封存覆盖与序列化合同；20 项新增定向回归及本轮完整
+根 gate 已通过。该独立正确性修复已完成，H3 默认性能护栏仍未决。
+普通 REBOUND `integrate` 的既有终止行为、IAS15 算法/epsilon 和分组默认状态保留。
+
 ## 验收合同
 
 完整 `cde2.ps1 test` 同时执行既有 Jolt/Playwright 门禁和原生机动验收：

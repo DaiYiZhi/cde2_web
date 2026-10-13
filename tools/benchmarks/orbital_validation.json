@@ -1,0 +1,56 @@
+{
+  "schema": "cde2.orbital-validation-profile.v1",
+  "frozen": "2026-10-13",
+  "policy": {
+    "production": "vendored IAS15, unchanged epsilon and default linear-v1 Rail",
+    "reference": "independent high precision analytic and heyoka Taylor; no runtime adoption",
+    "long_accuracy": "measurement only unless the individual case specifies accuracy_budget",
+    "timing": "single-installation scale characterization, not paired optimization adoption",
+    "evidence": "requested and actual coverage, partial evidence, failures retained"
+  },
+  "defaults": {"seed": 17, "samples": 257, "crafts": 1, "sources": 1, "timeout_s": 180},
+  "profiles": {
+    "Standard": {
+      "budget_minutes": 30,
+      "cases": [
+        {"id": "adopted-rail-spice", "kind": "ephemeris", "category": "ephemeris", "samples": 4096, "max_probes": 4096, "timeout_s": 240},
+        {"id": "circular-1h", "kind": "kepler", "horizon_s": 3600, "eccentricity": 0, "accuracy_budget": {"position_max_m": 0.01, "velocity_max_m_s": 0.00001}},
+        {"id": "eccentric-1h", "kind": "kepler", "horizon_s": 3600, "eccentricity": 0.7, "accuracy_budget": {"position_max_m": 0.01, "velocity_max_m_s": 0.00001}},
+        {"id": "hyperbolic-1h", "kind": "kepler", "horizon_s": 3600, "eccentricity": 1.5},
+        {"id": "ballistic-1d", "kind": "ballistic", "sources": 0, "horizon_s": 86400},
+        {"id": "constant-thrust", "kind": "thrust", "sources": 0, "horizon_s": 600},
+        {"id": "segmented-impulse", "kind": "impulse", "sources": 0, "horizon_s": 3600},
+        {"id": "moving-rail-reference", "kind": "moving_rail", "horizon_s": 3600, "sources": 7, "samples": 65, "rail_dt_s": 600, "timeout_s": 240},
+        {"id": "equivalent-coordinates", "kind": "equivalence", "horizon_s": 3600, "transform": "combined"},
+        {"id": "joint-128x32", "kind": "capacity", "category": "capacity", "crafts": 128, "sources": 32, "horizon_s": 86400, "samples": 64},
+        {"id": "display-128x8192", "kind": "capacity", "category": "capacity", "crafts": 128, "sources": 7, "horizon_s": 12000, "samples": 8192},
+        {"id": "browser-burst", "kind": "browser_open_loop", "category": "browser", "duration_s": 10, "rate_hz": 10, "horizon_s": 12000, "samples": 8192, "crafts": 2, "rail_sources": 7, "drain_timeout_s": 30},
+        {"id": "live-stream-burst", "kind": "live_runtime", "category": "live", "duration_s": 10, "rate_hz": 10, "horizon_s": 12000, "samples": 1024, "crafts": 2, "drain_timeout_s": 30}
+      ],
+      "scans": [
+        {"id": "craft-scale", "axis": "crafts", "values": [1, 16, 128], "base": {"kind": "capacity", "category": "capacity", "sources": 7, "horizon_s": 86400, "samples": 64}},
+        {"id": "source-scale", "axis": "sources", "values": [1, 7, 32], "base": {"kind": "capacity", "category": "capacity", "crafts": 16, "horizon_s": 86400, "samples": 64}},
+        {"id": "output-scale", "axis": "samples", "values": [64, 1024, 8192], "base": {"kind": "capacity", "category": "capacity", "crafts": 16, "sources": 7, "horizon_s": 12000}},
+        {"id": "edit-rate", "axis": "rate_hz", "values": [2, 10, 30], "base": {"kind": "service_open_loop", "category": "load", "duration_s": 10, "horizon_s": 12000, "samples": 1024, "crafts": 2, "rail_sources": 7, "drain_timeout_s": 30}}
+      ]
+    },
+    "Nightly": {
+      "extends": "Standard",
+      "budget_minutes": 360,
+      "cases": [
+        {"id": "high-eccentric-1d", "kind": "kepler", "eccentricity": 0.99, "horizon_s": 86400, "samples": 1025},
+        {"id": "moving-close-pass", "kind": "moving_rail", "near_encounter": true, "sources": 2, "horizon_s": 43200, "encounter_distance_m": 2000000, "encounter_speed_m_s": 2000, "samples": 1025, "rail_dt_s": 120, "timeout_s": 900},
+        {"id": "moving-rail-30d", "kind": "moving_rail", "horizon_s": 2592000, "sources": 7, "samples": 513, "rail_dt_s": 3600, "reference_crafts": 1, "timeout_s": 1800},
+        {"id": "moving-rail-365d", "kind": "moving_rail", "horizon_s": 31536000, "sources": 7, "samples": 1025, "rail_dt_s": 3600, "reference_crafts": 1, "timeout_s": 3600},
+        {"id": "joint-1024x32", "kind": "capacity", "category": "capacity", "crafts": 1024, "sources": 32, "horizon_s": 86400, "samples": 64, "timeout_s": 900},
+        {"id": "service-endurance-2h", "kind": "service_soak", "category": "soak", "duration_s": 7200, "timeout_s": 7250, "rate_hz": 2, "horizon_s": 12000, "samples": 1024, "crafts": 2, "rail_sources": 7, "fault_period_s": 120, "window_s": 5, "drain_timeout_s": 30}
+      ],
+      "scans": [
+        {"id": "orbital-periods", "axis": "periods", "values": [1, 100, 10000], "base": {"kind": "kepler", "eccentricity": 0, "samples": 2049, "timeout_s": 1800}},
+        {"id": "large-craft-scale", "axis": "crafts", "values": [512, 1024], "base": {"kind": "capacity", "category": "capacity", "sources": 7, "horizon_s": 86400, "samples": 64, "timeout_s": 600}},
+        {"id": "invariance", "axis": "transform", "values": ["translation", "rotation", "boost", "epoch", "units"], "base": {"kind": "equivalence", "horizon_s": 86400, "samples": 513}},
+        {"id": "nightly-edit-rate", "axis": "rate_hz", "values": [2, 10, 30], "base": {"kind": "service_open_loop", "category": "load", "duration_s": 30, "horizon_s": 12000, "samples": 8192, "crafts": 2, "rail_sources": 7, "drain_timeout_s": 30}}
+      ]
+    }
+  }
+}

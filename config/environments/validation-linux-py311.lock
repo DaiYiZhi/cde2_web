@@ -1,0 +1,7 @@
+# Test-only additions to conda-lock-linux-64.txt (Linux x86_64 / CPython 3.11).
+# Install through managed bootstrap-validation; numpy remains owned by Conda.
+# --no-deps prevents replacement of the exact base environment or vendored REBOUND.
+heyoka==7.13.2 --hash=sha256:d8ebf379ef17f6cdba2ba8c57716866dd4ac59c4c6ec9d79a3d647d22dce22c4
+mpmath==1.4.1 --hash=sha256:dc4f0ea2304480d4a9a48a94c1020571558ade522b44a6912efac63a586e140f
+cloudpickle==3.1.2 --hash=sha256:9acb47f6afd73f60dc1df93bb801b472f05ff42fa6c84167d25cb206be1fbf4a
+certifi==2026.7.22 --hash=sha256:62f22742b58a1a33014a2b6b706588a8d7e2a88ae7bd1a6ebe8c992928483775

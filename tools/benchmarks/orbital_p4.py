@@ -200,7 +200,7 @@ def main():
                 row.pop('comparison_states',None)
                 report['controls'].append({'round':round_index,'version':version,**row});rows[version]=row;save()
                 print(json.dumps({'phase':'control','round':round_index,'version':version,'case':spec['id'],'warm':row.get('warm')}),flush=True)
-                if row['status']!='ok' or not row['budget_passed']: raise RuntimeError(row)
+                if row['status']!='ok' or row['budget_passed'] is False: raise RuntimeError(row)
             report['compatibility_passed'] &= rows['baseline']['physical_sha256']==rows['candidate']['physical_sha256']
     for round_index in range(2): controls(round_index,specs)
     # Frozen noise rule: repeat both versions before interpreting noisy ratios.

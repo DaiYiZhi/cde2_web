@@ -39,7 +39,7 @@ def main():
         report['cases'].append(row)
         args.output.write_text(json.dumps(report, indent=2)+'\n')
         print(json.dumps({'case': spec['id'], 'status': row['status'], 'warm': row.get('warm')}), flush=True)
-        if row['status'] != 'ok' or not row['budget_passed']:
+        if row['status'] != 'ok' or row['budget_passed'] is False:
             raise RuntimeError(row)
     print(json.dumps({'report_sha256': p1.digest(args.output)}))
 

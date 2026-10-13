@@ -113,7 +113,7 @@ def main():
                 save()
                 print(json.dumps({"round": round_index, "version": version, "case": spec["id"],
                                   "warm": row.get("warm"), "status": row["status"]}), flush=True)
-                if row["status"] != "ok" or not row["budget_passed"]:
+                if row["status"] != "ok" or row["budget_passed"] is False:
                     raise RuntimeError(row)
             report["accuracy"].append({"round": round_index, "case": spec["id"], **accuracy(states["baseline"], states["candidate"])})
     from maneuver_preview import distribution

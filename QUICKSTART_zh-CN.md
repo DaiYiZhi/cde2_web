@@ -100,6 +100,22 @@ CDE2 将源码、上游原始数据、可重建缓存、构建状态、可运行
 构建后提交相同源码、增加 Git tag 或仅改变 clean/dirty 状态，不会使运行输入
 过期。构建时的提交记录会保留用于追溯，启动资格由实际运行输入决定。
 
+### 扩展轨道验证
+
+完成[验证依赖安装](docs/windows-wsl-install.md#数值验证专用依赖)并构建后，可在
+完整 gate 后追加标准或夜间验证；两者沿用一次初始同步和当前不可变安装：
+
+```powershell
+.\cde2.ps1 test -Config Release -OrbitalValidation Standard
+.\cde2.ps1 test -Config Release -OrbitalValidation Nightly -ValidationBudgetMinutes 360
+```
+
+Standard 默认追加预算 30 分钟；Nightly 默认 6 小时，包含配置为 2 小时的连续
+压力场景。预算从扩展验证开始计算，不包含前面的完整 gate。预算不足、缺参考或
+缺真实 Rail/kernel 会保存未完成证据并返回非零；不表示完整 gate 自身失败。
+HTML/JSON 与原始记录默认位于 `<TempRoot>/reports/orbital-validation-*`。
+具体场景、精度状态和测量边界见[轨道验证程序](docs/orbital-validation.md)。
+
 ### 运行演示
 
 ```powershell

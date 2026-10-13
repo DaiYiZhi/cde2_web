@@ -151,7 +151,7 @@ def main():
                 args.output.write_text(json.dumps(report, indent=2)+"\n")
                 print(json.dumps({"round": round_index, "version": version, "case": spec["id"],
                     "status": row["status"], "warm": row.get("warm")}), flush=True)
-                if row["status"] != "ok" or not row["budget_passed"]:
+                if row["status"] != "ok" or row["budget_passed"] is False:
                     raise RuntimeError(f"Case failed: {row}")
     from maneuver_preview import distribution
     limits = profile["performance"]

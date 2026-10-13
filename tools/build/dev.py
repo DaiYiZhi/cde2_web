@@ -1644,9 +1644,18 @@ def command_test(
     full: bool,
     *,
     quick: bool = False,
+    orbital_validation: str | None = None,
+    validation_budget_minutes: float | None = None,
+    validation_output_root: str | None = None,
+    validation_data_root: str | None = None,
+    validation_ephemeris_root: str | None = None,
     source_identity: dict[str, object] | None = None,
     shadow_verified: bool = False,
 ) -> None:
+    if orbital_validation and (quick or not full):
+        raise DevError("orbital validation requires the full test gate")
+    if validation_budget_minutes is not None and not orbital_validation:
+        raise DevError("validation budget requires an orbital validation profile")
     # Test results are meaningful only for the exact source and toolchain that
     # produced the versioned artifacts. Keep this check inside the high-level
     # command so callers need only one prepare/sync WSL invocation.
@@ -1691,6 +1700,19 @@ def command_test(
         # skip/collection behavior must never make missing Jolt pass.
         run_python_test(root, root / "tests" / "native" / "test_e2e_tcp.py", config, jolt=consumer)
         print("[dev] tests completed")
+        if orbital_validation:
+            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+            installation = wsl_install_root() / manifest["runtime"]["installation"]
+            command = [sys.executable, str(root / "tools/benchmarks/orbital_validation.py"),
+                       "--installation", str(installation), "--profile", orbital_validation,
+                       "--operator-config-path", str(installed_state_root(source_root) / "operator/config-v4.wsl.json")]
+            if validation_budget_minutes is not None:
+                command.extend(("--budget-minutes", str(validation_budget_minutes)))
+            for flag, value in (("--output-root", validation_output_root), ("--data-root", validation_data_root),
+                                ("--ephemeris-root", validation_ephemeris_root)):
+                if value:
+                    command.extend((flag, value))
+            run_checked(command, root=root, label="orbital validation", env=_dev_env(root, config, jolt=consumer))
         return
     for name in QUICK_TESTS:
         run_python_test(root, root / name, config, jolt=consumer)
@@ -2130,10 +2152,12 @@ def doctor(root: Path, profile: str = "wsl") -> int:
     result(compiler_valid, "C++ compiler", compiler_path, "no compiler from the active Conda environment was found")
 
     module_specs: dict[str, importlib.machinery.ModuleSpec | None] = {}
-    for module in ("aiohttp", "numpy", "pytest", "rebound", "reboundx", "spiceypy"):
+    for module in ("aiohttp", "numpy", "pytest", "rebound", "reboundx", "spiceypy", "mpmath", "heyoka"):
         spec = importlib.util.find_spec(module)
         module_specs[module] = spec
-        result(spec is not None, f"Python module {module}", "importable", "not importable")
+        result(spec is not None, f"Python module {module}", "importable",
+               "not importable; see bootstrap-validation in docs/windows-wsl-install.md"
+               if module in ("mpmath", "heyoka") else "not importable")
 
     for module in ("rebound", "reboundx"):
         spec = module_specs[module]
@@ -2219,6 +2243,7 @@ def _parser() -> argparse.ArgumentParser:
         "bootstrap-frontend",
         help="Install Linux node_modules into the ext4 shadow workspace with npm ci.",
     )
+    commands.add_parser("bootstrap-validation", help="Install hash-locked, test-only numerical reference wheels.")
 
     aggregate_build = commands.add_parser(
         "build",
@@ -2235,6 +2260,11 @@ def _parser() -> argparse.ArgumentParser:
 
     test = commands.add_parser("test", help="Run lightweight, standard, or full validation after one workspace sync.")
     test.add_argument("--config", choices=BUILD_CONFIGS, default=default_build_config())
+    test.add_argument("--orbital-validation", choices=("Standard", "Nightly"))
+    test.add_argument("--validation-budget-minutes", type=float)
+    test.add_argument("--validation-output-root")
+    test.add_argument("--validation-data-root")
+    test.add_argument("--validation-ephemeris-root")
     test_mode = test.add_mutually_exclusive_group()
     test_mode.add_argument(
         "--quick",
@@ -2315,6 +2345,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         source_identity = prepared.source_identity
         if args.command == "bootstrap-python":
             bootstrap_python(root)
+        elif args.command == "bootstrap-validation":
+            run_checked([sys.executable, "-m", "pip", "install", "--require-hashes", "--no-deps",
+                         "--only-binary=:all:", "-r", str(root / "config/environments/validation-linux-py311.lock")],
+                        root=root, label="locked test-only numerical references")
         elif args.command == "bootstrap-frontend":
             bootstrap_frontend(root)
         elif args.command == "build":
@@ -2336,6 +2370,11 @@ def main(argv: Sequence[str] | None = None) -> int:
                 args.config,
                 args.full,
                 quick=args.quick,
+                orbital_validation=args.orbital_validation,
+                validation_budget_minutes=args.validation_budget_minutes,
+                validation_output_root=args.validation_output_root,
+                validation_data_root=args.validation_data_root,
+                validation_ephemeris_root=args.validation_ephemeris_root,
                 source_identity=source_identity,
                 shadow_verified=prepared.shadow_verified,
             )

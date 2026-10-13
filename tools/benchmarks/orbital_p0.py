@@ -226,12 +226,7 @@ def case(connection, spec, repeats, rail_path):
                     velocities.append(math.dist(v, expected_v))
                 errors = {"reference": "analytic Kepler, fixed Earth, massless craft",
                           "position_m": error_summary(positions), "velocity_m_s": error_summary(velocities)}
-            budget_error = None
-            if errors:
-                try:
-                    check_state_budget(errors, json.loads(PROFILE.read_text())["error_budgets"]["orbit_integration"])
-                except AssertionError as exc:
-                    budget_error = str(exc)
+            accuracy = accuracy_check(errors, json.loads(PROFILE.read_text())["error_budgets"]["orbit_integration"])
             phase_runs = []
             for _ in range(repeats):
                 _, export_cost = elapsed_ms(exporter.snapshot)
@@ -258,7 +253,9 @@ def case(connection, spec, repeats, rail_path):
                           "epsilon": initial.sim.ri_ias15.epsilon, "adaptive_mode": initial.sim.ri_ias15.adaptive_mode,
                           "initial_dt_s": initial.sim.dt},
                       "rail": rail_metadata,
-                      "errors": errors, "budget_passed": budget_error is None, "budget_error": budget_error}
+                      "errors": errors, "accuracy": accuracy,
+                      "budget_passed": {"passed": True, "failed": False}.get(accuracy["status"]),
+                      "budget_error": accuracy.get("error")}
             connection.send(result)
     except Exception as exc:
         connection.send({"status": "failed", "spec": spec, "error": f"{type(exc).__name__}: {exc}"})
@@ -270,8 +267,23 @@ def check_state_budget(errors, budget):
     for label, unit in (("position", "m"), ("velocity", "m_s")):
         for quantile in ("max", "p95"):
             actual = errors[f"{label}_{unit}"][quantile]
-            if actual > budget[f"{label}_{quantile}_{unit}"]:
+            limit = budget[f"{label}_{quantile}_{unit}"]
+            if not math.isfinite(actual) or actual < 0 or not math.isfinite(limit) or limit < 0:
+                raise AssertionError(f"{label} {quantile} error/budget must be finite and nonnegative")
+            if actual > limit:
                 raise AssertionError(f"{label} {quantile} error {actual} exceeds frozen budget")
+
+
+def accuracy_check(errors, budget):
+    """Absence of an independent reference is never accuracy acceptance."""
+    if errors is None:
+        return {"status": "not_evaluated", "oracle": None,
+                "reason": "This frozen workload has no independent accuracy reference."}
+    try:
+        check_state_budget(errors, budget)
+    except (AssertionError, KeyError, TypeError, ValueError) as exc:
+        return {"status": "failed", "oracle": errors.get("reference"), "error": str(exc)}
+    return {"status": "passed", "oracle": errors.get("reference"), "budget": budget}
 
 
 def sampling_errors():
@@ -348,6 +360,8 @@ def main():
         parser.error("P0 requires at least 20 warm repetitions")
     if not args.output.resolve().is_relative_to((ROOT/"temp/reports").resolve()):
         parser.error("reports must stay under the managed workspace temp/reports")
+    if args.output.exists():
+        parser.error("use a new report path; historical evidence must not be overwritten")
     os.environ["CDE2_FLIGHT_BACKEND"] = "native"
     os.environ["CDE2_FLIGHT_CORE"] = str(args.flight_core.resolve(strict=True))
     manifest = json.loads(args.build_manifest.read_text())
@@ -369,7 +383,8 @@ def main():
         if unknown:
             parser.error(f"unknown cases: {sorted(unknown)}")
         specs = [s for s in specs if s["id"] in args.case]
-    report = {"schema": "cde2.orbital-p0.v1", "profile_sha256": digest(PROFILE), "profile": profile,
+    report = {"schema": "cde2.orbital-p0.v2", "profile_sha256": digest(PROFILE), "profile": profile,
+              "accuracy_semantics": "budget_passed is null when not evaluated; execution success is not accuracy certification",
               "build": manifest, "library_sha256": digest(args.flight_core),
               "rebound_library_sha256": digest(rebound.clibrebound._name),
               "source_manifest": source_manifest,
@@ -417,8 +432,13 @@ def main():
         args.output.write_text(json.dumps(report, indent=2)+"\n")
         print(json.dumps({k: v for k, v in row.items() if k in ("spec", "status", "warm", "error", "lower_bound_s", "budget_passed", "budget_error")}), flush=True)
     report["sampling_errors"] = sampling_errors()
+    report["accuracy_summary"] = {
+        "all_cases_certified": all(row.get("budget_passed") is True for row in report["cases"]),
+        "passed": sum(row.get("budget_passed") is True for row in report["cases"]),
+        "failed": sum(row.get("budget_passed") is False for row in report["cases"]),
+        "not_evaluated": sum(row.get("budget_passed") is None for row in report["cases"])}
     args.output.write_text(json.dumps(report, indent=2)+"\n")
-    if any(row["status"] != "ok" or not row.get("budget_passed", False) for row in report["cases"]):
+    if any(row["status"] != "ok" or row.get("budget_passed", False) is False for row in report["cases"]):
         raise SystemExit(1)
 
 

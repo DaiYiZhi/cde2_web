@@ -22,6 +22,22 @@ std::atomic<uint64_t> context_count{0};
 std::atomic<uint64_t> trajectory_handle_count{0};
 using PlanHandle = std::shared_ptr<const Plan>;
 struct Burn { PlanHandle plan; int32_t particle,segment; double start,meters; };
+struct PreparedBurn {
+    double mass_end=0,constant_thrust=-1;
+    bool fixed_direction=false;
+    Vec vector{};
+    int direction_error=0;
+};
+uint64_t wall_ns() noexcept {
+    return std::chrono::duration_cast<std::chrono::nanoseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+struct Timer {
+    uint64_t* counter;
+    uint64_t start;
+    explicit Timer(uint64_t* value):counter(value),start(value ? wall_ns() : 0) {}
+    ~Timer() { if (counter) *counter+=wall_ns()-start; }
+};
 struct ReboundAPI {
     decltype(&reb_simulation_create) create = nullptr;
     decltype(&reb_simulation_copy_with_messages) copy = nullptr;
@@ -51,6 +67,10 @@ struct Context {
     uint64_t trajectory_hash=1469598103934665603ULL;
     uint64_t trajectory_steps=0;
     decltype(reb_simulation::gravity) original_gravity = reb_simulation::REB_GRAVITY_BASIC;
+    // Keep the default callback's fields and Burn stride in their original layout.
+    uint64_t force_metrics[6] = {};
+    bool force_specialization = false;
+    std::vector<PreparedBurn> prepared_burns;
     Context() { ++context_count; }
     ~Context() { --context_count; }
 };
@@ -93,6 +113,108 @@ int direction(Context& ctx,reb_simulation* sim,const Segment& s,int32_t index,do
     return s.direction_at(elapsed,{p.x*meters,p.y*meters,p.z*meters},
                           {p.vx*meters,p.vy*meters,p.vz*meters},ref,out);
 }
+std::vector<PreparedBurn> prepare_burns(Context& ctx,const std::vector<Burn>& burns) {
+    Timer timer(ctx.diagnostics ? &ctx.force_metrics[1] : nullptr);
+    if (ctx.diagnostics) ++ctx.force_metrics[0];
+    std::vector<PreparedBurn> prepared;
+    prepared.reserve(burns.size());
+    for (const auto& burn:burns) {
+        const auto& s=burn.plan->segments[burn.segment];
+        PreparedBurn value;
+        value.mass_end=std::nextafter(burn.start+(s.data.start+s.data.duration),
+                                    -std::numeric_limits<double>::infinity());
+        // Equal keys preserve the interpolator's result for finite stage times.
+        // Do not turn constant thrust into constant acceleration: fuel still varies.
+        if (!s.thrust.empty() && std::all_of(s.thrust.begin(),s.thrust.end(),
+                [&s](const auto& key) { return key.value==s.thrust.front().value; }))
+            value.constant_thrust=s.thrust_at(0);
+        value.fixed_direction=s.data.mode==0 && s.data.frame==0;
+        if (value.fixed_direction)
+            // Retain a failed normalization until a positive-thrust evaluation.
+            value.direction_error=s.direction_at(0,{0,0,0},{0,0,0},nullptr,value.vector);
+        prepared.push_back(value);
+    }
+    return prepared;
+}
+template<bool Specialized>
+bool burn_forces(Context& ctx,reb_simulation* sim) noexcept {
+    for (size_t i=0;i<ctx.burns.size();++i) {
+        const auto& burn=ctx.burns[i];
+        const auto& s=burn.plan->segments[burn.segment];
+        double elapsed=sim->t-burn.start-s.data.start;
+        double thrust;
+        if constexpr (Specialized) {
+            const auto& prepared=ctx.prepared_burns[i];
+            thrust=prepared.constant_thrust>=0 && std::isfinite(elapsed) ?
+                prepared.constant_thrust : s.thrust_at(elapsed);
+        } else thrust=s.thrust_at(elapsed);
+        if (thrust<=0) continue;
+        double mass_end;
+        if constexpr (Specialized) mass_end=ctx.prepared_burns[i].mass_end;
+        else mass_end=std::nextafter(burn.start+(s.data.start+s.data.duration),
+                                     -std::numeric_limits<double>::infinity());
+        double mass_time=std::min(sim->t,mass_end);
+        // IAS15 stages may cross event endpoints; keep the complete plan lookup.
+        double mass=burn.plan->dry+burn.plan->remaining(mass_time-burn.start);
+        Vec vector;
+        int error;
+        if constexpr (Specialized) {
+            const auto& prepared=ctx.prepared_burns[i];
+            if (prepared.fixed_direction) {
+                error=burn.particle<0 || static_cast<unsigned>(burn.particle)>=sim->N ?
+                    8 : prepared.direction_error;
+                vector=prepared.vector;
+            } else error=direction(ctx,sim,s,burn.particle,burn.meters,elapsed,vector);
+        } else error=direction(ctx,sim,s,burn.particle,burn.meters,elapsed,vector);
+        if (!error) {
+            Vec acceleration=times(vector,thrust/mass/burn.meters);
+            for (double value:acceleration) if (!std::isfinite(value)) error=5;
+            if (!error) {
+                auto& p=sim->particles[burn.particle];
+                p.ax+=acceleration[0]; p.ay+=acceleration[1]; p.az+=acceleration[2];
+            }
+        }
+        if (error) { ctx.error=error; ctx.failed_particle=burn.particle; sim->status=REB_STATUS_USER; return false; }
+    }
+    return true;
+}
+void detailed_forces(reb_simulation* sim) noexcept {
+    auto* ctx = context(sim);
+    if (!ctx) return;
+    ++ctx->calls;
+    if (ctx->diagnostics) ++ctx->metrics[4];
+    Timer force_timer(ctx->diagnostics ? &ctx->force_metrics[3] : nullptr);
+    if (ctx->diagnostics) ++ctx->force_metrics[2];
+    if (ctx->rail) {
+        Timer rail_timer(ctx->diagnostics ? &ctx->force_metrics[4] : nullptr);
+        auto& rail = *ctx->rail;
+        if (!rail.sample(sim->t)) { ctx->error=5; sim->status=REB_STATUS_USER; return; }
+        for (unsigned j=0; j<sim->N; ++j) {
+            auto& p = sim->particles[j];
+            double ax=0, ay=0, az=0;
+            for (size_t i=0; i<rail.indices.size(); ++i) {
+                const double* s = rail.states.data()+6*rail.indices[i];
+                double dx=s[0]-p.x, dy=s[1]-p.y, dz=s[2]-p.z;
+                double r2=dx*dx+dy*dy+dz*dz+rail.eps2;
+                if (r2<=0) continue;
+                double inv=std::pow(r2, -.5);
+                double factor=rail.g*rail.masses[i]*inv*inv*inv;
+                ax+=dx*factor; ay+=dy*factor; az+=dz*factor;
+            }
+            if (!std::isfinite(ax) || !std::isfinite(ay) || !std::isfinite(az)) {
+                ctx->error=5; sim->status=REB_STATUS_USER; return;
+            }
+            p.ax+=ax; p.ay+=ay; p.az+=az;
+        }
+    }
+    if (!ctx->burns.empty()) {
+        Timer burn_timer(ctx->diagnostics ? &ctx->force_metrics[5] : nullptr);
+        if (!(ctx->force_specialization ? burn_forces<true>(*ctx,sim) : burn_forces<false>(*ctx,sim))) return;
+    }
+    if (ctx->after) ctx->after(sim);
+}
+// Default production callback: preserve the pre-H3 body, with no experimental
+// dispatch or timing. Detailed diagnostics/experiments select a separate hook.
 void forces(reb_simulation* sim) noexcept {
     auto* ctx = context(sim);
     if (!ctx) return;
@@ -141,6 +263,12 @@ void forces(reb_simulation* sim) noexcept {
     }
     if (ctx->after) ctx->after(sim);
 }
+bool owned_forces(const reb_simulation* sim) noexcept {
+    return !sim->additional_forces || sim->additional_forces==forces || sim->additional_forces==detailed_forces;
+}
+void select_forces(reb_simulation* sim,const Context& ctx) noexcept {
+    sim->additional_forces=ctx.force_specialization || ctx.diagnostics ? detailed_forces : forces;
+}
 }
 
 uint32_t cde2_fc_abi() { return 1; }
@@ -164,8 +292,8 @@ size_t cde2_fc_layout(size_t* output, size_t capacity) {
 int cde2_fc_attach(reb_simulation* sim) {
     if (!sim) return 1;
     if (context(sim)) {
-        if (sim->additional_forces && sim->additional_forces!=forces) return 2;
-        sim->additional_forces = forces;
+        if (!owned_forces(sim)) return 2;
+        select_forces(sim,*context(sim));
         return 0;
     }
     // Refuse to overwrite REBOUNDx/other callback ownership.
@@ -206,12 +334,17 @@ uint64_t cde2_fc_calls(const reb_simulation* sim) {
 int cde2_fc_diagnostics(reb_simulation* sim,int enabled) {
     auto* ctx=context(sim);
     if (!ctx || (enabled!=0 && enabled!=1) || (enabled && !api.diagnostics_begin)) return 1;
+    if (!owned_forces(sim)) return 2;
     ctx->diagnostics=enabled;
-    if (enabled) std::fill(std::begin(ctx->metrics),std::end(ctx->metrics),0);
+    if (enabled) {
+        std::fill(std::begin(ctx->metrics),std::end(ctx->metrics),0);
+        std::fill(std::begin(ctx->force_metrics),std::end(ctx->force_metrics),0);
+    }
     if (ctx->rail) {
         ctx->rail->diagnostics=enabled;
         if (enabled) ctx->rail->queries=ctx->rail->evaluations=0;
     }
+    select_forces(sim,*ctx);
     return 0;
 }
 int cde2_fc_metrics(const reb_simulation* sim,uint64_t* output,size_t capacity) {
@@ -222,6 +355,26 @@ int cde2_fc_metrics(const reb_simulation* sim,uint64_t* output,size_t capacity) 
         output[5]=ctx->rail->queries;
         output[6]=ctx->rail->evaluations;
     }
+    return 0;
+}
+int cde2_fc_force_specialization(reb_simulation* sim,int enabled) {
+    auto* ctx=context(sim);
+    if (!ctx || (enabled!=0 && enabled!=1)) return 1;
+    if (!owned_forces(sim)) return 2;
+    try {
+        if (enabled && !ctx->force_specialization) {
+            auto prepared=prepare_burns(*ctx,ctx->burns);
+            ctx->prepared_burns.swap(prepared);
+        }
+        ctx->force_specialization=enabled;
+        select_forces(sim,*ctx);
+        return 0;
+    } catch (...) { return 3; }
+}
+int cde2_fc_force_metrics(const reb_simulation* sim,uint64_t* output,size_t capacity) {
+    const auto* ctx=context(sim);
+    if (!ctx || !output || capacity<6) return 1;
+    std::copy(std::begin(ctx->force_metrics),std::end(ctx->force_metrics),output);
     return 0;
 }
 
@@ -270,14 +423,14 @@ int cde2_fc_rail_selected(const reb_simulation* sim, double t, size_t body, doub
 int cde2_fc_bind(reb_simulation* sim, void (*after)(reb_simulation*)) {
     auto* ctx = context(sim);
     if (!ctx) return 2;
-    if (sim->additional_forces && sim->additional_forces!=forces) return 2;
+    if (!owned_forces(sim)) return 2;
     if (ctx->rail) {
         if (sim->G!=0) return 2;
         for (unsigned i=0; i<sim->N; ++i) if (sim->particles[i].m!=0) return 2;
         sim->gravity=reb_simulation::REB_GRAVITY_NONE;
     }
     ctx->after=after;
-    sim->additional_forces=forces;
+    select_forces(sim,*ctx);
     return 0;
 }
 int cde2_fc_error(reb_simulation* sim, int clear) {
@@ -368,7 +521,10 @@ int cde2_fc_burns(reb_simulation* sim,const FCBurnInput* inputs,size_t count) {
                 !plan->segments[b.segment].data.kind) return 4;
             burns.push_back({std::move(plan),b.particle,b.segment,b.start,b.meters});
         }
+        std::vector<PreparedBurn> prepared;
+        if (ctx->force_specialization) prepared=prepare_burns(*ctx,burns);
         ctx->burns.swap(burns);
+        ctx->prepared_burns.swap(prepared);
         if (count) sim->force_is_velocity_dependent=1;
         return 0;
     } catch (...) { return 3; }
@@ -390,21 +546,11 @@ int cde2_fc_kick(reb_simulation* sim,void* handle,int32_t segment,int32_t partic
     return 0;
 }
 namespace {
-uint64_t wall_ns() noexcept {
-    return std::chrono::duration_cast<std::chrono::nanoseconds>(
-        std::chrono::steady_clock::now().time_since_epoch()).count();
-}
 uint64_t cpu_ns() noexcept {
     timespec t{};
     clock_gettime(CLOCK_THREAD_CPUTIME_ID,&t);
     return uint64_t(t.tv_sec)*1000000000+uint64_t(t.tv_nsec);
 }
-struct Timer {
-    uint64_t* counter;
-    uint64_t start;
-    explicit Timer(uint64_t* value):counter(value),start(value ? wall_ns() : 0) {}
-    ~Timer() { if (counter) *counter+=wall_ns()-start; }
-};
 struct Observer {
     reb_simulation* sim;
     int error;
@@ -434,7 +580,7 @@ struct Transaction {
         auto warnings=REB_SIMULATION_BINARY_WARNING_NONE;
         api.copy(sim,checkpoint.get(),&warnings);
         sim->extras=ctx; sim->extras_cleanup=cleanup;
-        sim->additional_forces=forces;
+        select_forces(sim,*ctx);
         if (ctx->rail) ctx->rail->invalidate();
         // A corrupt restoration is never treated as a recoverable craft error.
         if (int(warnings)&~int(REB_SIMULATION_BINARY_WARNING_POINTERS)) error=10;

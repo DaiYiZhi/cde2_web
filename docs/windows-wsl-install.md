@@ -125,6 +125,24 @@ shadow，浏览器缓存位于 clone 专属的 WSL state root。
 
 ## 6. 原生机动运行环境
 
+### 数值验证专用依赖
+
+完整开发验收新增独立高精度参考的短回归。先从上述精确 Conda lock 安装基础
+环境，再安装 `config/environments/validation-linux-py311.lock` 中固定版本和
+SHA-256 的 Linux x86_64 / CPython 3.11 wheels：
+
+```powershell
+.\tools\wsl\run.ps1 -WorkspaceRoot $PWD.Path `
+  -DevArguments @("bootstrap-validation")
+```
+
+该内部安装动作只安装 mpmath、heyoka、cloudpickle、certifi，使用
+`--require-hashes --no-deps --only-binary=:all:`；NumPy 继续由基础 Conda lock
+提供。它不会安装或替换 REBOUND，也不会把 heyoka 加入生产 runtime payload。
+新环境、源码 release 的完整开发验收也需要此步骤；普通运行已构建的 runtime
+不使用参考积分器。`doctor` 会检查参考包是否可导入。安装新 lock 后重新 build，
+再 test，不手动更新安装清单。
+
 原生机动使用 WSL 环境中已经安装的 vendored REBOUND IAS15，不需要
 Windows Python、外部求解器或额外服务。构建和完整测试会验证这一链路。
 已有机器上的旧 GMAT runtime、worker、环境和凭据留作回滚，不自动删除，

@@ -668,7 +668,7 @@ void reb_simulation_init(struct reb_simulation* r){
 }
 
 
-int reb_check_exit(struct reb_simulation* const r, const double tmax, double* last_full_dt){
+static int reb_check_exit_policy(struct reb_simulation* const r, const double tmax, double* last_full_dt, int strict_endpoint){
     if(r->status <= REB_STATUS_SINGLE_STEP){
         if(r->status == REB_STATUS_SINGLE_STEP){
             r->status = REB_STATUS_PAUSED;
@@ -699,6 +699,28 @@ int reb_check_exit(struct reb_simulation* const r, const double tmax, double* la
             if ((r->t+r->dt)*dtsign>=tmax*dtsign){  // Next step would overshoot
                 if (r->t==tmax){
                     r->status = REB_STATUS_SUCCESS;
+                }else if(strict_endpoint){
+                    // CDE2 groups commit one exact common epoch. A rounded
+                    // subtraction can make t + (tmax-t) miss it by one ULP.
+                    // Never cross the boundary: accept an actual IAS15 step
+                    // before it, then integrate the remaining interval. Keep
+                    // the upstream tolerant exit for ordinary simulations.
+                    if (r->status != REB_STATUS_LAST_STEP){
+                        r->status = REB_STATUS_LAST_STEP;
+                        if (r->dt_last_done!=0.) *last_full_dt = r->dt_last_done;
+                    }
+                    reb_simulation_synchronize(r);
+                    double boundary_dt = tmax-r->t;
+                    if (isfinite(boundary_dt) && (r->t+boundary_dt)*dtsign>tmax*dtsign){
+                        boundary_dt = nextafter(boundary_dt, 0.);
+                    }
+                    const double next_time = r->t+boundary_dt;
+                    if (!isfinite(boundary_dt) || !isfinite(next_time) ||
+                        next_time*dtsign<=r->t*dtsign || next_time*dtsign>tmax*dtsign){
+                        r->status = REB_STATUS_GENERIC_ERROR;
+                    }else{
+                        r->dt = boundary_dt;
+                    }
                 }else if(r->status == REB_STATUS_LAST_STEP){
                     double tscale = 1e-12*fabs(tmax);   // Find order of magnitude for time
                     if (tscale<1e-200){     // Failsafe if tmax==0.
@@ -720,7 +742,13 @@ int reb_check_exit(struct reb_simulation* const r, const double tmax, double* la
                     r->dt = tmax-r->t;
                 }
             }else{
-                if (r->status == REB_STATUS_LAST_STEP){
+                if (strict_endpoint && (!isfinite(r->dt) || !isfinite(r->t+r->dt) ||
+                    (r->t+r->dt)*dtsign<=r->t*dtsign)){
+                    // A fixed/adapted step below the epoch's resolution must
+                    // fail transactionally instead of looping without time
+                    // progress. Do not affect the upstream integration policy.
+                    r->status = REB_STATUS_GENERIC_ERROR;
+                }else if (r->status == REB_STATUS_LAST_STEP){
                     // This will get executed if an adaptive integrator reduces
                     // the timestep in what was supposed to be the last timestep.
                     r->status = REB_STATUS_RUNNING;
@@ -753,6 +781,10 @@ int reb_check_exit(struct reb_simulation* const r, const double tmax, double* la
 
 #endif // MPI
     return r->status;
+}
+
+int reb_check_exit(struct reb_simulation* const r, const double tmax, double* last_full_dt){
+    return reb_check_exit_policy(r, tmax, last_full_dt, 0);
 }
 
 
@@ -808,6 +840,7 @@ struct reb_thread_info {
     struct reb_simulation* r;
     double tmax;
     int owns_signal;
+    int strict_endpoint;
 };
 
 static void* reb_simulation_integrate_raw(void* args){
@@ -840,7 +873,7 @@ static void* reb_simulation_integrate_raw(void* args){
 #ifdef __EMSCRIPTEN__
     double t0 = emscripten_performance_now();
 #endif
-    while(reb_check_exit(r,thread_info->tmax,&last_full_dt)<0){
+    while(reb_check_exit_policy(r,thread_info->tmax,&last_full_dt,thread_info->strict_endpoint)<0){
 #ifdef __EMSCRIPTEN__
         double t1 = emscripten_performance_now();
         if (t1-t0>1000./120.){ // max framerate 120Hz
@@ -951,16 +984,21 @@ enum REB_STATUS reb_simulation_integrate(struct reb_simulation* const r, double 
 
 /* CDE2 P5: only isolated Rail IAS15 sessions enter this narrow adapter.
  * The supervisor owns signals/cancellation. Same integration loop/algorithm,
- * without process-global signal writes/reads in numerical worker threads. */
+ * without process-global signal writes/reads in numerical worker threads.
+ * CDE2 common-endpoint contract: no tolerance-based early success; accepted
+ * states and trajectory coverage must actually reach the requested epoch. */
 enum REB_STATUS reb_simulation_integrate_independent(struct reb_simulation* const r, double tmax){
     if (!r || r->integrator != REB_INTEGRATOR_IAS15 || r->gravity != REB_GRAVITY_NONE ||
         r->G != 0. || r->collision != REB_COLLISION_NONE || r->N_var || r->N_odes ||
         r->heartbeat || r->pre_timestep_modifications || r->post_timestep_modifications ||
         r->simulationarchive_filename || r->display_data || r->server_data ||
-        r->status == REB_STATUS_PAUSED || r->status == REB_STATUS_SCREENSHOT){
+        r->status == REB_STATUS_PAUSED || r->status == REB_STATUS_SCREENSHOT ||
+        !isfinite(r->t) || !isfinite(tmax) || !isfinite(tmax-r->t) ||
+        !isfinite(r->dt) || r->dt==0. ||
+        r->exact_finish_time!=1){
         return REB_STATUS_GENERIC_ERROR;
     }
-    struct reb_thread_info thread_info = {.r=r, .tmax=tmax, .owns_signal=0};
+    struct reb_thread_info thread_info = {.r=r, .tmax=tmax, .owns_signal=0, .strict_endpoint=1};
     reb_simulation_integrate_raw(&thread_info);
     return r->status;
 }

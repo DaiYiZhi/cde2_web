@@ -16,6 +16,10 @@ param(
     [string]$Config = "Release",
 
     [switch]$Quick,
+    [ValidateSet("Standard", "Nightly")]
+    [string]$OrbitalValidation = "",
+    [ValidateRange(0.01, 480)]
+    [double]$ValidationBudgetMinutes = 30,
     [switch]$NoBrowser
 )
 
@@ -108,6 +112,15 @@ if (-not $PSBoundParameters.ContainsKey("Config") -and -not [string]::IsNullOrWh
 
 if ($Quick -and $Action -ne "test") {
     throw "-Quick is valid only with 'test'."
+}
+if ($OrbitalValidation -and ($Action -ne "test" -or $Quick)) {
+    throw "-OrbitalValidation requires 'test' without -Quick."
+}
+if ($PSBoundParameters.ContainsKey("ValidationBudgetMinutes") -and -not $OrbitalValidation) {
+    throw "-ValidationBudgetMinutes requires -OrbitalValidation."
+}
+if ($OrbitalValidation -eq "Nightly" -and -not $PSBoundParameters.ContainsKey("ValidationBudgetMinutes")) {
+    $ValidationBudgetMinutes = 360
 }
 if ($NoBrowser -and $Action -ne "start") {
     throw "-NoBrowser is valid only with 'start'."
@@ -949,7 +962,14 @@ function Invoke-Cde2Test {
         Invoke-WslDev -DevArguments @("test", "--config", $Config, "--quick")
         return
     }
-    Invoke-WslDev -DevArguments @("test", "--config", $Config, "--full")
+    $testArguments = @("test", "--config", $Config, "--full")
+    if ($OrbitalValidation) {
+        $testArguments += @("--orbital-validation", $OrbitalValidation,
+            "--validation-budget-minutes", $ValidationBudgetMinutes.ToString([Globalization.CultureInfo]::InvariantCulture),
+            "--validation-output-root", $TempRoot, "--validation-data-root", $DataRoot,
+            "--validation-ephemeris-root", $EphemerisRoot)
+    }
+    Invoke-WslDev -DevArguments $testArguments
 }
 function ConvertTo-Cde2ProcessArgument {
     param([AllowEmptyString()][string]$Value)
@@ -1193,6 +1213,9 @@ function Invoke-ExtractedReleaseVerification {
         Invoke-Cde2PowerShellFile `
             -ScriptPath $bootstrapRunner `
             -Arguments ($bootstrapCommon + @("-DevArguments", "bootstrap-frontend"))
+        Invoke-Cde2PowerShellFile `
+            -ScriptPath $bootstrapRunner `
+            -Arguments ($bootstrapCommon + @("-DevArguments", "bootstrap-validation"))
 
         $temporaryLocalAppData = Join-Path $verificationParent "Local App Data"
         New-Item -ItemType Directory -Force -Path $temporaryLocalAppData | Out-Null
