@@ -130,6 +130,43 @@ def _worker_pid(service):
         return None
 
 
+def _summary(values):
+    """Return deterministic nearest-rank latency statistics for evidence."""
+    values = sorted(float(value) for value in values if math.isfinite(float(value)))
+    if not values:
+        return {"count": 0, "min": None, "p50": None, "p95": None, "p99": None, "max": None}
+
+    def rank(fraction):
+        return values[max(0, min(len(values) - 1, math.ceil(fraction * len(values)) - 1))]
+
+    return {"count": len(values), "min": values[0], "p50": rank(.50), "p95": rank(.95),
+            "p99": rank(.99), "max": values[-1]}
+
+
+def _revision_statistics(path):
+    """Aggregate after the measured service lifetime, never during RSS sampling."""
+    values = {key: [] for key in ("all_complete", "latest_complete", "all_first_valid",
+                                  "latest_first_valid", "revision_age")}
+    tail = deque(maxlen=8192)
+    with path.open() as stream:
+        for line in stream:
+            row = json.loads(line)
+            if row["event"] == "first_valid":
+                values["all_first_valid"].append(row["latency_ms"])
+                if row["latest"]:
+                    values["latest_first_valid"].append(row["latency_ms"])
+            elif row["event"] == "complete":
+                values["all_complete"].append(row["planned_latency_ms"])
+                values["revision_age"].append(row["revision_age"])
+                if row["latest"]:
+                    values["latest_complete"].append(row["planned_latency_ms"])
+                tail.append(row)
+    metrics = {key: _summary(samples) for key, samples in values.items()}
+    metrics["latest_complete_ratio"] = (len(values["latest_complete"])/len(values["all_complete"])
+                                        if values["all_complete"] else None)
+    return metrics, list(tail)
+
+
 def _setup(spec, output_dir):
     os.environ["CDE2_DATA_ROOT"] = str(output_dir / "data")
     os.environ["CDE2_FLIGHT_BACKEND"] = "native"
@@ -224,10 +261,15 @@ def _service_case(spec, output_dir, deadline):
     service = ManeuverService(lambda: flight, end_time=end, snapshot=snapshot)
     started = time.monotonic()
     duration, rate = float(spec.get("duration_s", 10)), float(spec.get("rate_hz", 10))
-    schedule = Schedule(started, rate, duration)
+    arrival_mode = str(spec.get("arrival_mode", "open_loop"))
+    if arrival_mode not in {"open_loop", "closed_loop"}:
+        raise ValueError("arrival_mode must be open_loop or closed_loop")
+    schedule = Schedule(started, rate, duration) if arrival_mode == "open_loop" else None
     guard, pending, counts = LatestResult(), {}, Counter()
     errors, samples, expected_failures = [], deque(maxlen=600), {}
     latest_first = latest_full = None
+    stopped_at = None
+    settle_time_ms = None
     window = float(spec.get("window_s", 5))
     if not math.isfinite(window) or window <= 0:
         raise ValueError("window_s must be positive")
@@ -235,15 +277,38 @@ def _service_case(spec, output_dir, deadline):
     fault_period = float(spec.get("fault_period_s", 30 if spec["kind"] == "service_soak" else 0))
     next_fault, fault_index, slow_until = started + fault_period, 0, 0.
     worker_pids = set()
+    closed_ready, closed_index = arrival_mode == "closed_loop", 0
     requests_path, progress_path = output_dir / "requests.jsonl", output_dir / "progress.jsonl"
+    revisions_path = output_dir / "revision-latencies.jsonl"
     stopped, next_poll = False, started
     status = "completed"
     final_id = None
     drain_deadline = min(deadline, started + duration + float(spec.get("drain_timeout_s", 30)))
     try:
-        with requests_path.open("w") as requests, progress_path.open("w") as progress:
+        with requests_path.open("w") as requests, progress_path.open("w") as progress, revisions_path.open("w") as revisions:
+            def dispatch(index, planned):
+                """Offer one edit and retain the planned arrival for latency accounting."""
+                nonlocal final_id, latest_first, latest_full
+                command = make_request(service, spec, index)
+                actual = time.monotonic()
+                guard.expect(command, service.context_revision)
+                latest_first = latest_full = None
+                final_id = command["request_id"]
+                pending[final_id] = {"planned": planned, "actual": actual,
+                                     "check": ChunkCheck(command["body_id"], command["horizon_s"]),
+                                     "first_valid_planned_ms": None,
+                                     "first_valid_actual_ms": None}
+                ack = service.handle(command, 0)
+                counts["offered"] += 1
+                _write(requests, {"event": "request", "request_id": final_id, "body_id": command["body_id"],
+                                 "edit_revision": command["edit_revision"], "planned_time_s": planned - started,
+                                 "actual_time_s": actual - started, "dispatch_lag_ms": (actual - planned) * 1000,
+                                 "context_revision": service.context_revision, "arrival_mode": arrival_mode,
+                                 "queued": bool(ack and ack.get("queued"))})
+                receive(ack, time.monotonic())
+
             def receive(packet, now):
-                nonlocal latest_first, latest_full
+                nonlocal latest_first, latest_full, closed_ready, stopped_at, settle_time_ms
                 if not packet or packet.get("command") != "maneuver.preview" or packet.get("queued"):
                     return
                 key = packet.get("request_id")
@@ -252,9 +317,12 @@ def _service_case(spec, output_dir, deadline):
                     counts["untracked_packets"] += 1
                     return
                 current = guard.accepts(packet)
+                current_revision = guard.latest[2] if guard.latest is not None else packet.get("edit_revision")
+                revision_age = max(0, int(current_revision) - int(packet.get("edit_revision", current_revision)))
                 event = {"event": "response", "request_id": key, "wall_time_s": now - started,
                          "ok": bool(packet.get("ok")), "code": packet.get("code"), "latest": current,
                          "edit_revision": packet.get("edit_revision"), "context_revision": packet.get("context_revision"),
+                         "latest_revision_at_receive": current_revision, "revision_age": revision_age,
                          "trajectory": packet.get("trajectory"), "planned_latency_ms": (now - entry["planned"]) * 1000,
                          "actual_latency_ms": (now - entry["actual"]) * 1000}
                 if not packet.get("ok"):
@@ -267,6 +335,12 @@ def _service_case(spec, output_dir, deadline):
                     try:
                         complete = entry["check"].accept(packet)
                         counts["chunks"] += 1
+                        if entry["first_valid_planned_ms"] is None:
+                            entry["first_valid_planned_ms"] = event["planned_latency_ms"]
+                            entry["first_valid_actual_ms"] = event["actual_latency_ms"]
+                            _write(revisions, {"event": "first_valid", "request_id": key, "edit_revision": packet.get("edit_revision"),
+                                "latest": current, "revision_age": revision_age,
+                                "latency_ms": event["planned_latency_ms"]})
                         if current and latest_first is None:
                             latest_first = event["planned_latency_ms"]
                         if complete:
@@ -274,6 +348,20 @@ def _service_case(spec, output_dir, deadline):
                             expected_failures.pop(key, None)
                             if current:
                                 latest_full = event["planned_latency_ms"]
+                                if stopped_at is not None:
+                                    settle_time_ms = (now - stopped_at) * 1000
+                                    event["settle_latency_ms"] = settle_time_ms
+                                if arrival_mode == "closed_loop":
+                                    closed_ready = True
+                            else:
+                                counts["completed_stale"] += 1
+                            if current:
+                                counts["completed_latest"] += 1
+                            _write(revisions, {"event": "complete", "request_id": key, "edit_revision": packet.get("edit_revision"),
+                                "latest": current, "revision_age": revision_age,
+                                "planned_latency_ms": event["planned_latency_ms"],
+                                "actual_latency_ms": event["actual_latency_ms"],
+                                "first_valid_latency_ms": entry["first_valid_planned_ms"]})
                             pending.pop(key, None)
                     except ValueError as exc:
                         errors.append({"request_id": key, "error": str(exc)})
@@ -285,22 +373,14 @@ def _service_case(spec, output_dir, deadline):
                 if now >= deadline or now >= drain_deadline:
                     status = "timeout"
                     break
-                for index, planned in schedule.due(now):
-                    command = make_request(service, spec, index)
-                    actual = time.monotonic()
-                    guard.expect(command, service.context_revision)
-                    latest_first = latest_full = None
-                    final_id = command["request_id"]
-                    pending[final_id] = {"planned": planned, "actual": actual,
-                                         "check": ChunkCheck(command["body_id"], command["horizon_s"])}
-                    ack = service.handle(command, 0)
-                    counts["offered"] += 1
-                    _write(requests, {"event": "request", "request_id": final_id, "body_id": command["body_id"],
-                                     "edit_revision": command["edit_revision"], "planned_time_s": planned - started,
-                                     "actual_time_s": actual - started, "dispatch_lag_ms": (actual - planned) * 1000,
-                                     "context_revision": service.context_revision, "queued": bool(ack and ack.get("queued"))})
-                    receive(ack, time.monotonic())
-                if fault_period and now >= next_fault and schedule.index < schedule.count:
+                if arrival_mode == "open_loop":
+                    for index, planned in schedule.due(now):
+                        dispatch(index, planned)
+                elif closed_ready and not pending and now < started + duration:
+                    closed_ready = False
+                    dispatch(closed_index, now)
+                    closed_index += 1
+                if fault_period and arrival_mode == "open_loop" and now >= next_fault and schedule.index < schedule.count:
                     fault = ("cancel", "invalidate", "worker_exit", "slow_consumer")[fault_index % 4]
                     fault_index += 1
                     next_fault += fault_period
@@ -347,8 +427,10 @@ def _service_case(spec, output_dir, deadline):
                     _write(progress, resource)
                     samples.append(resource)
                     next_window += window
-                if schedule.index == schedule.count and now >= started + duration and not stopped:
+                input_complete = now >= started + duration and (schedule is None or schedule.index == schedule.count)
+                if input_complete and not stopped:
                     stopped = True
+                    stopped_at = now
                     _write(requests, {"event": "input_stopped", "wall_time_s": now - started, "latest_request_id": final_id})
                 if stopped and latest_full is not None and not service.pending and service.delivery is None and not service.waiting_preview:
                     break
@@ -368,20 +450,32 @@ def _service_case(spec, output_dir, deadline):
             table.close()
     if status == "completed" and errors:
         status = "failed"
+    elapsed_s = time.monotonic() - started
+    if stopped_at is not None and latest_full is not None and settle_time_ms is None:
+        # The final current revision completed before input stopped; make the
+        # zero drain cost explicit instead of conflating it with missing data.
+        settle_time_ms = 0.0
+    revision_metrics, revision_samples = _revision_statistics(revisions_path)
+    revision_metrics["settle_time_ms"] = settle_time_ms
     latency = {"offered_rate_hz": rate, "latest_result_latency_ms": latest_full,
-               "latest_first_valid_latency_ms": latest_first, "completed": counts["completed"], "offered": counts["offered"]}
+               "latest_first_valid_latency_ms": latest_first, "completed": counts["completed"], "offered": counts["offered"],
+               "arrival_mode": arrival_mode, "latest_is_current": latest_full is not None}
     return {"id": spec["id"], "category": "soak" if spec["kind"] == "service_soak" else "load",
         "execution_status": status, "checks": {"correctness": {"status": "passed" if status == "completed" else "failed", "errors": errors},
                                                  "accuracy": {"status": "not_evaluated"}},
-        "metrics": {"elapsed_s": time.monotonic() - started, "load_samples": [latency], "counts": dict(counts),
+        "metrics": {"elapsed_s": elapsed_s, "load_samples": [latency], "counts": dict(counts),
+                    "revision_latency": revision_metrics, "revision_samples": revision_samples,
+                    "revision_aggregation": "after service close; full JSONL, last 8192 completion rows embedded",
                     "resource_samples": list(samples), "stale_results_hidden": guard.stale, "worker_pids": sorted(worker_pids),
                     "measurement_layer": "service_to_validating_consumer", "gc_policy": "natural", "browser_display_ms": None},
         "actual": {"spacecraft": len(flight.crafts), "sources": int(spec.get("rail_sources", 7)) or 1,
                    "horizon_s": float(spec.get("horizon_s", 12000)), "samples": int(spec.get("samples", 256)),
-                   "offered_requests": counts["offered"], "scheduled_requests": schedule.count,
-                   "wall_duration_s": time.monotonic() - started, "body_switching": len(flight.crafts) > 1,
+                   "offered_requests": counts["offered"], "scheduled_requests": schedule.count if schedule is not None else counts["offered"],
+                   "arrival_mode": arrival_mode,
+                   "wall_duration_s": elapsed_s, "body_switching": len(flight.crafts) > 1,
                    "transport_reconnect": False, "rail_fixture": "moving_60s_linear_knots"},
-        "artifacts": [{"kind": "requests", "path": str(requests_path)}, {"kind": "resources", "path": str(progress_path)}]}
+        "artifacts": [{"kind": "requests", "path": str(requests_path)}, {"kind": "resources", "path": str(progress_path)},
+                      {"kind": "revision_latencies", "path": str(revisions_path)}]}
 
 
 def run_case(spec: dict, output_dir: Path, deadline: float) -> dict:

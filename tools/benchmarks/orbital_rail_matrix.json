@@ -1,0 +1,10 @@
+{
+  "schema": "cde2.rail-quality-cost-profile.v1",
+  "frozen": "2026-10-15",
+  "intervals_s": [3600, 1800, 900],
+  "policies": ["linear-v1", "hermite-v1"],
+  "duration_s": 31536000,
+  "max_probes": 4096,
+  "performance": {"blocks": 4, "repeats": 12, "seed": 17, "horizon_s": 12000, "samples": 1024, "timeout_s": 300},
+  "interpretation": "Measured quality/cost on identical held-out times and one immutable installation. No accuracy certification, optimization adoption, or replacement of prior P4 evidence."
+}

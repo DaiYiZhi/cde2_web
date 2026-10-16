@@ -18,6 +18,11 @@ MAGIC = b"CDE2TRK1"
 MAGIC_V2 = b"CDE2TRK2"
 HEADER_MAX = 4 * 1024 * 1024
 
+# Generation defaults, never an override for an existing file's physics policy.
+# P4 budgets cover the 28-body, 365-day fixture; other inputs need validation.
+DEFAULT_RAIL_INTERPOLATION = "hermite-v1"
+DEFAULT_RAIL_SAMPLE_SECONDS = 120.0
+
 
 def _object(pairs):
     result = {}

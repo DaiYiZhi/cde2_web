@@ -86,11 +86,57 @@ Taylor 方法，128/192 bit 两档；力与分段插值由测试参考独立表�
 来源；显式错误单位仍拒绝。密集轨迹读取遵守 native 每次 262144 个体×时间行
 的上限，分块消费全部查询，不改变传播窗口或丢弃探针。
 
+容量 case 可以显式设置 `oracle=heyoka` 与 `reference_samples`。此时完整的
+native 查询/输出仍按 `samples` 执行，固定抽样的船和时刻才进入独立高精度
+参考；报告同时记录 `requested_query_times`、`reference_query_times`、
+`checked_state_rows` 和 `output_points`。这让规模正确性有哨兵覆盖，又不会把
+百万行的完整参考成本冒充吞吐或积分耗时。
+误差曲线仅包含实际执行了独立参考的时刻，未抽查的输出时刻不填成零误差。
+
 ## 负载、资源与边界
 
 开放输入按预定时间发送，上一条没完成也不等待。记录计划时间、实际发送时间、
 最终最新结果完成时间与取消/合并结果。产品允许淘汰旧预览，故不要求所有旧
 请求完成；要求旧结果不覆盖新 revision，停止输入后能恢复有效最终结果。
+
+负载结果同时保存 `metrics.revision_latency`：所有完整结果和接收时仍为最新
+ revision 的结果分别给出 count/min/p50/p95/p99/max，另记录首个有效分块、
+ `revision_age`、最新结果比例和停止输入后的 `settle_time_ms`。原始
+ `requests.jsonl` 的每个响应带有 `latest_revision_at_receive`、版本年龄和
+ `latest` 标记；因此开放输入的总体 p95 不会再被误读为“用户看到的最新结果”
+ p95。`arrival_mode=closed_loop` 的场景只在上一条当前结果完整后发送下一条，
+ 用于测服务自身的产能。
+
+输入窗口持续到配置的 `duration_s`，最后一次输入提前完成不会缩短窗口；最终
+结果在停止输入前已完整到达时，settle 明确记为 0。首块/完成明细即时写入
+`revision-latencies.jsonl`，服务关闭、资源采样结束后才计算全量分位数，避免
+测试工具持续保留明细而污染 RSS 曲线。报告内只嵌入最后 8192 个完成行，分位数
+仍覆盖完整日志；外层整个验证进程的峰值可能包含事后汇总，应与窗口资源曲线分开。
+
+浏览器负载把稳定 WebSocket 与主动重连作为独立 case；重连 case 的结果用于恢复
+正确性，稳定 case 才能进入稳定连接的性能比较。两者仍以真实 Dashboard、
+WebSocket、Worker、geometry 后下一次 rAF 为边界，rAF 是呈现机会，不是 GPU
+扫描输出。
+
+独立的 [Rail 质量—成本矩阵](../tools/benchmarks/orbital_rail_matrix.py) 使用冻结
+[profile](../tools/benchmarks/orbital_rail_matrix.json)，通过本文的 managed WSL
+诊断入口运行，不包含在 Standard/Nightly 默认档位中。它复用 adopted Rail 的
+kernel、时间基准、天体和同一批 held-out 查询，对 3600/1800/900 秒的 linear 与
+Hermite 候选分别记录误差、文件大小、加载、无缓存预测、全体 Rail 查询和诊断。
+4 个成本块交替正/反顺序；每候选每块 12 次 warm，cold 与诊断另列。query 统计
+的是每批 4096 次查询的平均耗时的分布，包含 ctypes，不是单次查询延迟的 p95。
+候选位于 managed `temp/ephemeris/tests`，不采用到 DataRoot；输出目录必须新建，
+失败证据保留。示例中的路径由本次安装身份和实际输入提供：
+
+```powershell
+.\tools\wsl\run.ps1 -DevArguments @(
+  'exec','--','env','PYTHONPATH=src:.','python','tools/benchmarks/orbital_rail_matrix.py',
+  '--installation','<verified WSL Release installation>',
+  '--rail','<adopted Rail WSL path>',
+  '--ephemeris-root','<verified manifest/kernels WSL root>',
+  '--output-dir','temp/reports/<new report name>'
+)
+```
 
 service 压力轮换缓存失效、换船、取消、worker 恢复、慢消费者。采集实际可得的
 RSS、文件描述符、队列/缓存与子进程指标；不可得指标明确缺失，不构造估算值。

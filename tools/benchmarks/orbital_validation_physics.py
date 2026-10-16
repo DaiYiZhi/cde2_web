@@ -373,6 +373,20 @@ def _execute(spec, folder, deadline, *, transform="none", comparison=None):
     reference_error = None
     progress_path, error_path, states_path = folder/"progress.jsonl", folder/"errors.jsonl", folder/"states.jsonl"
     requested_times = query_grid(spec)
+    # Capacity runs retain their full native/output workload, while an explicit
+    # reference_samples budget checks a small deterministic sentinel set. This
+    # keeps large-scale precision evidence useful without turning the oracle
+    # into the measured capacity cost.
+    reference_times = requested_times
+    if spec.get("reference_samples") is not None:
+        budget = int(spec["reference_samples"])
+        if budget < 2:
+            raise ValueError("reference_samples must be at least 2")
+        stride = max(1, math.ceil(len(requested_times) / budget))
+        reference_times = requested_times[::stride]
+        if requested_times:
+            reference_times = sorted(set(reference_times + [requested_times[0], requested_times[-1]]))
+    reference_time_keys = {float(value).hex() for value in reference_times}
     evaluate = spec["kind"] != "capacity" or spec.get("oracle") == "heyoka"
     try:
         flight, table, initial, frames, masses, metadata, epoch = make_runtime(spec, folder, deadline, transform)
@@ -416,6 +430,7 @@ def _execute(spec, folder, deadline, *, transform="none", comparison=None):
                     target_index += 1
                 if times:
                     for target, rows_at_time in sample_query_chunks(sampler, times, epoch=epoch, current=current):
+                        references_before = reference_rows
                         aggregate = {"time_s": target, "position_error_m": 0., "velocity_error_m_s": 0.,
                                      "reference_gap_position_m": 0., "reference_gap_velocity_m_s": 0.,
                                      "wrapped_phase_error_rad_abs": 0.}
@@ -425,7 +440,8 @@ def _execute(spec, folder, deadline, *, transform="none", comparison=None):
                             if not all(math.isfinite(x) for x in mapped):
                                 raise RuntimeError("Nonfinite native trajectory state")
                             by_body[body] = mapped
-                            if not evaluate or body not in checked or reference_error:
+                            if (not evaluate or body not in checked or reference_error or
+                                    float(target).hex() not in reference_time_keys):
                                 continue
                             try:
                                 if comparison is not None:
@@ -474,7 +490,9 @@ def _execute(spec, folder, deadline, *, transform="none", comparison=None):
                         _journal(states, {"time_s": target, "bodies": by_body})
                         if spec["kind"] == "equivalence":
                             saved_states[float(target).hex()] = by_body
-                        if evaluate and not reference_error:
+                        # Unchecked capacity times are missing accuracy evidence,
+                        # never zero-error observations in the plot.
+                        if reference_rows > references_before and not reference_error:
                             plotting.append(aggregate)
                 result["actual"].update(coverage_end_s=current, query_times_completed=target_index,
                                          output_points=target_index*len(bodies))
@@ -519,7 +537,8 @@ def _execute(spec, folder, deadline, *, transform="none", comparison=None):
         reference_gap_peak=gap_peak, body_errors=body_errors,
         error_samples=plotting[::max(1, math.ceil(len(plotting)/2048))],
         reference_cache_hit=bool(bank and bank.cached))
-    result["actual"].update(checked_crafts=len(body_errors), checked_state_rows=reference_rows)
+    result["actual"].update(checked_crafts=len(body_errors), checked_state_rows=reference_rows,
+                             reference_query_times=len(reference_time_keys) if evaluate else 0)
     result["metrics"]["elapsed_s"] = result["metrics"]["wall_elapsed_s"]
     result["artifacts"] = [{"kind": kind, "path": str(path.resolve())} for kind, path in
         (("progress", progress_path), ("error_time_series", error_path), ("sampled_states", states_path)) if path.exists()]

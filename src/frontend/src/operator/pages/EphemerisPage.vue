@@ -1,6 +1,6 @@
 <template>
   <div class="op-page" data-testid="operator-ephemeris-page">
-    <div class="op-page__intro"><div><p class="op-eyebrow">SPICE PIPELINE</p><h1>星历与 Rail 构建</h1><p>从只读的本地 NAIF kernels 采样快照，并在 TempRoot 中生成可重建的 REBOUND input 与 CDE2TRK1 Rail 候选文件。</p></div><ProcessCard process-key="ephemeris" label="Ephemeris job" short="EP" /></div>
+    <div class="op-page__intro"><div><p class="op-eyebrow">SPICE PIPELINE</p><h1>星历与 Rail 构建</h1><p>从只读的本地 NAIF kernels 采样快照，并在 TempRoot 中生成可重建的 REBOUND input 与 Rail 候选文件。</p></div><ProcessCard process-key="ephemeris" label="Ephemeris job" short="EP" /></div>
 
     <div class="op-notice" data-testid="ephemeris-root-boundary">
       <strong>三类路径各自独立</strong>
@@ -29,9 +29,13 @@
         <TextField v-model="draft.ephemeris.durationDays" label="Duration (days)" path="ephemeris.durationDays" numeric />
         <TextField v-model="draft.ephemeris.sampleDtHours" label="Sample dt (hours)" path="ephemeris.sampleDtHours" numeric />
         <TextField v-model="draft.ephemeris.railsUnits" label="Rail units" path="ephemeris.railsUnits" :options="['cm', 'm', 'km']" />
-        <TextField v-model="draft.ephemeris.railInterpolation" label="Rail 插值" path="ephemeris.railInterpolation" :options="['linear-v1', 'hermite-v1']" hint="线性为默认；Hermite 改变物理插值，生成后须停止使用该 Rail 的进程再显式采用。" />
+        <TextField v-model="draft.ephemeris.railInterpolation" label="Rail 插值" path="ephemeris.railInterpolation" :options="['hermite-v1', 'linear-v1']" hint="建议 Hermite + 120 秒节点。生成后须停止使用该 Rail 的进程再显式采用；现有文件按其自身策略读取。" />
         <label class="op-toggle"><input v-model="draft.ephemeris.moveToCom" type="checkbox"><span><strong>Move snapshot to COM</strong><small>只影响生成的 REBOUND snapshot</small></span></label>
       </div>
+      <template #footer>
+        <button type="button" class="op-button" @click="useAccuracyPreset">使用 120 秒 Hermite 参数</button>
+        <span>只调整生成参数；28 天体全年文件约 337 MiB。其他天体、时间范围仍需独立验证。</span>
+      </template>
     </SectionCard>
 
     <SectionCard title="临时生成输出（temp/ephemeris）" description="转换结果位于 TempRoot，可删除并重建。采用临时 REBOUND input 只更新当前输入路径，不会复制到 DataRoot；只有显式提升 Rail 才会写入 data/rails。">
@@ -61,4 +65,8 @@ import { storeToRefs } from "pinia";
 import PathField from "../components/PathField.vue"; import PathListField from "../components/PathListField.vue"; import ProcessCard from "../components/ProcessCard.vue"; import SectionCard from "../components/SectionCard.vue"; import TagListField from "../components/TagListField.vue"; import TextField from "../components/TextField.vue";
 import { useOperatorConfigStore } from "../stores/config"; import { useOperatorRuntimeStore } from "../stores/runtime"; import type { OperatorAction } from "../types";
 const config = useOperatorConfigStore(); const runtime = useOperatorRuntimeStore(); const { draft } = storeToRefs(config); const run = (action: OperatorAction) => runtime.execute(action);
+function useAccuracyPreset() {
+  draft.value.ephemeris.railInterpolation = "hermite-v1";
+  draft.value.ephemeris.sampleDtHours = String(120 / 3600);
+}
 </script>

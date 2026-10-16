@@ -285,7 +285,7 @@ export const EMPTY_CONFIG: OperatorConfig = {
     tlsPath: "third_party/ephemeris/kernels/naif0012.tls", bodyConfigPath: "resources/ephemeris/body_constants.json", epoch: "2026-05-21 00:00:00 UTC",
     frame: "ECLIPJ2000", bodies: [], snapshotJsonPath: "temp/ephemeris/outputs/solar_system_de440.json",
     reboundOutputPath: "temp/ephemeris/outputs/solar_system_de440.bin", writeRebound: true, railsOutputPath: "temp/ephemeris/rails/solar_system_de440.trk",
-    writeRails: true, durationDays: "365", sampleDtHours: "1", railsUnits: "cm", railInterpolation: "linear-v1", moveToCom: false,
+    writeRails: true, durationDays: "365", sampleDtHours: String(120 / 3600), railsUnits: "cm", railInterpolation: "hermite-v1", moveToCom: false,
   },
 };
 

@@ -22,9 +22,11 @@
         {"id": "segmented-impulse", "kind": "impulse", "sources": 0, "horizon_s": 3600},
         {"id": "moving-rail-reference", "kind": "moving_rail", "horizon_s": 3600, "sources": 7, "samples": 65, "rail_dt_s": 600, "timeout_s": 240},
         {"id": "equivalent-coordinates", "kind": "equivalence", "horizon_s": 3600, "transform": "combined"},
-        {"id": "joint-128x32", "kind": "capacity", "category": "capacity", "crafts": 128, "sources": 32, "horizon_s": 86400, "samples": 64},
-        {"id": "display-128x8192", "kind": "capacity", "category": "capacity", "crafts": 128, "sources": 7, "horizon_s": 12000, "samples": 8192},
+        {"id": "joint-128x32", "kind": "capacity", "category": "capacity", "crafts": 128, "sources": 32, "horizon_s": 86400, "samples": 64, "oracle": "heyoka", "reference_crafts": 1, "reference_samples": 33},
+        {"id": "display-128x8192", "kind": "capacity", "category": "capacity", "crafts": 128, "sources": 7, "horizon_s": 12000, "samples": 8192, "oracle": "heyoka", "reference_crafts": 1, "reference_samples": 33},
         {"id": "browser-burst", "kind": "browser_open_loop", "category": "browser", "duration_s": 10, "rate_hz": 10, "horizon_s": 12000, "samples": 8192, "crafts": 2, "rail_sources": 7, "drain_timeout_s": 30},
+        {"id": "browser-stable", "kind": "browser_open_loop", "category": "browser", "duration_s": 10, "rate_hz": 10, "horizon_s": 12000, "samples": 8192, "crafts": 2, "rail_sources": 7, "reconnect": false, "drain_timeout_s": 30},
+        {"id": "service-closed-loop", "kind": "service_open_loop", "category": "load", "arrival_mode": "closed_loop", "duration_s": 30, "rate_hz": 10, "horizon_s": 12000, "samples": 8192, "crafts": 2, "rail_sources": 7, "drain_timeout_s": 30},
         {"id": "live-stream-burst", "kind": "live_runtime", "category": "live", "duration_s": 10, "rate_hz": 10, "horizon_s": 12000, "samples": 1024, "crafts": 2, "drain_timeout_s": 30}
       ],
       "scans": [
@@ -42,7 +44,7 @@
         {"id": "moving-close-pass", "kind": "moving_rail", "near_encounter": true, "sources": 2, "horizon_s": 43200, "encounter_distance_m": 2000000, "encounter_speed_m_s": 2000, "samples": 1025, "rail_dt_s": 120, "timeout_s": 900},
         {"id": "moving-rail-30d", "kind": "moving_rail", "horizon_s": 2592000, "sources": 7, "samples": 513, "rail_dt_s": 3600, "reference_crafts": 1, "timeout_s": 1800},
         {"id": "moving-rail-365d", "kind": "moving_rail", "horizon_s": 31536000, "sources": 7, "samples": 1025, "rail_dt_s": 3600, "reference_crafts": 1, "timeout_s": 3600},
-        {"id": "joint-1024x32", "kind": "capacity", "category": "capacity", "crafts": 1024, "sources": 32, "horizon_s": 86400, "samples": 64, "timeout_s": 900},
+        {"id": "joint-1024x32", "kind": "capacity", "category": "capacity", "crafts": 1024, "sources": 32, "horizon_s": 86400, "samples": 64, "oracle": "heyoka", "reference_crafts": 1, "reference_samples": 33, "timeout_s": 900},
         {"id": "service-endurance-2h", "kind": "service_soak", "category": "soak", "duration_s": 7200, "timeout_s": 7250, "rate_hz": 2, "horizon_s": 12000, "samples": 1024, "crafts": 2, "rail_sources": 7, "fault_period_s": 120, "window_s": 5, "drain_timeout_s": 30}
       ],
       "scans": [

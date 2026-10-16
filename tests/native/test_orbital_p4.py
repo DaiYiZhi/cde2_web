@@ -50,6 +50,30 @@ def test_jolt_rejects_malformed_v2(tmp_path,changes):
     assert result.returncode!=0
 
 
+@pytest.mark.parametrize('bad_row', [None, 21844, 21845, 49999])
+def test_jolt_validates_every_chunk_and_final_row_before_serving(tmp_path, bad_row):
+    import struct
+    source = fixture(tmp_path/'template.trk')
+    table = RailTable(source)
+    header = dict(table.header)
+    table.close()
+    header.update(frame_count=50000, sample_dt_seconds=1., duration_seconds=49999., t_end_seconds=49999.)
+    states = np.zeros((50000, 6), dtype='<f8')
+    if bad_row is not None:
+        states[bad_row, 5] = np.nan
+    encoded = json.dumps(header).encode()
+    path = tmp_path/'chunked.trk'
+    path.write_bytes(b'CDE2TRK2'+struct.pack('<I',len(encoded))+encoded+states.tobytes())
+    result = subprocess.run([os.environ['CDE2_JOLT_CONSUMER'],'--rail-query',str(path),'0','49999'],
+                            capture_output=True,text=True)
+    if bad_row is None:
+        assert result.returncode == 0, result.stderr
+        assert np.array_equal(np.asarray([json.loads(line) for line in result.stdout.splitlines()]),
+                              np.zeros((2, 1, 6)))
+    else:
+        assert result.returncode != 0 and 'Non-finite Rail state' in result.stderr
+
+
 def rail_flight(tmp_path):
     from cde2.maneuvers.dynamics import FlightDynamics
     from cde2.maneuvers.model import Units

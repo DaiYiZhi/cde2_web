@@ -9,6 +9,8 @@ from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Any, Iterable, Mapping
 
+from cde2.streams.rail_table import DEFAULT_RAIL_INTERPOLATION, DEFAULT_RAIL_SAMPLE_SECONDS
+
 
 SCHEMA_VERSION = 4
 
@@ -155,9 +157,9 @@ class EphemerisConfig:
     rails_output_path: str = "temp/ephemeris/rails/solar_system_de440.trk"
     write_rails: bool = True
     duration_days: float = 365.0
-    sample_dt_hours: float = 1.0
+    sample_dt_hours: float = DEFAULT_RAIL_SAMPLE_SECONDS / 3600.0
     rails_units: str = "cm"
-    rail_interpolation: str = "linear-v1"
+    rail_interpolation: str = DEFAULT_RAIL_INTERPOLATION
     move_to_com: bool = False
 
 
@@ -416,6 +418,7 @@ def parse_config(value: Any, root: Path) -> tuple[OperatorConfig, tuple[Validati
         future = {}
     jolt = r.section("jolt")
     ephemeris = r.section("ephemeris")
+    legacy_ephemeris = bool(ephemeris) and "railInterpolation" not in ephemeris
 
     cfg = OperatorConfig(
         runtime_profile=r.choice(
@@ -507,9 +510,11 @@ def parse_config(value: Any, root: Path) -> tuple[OperatorConfig, tuple[Validati
             rails_output_path=r.text(ephemeris, "railsOutputPath", defaults.ephemeris.rails_output_path, "ephemeris.railsOutputPath"),
             write_rails=r.boolean(ephemeris, "writeRails", defaults.ephemeris.write_rails, "ephemeris.writeRails"),
             duration_days=r.number(ephemeris, "durationDays", defaults.ephemeris.duration_days, "ephemeris.durationDays", minimum=0),
-            sample_dt_hours=r.number(ephemeris, "sampleDtHours", defaults.ephemeris.sample_dt_hours, "ephemeris.sampleDtHours", positive=True),
+            sample_dt_hours=r.number(ephemeris, "sampleDtHours", 1.0 if legacy_ephemeris else defaults.ephemeris.sample_dt_hours, "ephemeris.sampleDtHours", positive=True),
             rails_units=r.choice(ephemeris, "railsUnits", defaults.ephemeris.rails_units, "ephemeris.railsUnits", ("cm", "m", "km")),
-            rail_interpolation=r.choice(ephemeris, "railInterpolation", defaults.ephemeris.rail_interpolation,
+            # Pre-P4 saved configurations have no policy field. Preserve their
+            # semantics; changing an existing configuration uses the UI preset.
+            rail_interpolation=r.choice(ephemeris, "railInterpolation", "linear-v1" if legacy_ephemeris else defaults.ephemeris.rail_interpolation,
                                         "ephemeris.railInterpolation", ("linear-v1", "hermite-v1")),
             move_to_com=r.boolean(ephemeris, "moveToCom", defaults.ephemeris.move_to_com, "ephemeris.moveToCom"),
         ),

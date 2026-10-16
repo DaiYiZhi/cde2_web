@@ -4,10 +4,174 @@
 不改变生产积分器、epsilon、Rail 默认、H3 采用状态或已有分组终点修复。
 
 已完成代码、操作文档、完整 Release 门禁、冻结 Standard 的 25 个场景，以及
-14 个补充实施验收场景。后者采用显式 custom profile，包含 1 万圈和 1024 船，
-不是完整 Nightly。两份最终报告都正确保留 `accuracy_certified=false`。
+14 个补充实施验收场景。后者采用显式 custom profile，包含 1 万圈和 1024 船。
+2026-10-13/14 另完成完整 Nightly；首版实现段与 Nightly 后续报告都正确保留
+`accuracy_certified=false`。
+本页先列 Nightly 与 2026-10-14/15 R0 后续，后半保留首版实施记录；当前验收以
+[最终 R0 补充验收与门禁](#2026-10-15-最终-r0-补充验收与门禁)为准。
+
+## 2026-10-13/14 完整 Nightly 后续
+
+独立任务使用同一 Release 安装执行 `Nightly` profile：44/44 场景完成，44 项
+correctness 通过，公共命令退出码为 0；源码前后 2193 个文件摘要、HEAD、Git
+状态和 installation selection 一致，没有修改生产代码或 H3 采用记录。完整的
+原始请求、进度、资源和浏览器证据见[完整 Nightly 性能报告](D:/Code/cde2_runtime/temp/reports/orbital-validation-rerun-20261013-1791897585531/performance-report.md)
+及[Nightly JSON/HTML 报告](D:/Code/cde2_runtime/temp/reports/orbital-validation-nightly-20261013T132805Z-a877fcfa/report.html)。
+
+这次结果改变了下一轮测试顺序，但没有给出性能采用结论：
+
+- active Rail 的 3600 s `linear-v1` 插值误差再次由同一 kernel 的 CSPICE held-out
+  查询确认，Earth 最大 9.978733 km、Moon 14.908942 km、Mercury 101.515620 km、
+  Mimas 1859.321101 km；它是 Rail 数据误差，不是 IAS15 积分误差。
+- 30 Hz、2 船、7 源、8192 点、30 s 开放输入发送 900 次，完整接收 386 次，
+  superseded 514 次；只有 1 个完整结果在接收时仍是最新 revision。它说明当前夹具
+  已进入饱和/淘汰区，不能把所有 completed 的 p95 当作“最新预览”p95。
+- 两小时 2 Hz 压力实际发送 14,400 次、完成 14,355 次并通过注入的取消、缓存失效、
+  worker 终止和慢消费者扰动；父 RSS 最大 123.164 MiB，约 106–114 分钟出现
+  114.871 MiB 台阶后回落。该现象需要更长的缓存驱逐/重启/空闲 drain 对照，不能仅
+  凭一次回落认证无泄漏。
+- 浏览器 stable/reconnect 没有拆成可比较的多块分布；本次 494.2/831.1 ms 是含
+  WebSocket 重连的最后请求首有效/完整 rAF 观察值，不是 p95，也不能与 service
+  延迟相加或相减。
+
+Nightly 的长期误差、容量和服务压力证据保留在外部报告中；下一轮先补稳定连接
+浏览器分布、开放输入 freshness/settle 指标、大规模精度哨兵和 Rail 节点密度—
+插值质量矩阵，再开始任何 A/B 性能采用实验。
+
+## 2026-10-14 R0-前置实现与 Standard 复验
+
+根据 Nightly 暴露的三个口径问题，验证器先完成了测试契约修订，没有修改生产
+积分器、Rail、服务调度或 H3。新增代码和 profile 在同一 Release 安装上通过了
+完整根 gate，并执行了 27/27 个 Standard 场景；报告、原始 JSONL 和 worker 日志
+位于 [Standard R0 报告](D:/Code/cde2_runtime/temp/reports/orbital-validation-standard-20261014T043606Z-a680eac0/report.html)。
+该次报告的 `status=completed`、`profile_complete=true`、`accuracy_certified=false`，
+精度状态为 2 passed、9 measured、16 not_evaluated。
+
+本次实现的可审计变化如下：
+
+- service 每个响应记录接收时最新 revision、`revision_age` 和 `latest`；每个
+  revision 的首个有效分块、完整结果、p50/p95/p99、最新结果比例和停止后的
+  settle 指标分开保存。新增 30 秒闭环 case 发送 411/411、完成 411/411，所有
+  完成结果都是当前 revision；它测得完整结果 p50 70.924 ms、p95 75.728 ms，
+  不是开放输入的淘汰延迟。
+- 浏览器主动重连与稳定连接拆为两个 case。相同 10 Hz、8192 点夹具中，重连
+  case 最后请求首有效/完整 rAF 为 469.3/888.6 ms，稳定连接为 470.9/819.2 ms；
+  它们仍是各自最后请求的观测值，不是 p95，也不能与 service 时间相加。
+- 128 船×32 源、128 船×8192 点容量 case 仍执行完整 25,216 和 1,058,688
+  状态行，但各自对第一艘船保留 34 个 heyoka 哨兵状态；报告分别记录
+  `reference_query_times=34` 与完整 `output_points`，没有把全量高精度参考成本
+  混入容量数字。
+- 30 Hz 开放输入现在可直接看到旧结果污染程度：本次 Standard 的 300 次编辑中
+  289 个完整结果只有 288 个在接收时仍是最新，`latest_complete_ratio` 为
+  99.65%；这与 Nightly 的更重 8192 点 30 Hz 夹具一起保留，不能互相替代。
+
+这一步收紧测量语义和精度哨兵，尚未进行 Dashboard、SIMD、汇编、共享内存或
+Rail 默认策略的性能采用。随后完成的 Rail 矩阵见下一节。
+
+## 2026-10-15 Rail 节点密度—插值质量与成本矩阵
+
+固定当前 Release 安装、28 个天体、365 天范围及同一批 4096 个 CSPICE held-out
+时刻，比较 3600/1800/900 s 的 linear/Hermite 六个候选。4 个正反交替成本块，
+每候选每块 12 次 warm（合计 288 次），cold 与诊断另列。成本场景是固定 Earth
+7000 km 初始圆轨道、12,000 s 传播、1024 显示点，`cache=None`，每次真实积分。
+全年 Rail 状态误差与这项飞船预测成本分别测量；此处没有认证飞船相对 CSPICE 的
+轨迹精度，也没有运行新的 P4 采用实验。
+
+最终[原始报告及汇总](D:/Code/cde2_runtime/temp/reports/rail-quality-cost-20261014T171504Z/report.json)
+为 `status=completed`、`accuracy_certified=false`、`adopted=false`。每个候选在
+全部共同查询时刻的 Python/native 状态逐值相等（最大绝对差为 0）；3600 s linear 生成文件的 knot
+数据与 adopted Rail 逐位一致。已采用文件运行前后 SHA-256 不变。80 个报告文件
+从 managed WSL 复制到上述外部目录后逐文件验证 SHA-256；候选 Rail 留在 managed
+`temp/ephemeris/tests/rail-quality-cost-20261014T171504Z`。
+
+| 候选 | 最差位置 max（天体） | 最差速度 max（天体） | warm calculate p50 / p95 | 全体 Rail 查询批均值 p50 |
+| --- | ---: | ---: | ---: | ---: |
+| linear 3600 s | 1,859,321 m（Mimas） | 188.139 m/s（Phobos） | 7.627 / 8.664 ms | 0.822 μs |
+| Hermite 3600 s | 12,306 m（Phobos） | 10.538 m/s（Phobos） | 8.687 / 10.744 ms | 0.871 μs |
+| linear 1800 s | 465,437 m（Mimas） | 47.644 m/s（Phobos） | 11.678 / 13.269 ms | 0.949 μs |
+| Hermite 1800 s | 779 m（Phobos） | 1.332 m/s（Phobos） | 12.647 / 14.170 ms | 0.999 μs |
+| linear 900 s | 116,365 m（Mimas） | 11.944 m/s（Phobos） | 19.371 / 20.769 ms | 0.955 μs |
+| Hermite 900 s | 48.8 m（Phobos） | 0.167 m/s（Phobos） | 20.594 / 22.435 ms | 1.025 μs |
+
+同节点间隔的 Hermite/linear warm p50 比例为 1.139×、1.083×、1.063×；query
+批均值 p50 比例为 1.059×、1.053×、1.073×。诊断采样段约为 1.83×、1.81×、
+1.82×。六个候选均为 89 个接受步、0 个拒步，Hermite 力调用略多，没有观察到
+足以抵消插值/采样成本的步数收益。文件大小随 3600/1800/900 s 为约
+11.8/23.6/47.1 MB；无缓存预测包含恢复和文件校验，不能把其随文件大小增长的
+耗时全归因于引力内核。独立诊断的积分约 1.17–1.33 ms、force 约 0.87–1.01 ms、
+Rail/gravity 子段约 0.80–0.93 ms；这些是包含关系，不能相加。
+
+结论是保留生产默认：3600 s linear 未取得厘米/米级精度认证；Hermite 900 s
+仍超过既有 P4 其他天体 1 m 位置预算。细节点提高精度的同时增大文件与恢复成本，
+本矩阵没有给出 Hermite 净性能收益。下一项先明确按天体/用途的精度预算、补稳定
+浏览器多块分布和长时资源证据；生产调度、SIMD、汇编或默认插值变化须另立冻结实验。
+
+首份无汇总报告 `rail-quality-cost-20261014T170321Z` 保留；中间
+`rail-quality-cost-20261014T171129Z` 在 24 个成本块结束后因汇总字段名错误退出 1，
+仍标为 failed。修正了 `h3_force_wall_ns`/`h3_rail_wall_ns` 读取后生成最终新报告，
+没有覆盖失败记录或因性能值重测到通过。所有有限查询误差均不构成连续时间上界。
+
+## 2026-10-15 最终 R0 补充验收与门禁
+
+服务测量器最后修正了两个边界：输入窗口必须跑满配置的 `duration_s`；逐 revision
+明细即时写入 `revision-latencies.jsonl`，关闭服务后才汇总分位数，避免持续保留
+统计明细污染运行中的 RSS 曲线。报告嵌入最后 8192 个完成行，全量统计仍读取完整
+日志。停止输入前已完成的最终请求，其 settle 明确为 0，而非缺失值。
+
+冻结的[定向补充报告](D:/Code/cde2_runtime/temp/reports/orbital-validation-standard-20261014T231616Z-26da0b9a/report.html)
+使用显式 custom profile，76.960 s 内完成 3/3 场景；它不是重新跑完整 Standard
+或 Nightly。闭环与 30 Hz 负载均为 2 船、7 个运动源、8192 点、12,000 s 时域：
+
+| 30 s 输入场景 | 发送 / 完整结果 | 完整时仍最新 / 已过期 | 全部完整结果 p50 / p95 | 停止输入后 settle |
+| --- | ---: | ---: | ---: | ---: |
+| 闭环 | 431 / 431 | 431 / 0 | 67.193 / 71.746 ms | 52.122 ms |
+| 30 Hz 开放输入 | 900 / 420 | 1 / 419 | 97.499 / 115.420 ms | 86.096 ms |
+
+开放输入另有 480 个 superseded。最新完整比例为 1/420（0.238%），完整结果
+的 revision age p50/p95 为 2/3。最新完整结果只有 1 个样本，不能把总体 p95
+115.420 ms 或单样本统计视为稳定的最新预览 p95。闭环约 14.4 次/秒表征该服务
+夹具的产能；与旧 Nightly 完成数的差异不构成 A/B 性能收益。
+
+复核原始结果时发现，新增稀疏哨兵选点后，旧图表仍为未抽查时刻填入了零误差。
+实际 `errors.jsonl`、34 个参考状态与误差峰值未受影响；已修正为仅把实际独立
+对照过的时刻写入 `error_samples`，并用真实 native/heyoka 回归逐条核对日志。
+上述早期补充报告和此前 Standard 哨兵图表保留原状，容量误差曲线以最终
+[容量复验报告](D:/Code/cde2_runtime/temp/reports/orbital-validation-standard-20261014T233131Z-68f7cb66/report.html)
+为准：3/3 场景、34.763 s 完成，所有 correctness 通过。
+
+| 容量场景 | 全量状态行 | 独立参考 / 图表时刻 | 位置 max | 速度 max |
+| --- | ---: | ---: | ---: | ---: |
+| 128 船 × 32 源，1 d | 25,216 | 34 / 34 | 0.337075 m | 3.64161e-4 m/s |
+| 128 船 × 8192 点，12,000 s | 1,058,688 | 34 / 34 | 0.006608 m | 5.63211e-6 m/s |
+| 1024 船 × 32 源，1 d | 201,728 | 34 / 34 | 0.337075 m | 3.64161e-4 m/s |
+
+每项抽查固定第一艘船，并保留完整 native 输出。参考是相同分段线性外力模型的
+heyoka 128/192 bit Taylor；两精度参考差分别约 6.18e-29 m、1.77e-30 m、
+6.18e-29 m。三项均为 `measured`，没有新冻结的工程误差预算，也不能代表其余
+全部飞船或连续时域通过精度认证。图表与原始误差时间戳逐条比对的结果保存在
+[图表证据核验](D:/Code/cde2_runtime/temp/reports/orbital-validation-standard-20261014T233131Z-68f7cb66/plot-evidence-check.json)。
+
+最终从 Windows 根目录完成 `doctor → build -Config Release → test -Config Release`，
+三项退出码均为 0，见[公共门禁记录](D:/Code/cde2_runtime/temp/reports/rail-quality-cost-20261014T171504Z/public-gate-plot-fix.json)
+及[完整测试日志](D:/Code/cde2_runtime/temp/reports/rail-quality-cost-20261014T171504Z/release-test-plot-fix.log)：
+
+- doctor：32 passed、0 warnings、0 failures。
+- 第一方 pytest：572 passed，含 20 项真实机动运行时验收及新增稀疏参考图表回归。
+- Playwright：76 passed，无跳过；真实 Jolt TCP：3 passed。
+- gate source digest：`daae668faff2b50e278ff4cb40e04105727209ffdf34bbdcb56daf746c1b31ca`。
+- runtime digest 保持 `d7bc921ba4c620fc98e140ef1edd3071a37d9ea4f1dc5dadfbdf10b1b288cf87`，
+  runtime input digest 保持 `a5b04ff36a440ac92066b6115fd7491f817d11cbf8522a2188f125122404b15d`。
+
+此后只补报告与计划。一次源码同步竞态拒绝和一次手工诊断漏设原生库路径的失败
+均单列于[收尾审查记录](D:/Code/cde2_runtime/temp/reports/rail-quality-cost-20261014T171504Z/closeout-review-notes.md)，
+没有把失败调用计为通过；最终 gate 使用公共入口提供的完整环境。
+本轮完成服务测量契约、容量哨兵和 Rail 矩阵这一批工作。稳定连接浏览器的重复块
+分布、按用途/天体冻结的精度预算，以及 6–8 h 资源/驱逐/重启/drain 对照仍未完成。
+生产默认、Rail 数据、积分器与 H3 采用状态保持原结论，`accuracy_certified=false`。
 
 ## 实现与判定
+
+以下保留 2026-10-13 首版记录；后续新增与最终门禁见上面的 R0 章节。
 
 - P0 未测精度改为 `budget_passed=null`；旧性能消费者只把显式 False 当作
   精度失败。P4 CSPICE 飞船测试真实使用配置中的时长、采样数、推进窗口与预算。
@@ -178,11 +342,10 @@ orbital-validation-standard-20261013T072425Z-ed818c98/report.html
 最终 Standard HTML 的 8 个内嵌 SVG 已解析检查，确认不依赖外部脚本，且显式
 显示完整执行与 `All-case accuracy certified: False`。
 
-**尚未执行完整 Nightly、2 小时 soak，以及 30/365 天运动源飞船的独立 Taylor
-对照。** 365 天现用 Rail 的 CSPICE 查值和 674.6 天静态二体传播不能替代它们。
-也没有进行优化 A/B 性能采用测试、加速度精度认证或 Jolt 长时压力认证。
+完整 Nightly、2 小时 soak，以及 30/365 天运动源飞船的独立 Taylor 对照现在均已
+执行；365 天现用 Rail 的 CSPICE 查值和 674.6 天静态二体传播仍不能替代这些不同
+参考问题。尚未进行优化 A/B 性能采用测试、加速度精度认证或 Jolt 长时压力认证。
 
-下一轮应先定义不同天体/用途的误差预算，围绕现用小时级 linear Rail 的节点
-密度和插值策略设计受控候选，保留本轮实际采用数据作基线；其次完成 Nightly
-资源与长期运动源误差画像，再用分层数据选择 Dashboard 或原生引力优化。
-这些是后续研究顺序，不表示本轮已更换默认 Rail、积分器或启用 H3。
+2026-10-15 已完成开放输入 freshness/settle、大规模精度哨兵和节点密度/插值矩阵。
+接续事项是不同天体/用途的误差预算、稳定连接浏览器重复块分布和更长资源对照，
+再用分层数据选择 Dashboard 或原生引力优化。现用 Rail 继续作为基线，候选未采用。

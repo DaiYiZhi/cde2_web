@@ -406,8 +406,14 @@ Rail native context 已关闭零质量动态体之间的无效内部成对引力
 普通 REBOUND 场景保留真实内部引力。相关恢复与实时/预览一致性由
 `tests/native/test_flight_core.py` 和完整机动门禁验证。
 
-当前采用默认是 native IAS15 接受步轨迹采样、`linear-v1` Rail 和 `single-v1`
-动态体组。P4 Hermite 与 P5 分组的冻结性能出口未通过，保持显式实验选项。
+当前采用 native IAS15 接受步轨迹采样和 `single-v1` 动态体组。新生成 Rail
+默认采用 `hermite-v1`、120 秒节点；这是基于当前 28 天体/365 天数据的精度修复，
+加载和预测成本见[Rail 精度修复报告](orbital-rail-accuracy-repair.md)。已有 Rail
+继续由文件中的格式/策略决定，旧配置保留原生成参数；在星历页选择 120 秒
+Hermite 参数、重新生成并显式采用，才会更新正式数据。替换当前 Rail 时保留
+播放速度、输出频率和预测工作量，仅按新文件覆盖范围截短过长的预测窗口。
+P4 的历史性能出口仍未通过；本次按精度预算采用不改变该记录。P5 分组继续是
+显式实验选项。
 正式 reference 仍从隔离快照精确推进；内部 `exact-output-stops` 与
 `CDE2_FLIGHT_BACKEND=python` 保留用于回归/诊断，不作为原生失败的自动回退。
 Python 参考与实时 Rail 适配共用源/单位及力规则，燃料和执行记录仍由外层唯一提交。

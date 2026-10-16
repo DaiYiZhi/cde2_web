@@ -634,9 +634,22 @@ public:
         if (actual != expected)
             throw runtime_error("Rail data size mismatch");
         if (mHermite) {
-            for(uint32_t f=0;f<mFrameCount;++f) for(const auto& row: ReadFrame(f)) {
-                const double* values=reinterpret_cast<const double*>(&row);
-                for(size_t j=0;j<6;++j) if(!isfinite(values[j])) throw runtime_error("Non-finite Rail state");
+            // Validate every state through the same open file, with bounded
+            // sequential I/O. Per-frame seeks are very expensive on WSL 9p
+            // when a year of 120-second knots contains 262801 frames.
+            constexpr size_t validation_rows = (1024 * 1024) / sizeof(RailState);
+            vector<RailState> buffer((size_t)min<uint64_t>(rows, validation_rows));
+            mFile.seekg((streamoff)mDataOffset, ios::beg);
+            for (uint64_t remaining = rows; remaining > 0;) {
+                const size_t count = (size_t)min<uint64_t>(remaining, buffer.size());
+                mFile.read(reinterpret_cast<char *>(buffer.data()), (streamsize)(count * sizeof(RailState)));
+                if (!mFile) throw runtime_error("Truncated Rail state data");
+                for (size_t i = 0; i < count; ++i) {
+                    const double* values = reinterpret_cast<const double*>(&buffer[i]);
+                    for (size_t j = 0; j < 6; ++j)
+                        if (!isfinite(values[j])) throw runtime_error("Non-finite Rail state");
+                }
+                remaining -= count;
             }
         }
     }

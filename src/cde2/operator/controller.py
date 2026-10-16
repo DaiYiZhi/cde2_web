@@ -1134,15 +1134,25 @@ class OperatorController:
                 if header.get("version") == 2 and header.get("t_start_seconds") != 0:
                     raise ValueError("Adopted Rail must cover runtime startup at relative time zero")
                 canonical = default_config(self.root).streamer.rails_path
-                future = dataclasses.replace(self.config.streamer.future, horizon=min(duration, 30*86400.0),
-                    samples=720, every=max(1.0, min(sample, 3600.0)), max_points=24000)
+                replacing_current = (self.config.streamer.source == "rails" and
+                    Path(self.factory.path(self.config.streamer.rails_path)).resolve() == destination.resolve())
+                # Knot density controls interpolation accuracy, not playback or
+                # prediction workload. Preserve those settings when replacing
+                # the current Rail; only cap the horizon to its new coverage.
+                if replacing_current:
+                    future = dataclasses.replace(self.config.streamer.future,
+                        horizon=min(duration, self.config.streamer.future.horizon))
+                else:
+                    future = dataclasses.replace(self.config.streamer.future, horizon=min(duration, 30*86400.0),
+                        samples=720, every=max(1.0, min(sample, 3600.0)), max_points=24000)
                 config = dataclasses.replace(self.config,
-                    runtime=dataclasses.replace(self.config.runtime, time_scale=sample),
+                    runtime=self.config.runtime if replacing_current else dataclasses.replace(self.config.runtime, time_scale=sample),
                     streamer=dataclasses.replace(self.config.streamer, source="rails", rails_path=canonical,
-                        t_end=duration, dt_out=max(1.0,sample/max(1.0,self.config.runtime.output_fps)),
-                        time_scale=sample, future=future),
+                        t_end=duration, dt_out=self.config.streamer.dt_out if replacing_current else max(1.0,sample/max(1.0,self.config.runtime.output_fps)),
+                        time_scale=self.config.streamer.time_scale if replacing_current else sample, future=future),
                     jolt=dataclasses.replace(self.config.jolt, mode="rails", rails_path=canonical,
-                        duration=duration, time_scale=sample, position_scale={"cm":1e-11,"m":1e-9,"km":1e-6}[units],
+                        duration=duration, time_scale=self.config.jolt.time_scale if replacing_current else sample,
+                        position_scale={"cm":1e-11,"m":1e-9,"km":1e-6}[units],
                         radius_scale={"cm":1e-11,"m":1e-9,"km":1e-6}[units]))
                 config, issues = parse_config(portable_config(config, self.root).to_dict(), self.root)
                 if issues:

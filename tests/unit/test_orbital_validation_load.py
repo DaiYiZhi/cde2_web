@@ -4,6 +4,7 @@ import math
 from pathlib import Path
 import shutil
 import subprocess
+from types import SimpleNamespace
 
 import pytest
 
@@ -26,6 +27,31 @@ def test_fixed_arrivals_preserve_delays_instead_of_closed_loop_rescheduling():
 def test_invalid_schedule_cannot_look_like_an_empty_success(rate, duration):
     with pytest.raises(ValueError):
         load.Schedule(0, rate, duration)
+
+
+def test_latency_summary_uses_nearest_rank_and_keeps_empty_evidence_explicit():
+    assert load._summary([]) == {"count": 0, "min": None, "p50": None, "p95": None, "p99": None, "max": None}
+    summary = load._summary([30., 10., 20., 40.])
+    assert summary["count"] == 4
+    assert summary["p50"] == 20.
+    assert summary["p95"] == 40.
+    assert summary["max"] == 40.
+
+
+def test_revision_statistics_use_full_log_and_bound_embedded_evidence(tmp_path):
+    import json
+    path = tmp_path / "revisions.jsonl"
+    with path.open("w") as stream:
+        for index in range(8205):
+            stream.write(json.dumps({"event": "first_valid", "latest": True, "latency_ms": 1.})+"\n")
+            stream.write(json.dumps({"event": "complete", "request_id": str(index), "latest": index % 2 == 0,
+                                     "revision_age": index % 2, "planned_latency_ms": index+1.})+"\n")
+    metrics, embedded = load._revision_statistics(path)
+    assert metrics["all_complete"]["count"] == metrics["all_first_valid"]["count"] == 8205
+    assert metrics["all_complete"]["p95"] == math.ceil(.95*8205)
+    assert metrics["latest_complete_ratio"] == 4103/8205
+    assert metrics["latest_first_valid"]["count"] == 8205
+    assert len(embedded) == 8192 and embedded[0]["request_id"] == "13"
 
 
 def test_latest_consumer_rejects_old_body_revision_context_and_request():
@@ -69,6 +95,89 @@ def test_complete_chunk_contract_and_fault_injection():
         damaged["trajectory"][field] = bad
         with pytest.raises(ValueError):
             check.accept(damaged)
+
+
+def test_load_profile_contains_closed_loop_and_stable_connection_controls():
+    import json
+    profile = json.loads((Path(__file__).resolve().parents[2] / "tools/benchmarks/orbital_validation.json").read_text())
+    cases = profile["profiles"]["Standard"]["cases"]
+    closed = next(case for case in cases if case["id"] == "service-closed-loop")
+    stable = next(case for case in cases if case["id"] == "browser-stable")
+    assert closed["arrival_mode"] == "closed_loop"
+    assert stable["reconnect"] is False
+
+
+@pytest.mark.parametrize("mode,rate", [("open_loop", 100), ("closed_loop", 100), ("open_loop", 10)])
+def test_revision_metrics_measure_stale_completions_and_closed_loop_backpressure(tmp_path, monkeypatch, mode, rate):
+    from cde2.maneuvers import service as service_module
+
+    class Clock:
+        now = 100.
+
+        def monotonic(self):
+            return self.now
+
+        def sleep(self, duration):
+            self.now += duration
+
+    clock = Clock()
+
+    class Service:
+        instance_id, context_revision = "test", 0
+        pending = delivery = waiting_preview = waiting_reference = worker = None
+        result_bytes = 0
+        results, outbox = {}, []
+
+        def __init__(self, *args, **kwargs):
+            self.responses = []
+
+        def handle(self, command, _):
+            identity = {key: command[key] for key in ("command", "request_id", "body_id", "edit_revision")}
+            identity.update(ok=True, context_revision=0)
+            first = chunk()
+            first["preview"]["tracks_m"]["ship_0"] = first["preview"]["tracks_m"].pop("ship")
+            first["preview"]["velocities_m_s"]["ship_0"] = first["preview"]["velocities_m_s"].pop("ship")
+            self.responses.extend([(clock.now+.015, {**identity, **first}),
+                                   (clock.now+.02, {**identity, **final()})])
+            return {**identity, "queued": True}
+
+        def poll(self):
+            ready = [packet for when, packet in self.responses if when <= clock.now]
+            self.responses = [(when, packet) for when, packet in self.responses if when > clock.now]
+            return ready
+
+        def close(self, **kwargs):
+            pass
+
+    flight = SimpleNamespace(native=True, sim=SimpleNamespace(t=0.), executions=[],
+                             crafts={"ship_0": SimpleNamespace(fuel_mass_kg=100.)})
+    monkeypatch.setattr(load, "time", clock)
+    monkeypatch.setattr(load, "_setup", lambda *_: None)
+    monkeypatch.setattr(load, "make_scene", lambda *_: (flight, lambda: {}, None, 1.))
+    monkeypatch.setattr(load, "_process_metrics", lambda _: {"rss_bytes": 0, "fd_count": 0})
+    monkeypatch.setattr(service_module, "ManeuverService", Service)
+    spec = {"id": "revision-contract", "kind": "service_open_loop", "arrival_mode": mode,
+            "duration_s": .1, "rate_hz": rate, "crafts": 1, "horizon_s": 1., "samples": 2}
+    result = load._service_case(spec, tmp_path, clock.now+1.)
+    assert result["execution_status"] == "completed"
+    counts, metrics = result["metrics"]["counts"], result["metrics"]["revision_latency"]
+    assert counts["offered"] == counts["completed"] >= 1
+    assert result["actual"]["wall_duration_s"] >= spec["duration_s"]
+    assert metrics["all_complete"]["count"] == counts["completed"]
+    assert metrics["settle_time_ms"] is not None and metrics["settle_time_ms"] >= 0
+    if mode == "closed_loop":
+        assert counts["offered"] < 10
+        assert metrics["latest_complete_ratio"] == 1.
+        assert metrics["revision_age"]["max"] == 0
+    elif rate == 100:
+        assert counts["offered"] == 10
+        assert counts["completed_stale"] > 0
+        assert metrics["latest_complete_ratio"] < 1.
+        assert metrics["revision_age"]["max"] > 0
+    else:
+        assert counts["offered"] == 1
+        assert metrics["latest_complete_ratio"] == 1.
+        assert metrics["settle_time_ms"] == 0.
 
 
 def test_missing_final_or_coverage_cannot_be_complete():

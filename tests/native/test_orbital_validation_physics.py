@@ -37,11 +37,29 @@ def test_native_joint_capacity_uses_every_source_and_craft_without_claiming_accu
         "samples": 17, "horizon_s": 90., "rail_dt_s": 10., "window_s": 30.}, tmp_path, time.monotonic()+60)
     assert result["execution_status"] == "completed", result
     assert result["checks"]["accuracy"]["status"] == "not_evaluated"
+    assert result["metrics"]["error_samples"] == []
     assert result["checks"]["correctness"]["status"] == "passed"
     assert result["actual"]["crafts"] == 16 and result["actual"]["sources"] == 7
     assert result["actual"]["rail"]["frame_count"] == 10
     assert result["metrics"]["native"]["rail_evaluations"] > 0
     assert result["actual"]["output_points"] == result["actual"]["query_times_completed"]*16
+
+
+def test_capacity_sentinel_plot_contains_only_independently_checked_times(physics, tmp_path):
+    import json
+    result = physics.run_case({"kind": "capacity", "sources": 2, "crafts": 16,
+        "samples": 17, "horizon_s": 90., "rail_dt_s": 10., "window_s": 30.,
+        "oracle": "heyoka", "reference_crafts": 1, "reference_samples": 4},
+        tmp_path, time.monotonic()+120)
+    assert result["execution_status"] == "completed", result
+    assert result["checks"]["accuracy"]["status"] == "measured", result
+    actual = result["actual"]
+    errors = [json.loads(line) for line in (tmp_path/"errors.jsonl").read_text().splitlines()]
+    points = result["metrics"]["error_samples"]
+    assert 0 < len(points) == len(errors) == actual["checked_state_rows"] <= 5
+    assert [point["time_s"] for point in points] == [error["time_s"] for error in errors]
+    assert len(points) < actual["query_times_completed"]
+    assert actual["output_points"] == actual["query_times_completed"]*16
 
 
 def test_dense_multi_craft_output_chunks_native_reads_without_dropping_requested_points(physics, tmp_path, monkeypatch):

@@ -4,7 +4,7 @@
 Outputs:
 - a JSON snapshot in cm / cm/s / kg,
 - an optional REBOUND SimulationArchive initial-state file,
-- an optional CDE2TRK1 binary trajectory rail cache for future Jolt runtime use.
+- an optional versioned binary trajectory Rail (Hermite by default).
 """
 
 from __future__ import annotations
@@ -23,6 +23,7 @@ from typing import Any
 
 from cde2.runtime.paths import runtime_paths
 from cde2.runtime.time_basis import time_basis_from_epoch
+from cde2.streams.rail_table import DEFAULT_RAIL_INTERPOLATION, DEFAULT_RAIL_SAMPLE_SECONDS
 
 PATHS = runtime_paths()
 DEFAULT_BODY_CONFIG = PATHS.app_root / "resources" / "ephemeris" / "body_constants.json"
@@ -477,7 +478,7 @@ def write_rails(path: Path, args: argparse.Namespace, spice: Any, bodies: list[B
     print(f"[spice-convert] wrote {header['interpolation']} rails: {path} ({mib:.2f} MiB)")
 
 
-def parse_args() -> argparse.Namespace:
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Convert local SPICE kernels into CDE2 solar-system inputs.")
     parser.add_argument(
         "--bsp",
@@ -497,14 +498,15 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--rebound-output", default=str(DEFAULT_REBOUND_OUTPUT), help="Output REBOUND .bin path. Use empty string to skip.")
     parser.add_argument("--integrator", default="ias15", help="Integrator stored in the REBOUND input.")
     parser.add_argument("--move-to-com", action="store_true", help="Shift the REBOUND snapshot to center-of-mass coordinates.")
-    parser.add_argument("--rails-output", default="", help="Optional CDE2TRK1 trajectory rail output path.")
+    parser.add_argument("--rails-output", default="", help="Optional versioned trajectory Rail output path.")
     parser.add_argument("--duration-days", type=float, default=365.0, help="Rail bake duration in days.")
-    parser.add_argument("--sample-dt-hours", type=float, default=1.0, help="Rail sample interval in hours.")
+    parser.add_argument("--sample-dt-hours", type=float, default=DEFAULT_RAIL_SAMPLE_SECONDS / 3600.0,
+                        help="Rail sample interval in hours (default: 120 seconds).")
     parser.add_argument("--rails-units", choices=sorted(UNIT_SCALE_FROM_KM), default="cm", help="Rail position/velocity units.")
-    parser.add_argument("--rail-interpolation", choices=("linear-v1", "hermite-v1"), default="linear-v1",
-                        help="Explicit physical Rail policy; Hermite writes CDE2TRK2.")
+    parser.add_argument("--rail-interpolation", choices=("linear-v1", "hermite-v1"), default=DEFAULT_RAIL_INTERPOLATION,
+                        help="Physical Rail policy; default Hermite writes CDE2TRK2. Use linear-v1 explicitly for legacy generation.")
     parser.add_argument("--progress", type=int, default=24, help="Print rail progress every N frames; 0 disables periodic progress.")
-    return parser.parse_args()
+    return parser.parse_args(argv)
 
 
 def main() -> None:
