@@ -7,6 +7,7 @@ import hashlib
 import json
 import math
 import multiprocessing as mp
+import os
 import pickle
 import threading
 import time
@@ -149,7 +150,9 @@ class PredictionCache:
         key = rail_identity(snapshot)
         path = Path(snapshot["rail"]["path"]) if key is not None else None
         changed = self.table is not None and (path != self.table.path or
-            self.table._stat_key(path.stat()) != self.table.file_stat)
+            self.table._stat_key(path.stat()) != getattr(self.table, "authority_stat", self.table.file_stat) or
+            (hasattr(self.table, "authority_stat") and
+             self.table._stat_key(os.fstat(self.table._file.fileno())) != self.table.file_stat))
         if key != self.rail_key or changed:
             for branch in self.branches.values():
                 branch.close()
@@ -159,8 +162,8 @@ class PredictionCache:
             self.table = None
             self.rail_key = key
         if key is not None and self.table is None:
-            from cde2.streams.rail_table import RailTable
-            self.table = RailTable(path, expected=json.loads(key[0]))
+            from cde2.streams.rail_cache import prediction_rail
+            self.table = prediction_rail(path, expected=json.loads(key[0]))
         return self.table
 
     def put_prefix(self, key: str, flight: FlightDynamics, source: dict) -> None:

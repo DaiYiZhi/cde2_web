@@ -234,6 +234,22 @@ Operator 使用 `config-v4.wsl.json`，迁移时只读旧 v1–v3 配置。
 实际机动由 streamer 的 IAS15 authority 执行，状态经数据流回传 Dashboard。
 KSP 节点扩展只改草稿，不直接改场景中的实际位置或速度。
 
+### Experimental prediction Rail storage
+
+大尺寸 Windows 卷 Rail 的 Linux 原生只读派生缓存仍是**默认关闭的实验**，
+其恢复主目标通过但非目标冻结护栏未通过，见
+[加载与恢复实验报告](orbital-rail-lifecycle.md)。不自动改变正式 Rail 或 Operator 配置。
+仅 Linux 预测进程环境明确设置 `CDE2_PREDICTION_RAIL_CACHE=1` 时，才对至少
+32 MiB 的 CDE2TRK2 Windows 卷输入尝试缓存；未设置、`0` 或其他值走正式文件直读。
+这是受管 WSL 诊断/运行进程的环境开关，不是新增公共启动入口或自动 Windows 变量转发。
+
+`CDE2_RAIL_CACHE_ROOT` 可指定 Linux 原生绝对目录，缺省从 `CDE2_STATE_ROOT`
+对应 runtime state 发现 `cache/rails`。它是可重建的派生数据，正式 DataRoot
+仍是唯一采用权威；目录必须在源码、shadow、不可变安装及权威 DataRoot 外。
+实现拒绝当前 app/data root 内部、符号链接根及 Windows 卷缓存根。每个权威路径
+只保留一个当前副本；并发创建有界加锁，源替换失效，损坏副本重新完整验证构建。
+验证和 native 映射共用同一打开句柄，不能凭缓存文件名跳过 descriptor/SHA 校验。
+
 ## Recovery principles
 
 - 先运行 root `doctor`，使用它打印的精确修复命令。

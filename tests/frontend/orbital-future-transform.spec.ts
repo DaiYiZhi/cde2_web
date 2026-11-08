@@ -1,0 +1,259 @@
+import { expect, test, type Page } from "../../src/frontend/test-support/playwright";
+
+type Packet = Record<string, any>;
+type Sample = {
+  frame: {
+    fitExtent: number;
+    scale: number;
+    simTime: number;
+    positionsAreFloat32: boolean;
+    futureSegments: Array<{ idx: number; part: number; points: number[] }>;
+    previewBodyIdx: number[];
+    previewBodyPositions: number[];
+    previewBodyVelocities: number[];
+  };
+  snapshot: Packet;
+};
+
+async function openWorker(page: Page) {
+  await page.goto("/static/");
+  await page.evaluate(() => {
+    const worker = new Worker("/static/src/workers/streamStore.worker.ts", { type: "module" });
+    let latestFrame: any;
+    let serial = 0;
+    let failure: Error | undefined;
+    const pending = new Map<string, { resolve: (value: any) => void; reject: (error: Error) => void; timer: number }>();
+    const fail = (error: Error) => {
+      failure = error;
+      for (const entry of pending.values()) {
+        clearTimeout(entry.timer);
+        entry.reject(error);
+      }
+      pending.clear();
+    };
+    worker.onerror = (event) => fail(Error(event.message));
+    worker.onmessage = ({ data }) => {
+      if (data.type === "parse_error") fail(Error(data.error));
+      if (data.type === "viewer_frame") latestFrame = data.frame;
+      if (data.type !== "export_state") return;
+      const entry = pending.get(data.requestId);
+      if (!entry) return;
+      clearTimeout(entry.timer);
+      pending.delete(data.requestId);
+      entry.resolve({
+        frame: {
+          fitExtent: latestFrame.fitExtent,
+          scale: latestFrame.scale,
+          simTime: latestFrame.simTime,
+          positionsAreFloat32: latestFrame.futureSegments.every((segment: any) => segment.points instanceof Float32Array),
+          futureSegments: latestFrame.futureSegments.map((segment: any) => ({
+            idx: segment.idx, part: segment.part, points: Array.from(segment.points),
+          })),
+          previewBodyIdx: latestFrame.previewBodyIdx,
+          previewBodyPositions: Array.from(latestFrame.previewBodyPositions),
+          previewBodyVelocities: Array.from(latestFrame.previewBodyVelocities),
+        },
+        snapshot: data.snapshot,
+      });
+    };
+    const send = (message: any) => {
+      if (message.type !== "test_binary_future") {
+        worker.postMessage(message);
+        return;
+      }
+      const packet = message.packet;
+      const values: number[] = [];
+      const trails = packet.trails.map((trail: any) => {
+        const { points, ...metadata } = trail;
+        const offset = values.length / 4;
+        for (const point of points) values.push(...point);
+        return { ...metadata, offset, count: points.length };
+      });
+      const header = new TextEncoder().encode(JSON.stringify({ ...packet, trails }));
+      const offset = Math.ceil((16 + header.length) / 8) * 8;
+      const buffer = new ArrayBuffer(offset + values.length * 8);
+      const bytes = new Uint8Array(buffer);
+      bytes.set(new TextEncoder().encode("CDE2FT1\0"));
+      const view = new DataView(buffer);
+      view.setUint32(8, header.length, true);
+      view.setUint32(12, offset, true);
+      bytes.set(header, 16);
+      values.forEach((value, index) => view.setFloat64(offset + index * 8, value, true));
+      worker.postMessage({ type: "ingest_binary", buffer }, [buffer]);
+    };
+    (window as any).__futureTransformProbe = {
+      sample(messages: any[]) {
+        if (failure) return Promise.reject(failure);
+        const requestId = `future-transform-${++serial}`;
+        return new Promise((resolve, reject) => {
+          const timer = window.setTimeout(() => {
+            pending.delete(requestId);
+            reject(Error("future transform worker timeout"));
+          }, 5000);
+          pending.set(requestId, { resolve, reject, timer });
+          for (const message of messages) send(message);
+          // export_state is a FIFO barrier after the explicit complete frame.
+          // init/configure may also emit frames, so waiting for any frame is insufficient.
+          worker.postMessage({ type: "request_viewer" });
+          worker.postMessage({ type: "export_state", requestId });
+        });
+      },
+      poisonReceivedGeometry() {
+        for (const segment of latestFrame.futureSegments) segment.points.fill(999);
+      },
+      close() { worker.terminate(); },
+    };
+  });
+}
+
+function ingest(packet: Packet) { return { type: "ingest", text: JSON.stringify(packet) }; }
+function configure(config: Packet) { return { type: "configure", config }; }
+function sample(page: Page, messages: Packet[] = []): Promise<Sample> {
+  return page.evaluate(messages => (window as any).__futureTransformProbe.sample(messages), messages);
+}
+function line(result: Sample, idx: number, part = 0) {
+  const segment = result.frame.futureSegments.find(segment => segment.idx === idx && segment.part === part);
+  expect(segment).toBeDefined();
+  return segment!.points;
+}
+function xs(result: Sample, idx = 0, part = 0) {
+  return line(result, idx, part).filter((_, index) => index % 3 === 0);
+}
+const f32 = (values: number[]) => Array.from(new Float32Array(values));
+const defaultConfig = {
+  viewExtentOverride: 8,
+  viewerIntervalMs: 60_000,
+  tableIntervalMs: 60_000,
+  defaultTrajectory: { futureHorizon: 10, futureSamples: 64 },
+};
+
+test.afterEach(async ({ page }) => {
+  await page.evaluate(() => (window as any).__futureTransformProbe?.close());
+});
+
+for (const encoding of ["json", "binary"] as const) {
+  test(`future reference interpolation preserves FP64 before Float32 transfer (${encoding})`, async ({ page }) => {
+    await openWorker(page);
+    const bodies = [{ idx: 0, id: "ship" }, { idx: 1, id: "ref" }, { idx: 2, id: "wing" }];
+    const future = {
+      type: "future_trails", t0: 0, horizon: 4,
+      trails: [
+        { ...bodies[0], points: [0, 1, 3, 4].map(t => [t, 1e13 + 10 + 5*t, 20 + 2*t, 30 + 4*t]) },
+        { ...bodies[1], points: [0, 2, 4].map(t => [t, 1e13 + 2*t, 5 + t, 7 + 2*t]) },
+        { ...bodies[2], points: [0, 1, 2, 3, 4].map(t => [t, 1e13 + 16 + 5*t, 20 + 2*t, 30 + 4*t]) },
+      ],
+    };
+    const futureMessage = (packet: Packet) => encoding === "json" ? ingest(packet) : { type: "test_binary_future", packet };
+    const initial = await sample(page, [
+      ingest({ type: "init", bodies }),
+      configure({ ...defaultConfig, referenceBodyIdx: 1, focusBodyIdx: 0 }),
+      ingest({ type: "state", t: 0, bodies: [
+        { ...bodies[0], x: 1e13 + 10, y: 20, z: 30 },
+        { ...bodies[1], x: 1e13, y: 5, z: 7 },
+        { ...bodies[2], x: 1e13 + 16, y: 20, z: 30 },
+      ] }),
+      futureMessage(future),
+    ]);
+    // Nonmatching time grids require interpolation. Another body shares queries.
+    // Subtract in FP64 first: the 1e13 origin cancels to these small coordinates.
+    const shipExpected = f32([0, 0, -0, 3, 2, -1, 9, 6, -3, 12, 8, -4]);
+    expect(initial.frame.positionsAreFloat32).toBe(true);
+    expect(line(initial, 0)).toEqual(shipExpected);
+    expect(line(initial, 2)).toEqual(f32([6, 0, -0, 9, 2, -1, 12, 4, -2, 15, 6, -3, 18, 8, -4]));
+    for (const trail of future.trails) {
+      expect(initial.snapshot.futureTrails[String(trail.idx)].points).toEqual(
+        trail.points.map(([t, x, y, z]) => ({ t, x, y, z })),
+      );
+    }
+    await page.evaluate(() => (window as any).__futureTransformProbe.poisonReceivedGeometry());
+    const repeated = await sample(page);
+    expect(line(repeated, 0)).toEqual(shipExpected);
+    expect(repeated.snapshot.futureTrails).toEqual(initial.snapshot.futureTrails);
+    const remapped = structuredClone(future);
+    remapped.trails[1]!.idx = 99; // Resolve reference by body ID when producer indices differ.
+    const seek = await sample(page, [futureMessage(remapped), configure({ seekPreviewTargetTime: 3 })]);
+    expect(seek.frame.futureSegments).toEqual(initial.frame.futureSegments);
+    const shipOffset = seek.frame.previewBodyIdx.indexOf(0) * 3;
+    expect(shipOffset).toBeGreaterThanOrEqual(0);
+    expect(seek.frame.previewBodyPositions.slice(shipOffset, shipOffset + 3)).toEqual([9, 6, -3]);
+    expect(seek.frame.previewBodyVelocities.slice(shipOffset, shipOffset + 3)).toEqual([9, 6, -3]);
+    const replacement = structuredClone(future);
+    replacement.trails[0]!.points.forEach(point => { point[1]! += 2; });
+    const replaced = await sample(page, [futureMessage(replacement)]);
+    // Same identity, times and count, new source positions; the live anchor stays put.
+    expect(xs(replaced)).toEqual([0, 5, 11, 14]);
+    expect(replaced.snapshot.futureTrails["0"].points[1].x).toBe(1e13 + 17);
+  });
+}
+
+test("future transforms refresh with time, live fallback, settings, reconnect and snapshot import", async ({ page }) => {
+  await openWorker(page);
+  const bodies = [{ idx: 0, id: "ship" }, { idx: 1, id: "ref" }];
+  const state = (t: number, shipX: number, refX: number) => ingest({ type: "state", t, bodies: [
+    { ...bodies[0], x: shipX, y: 0, z: 0 }, { ...bodies[1], x: refX, y: 0, z: 0 },
+  ] });
+  const initial = await sample(page, [
+    ingest({ type: "init", bodies }), configure({ ...defaultConfig, referenceBodyIdx: 1 }), state(0, 10, 1),
+    ingest({ type: "future_trails", t0: 0, horizon: 4, trails: [
+      { ...bodies[0], points: [[0, 10, 0, 0], [1, 20, 0, 0], [2, 30, 0, 0], [3, 40, 0, 0], [4, 50, 0, 0]] },
+      { ...bodies[1], points: [[0, 1, 0, 0], [1, 2, 0, 0], [2, 3, 0, 0]] },
+    ] }),
+  ]);
+  expect(xs(initial)).toEqual([9, 18, 27, 39, 49]);
+  const moved = await sample(page, [state(.25, 11, 1.5)]);
+  // Window indices are unchanged. Anchor interpolates ref(.25); uncovered tail uses live ref.
+  expect(xs(moved)).toEqual([9.75, 18, 27, 38.5, 48.5]);
+  expect(xs(await sample(page, [configure({ referenceBodyIdx: null })]))).toEqual([11, 20, 30, 40, 50]);
+  expect(xs(await sample(page, [configure({ referenceBodyIdx: 1, focusBodyIdx: 0 })]))).toEqual([.25, 8.5, 17.5, 29, 39]);
+  expect(xs(await sample(page, [configure({ viewExtentOverride: 16 })]))).toEqual([.125, 4.25, 8.75, 14.5, 19.5]);
+  expect(xs(await sample(page, [configure({ defaultTrajectory: { futureHorizon: 1.5 } })]))).toEqual([.125, 4.25]);
+  expect(xs(await sample(page, [configure({ defaultTrajectory: { futureHorizon: 4, futureSamples: 2 } })]))).toEqual([.125, 4.25, 14.5, 19.5]);
+  const hidden = await sample(page, [configure({ bodyTrajectory: { "0": { futureHorizon: 0 } } })]);
+  expect(hidden.frame.futureSegments.some(segment => segment.idx === 0)).toBe(false);
+  const clipped = await sample(page, [
+    configure({ bodyTrajectory: {}, defaultTrajectory: { futureHorizon: 10, futureSamples: 64 } }),
+    state(2.5, 35, 3.5),
+  ]);
+  expect(xs(clipped)).toEqual([0, 2.5, 7.5]);
+  const fitted = await sample(page, [configure({ viewExtentOverride: null })]);
+  expect(fitted.frame.fitExtent).toBe(31.5);
+  expect(fitted.frame.scale).toBe(8 / 31.5);
+  expect(xs(fitted)).toEqual(f32([0, 40 / 31.5, 120 / 31.5]));
+  const reconnected = await sample(page, [ingest({ type: "init", stream_instance_id: "replacement", bodies })]);
+  expect(reconnected.frame.futureSegments).toEqual([]);
+  expect(reconnected.snapshot.futureTrails).toEqual({});
+  const restored = await sample(page, [{ type: "import_state", snapshot: fitted.snapshot }]);
+  expect(restored.frame.futureSegments).toEqual(fitted.frame.futureSegments);
+  expect(restored.snapshot.futureTrails).toEqual(fitted.snapshot.futureTrails);
+  const cleared = await sample(page, [ingest({ type: "future_trails", trails: [] })]);
+  expect(cleared.frame.futureSegments).toEqual([]);
+});
+
+test("future exact event sides remain separate through repeated frames and moving windows", async ({ page }) => {
+  await openWorker(page);
+  const event = {
+    time_s: 2, kind: "exact-event", continuous: false,
+    left: { ship: [[20, 0, 0], [1, 0, 0]] },
+    right: { ship: [[200, 0, 0], [2, 0, 0]] },
+  };
+  const live = (t: number) => ingest({ type: "state", t, bodies: [{ idx: 0, id: "ship", x: t, y: 0, z: 0 }] });
+  const first = await sample(page, [
+    ingest({ type: "init", bodies: [{ idx: 0, id: "ship" }] }), configure(defaultConfig), live(0),
+    ingest({ type: "future_trails", t0: 0, horizon: 4, trajectory_events: [event],
+      trails: [{ idx: 0, id: "ship", points: [0, 1, 2, 3, 4].map(t => [t, t, 0, 0]) }] }),
+  ]);
+  expect(first.frame.futureSegments).toHaveLength(2);
+  expect(xs(first, 0, 0)).toEqual([0, 1, 20]);
+  expect(xs(first, 0, 1)).toEqual([200, 3, 4]);
+  const repeated = await sample(page);
+  expect(repeated.frame.futureSegments).toEqual(first.frame.futureSegments);
+  expect(repeated.snapshot.futureTrails["0"].events).toEqual([event]);
+  const before = await sample(page, [live(1.5)]);
+  expect(before.frame.futureSegments).toHaveLength(2);
+  expect(xs(before, 0, 0)).toEqual([1.5, 20]);
+  expect(xs(before, 0, 1)).toEqual([200, 3, 4]);
+  const after = await sample(page, [live(2.5)]);
+  expect(after.frame.futureSegments).toHaveLength(1);
+  expect(xs(after)).toEqual([2.5, 3, 4]);
+  expect(after.snapshot.futureTrails["0"].events).toEqual([event]);
+});

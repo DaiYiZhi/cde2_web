@@ -1,0 +1,23 @@
+{
+  "schema": "cde2.long-horizon-preflight-profile.v1",
+  "frozen": "2026-10-28",
+  "scope": "Analytic display characterization and read-only production input preflight; no runtime performance or adoption claim",
+  "horizons_s": [3600, 86400, 2592000, 7776000],
+  "samples": 8192,
+  "orbits": [
+    {"id": "earth-circular-7000km", "radius_m": 7000000, "mu_m3_s2": 398600441800000},
+    {"id": "sun-circular-1au", "radius_m": 149597870700, "mu_m3_s2": 132712440041939400000}
+  ],
+  "view": {
+    "projection": "synthetic face-on orthographic, orbit-centered",
+    "viewport_css_px": [1280, 960],
+    "dpr": 1,
+    "orbit_radius_css_px": [40, 400],
+    "error_target_css_px": 0.5
+  },
+  "off_grid_fractions": [0.21132486540518713, 0.5, 0.7886751345948129],
+  "coverage": {"start_s": 0, "observation_wall_s": 80, "time_scales": [1, 3600]},
+  "limits": {"request_samples": 8192, "output_points": 262144, "request_deadline_wall_s": 30},
+  "mixed_horizon": {"short_horizon_s": 86400, "short_samples": 720, "long_horizon_s": 2592000},
+  "not_measured": ["IAS15 accuracy or work", "actual browser projection/picking", "wire/copy/GPU bytes", "concurrent response latency", "heap/DOM/resource endurance"]
+}

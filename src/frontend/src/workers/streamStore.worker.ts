@@ -777,7 +777,10 @@ function interpolateFuturePoint(left: any, right: any, time: any) {
 }
 
 function futurePointForBodyAt(idx: any, time: any) {
-  const trail = futureTrailForBody(idx);
+  return futurePointForTrailAt(futureTrailForBody(idx), time);
+}
+
+function futurePointForTrailAt(trail: any, time: any): AnyRecord | null {
   const length = futureTrailLength(trail);
   if (length <= 0 || time == null) return null;
   let lo = 0;
@@ -795,17 +798,39 @@ function futurePointForBodyAt(idx: any, time: any) {
   return null;
 }
 
-function referencePointForFuture(point: any) {
-  if (config.referenceBodyIdx == null) return null;
-  return futurePointForBodyAt(config.referenceBodyIdx, point.t) || currentReferencePoint();
-}
+function createFutureFrameTransform() {
+  // This context belongs to one synchronous frame build. Live positions, new
+  // predictions and view settings must all be read again for the next frame.
+  const focus = focusCenterPoint();
+  const currentReference = currentReferencePoint();
+  const hasReference = config.referenceBodyIdx != null;
+  const referenceTrail = hasReference ? futureTrailForBody(config.referenceBodyIdx) : null;
+  const references = new Map<any, AnyRecord | null>();
+  // Independent body grids may have no shared times. Retain at most one
+  // reference-sized grid plus a live anchor, rather than all bodies' queries.
+  const referenceCacheLimit = futureTrailLength(referenceTrail) + 1;
 
-function toFutureReferencePoint(point: any) {
-  return subtractPoint(point, referencePointForFuture(point));
-}
+  function toReference(point: any) {
+    let reference = null;
+    if (hasReference) {
+      // Exact keys only: interpolation tolerance stays in the original lookup.
+      // Cache misses too, but apply the current-frame fallback without rounding.
+      let predicted = references.get(point.t);
+      if (predicted === undefined) {
+        predicted = futurePointForTrailAt(referenceTrail, point.t);
+        if (references.size < referenceCacheLimit) references.set(point.t, predicted);
+      }
+      reference = predicted || currentReference;
+    }
+    return subtractPoint(point, reference);
+  }
 
-function toFutureViewPoint(point: any) {
-  return subtractPoint(toFutureReferencePoint(point), focusCenterPoint());
+  return {
+    focus,
+    toReference,
+    // Keep both FP64 subtractions in this order, before Float32 output storage.
+    toView: (point: any) => subtractPoint(toReference(point), focus),
+  };
 }
 
 function futureLowerBound(trail: any, time: any) {
@@ -893,7 +918,7 @@ function visibleManeuverPoints(idx: any) {
   return out;
 }
 
-function futureMotionVectorForBodyAt(idx: any, time: any) {
+function futureMotionVectorForBodyAt(idx: any, time: any, toFutureViewPoint: (point: any) => AnyRecord) {
   const trail = futureTrailForBody(idx);
   const length = futureTrailLength(trail);
   if (length < 2 || time == null) return null;
@@ -1343,7 +1368,7 @@ function extentOfPoint(extent: any, point: any) {
   return Math.max(extent, Math.abs(point.x), Math.abs(point.y), Math.abs(point.z));
 }
 
-function computeFitExtent() {
+function computeFitExtent(toFutureViewPoint: (point: any) => AnyRecord) {
   if (config.viewExtentOverride != null && config.viewExtentOverride > 0) return config.viewExtentOverride;
   let extent = 1;
   for (const meta of state.bodies) {
@@ -1373,7 +1398,9 @@ function buildLineArray(points: any, transform: any, scale: any) {
 }
 
 function buildViewerFrame() {
-  const fitExtent = computeFitExtent();
+  const futureTransform = createFutureFrameTransform();
+  const toFutureViewPoint = futureTransform.toView;
+  const fitExtent = computeFitExtent(toFutureViewPoint);
   const scale = 8 / Math.max(1.0e-30, fitExtent);
   const count = state.bodies.length;
   const bodyPositions = new Float32Array(count * 3);
@@ -1442,7 +1469,7 @@ function buildViewerFrame() {
       for (let end = 1; end <= futurePoints.length; end++) {
         if (end < futurePoints.length && futurePoints[end].t > futurePoints[end-1].t) continue;
         if (end-first >= 2) {
-          const points = buildLineArray(futurePoints.slice(first, end), (p: any) => toFutureViewPoint(p), scale);
+          const points = buildLineArray(futurePoints.slice(first, end), toFutureViewPoint, scale);
           transfers.push(points.buffer);
           futureSegments.push({ idx: meta.idx, group, part: part++, points });
         }
@@ -1452,7 +1479,7 @@ function buildViewerFrame() {
 
     const maneuverPoints = visibleManeuverPoints(meta.idx);
     if (maneuverPoints.length >= 2) {
-      const points = buildLineArray(maneuverPoints, (maneuverPoint: any) => toFutureViewPoint(maneuverPoint), scale);
+      const points = buildLineArray(maneuverPoints, toFutureViewPoint, scale);
       transfers.push(points.buffer);
       const maneuverTrail = maneuverTrailForBody(meta.idx);
       maneuverSegments.push({ idx: meta.idx, group, kind: maneuverTrail?.kind || "finite_burn_preview", points });
@@ -1468,8 +1495,8 @@ function buildViewerFrame() {
     previewBodyVisuals[i] = bodyVisual(currentBody, meta);
     previewBodyRadii[i] = currentRadius(currentBody, meta, scale);
     writeVec(previewBodyPositions, i * 3, toFutureViewPoint(point), scale);
-    writeVec(previewBodyRelativePositions, i * 3, toFutureReferencePoint(point), scale);
-    const motion = futureMotionVectorForBodyAt(meta.idx, point.t) || relativeVelocityForBody(currentBody || {});
+    writeVec(previewBodyRelativePositions, i * 3, futureTransform.toReference(point), scale);
+    const motion = futureMotionVectorForBodyAt(meta.idx, point.t, toFutureViewPoint) || relativeVelocityForBody(currentBody || {});
     writeVec(previewBodyVelocities, i * 3, motion, scale);
   }
   if (previewCount > 0) {
@@ -1482,7 +1509,7 @@ function buildViewerFrame() {
   }
 
   const frame = {
-    focusOrigin: [focusCenterPoint().x, focusCenterPoint().y, focusCenterPoint().z],
+    focusOrigin: [futureTransform.focus.x, futureTransform.focus.y, futureTransform.focus.z],
     version: state.version,
     simTime: state.simTime,
     authoritativeTime: state.authoritativeTime,

@@ -46,6 +46,7 @@ using socklen_t = int;
 #include <cstdint>
 #include <cstring>
 #include <fstream>
+#include <filesystem>
 #include <iomanip>
 #include <iostream>
 #include <limits>
@@ -241,6 +242,7 @@ struct Options
     uint16_t port = 7777;
     uint16_t control_port = 0;
     string rails_path;
+    string timing_log;
     double physics_dt = 1.0 / 60.0;
     double time_scale = 1.0;
     double duration_seconds = -1.0;
@@ -817,6 +819,18 @@ static RVec3 ToJoltPosition(const RailState &state, const RailState *origin, dou
 
 static int RunRailMode(const Options &options)
 {
+    // Explicit diagnostic only. Keep pacing and physics identical with logging off.
+    ofstream timing_log;
+    if (!options.timing_log.empty())
+    {
+        auto path = filesystem::u8path(options.timing_log);
+        if (filesystem::exists(path))
+            throw runtime_error("Timing log already exists");
+        timing_log.exceptions(ios::failbit | ios::badbit);
+        timing_log.open(path);
+        timing_log << "step,sim_time,begin_monotonic_s,end_monotonic_s,physics_ms,work_ms\n";
+        timing_log << setprecision(17);
+    }
     JoltFoundation foundation;
     PhysicsRuntime runtime(options.threads);
     RailEphemerisProvider rails(options.rails_path);
@@ -862,6 +876,7 @@ static int RunRailMode(const Options &options)
             wall_start = chrono::steady_clock::now();
             pacing_step_count = 0;
         }
+        auto step_begin = timing_log.is_open() ? chrono::steady_clock::now() : chrono::steady_clock::time_point{};
         double scale = timing.time_scale.load();
         vector<RailState> states = rails.Sample(sim_time);
         const RailState *origin = origin_index >= 0 ? &states[(size_t)origin_index] : nullptr;
@@ -874,10 +889,23 @@ static int RunRailMode(const Options &options)
                 body_interface.MoveKinematic(ids[i], position, Quat::sIdentity(), (float)options.physics_dt);
         }
 
+        auto physics_begin = timing_log.is_open() ? chrono::steady_clock::now() : chrono::steady_clock::time_point{};
         runtime.physics.Update((float)options.physics_dt, options.collision_steps, &runtime.temp_allocator, &runtime.job_system);
+        auto physics_end = timing_log.is_open() ? chrono::steady_clock::now() : chrono::steady_clock::time_point{};
 
         ++step_count;
         EmitCollisionBeginEvents(runtime.contact_listener, sim_time, step_count);
+        if (timing_log.is_open())
+        {
+            auto step_end = chrono::steady_clock::now();
+            timing_log << step_count << ',' << sim_time << ','
+                       << chrono::duration<double>(step_begin.time_since_epoch()).count() << ','
+                       << chrono::duration<double>(step_end.time_since_epoch()).count() << ','
+                       << chrono::duration<double, milli>(physics_end - physics_begin).count() << ','
+                       << chrono::duration<double, milli>(step_end - step_begin).count() << '\n';
+            if (step_count % 600 == 0)
+                timing_log.flush();
+        }
         if (step_count % 600 == 0)
             cout << "[JoltConsumer] sim_time=" << sim_time << " steps=" << step_count << endl;
 
@@ -1089,6 +1117,7 @@ static void PrintUsage()
          << "  JoltConsumer.exe --rails data\\rails\\solar_system_de440.trk --physics-dt 0.0166667 --time-scale 3600 --position-scale 1e-11\n"
          << "\nOptions:\n"
          << "  --rails <path>          Run fixed-step rail mode from CDE2TRK1 cache.\n"
+         << "  --timing-log <path>     New CSV file for rail step diagnostics; opt-in.\n"
          << "  --port <port>           Stream mode TCP port.\n"
          << "  --control-port <port>   Optional localhost runtime timing control port.\n"
          << "  --physics-dt <seconds>  Fixed Jolt timestep for rail mode.\n"
@@ -1121,6 +1150,8 @@ static Options ParseArgs(int argc, char **argv)
         }
         else if (arg == "--rails")
             options.rails_path = need_value("--rails");
+        else if (arg == "--timing-log")
+            options.timing_log = need_value("--timing-log");
         else if (arg == "--port")
             options.port = (uint16_t)atoi(need_value("--port"));
         else if (arg == "--control-port")
@@ -1155,6 +1186,8 @@ static Options ParseArgs(int argc, char **argv)
 
     if (options.physics_dt <= 0.0)
         throw runtime_error("--physics-dt must be positive");
+    if (!options.timing_log.empty() && options.rails_path.empty())
+        throw runtime_error("--timing-log requires --rails");
     if (options.time_scale <= 0.0)
         throw runtime_error("--time-scale must be positive");
     return options;
