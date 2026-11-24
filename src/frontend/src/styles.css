@@ -731,6 +731,7 @@ button.primary:hover:not(:disabled) {
   min-width: 0;
   min-height: 0;
   overflow: auto;
+  overflow-anchor: none;
   scrollbar-gutter: stable both-edges;
   overscroll-behavior: contain;
 }
@@ -761,8 +762,8 @@ button.primary:hover:not(:disabled) {
 
 .body-table th,
 .body-table td {
-  height: 28px;
-  max-height: 28px;
+  height: var(--body-row-height);
+  max-height: var(--body-row-height);
   overflow: hidden;
   padding: 4px 6px;
   border-right: 1px solid var(--line-soft);
@@ -772,19 +773,24 @@ button.primary:hover:not(:disabled) {
   white-space: nowrap;
 }
 
+.body-table-spacer td {
+  max-height: none;
+  padding: 0;
+  border: 0;
+}
+
 /* Sticky cells stay opaque so scrolled rows never show through them. */
 .body-table thead th {
   position: sticky;
   z-index: 5;
   top: 0;
-  height: 28px;
   background: var(--cde-table-head);
   color: var(--muted);
   cursor: pointer;
 }
 
 .body-table thead tr:nth-child(2) th {
-  top: 28px;
+  top: var(--body-row-height);
 }
 
 .body-table thead .name-column-header {
@@ -801,7 +807,6 @@ button.primary:hover:not(:disabled) {
 
 .body-group-row th,
 .body-group-row td {
-  height: 27px;
   padding: 0;
   background: var(--cde-table-group);
   text-align: left;
@@ -816,6 +821,7 @@ button.primary:hover:not(:disabled) {
 
 .group-toggle {
   width: 32ch;
+  min-height: 0;
   height: 26px;
   border: 0;
   border-radius: 0;

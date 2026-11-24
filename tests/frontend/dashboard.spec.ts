@@ -381,6 +381,64 @@ test("toolbar and fixed body table do not reflow when telemetry formats change",
   await expect(page.locator(".bodies-panel .panel-header .muted")).toContainText("3/3");
 });
 
+test("the fleet table scrolls through every body and preserves selections across sorting and filtering", async ({ page }) => {
+  await page.setViewportSize({ width: 1440, height: 900 });
+  const mock = await openMockDashboard(page);
+  const ships = Array.from({ length: 1024 }, (_, i) => ({
+    idx: i + 1, id: `Fleet-${String(i + 1).padStart(4, "0")}`, m: 1024 - i, r: 1, group: "ship",
+  }));
+  mock.send({ ...initPacket(false), bodies: [SAMPLE_BODIES[0], ...ships] });
+  const table = page.getByTestId("body-table");
+  const scroll = page.getByTestId("body-table-scroll");
+  const rows = table.locator(".body-row");
+  const shipRows = table.locator("tbody[data-group='ship'] .body-row");
+  const lastShip = table.getByRole("checkbox", { name: "Select trajectory for Fleet-1024", exact: true });
+  await expect(table).toHaveAttribute("aria-rowcount", "1029");
+  await expect(shipRows.first()).toContainText("Fleet-0001");
+  await expect(lastShip).toHaveCount(0);
+  await expect.poll(() => rows.count()).toBeLessThan(40);
+
+  await scroll.evaluate((el) => { el.scrollTop = el.scrollHeight; });
+  await expect(lastShip).toBeInViewport();
+  await expect(shipRows.last()).toHaveAttribute("aria-rowindex", "1029");
+  await lastShip.check();
+  await shipRows.last().click({ button: "right" });
+  await page.getByRole("button", { name: "聚焦视角" }).click();
+  await expect(shipRows.last()).toHaveClass(/is-focused/);
+
+  const filter = page.getByPlaceholder("Filter bodies");
+  await filter.fill("Fleet-0512");
+  await expect(rows).toHaveCount(1);
+  await expect(rows).toContainText("Fleet-0512");
+  await expect(table).toHaveAttribute("aria-rowcount", "4");
+  await filter.fill("");
+  await expect(shipRows.first()).toContainText("Fleet-0001");
+  const mass = table.getByRole("columnheader", { name: "Mass", exact: true });
+  await mass.click();
+  await expect(shipRows.first()).toContainText("Fleet-1024");
+  await expect(lastShip).toBeChecked();
+  await expect(shipRows.first()).toHaveClass(/is-focused/);
+  mock.send({ type: "state", t: 1, bodies: [{ ...ships[511], m: 0.5, x: 1, y: 0, z: 0 }] });
+  await expect(shipRows.first()).toContainText("Fleet-0512");
+  await expect(lastShip).toBeChecked();
+
+  const toggle = table.locator("tbody[data-group='ship'] .group-toggle");
+  await toggle.click();
+  await expect(table).toHaveAttribute("aria-rowcount", "5");
+  await expect(shipRows).toHaveCount(0);
+  await toggle.click();
+  await expect(lastShip).toBeChecked();
+
+  // The tablet drawer remounts the table with a different scroll viewport.
+  await page.setViewportSize({ width: 1023, height: 768 });
+  await page.getByRole("button", { name: "Data", exact: true }).click();
+  await expect(lastShip).toBeChecked();
+  await scroll.scrollIntoViewIfNeeded();
+  await expect.poll(() => rows.count()).toBeLessThan(45);
+  await scroll.evaluate((el) => { el.scrollTop = el.scrollHeight; });
+  await expect(table.getByRole("checkbox", { name: "Select trajectory for Fleet-0001", exact: true })).toBeInViewport();
+});
+
 test("a viewer frame is applied once and tablet drawers suspend Orbit controls", async ({ page }, testInfo) => {
   await page.setViewportSize({ width: 1440, height: 900 });
   const mock = await seedDashboard(page);

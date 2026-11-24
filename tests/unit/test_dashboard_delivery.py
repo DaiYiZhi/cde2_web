@@ -70,6 +70,68 @@ def test_binary_future_crosses_real_tcp_grouping_and_websocket_before_following_
     asyncio.run(run())
 
 
+@pytest.mark.parametrize('mode,window', [('display', 60), ('display', 0), ('reliable', 60), (None, 60)])
+def test_tcp_backlog_only_replaces_opted_in_telemetry_between_barriers(mode, window, monkeypatch):
+    from cde2.dashboard import feed
+
+    # Hold the drain deadline fixed so this checks the wire order, independent of CPU load.
+    monkeypatch.setattr(feed, '_DISPLAY_DRAIN_SECONDS', window)
+    baseline = {'type': 'create_bodies', 'metadata_revision': 1, 'bodies': []}
+    if mode:
+        baseline['tcp_delivery'] = mode
+    def state(t, **extra):
+        return {'type': 'snapshot', 'time': t, 'metadata_revision': 1, 'bodies': [], **extra}
+    def status(t):
+        return {'type': 'maneuver_state', 't': t}
+    event = {'type': 'maneuver_event', 't': 7}
+    binary = b'prediction'
+    packets = [baseline, state(1), status(1), state(2), status(2), state(3),
+               state(4, sample_kind=2), state(5, trajectory_events=[{'time_s': 5}]),
+               state(6), event, state(8), binary, state(9),
+               {'type': 'runtime_seek', 't': 10}, state(11), state(12, metadata_revision=2)]
+    writer, reader = socket.socketpair()
+    with writer, reader:
+        writer.sendall(b''.join(binary_envelope(p) if isinstance(p, bytes)
+                                else json.dumps(p).encode() + b'\n' for p in packets))
+        writer.shutdown(socket.SHUT_WR)
+        seen = []
+        with pytest.raises(ValueError, match='baseline'):
+            _read_jsonl_socket(reader, seen.append)
+    assert [p['type'] for p in seen[:2]] == ['init', 'stream_delivery']
+    emitted = [(p['type'], p['t']) if isinstance(p, dict) else p for p in seen[2:]]
+    expected = ([('maneuver_state', 2), ('state', 3)] if mode == 'display' and window else
+                [('state', 1), ('maneuver_state', 1), ('state', 2), ('maneuver_state', 2), ('state', 3)])
+    assert emitted == expected + [('state', 4), ('state', 5), ('state', 6), ('maneuver_event', 7),
+                                  ('state', 8), binary, ('state', 9), ('runtime_seek', 10), ('state', 11)]
+
+
+def test_display_reader_flushes_when_idle_and_before_incomplete_binary_payload():
+    async def run():
+        seen = asyncio.Queue()
+        loop = asyncio.get_running_loop()
+        writer, reader = socket.socketpair()
+        with writer, reader:
+            task = asyncio.create_task(asyncio.to_thread(
+                _read_jsonl_socket, reader, lambda p: loop.call_soon_threadsafe(seen.put_nowait, p)))
+            async def receive():
+                return await asyncio.wait_for(seen.get(), 3)
+            try:
+                writer.sendall(b'{"type":"create_bodies","metadata_revision":1,"tcp_delivery":"display"}\n'
+                               b'{"type":"snapshot","metadata_revision":1,"time":1}\n')
+                assert (await receive())['type'] == 'init'
+                assert (await receive())['type'] == 'stream_delivery'
+                assert (await receive())['t'] == 1
+                frame = binary_envelope(b'prediction')
+                writer.sendall(b'{"type":"snapshot","metadata_revision":1,"time":2}\n' + frame[:-2])
+                assert (await receive())['t'] == 2
+                writer.sendall(frame[-2:])
+                assert await receive() == b'prediction'
+            finally:
+                writer.shutdown(socket.SHUT_WR)
+                await asyncio.wait_for(task, 3)
+    asyncio.run(run())
+
+
 def test_slow_browser_has_one_sender_and_does_not_block_other_browsers():
     async def run():
         async with dashboard() as (server, session, url):

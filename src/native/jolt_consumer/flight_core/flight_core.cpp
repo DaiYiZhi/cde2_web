@@ -197,7 +197,7 @@ void detailed_forces(reb_simulation* sim) noexcept {
                 double dx=s[0]-p.x, dy=s[1]-p.y, dz=s[2]-p.z;
                 double r2=dx*dx+dy*dy+dz*dz+rail.eps2;
                 if (r2<=0) continue;
-                double inv=std::pow(r2, -.5);
+                double inv = 1.0 / std::sqrt(r2);
                 double factor=rail.g*rail.masses[i]*inv*inv*inv;
                 ax+=dx*factor; ay+=dy*factor; az+=dz*factor;
             }
@@ -231,7 +231,7 @@ void forces(reb_simulation* sim) noexcept {
                 double dx=s[0]-p.x, dy=s[1]-p.y, dz=s[2]-p.z;
                 double r2=dx*dx+dy*dy+dz*dz+rail.eps2;
                 if (r2<=0) continue;
-                double inv=std::pow(r2, -.5);
+                double inv = 1.0 / std::sqrt(r2);
                 double factor=rail.g*rail.masses[i]*inv*inv*inv;
                 ax+=dx*factor; ay+=dy*factor; az+=dz*factor;
             }

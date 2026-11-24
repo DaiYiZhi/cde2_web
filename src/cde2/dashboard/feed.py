@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import select
 import socket
 import threading
 import time
@@ -10,6 +11,9 @@ from pathlib import Path
 from typing import Any, Callable
 
 from cde2.runtime.future_wire import binary_payload_length
+
+
+_DISPLAY_DRAIN_SECONDS = 0.008
 
 
 class StreamCommandChannel:
@@ -281,12 +285,29 @@ def _read_jsonl_socket(sock: socket.socket, broadcast: Callable[[dict | bytes], 
     buf = bytearray()
     metadata_revision = None
     announced = False
+    display = False
+    pending: dict[str, dict] = {}
+    deadline = 0.0
+
+    def flush():
+        for packet in pending.values():
+            dispatch_packet(packet, broadcast)
+        pending.clear()
+
     while True:
-        data = sock.recv(65536)
+        if pending and (time.monotonic() >= deadline or not select.select([sock], [], [], 0)[0]):
+            flush()
+        try:
+            data = sock.recv(65536)
+        except OSError:
+            flush()
+            raise
         if not data:
+            flush()
             break
         buf.extend(data)
         if len(buf) > 16*1024*1024:
+            flush()
             raise ValueError("Stream frame exceeds delivery budget")
         while True:
             newline = buf.find(b"\n")
@@ -296,6 +317,7 @@ def _read_jsonl_socket(sock: socket.socket, broadcast: Callable[[dict | bytes], 
             del buf[:newline + 1]
             payload_size = binary_payload_length(line)
             if payload_size is not None:
+                flush()
                 if not 0 <= payload_size <= 16*1024*1024:
                     raise ValueError("Binary frame exceeds delivery budget")
                 initial = bytes(buf[:payload_size])
@@ -314,10 +336,24 @@ def _read_jsonl_socket(sock: socket.socket, broadcast: Callable[[dict | bytes], 
             packet = parse_jsonl_line(text)
             if packet is None:
                 continue
-            if packet.get("type") == "create_bodies":
-                metadata_revision = packet.get("metadata_revision")
-            elif packet.get("type") == "snapshot" and packet.get("metadata_revision") != metadata_revision:
+            kind = packet.get("type")
+            if kind == "snapshot" and packet.get("metadata_revision") != metadata_revision:
+                flush()
                 raise ValueError("Telemetry metadata baseline is missing")
+            if (display and kind in ("snapshot", "maneuver_state")
+                    and not packet.get("trajectory_events") and packet.get("sample_kind") != 2):
+                if not pending:
+                    deadline = time.monotonic() + _DISPLAY_DRAIN_SECONDS
+                # Reinsertion keeps the relative wire order of the surviving packets.
+                pending.pop(kind, None)
+                pending[kind] = packet
+                if time.monotonic() >= deadline:
+                    flush()
+                continue
+            flush()
+            if kind == "create_bodies":
+                metadata_revision = packet.get("metadata_revision")
+                display = metadata_revision is not None and packet.get("tcp_delivery") == "display"
             dispatch_packet(packet, broadcast)
             if packet.get("type") == "create_bodies" and not announced:
                 # The first baseline of a connection is the reconnect cut;

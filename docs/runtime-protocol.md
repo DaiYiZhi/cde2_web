@@ -181,6 +181,16 @@ the `create_bodies` it depends on, and the Dashboard rejects a snapshot whose
 baseline it has not received. The Binary Jolt chain does not use this sink and
 never applies display coalescing.
 
+A display TCP writer marks its `create_bodies` baseline with
+`tcp_delivery: "display"`. For that revision, the Dashboard reader checks for
+already-readable data before converting, deriving fields and encoding for the
+browser. It keeps the latest ordinary snapshot and maneuver status in wire
+order, flushing when the socket has no more data ready or after an 8 ms drain
+window. Exact-event samples, topology changes, predictions, binary frames and
+control messages flush pending telemetry before delivery. Streams without the
+marker and file replay retain per-packet processing. Velocity-derived display
+acceleration uses the interval between delivered states.
+
 The Dashboard feed bounds a JSONL line or binary payload to 16 MiB. It emits
 `{"type": "stream_delivery", "connected": true, "stream_instance_id": ...}`
 after the first baseline of each streamer connection and `connected: false`

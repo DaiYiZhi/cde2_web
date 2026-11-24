@@ -4,26 +4,29 @@
       <span>Bodies</span>
       <span class="muted">{{ filteredBodyCount }}/{{ stream.catalog.length }} · right-click for actions</span>
     </div>
-    <div class="body-table-scroll" data-testid="body-table-scroll" @scroll="closeContextMenu">
-      <table class="body-table" data-testid="body-table">
+    <div ref="scroller" class="body-table-scroll" data-testid="body-table-scroll" @scroll.passive="handleScroll">
+      <table class="body-table" data-testid="body-table" :aria-rowcount="rowCount + 2" :style="{ '--body-row-height': rowHeight + 'px' }">
         <colgroup>
           <col class="name-column">
           <col v-for="column in columns" :key="column.key" :class="column.width === 'wide' ? 'wide-column' : 'number-column'">
         </colgroup>
         <thead>
-          <tr>
+          <tr aria-rowindex="1">
             <th class="name-column-header" rowspan="2" scope="col">Name</th>
             <th v-for="header in headerGroups" :key="header.key" :colspan="header.count" class="column-group" scope="colgroup">{{ header.label }}</th>
           </tr>
-          <tr>
+          <tr aria-rowindex="2">
             <th v-for="column in columns" :key="column.key" scope="col" :aria-sort="ariaSort(column.key)" @click="setSort(column.key)">
               {{ columnLabel(column) }}
               <span v-if="workspace.sortColumn === column.key" aria-hidden="true">{{ workspace.sortAscending ? "▲" : "▼" }}</span>
             </th>
           </tr>
         </thead>
-        <tbody v-for="group in visibleGroups" :key="group.key" :data-group="group.key">
-          <tr class="body-group-row">
+        <tbody v-if="rowWindow.start" class="body-table-spacer" aria-hidden="true">
+          <tr><td :colspan="columns.length + 1" :style="{ height: rowWindow.start * rowHeight + 'px' }"></td></tr>
+        </tbody>
+        <tbody v-for="{ group, header, firstMember, members } in windowGroups" :key="group.key" :data-group="group.key" :aria-label="group.label">
+          <tr v-if="header >= rowWindow.start" class="body-group-row" :aria-rowindex="header + 3">
             <th class="body-group-label" scope="rowgroup">
               <button type="button" class="group-toggle" :aria-expanded="!isCollapsed(group.key)" @click="toggleGroup(group.key)">
                 <span class="group-arrow" aria-hidden="true">{{ isCollapsed(group.key) ? "▶" : "▼" }}</span>
@@ -34,9 +37,10 @@
             <td class="body-group-filler" :colspan="columns.length" aria-hidden="true"></td>
           </tr>
           <tr
-            v-for="meta in isCollapsed(group.key) ? [] : group.members"
+            v-for="(meta, index) in members"
             :key="meta.idx"
             class="body-row"
+            :aria-rowindex="firstMember + index + 3"
             :class="{ 'is-focused': sameBodyIndex(meta.idx, workspace.focusBodyIdx), 'is-reference': sameBodyIndex(meta.idx, workspace.referenceBodyIdx) }"
             @contextmenu.prevent="openContextMenu($event, meta)"
           >
@@ -53,6 +57,9 @@
             </td>
             <td v-for="column in columns" :key="column.key" :title="cellText(column, meta)">{{ cellText(column, meta) }}</td>
           </tr>
+        </tbody>
+        <tbody v-if="rowWindow.end < rowCount" class="body-table-spacer" aria-hidden="true">
+          <tr><td :colspan="columns.length + 1" :style="{ height: (rowCount - rowWindow.end) * rowHeight + 'px' }"></td></tr>
         </tbody>
       </table>
     </div>
@@ -127,6 +134,12 @@ const emit = defineEmits<{ (event: "overlay-change", active: boolean): void }>()
 const stream = useStreamStore();
 const workspace = useWorkspaceStore();
 const runtime = useRuntimeStore();
+const scroller = ref<HTMLDivElement | null>(null);
+const rowHeight = 28;
+const overscanRows = 5;
+const scrollRow = ref(0);
+const viewportRows = ref(0);
+let viewportObserver: ResizeObserver | undefined;
 const visualDialog = ref<HTMLDialogElement | null>(null);
 const visualDraft = ref<VisualMetadata | null>(null);
 const eulerKeys: EulerKey[] = ["yaw", "pitch", "roll"];
@@ -191,6 +204,34 @@ const visibleGroups = computed<BodyGroup[]>(() => {
   })).filter((group) => group.members.length > 0);
 });
 const filteredBodyCount = computed(() => visibleGroups.value.reduce((sum, group) => sum + group.members.length, 0));
+// The two sticky column headers precede these logical rows. Group headers occupy one row each.
+const groupRanges = computed(() => {
+  let end = 0;
+  return visibleGroups.value.map((group) => {
+    const header = end;
+    end += 1 + (isCollapsed(group.key) ? 0 : group.members.length);
+    return { group, header, end };
+  });
+});
+const rowCount = computed(() => groupRanges.value.at(-1)?.end ?? 0);
+const rowWindow = computed(() => {
+  const size = viewportRows.value + 2 * overscanRows;
+  const start = Math.max(0, Math.min(scrollRow.value - overscanRows, rowCount.value - size));
+  return { start, end: Math.min(rowCount.value, start + size) };
+});
+const windowGroups = computed(() => {
+  const { start, end } = rowWindow.value;
+  const groups = [];
+  for (const range of groupRanges.value) {
+    if (range.header >= end) break;
+    if (range.end <= start) continue;
+    const membersStart = range.header + 1;
+    const firstMember = Math.max(start, membersStart);
+    const members = range.group.members.slice(firstMember - membersStart, Math.min(end, range.end) - membersStart);
+    groups.push({ group: range.group, header: range.header, firstMember, members });
+  }
+  return groups;
+});
 const contextBody = computed(() => stream.catalog.find((body) => sameBodyIndex(body.idx, contextMenu.idx)) || null);
 const contextReferenceOptions = computed(() => stream.catalog.filter((body) => !sameBodyIndex(body.idx, contextMenu.idx)));
 const contextDisplayFrame = computed(() => {
@@ -335,6 +376,11 @@ function closeContextMenu(): void {
   contextMenu.open = false;
 }
 
+function handleScroll(): void {
+  scrollRow.value = Math.floor((scroller.value?.scrollTop ?? 0) / rowHeight);
+  closeContextMenu();
+}
+
 function focusContextBody(): void {
   workspace.setFocus(contextMenu.idx);
   closeContextMenu();
@@ -419,10 +465,19 @@ function handleEscape(event: KeyboardEvent): void {
 }
 
 onMounted(() => {
+  const viewport = scroller.value!;
+  const measure = () => {
+    viewportRows.value = Math.ceil(viewport.clientHeight / rowHeight);
+    scrollRow.value = Math.floor(viewport.scrollTop / rowHeight);
+  };
+  measure();
+  viewportObserver = new ResizeObserver(measure);
+  viewportObserver.observe(viewport);
   document.addEventListener("click", closeContextMenu);
   document.addEventListener("keydown", handleEscape);
 });
 onBeforeUnmount(() => {
+  viewportObserver?.disconnect();
   document.removeEventListener("click", closeContextMenu);
   document.removeEventListener("keydown", handleEscape);
   emit("overlay-change", false);

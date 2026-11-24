@@ -163,6 +163,8 @@ class TCPSink(AbstractContextManager):
         self._signal()
 
     def write(self, packet):
+        if self.display and isinstance(packet, dict) and packet.get("type") == "create_bodies":
+            packet = {**packet, "tcp_delivery": "display"}
         self._enqueue(packet)
 
     def write_future(self, packet, args):
