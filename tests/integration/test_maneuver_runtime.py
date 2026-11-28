@@ -137,6 +137,9 @@ def test_display_reconnect_continues_physics_and_recovers_lost_command_result(tm
         if backend in ("rails", "hermite"):
             send("add_body", body_id="ship", group="ship", x=7000000, vy=7546.053)
             receive(lambda p: p["type"] == "create_bodies" and "ship" in p["maneuver_capabilities"]["target_ids"])
+        send("maneuver.status", request_id="subscribe-status", state_protocol="cde2.maneuver-state-delta.v1")
+        subscribed = receive(lambda p: p["type"] == "maneuver_state" and "state_revision" in p)
+        assert subscribed["stream_instance_id"] == instance
         send("maneuver.abort", request_id="lost-response", body_id="ship", stream_instance_id=instance)
         original = receive(lambda p: p.get("request_id") == "lost-response")
         # The browser is assumed to have lost this response; only a query, never
@@ -158,6 +161,12 @@ def test_display_reconnect_continues_physics_and_recovers_lost_command_result(tm
         assert baseline["stream_instance_id"] == instance and "event_sequence" in baseline
         first = receive(lambda p: p["type"] == "snapshot")
         assert first["time"] >= before and first["metadata_revision"] == baseline["metadata_revision"]
+        recovered = receive(lambda p: p["type"] == "maneuver_state")
+        assert "state_revision" not in recovered
+        assert [c["body_id"] for c in recovered["crafts"]] == [c["body_id"] for c in subscribed["crafts"]]
+        send("maneuver.status", request_id="subscribe-again", state_protocol="cde2.maneuver-state-delta.v1")
+        renewed = receive(lambda p: p["type"] == "maneuver_state" and "state_revision" in p)
+        assert renewed["state_revision"] > subscribed["state_revision"]
         # Integration continues past the disconnect at 1x realtime.
         after = receive(lambda p: p["type"] == "snapshot" and p["time"] >= before+.3)
         assert after["metadata_revision"] == baseline["metadata_revision"]

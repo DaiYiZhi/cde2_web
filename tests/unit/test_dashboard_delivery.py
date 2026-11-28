@@ -43,6 +43,45 @@ async def receive_until(ws, predicate):
                 return packet
 
 
+def test_sparse_status_mixed_clients_late_join_and_disconnect():
+    from cde2.maneuvers.state_stream import STATE_PROTOCOL
+
+    async def run():
+        async with dashboard() as (server, session, url):
+            async with session.ws_connect(url) as modern, session.ws_connect(url) as legacy:
+                baseline = {"type": "maneuver_state", "stream_instance_id": "s", "state_revision": 1,
+                            "event_sequence": 0, "context_revision": 1, "time_s": 1,
+                            "crafts": [{"body_id": "a", "fuel_mass_kg": 100}, {"body_id": "b", "fuel_mass_kg": 90}]}
+                server.broadcast(baseline)
+                assert await modern.receive_json() == await legacy.receive_json() == baseline
+                await modern.send_json({"type": "command", "command": "maneuver.status", "state_protocol": STATE_PROTOCOL})
+                await receive_until(modern, lambda p: p["type"] == "command_ack")
+                delta = {**baseline, "type": "maneuver_state_delta", "schema": STATE_PROTOCOL, "base_state_revision": 1,
+                         "state_revision": 2, "time_s": 2,
+                         "crafts": [{"body_id": "b", "status": "running", "fuel_mass_kg": 88}]}
+                server.broadcast(delta)
+                assert await modern.receive_json() == delta
+                full = await legacy.receive_json()
+                assert full == {**baseline, "state_revision": 2, "time_s": 2,
+                                "crafts": [baseline["crafts"][0], delta["crafts"][0]]}
+                position = {"type": "state", "t": 2.5, "authoritative_time_s": 3}
+                server.broadcast(position)
+                assert await modern.receive_json() == await legacy.receive_json() == position
+                async with session.ws_connect(url) as late:
+                    assert await late.receive_json() == position
+                    assert await late.receive_json() == full
+                    next_delta = {**delta, "base_state_revision": 2, "state_revision": 3, "time_s": 3,
+                                  "crafts": [{**delta["crafts"][0], "fuel_mass_kg": 86}]}
+                    server.broadcast(next_delta)
+                    assert await modern.receive_json() == next_delta
+                    assert await legacy.receive_json() == await late.receive_json() == {
+                        **full, "state_revision": 3, "time_s": 3, "crafts": [full["crafts"][0], next_delta["crafts"][0]]}
+                server.broadcast({"type": "stream_delivery", "connected": False})
+                with pytest.raises(ValueError, match="baseline"):
+                    server.broadcast(delta)
+    asyncio.run(run())
+
+
 def test_binary_future_crosses_real_tcp_grouping_and_websocket_before_following_state():
     async def run():
         async with dashboard() as (server, session, url):

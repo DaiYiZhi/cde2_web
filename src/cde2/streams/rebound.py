@@ -21,6 +21,7 @@ from contextlib import AbstractContextManager
 from pathlib import Path
 from typing import Any, Iterable, Sequence
 
+from cde2.maneuvers.state_stream import ManeuverStateStream
 from cde2.runtime.future_wire import (
     binary_envelope,
     encode_future_trails_arrays,
@@ -1030,10 +1031,11 @@ def run(args: argparse.Namespace) -> None:
     trajectory_schedule = TrajectorySchedule(float(sim.t))
 
     with make_sink(args) as sink:
+        status_stream = ManeuverStateStream(maneuver_service, sink)
         if isinstance(sink, TCPSink):
             sink.set_baseline(lambda: [
                 {**create_packet(sim, args), **maneuver_service.capabilities()},
-                snapshot_packet(sim, args), maneuver_service.state_packet(), timing.snapshot().packet(ok=True)])
+                snapshot_packet(sim, args), status_stream.reconnect_state(), timing.snapshot().packet(ok=True)])
         def apply_timing_status(packet: dict[str, Any]) -> bool:
             sink.write(packet)
             if not packet.get("ok"):
@@ -1079,6 +1081,7 @@ def run(args: argparse.Namespace) -> None:
             )
             sink.write(snapshot_packet(sim, args))
             sink.write(packet)
+            status_stream.baseline_after_cut()
             pacer.reset(float(sim.t), timing_snapshot)
             trajectory_schedule = TrajectorySchedule(float(sim.t))
             return packet, True
@@ -1117,7 +1120,7 @@ def run(args: argparse.Namespace) -> None:
                     else:
                         response = maneuver_service.handle(command, float(sim.t))
                         if response is not None:
-                            sink.write(response)
+                            status_stream.write_result(command, response, from_peer=responder is None)
                             settings_changed = settings_changed or (response.get("ok") and command.get("command") in {"maneuver.commit", "maneuver.update", "maneuver.abort"})
                             if response.get("ok") and command.get("command") in {"maneuver.commit", "maneuver.update", "maneuver.abort"}:
                                 sink.write(snapshot_packet(sim, args))
@@ -1129,8 +1132,8 @@ def run(args: argparse.Namespace) -> None:
 
         apply_timing_status(timing_snapshot.packet(ok=True))
         # 初始握手：先声明刚体属性，再发送初始状态
-        sink.write({**create_packet(sim, args), **maneuver_service.capabilities()})
-        sink.write(maneuver_service.state_packet())
+        status_stream.write_topology(create_packet(sim, args))
+        status_stream.publish()
         sink.write(snapshot_packet(sim, args))
         future_worker = FutureTrailWorker() if args.future_horizon > 0.0 else None
 
@@ -1175,12 +1178,12 @@ def run(args: argparse.Namespace) -> None:
                     future_every = effective_future_every(args, args.dt_out)
                     next_future_t = float(sim.t)
                     if topology_changed:
-                        sink.write({**create_packet(sim, args), **maneuver_service.capabilities()})
+                        status_stream.write_topology(create_packet(sim, args))
                         sink.write(snapshot_packet(sim, args))
                     if future_worker is not None and future_worker.request(sim, args):
                         next_future_t = float(sim.t) + future_every
                 if visual_changed and not topology_changed:
-                    sink.write({**create_packet(sim, args), **maneuver_service.capabilities()})
+                    status_stream.write_topology(create_packet(sim, args))
                     sink.write(snapshot_packet(sim, args))
 
                 timing_snapshot = timing.snapshot()
@@ -1218,7 +1221,7 @@ def run(args: argparse.Namespace) -> None:
                 else:
                     target_t = min(float(sim.t) + timing_snapshot.dt_out, args.t_end)
                     sim.integrate(target_t)
-                sink.write(maneuver_service.state_packet())
+                status_stream.publish()
                 if not dense_display:
                     sink.write(snapshot_packet(sim, args))
                 timing_changed = drain_control_statuses()
@@ -1236,12 +1239,12 @@ def run(args: argparse.Namespace) -> None:
                     future_every = effective_future_every(args, args.dt_out)
                     next_future_t = float(sim.t)
                     if topology_changed:
-                        sink.write({**create_packet(sim, args), **maneuver_service.capabilities()})
+                        status_stream.write_topology(create_packet(sim, args))
                         sink.write(snapshot_packet(sim, args))
                     if future_worker is not None and future_worker.request(sim, args):
                         next_future_t = float(sim.t) + future_every
                 if visual_changed and not topology_changed:
-                    sink.write({**create_packet(sim, args), **maneuver_service.capabilities()})
+                    status_stream.write_topology(create_packet(sim, args))
                     sink.write(snapshot_packet(sim, args))
                 if future_worker is not None:
                     packet = future_worker.pop_ready()

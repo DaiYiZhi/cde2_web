@@ -946,6 +946,37 @@ test("native authoritative revision survives repeated older init metadata", asyn
   await expect.poll(() => mock.commands.some((c) => c.command === "maneuver.abort")).toBe(true);
 });
 
+test("maneuver status deltas preserve untouched craft and recover a missing revision", async ({ page }) => {
+  const mock = await seedDashboard(page);
+  await prepareNativeDraft(page, mock);
+  const panel = page.locator(".maneuver-panel");
+  const id = SAMPLE_BODIES[1].id;
+  const row = { body_id: id, dry_mass_kg: 850, fuel_mass_kg: 99, thrust_n: 0, status: "idle", plan: null };
+  const state = { type: "maneuver_state", stream_instance_id: "native-1", context_revision: 0,
+    state_revision: 10, time_s: 20, crafts: [{ ...row, body_id: "other" }, row] };
+  const runtimeTime = () => page.evaluate(async () => {
+    const path = "/static/src/stores/maneuvers.ts";
+    return (await import(path)).useManeuversStore().runtimeTime;
+  });
+  mock.send(statePacket(22));
+  await expect.poll(runtimeTime).toBe(22);
+  mock.send(state);
+  await expect(panel).toContainText(/燃料 99(?:\.0+)? kg/);
+  expect(await runtimeTime()).toBe(22);
+  const delta = { ...state, type: "maneuver_state_delta", schema: "cde2.maneuver-state-delta.v1",
+    base_state_revision: 10, state_revision: 11, crafts: [{ ...row, body_id: "other", fuel_mass_kg: 4 }] };
+  mock.send(delta);
+  mock.send({ ...delta, base_state_revision: 11, state_revision: 12, crafts: [{ ...row, fuel_mass_kg: 97 }] });
+  await expect(panel).toContainText(/燃料 97(?:\.0+)? kg/);
+  const subscriptions = () => mock.commands.filter(c => c.command === "maneuver.status" && c.state_protocol === delta.schema).length;
+  const requests = subscriptions();
+  mock.send({ ...delta, base_state_revision: 13, state_revision: 14, crafts: [{ ...row, fuel_mass_kg: 1 }] });
+  await expect.poll(subscriptions).toBe(requests + 1);
+  await expect(panel).toContainText(/燃料 97(?:\.0+)? kg/);
+  mock.send({ ...state, state_revision: 15, crafts: [{ ...row, fuel_mass_kg: 94 }] });
+  await expect(panel).toContainText(/燃料 94(?:\.0+)? kg/);
+});
+
 test("the full-screen scene takes pointer input only where no panel covers it", async ({ page }) => {
   await page.setViewportSize({ width: 1440, height: 900 });
   await seedDashboard(page);

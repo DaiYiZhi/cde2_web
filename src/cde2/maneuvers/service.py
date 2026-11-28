@@ -41,6 +41,7 @@ class ManeuverService:
         self.now = 0.0
         self.outbox: list[dict] = []
         self.event_sequence = 0
+        self.event_state_update: Callable[[], dict | None] | None = None
         # One wire delivery at a time: (chunk generator, command, context).
         self.delivery: tuple[Any, dict, int] | None = None
 
@@ -441,11 +442,14 @@ class ManeuverService:
                 self.event_sequence += 1
                 result.append({"type": "maneuver_event", "stream_instance_id": self.instance_id,
                                "event_sequence": self.event_sequence, **event})
+            state = self.event_state_update() if self.event_state_update else self.state_packet()
             flight.events.clear()
-            result.append(self.state_packet())
+            if state is not None:
+                result.append(state)
         return result
 
     def close(self, *, wait: bool = False) -> None:
+        self.event_state_update = None
         self.delivery = None
         self.waiting_reference = None
         self.waiting_preview = None

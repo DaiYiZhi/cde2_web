@@ -17,6 +17,7 @@ from contextlib import AbstractContextManager
 from pathlib import Path
 from typing import Any, Sequence
 
+from cde2.maneuvers.state_stream import ManeuverStateStream
 from cde2.maneuvers.service import ManeuverService
 from cde2.maneuvers.future import ManeuverFuture
 from cde2.streams.native_maneuvers import attach_rail_flight, rail_snapshot
@@ -1388,6 +1389,7 @@ def run(args: argparse.Namespace) -> None:
         args._maneuver_service = maneuver_service
         dynamic_runtime = RailDrivenReboundRuntime(table, args, dynamic_bodies, 0.0) if dynamic_backend(args) == "rebound" else None
         with make_sink(args) as sink:
+            status_stream = ManeuverStateStream(maneuver_service, sink)
             def authority_snapshot():
                 flight = args._maneuver_flight
                 at = float(flight.sim.t) if flight is not None else t
@@ -1401,7 +1403,7 @@ def run(args: argparse.Namespace) -> None:
                 sink.set_baseline(lambda: [
                     {**create_packet(table, args, dynamic_bodies), **maneuver_service.capabilities()},
                     authority_snapshot(),
-                    maneuver_service.state_packet(), timing.snapshot().packet(ok=True)])
+                    status_stream.reconnect_state(), timing.snapshot().packet(ok=True)])
             def apply_timing_status(packet: dict[str, Any]) -> bool:
                 nonlocal dt_out
                 sink.write(packet)
@@ -1454,6 +1456,7 @@ def run(args: argparse.Namespace) -> None:
                 )
                 sink.write(snapshot_packet(table, target_states, seek.target_time, args, dynamic_bodies))
                 sink.write(packet)
+                status_stream.baseline_after_cut()
                 pacer.reset(seek.target_time, timing_snapshot)
                 return packet, seek.target_time
 
@@ -1494,7 +1497,7 @@ def run(args: argparse.Namespace) -> None:
                         else:
                             response = maneuver_service.handle(command, t)
                             if response is not None:
-                                sink.write(response)
+                                status_stream.write_result(command, response, from_peer=responder is None)
                                 maneuver_changed = maneuver_changed or (response.get("ok") and command.get("command") in {"maneuver.commit", "maneuver.update", "maneuver.abort"})
                     if responder is not None:
                         if response is None:
@@ -1503,7 +1506,7 @@ def run(args: argparse.Namespace) -> None:
                 return settings_changed, topology_changed, visual_changed, maneuver_changed, timing_changed, seek_target
 
             apply_timing_status(timing_snapshot.packet(ok=True))
-            sink.write({**create_packet(table, args, dynamic_bodies), **maneuver_service.capabilities()})
+            status_stream.write_topology(create_packet(table, args, dynamic_bodies))
             future_worker = FutureTrailWorker(args.input) if args.future_horizon > 0.0 else None
             next_future_t = 0.0
             last_dynamic_t = 0.0
@@ -1554,7 +1557,7 @@ def run(args: argparse.Namespace) -> None:
                         dynamic_runtime = advance_dynamic_bodies(table, args, dynamic_bodies, last_dynamic_t, t, dynamic_runtime)
                     if not dense_display or t == 0:
                         sink.write(snapshot_packet(table, states, t, args, dynamic_bodies))
-                    sink.write(maneuver_service.state_packet())
+                    status_stream.publish()
                     maneuver_changed = False
                     timing_changed = drain_control_statuses()
                     settings_changed, topology_changed, visual_changed, command_maneuver_changed, command_timing_changed, seek_target = process_commands(t, states)
@@ -1569,7 +1572,7 @@ def run(args: argparse.Namespace) -> None:
                     if topology_changed:
                         dynamic_runtime = None
                         dynamic_runtime = advance_dynamic_bodies(table, args, dynamic_bodies, t, t, dynamic_runtime)
-                        sink.write({**create_packet(table, args, dynamic_bodies), **maneuver_service.capabilities()})
+                        status_stream.write_topology(create_packet(table, args, dynamic_bodies))
                         sink.write(snapshot_packet(table, states, t, args, dynamic_bodies))
                         if future_worker is not None:
                             future_worker.close()
@@ -1630,9 +1633,9 @@ def run(args: argparse.Namespace) -> None:
                                 next_future_t = float("inf")
                         if topology_changed or command_maneuver_changed:
                             dynamic_runtime = advance_dynamic_bodies(table, args, dynamic_bodies, t, t, None if topology_changed else dynamic_runtime)
-                            sink.write({**create_packet(table, args, dynamic_bodies), **maneuver_service.capabilities()})
+                            status_stream.write_topology(create_packet(table, args, dynamic_bodies))
                             sink.write(snapshot_packet(table, states, t, args, dynamic_bodies))
-                            sink.write(maneuver_service.state_packet())
+                            status_stream.publish()
                         elif visual_changed:
                             sink.write(snapshot_packet(table, states, t, args, dynamic_bodies))
                         timing_snapshot = timing.snapshot()

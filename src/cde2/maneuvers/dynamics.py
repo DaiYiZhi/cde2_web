@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import copy
 import math
+from collections.abc import Iterable
 from dataclasses import dataclass, field
 from typing import Any, Callable
 
@@ -445,9 +446,10 @@ class FlightDynamics:
             event["continuous"] = event["left"] == event["right"]
         return event
 
-    def status(self) -> list[dict[str, Any]]:
+    def status(self, body_ids: Iterable[str] | None = None) -> list[dict[str, Any]]:
         result = []
-        for body_id, craft in self.crafts.items():
+        for body_id in self.crafts if body_ids is None else body_ids:
+            craft = self.crafts[body_id]
             execution = self.executions.get(body_id)
             segment = execution.active(float(self.sim.t)) if execution else None
             result.append({"body_id": body_id, "dry_mass_kg": craft.dry_mass_kg, "fuel_mass_kg": craft.fuel_mass_kg,

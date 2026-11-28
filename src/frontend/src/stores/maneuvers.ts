@@ -29,6 +29,10 @@ export const useManeuversStore = defineStore("maneuvers", () => {
   const runtimeTime = ref(0);
   const capabilities = shallowRef<ManeuverCapabilities>({ enabled: false, reason: "等待运行时", scene_frame: "simulation_inertial", meters_per_unit: null, target_ids: [] });
   const crafts = shallowRef<CraftManeuverState[]>([]);
+  const stateProtocol = "cde2.maneuver-state-delta.v1";
+  let stateRevision: number | null = null;
+  let craftIndexes = new Map<string, number>();
+  let resyncPending = false;
   const preview = shallowRef<ManeuverPreview | null>(null);
   const displayPreview = shallowRef<ManeuverPreview | null>(null);
   const previousDisplayPreview = shallowRef<ManeuverPreview | null>(null);
@@ -136,7 +140,8 @@ export const useManeuversStore = defineStore("maneuvers", () => {
   function send(command: string, fields: UnknownRecord = {}): void {
     const requestId = crypto.randomUUID();
     const result = stream.sendCommand({ type: "command", target: "streamer", command, request_id: requestId,
-      stream_instance_id: instanceId.value, body_id: draft.value.body_id, progress_protocol: predictionProtocol, ...fields });
+      stream_instance_id: instanceId.value, body_id: draft.value.body_id, progress_protocol: predictionProtocol,
+      ...(command === "maneuver.status" ? { state_protocol: stateProtocol } : {}), ...fields });
     if (!result.ok) { error.value = result.error || "发送失败"; return; }
     const request = { command, assembly: new PredictionAssembly(requestId), signature: command === "maneuver.reference" ? referenceKey.value : signature.value,
       bodyId: draft.value.body_id, instance: instanceId.value, context: contextRevision.value, timer: 0,
@@ -170,19 +175,54 @@ export const useManeuversStore = defineStore("maneuvers", () => {
 
   function applyState(packet: UnknownRecord): void {
     const nextId = String(packet.stream_instance_id || "");
+    const sameInstance = !!nextId && nextId === instanceId.value;
     const nextContext = Number(packet.context_revision || 0);
+    const delta = packet.type === "maneuver_state_delta";
+    if (delta && (packet.schema !== stateProtocol || nextId !== instanceId.value || stateRevision === null
+      || packet.base_state_revision !== stateRevision || packet.state_revision !== stateRevision + 1
+      || !Array.isArray(packet.crafts) || packet.crafts.some(row => !isRecord(row) || !craftIndexes.has(String(row.body_id))))) {
+      if (!resyncPending) {
+        resyncPending = true;
+        send("maneuver.status");
+      }
+      return;
+    }
     // Worker table frames repeat the last init metadata. Once authoritative
     // state advances the revision, that older init must not roll it back.
     if (nextId === instanceId.value && nextContext < contextRevision.value) return;
-    if (nextId && nextId !== instanceId.value) { clearPending(); busy.value = false; runtimeTime.value = 0; crafts.value = []; }
+    if (nextId && nextId !== instanceId.value) {
+      clearPending(); busy.value = false; runtimeTime.value = 0; crafts.value = [];
+      craftIndexes.clear(); stateRevision = null; resyncPending = false;
+    }
     if (nextId && (nextId !== instanceId.value || nextContext !== contextRevision.value)) {
       generation++; displayedRevision = -1; displayedCoverage = -Infinity; clearPreview(); feedback({ phase: "idle" });
     }
     if (nextId) instanceId.value = nextId;
     contextRevision.value = nextContext;
     if (isRecord(packet.maneuver_capabilities)) capabilities.value = packet.maneuver_capabilities as unknown as ManeuverCapabilities;
-    if (Array.isArray(packet.crafts)) crafts.value = packet.crafts as unknown as CraftManeuverState[];
-    if (Number.isFinite(Number(packet.time_s))) runtimeTime.value = Number(packet.time_s);
+    if (Array.isArray(packet.crafts)) {
+      const rows = packet.crafts as CraftManeuverState[];
+      if (delta) {
+        if (rows.length) {
+          const updated = crafts.value.slice();
+          for (const row of rows) updated[craftIndexes.get(row.body_id)!] = row;
+          crafts.value = updated;
+        }
+      } else {
+        crafts.value = rows;
+        craftIndexes = new Map(rows.map((row, index) => [row.body_id, index]));
+      }
+      if (typeof packet.state_revision === "number") {
+        stateRevision = packet.state_revision;
+        resyncPending = false;
+      }
+    }
+    const sampledAt = Number(packet.time_s);
+    if (Number.isFinite(sampledAt)) {
+      // A late subscriber can receive a newer position before the last fuel sample.
+      runtimeTime.value = sameInstance && typeof packet.state_revision === "number"
+        ? Math.max(runtimeTime.value, sampledAt) : sampledAt;
+    }
     if (awaitingPause.value && stream.tableFrame.runtimeTiming.paused) {
       effectiveTime.value = runtimeTime.value;
       awaitingPause.value = false;
@@ -198,6 +238,8 @@ export const useManeuversStore = defineStore("maneuvers", () => {
           if (instance === packet.stream_instance_id) send("maneuver.result", { target_request_id: id });
         }
       } else {
+        stateRevision = null;
+        resyncPending = false;
         for (const [id, request] of pending) {
           if (["maneuver.commit", "maneuver.update", "maneuver.abort"].includes(request.command)) unknownDeliveries.set(id, request.instance);
         }
@@ -206,7 +248,7 @@ export const useManeuversStore = defineStore("maneuvers", () => {
       }
       return;
     }
-    if (packet.type === "maneuver_state") { applyState(packet); return; }
+    if (packet.type === "maneuver_state" || packet.type === "maneuver_state_delta") { applyState(packet); return; }
     if (packet.type === "runtime_timing" && awaitingPause.value && packet.ok === false) { awaitingPause.value = false; error.value = String(packet.error); }
     if (packet.type !== "maneuver_result" && !(packet.type === "command_ack" && packet.ok === false)) return;
     const request = pending.get(String(packet.request_id));
@@ -295,6 +337,8 @@ export const useManeuversStore = defineStore("maneuvers", () => {
   });
   watch(() => stream.status, (status) => {
     if (status !== "connected") {
+      stateRevision = null;
+      resyncPending = false;
       for (const [id, request] of pending) {
         if (["maneuver.commit", "maneuver.update", "maneuver.abort"].includes(request.command)) unknownDeliveries.set(id, request.instance);
       }

@@ -14,6 +14,7 @@ from typing import Any, Callable
 
 from aiohttp import web, WSMsgType
 
+from cde2.maneuvers.state_stream import ManeuverStateCache, STATE_PROTOCOL
 from cde2.runtime.paths import runtime_paths
 
 PATHS = runtime_paths()
@@ -85,6 +86,7 @@ class _Client:
     active: bool = False
     task: asyncio.Task | None = None
     inflight_bytes: int = 0
+    maneuver_deltas: bool = False
 
 
 def _static_directory() -> Path:
@@ -138,6 +140,7 @@ class DashboardServer:
         self._last_future_binary: bytes | None = None
         self._last_runtime_timing: str | None = None
         self._last_maneuver_state: str | None = None
+        self._maneuver_view: ManeuverStateCache | None = None
         self._app: web.Application | None = None
         self._runner: web.AppRunner | None = None
         self._loop: asyncio.AbstractEventLoop | None = None
@@ -152,12 +155,15 @@ class DashboardServer:
     def broadcast(self, data: dict[str, Any] | bytes) -> None:
         binary = isinstance(data, bytes)
         kind = "future_trails" if binary else data.get("type", "")
-        payload = data if binary else json.dumps(_json_safe(data), ensure_ascii=False, allow_nan=False)
+        if not binary:
+            data = _json_safe(data)
+        payload = data if binary else json.dumps(data, ensure_ascii=False, allow_nan=False)
         message = _Message.create(payload, "trajectory_event" if not binary and data.get("trajectory_events") else kind)
         with self._lock:
             if kind == "init":
                 self._last_init = payload
                 self._last_state = self._last_maneuver_state = None
+                self._maneuver_view = None
                 self._last_future = self._last_future_binary = None
             elif kind == "state":
                 self._last_state = payload
@@ -168,13 +174,31 @@ class DashboardServer:
                 self._last_runtime_timing = payload
             elif kind == "maneuver_state":
                 self._last_maneuver_state = payload
+                self._maneuver_view = ManeuverStateCache(data) if "state_revision" in data else None
+            elif kind == "maneuver_state_delta":
+                if self._maneuver_view is None:
+                    raise ValueError("Maneuver state delta arrived before its baseline")
+                self._maneuver_view.apply(data)
+                self._last_maneuver_state = None
             elif kind == "runtime_seek" and data.get("ok"):
                 self._last_future = self._last_future_binary = None
             elif kind == "stream_delivery" and not data.get("connected"):
                 self._last_init = self._last_state = self._last_maneuver_state = None
+                self._maneuver_view = None
                 self._last_future = self._last_future_binary = None
+            legacy = None
             for client in self._client_state.values():
-                self._enqueue(client, message)
+                if kind == "maneuver_state_delta" and not client.maneuver_deltas:
+                    if legacy is None:
+                        legacy = _Message.create(self._maneuver_snapshot(), "maneuver_state")
+                    self._enqueue(client, legacy)
+                else:
+                    self._enqueue(client, message)
+
+    def _maneuver_snapshot(self):
+        if self._maneuver_view is None:
+            return self._last_maneuver_state
+        return json.dumps(self._maneuver_view.snapshot(), ensure_ascii=False, allow_nan=False)
 
     def set_command_handler(self, command_handler: Callable[[dict[str, Any]], bool] | None) -> None:
         self.command_handler = command_handler
@@ -233,7 +257,7 @@ class DashboardServer:
             self._client_state[ws] = client
             for payload, kind in ((self._last_init, "init"), (self._last_state, "state"),
                                   (self._last_runtime_timing, "runtime_timing"),
-                                  (self._last_maneuver_state, "maneuver_state"),
+                                  (self._maneuver_snapshot(), "maneuver_state"),
                                   (self._last_future_binary or self._last_future, "future_trails")):
                 if payload is not None:
                     self._enqueue(client, _Message.create(payload, kind))
@@ -260,6 +284,13 @@ class DashboardServer:
             return
         if not isinstance(packet, dict) or packet.get("type") != "command":
             return
+        if packet.get("command") == "maneuver.status" and packet.get("state_protocol") == STATE_PROTOCOL:
+            with self._lock:
+                client = self._client_state.get(ws)
+                if client is not None:
+                    client.maneuver_deltas = True
+                    if self._maneuver_view is not None:
+                        self._enqueue(client, _Message.create(self._maneuver_snapshot(), "maneuver_state"))
         ok = False
         error = None
         if self.command_handler is None:

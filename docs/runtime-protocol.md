@@ -191,6 +191,25 @@ control messages flush pending telemetry before delivery. Streams without the
 marker and file replay retain per-packet processing. Velocity-derived display
 acceleration uses the interval between delivered states.
 
+The bundled Dashboard requests `state_protocol: "cde2.maneuver-state-delta.v1"`
+on `maneuver.status`. A display TCP peer that accepts the request publishes a
+full `maneuver_state` with a `state_revision`. Each subsequent
+`maneuver_state_delta` carries the stream instance, context, event sequence,
+authoritative `time_s`, previous `base_state_revision`, next `state_revision`,
+and complete status rows for the changed craft IDs. A change to the context or
+event sequence can have an empty row list. Coasting with unchanged status
+needs no status packet. Position telemetry carries the advancing clock.
+
+Deltas are ordering barriers in the bounded TCP and WebSocket queues.
+Topology announcements and successful seeks publish fresh baselines. After a
+TCP reconnect the producer resumes full packets until the new peer subscribes.
+WebSocket subscribers joining mid-burn receive a materialized full baseline
+with the time of its last authoritative maneuver sample. A newer position
+sample can arrive before the next fuel update. Clients can resynchronize with
+another `maneuver.status` request. On a negotiated feed, legacy WebSocket
+clients receive a full state for each maneuver status change. Reliable TCP,
+file output and command results retain the full-state schema.
+
 The Dashboard feed bounds a JSONL line or binary payload to 16 MiB. It emits
 `{"type": "stream_delivery", "connected": true, "stream_instance_id": ...}`
 after the first baseline of each streamer connection and `connected: false`

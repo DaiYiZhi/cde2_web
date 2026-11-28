@@ -45,7 +45,7 @@ class StreamCommandChannel:
             "reference_body_id", "view_reference_body_id", "before_segment_id",
             "purpose", "edit_revision", "selected_node_id", "prediction_request_id",
             "selected_segment_id", "work_budget_ms",
-            "progress_protocol", "target_request_id",
+            "progress_protocol", "state_protocol", "target_request_id",
             "future_horizon",
             "future_samples",
             "future_every",
@@ -232,7 +232,7 @@ def dispatch_packet(packet: dict, broadcast: Callable[[dict], None]) -> bool:
         broadcast(convert_snapshot(packet))
     elif ptype == "future_trails":
         broadcast(convert_future_trails(packet))
-    elif ptype in {"maneuver_result", "maneuver_state", "maneuver_event"}:
+    elif ptype in {"maneuver_result", "maneuver_state", "maneuver_state_delta", "maneuver_event"}:
         broadcast(packet)
     elif ptype in {"runtime_timing", "runtime_seek"}:
         broadcast(packet)
