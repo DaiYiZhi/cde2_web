@@ -1,5 +1,6 @@
 import { computed, markRaw, ref, shallowRef } from "vue";
 import { defineStore } from "pinia";
+import { LIVE_STATE_FORMAT } from "../domain/liveStateWire";
 import StreamStoreWorker from "../workers/streamStore.worker.ts?worker";
 import type {
   BodyMetadata,
@@ -157,6 +158,7 @@ export const useStreamStore = defineStore("stream", () => {
       next.binaryType = "arraybuffer";
       next.onopen = () => {
         if (generation !== socketGeneration) return;
+        next.send(JSON.stringify({ type: "display_subscribe", state_format: LIVE_STATE_FORMAT }));
         status.value = "connected";
         lastError.value = "";
         connectionEpoch.value += 1;

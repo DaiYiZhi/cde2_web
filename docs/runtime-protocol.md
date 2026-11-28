@@ -191,6 +191,27 @@ control messages flush pending telemetry before delivery. Streams without the
 marker and file replay retain per-packet processing. Velocity-derived display
 acceleration uses the interval between delivered states.
 
+The Dashboard WebSocket accepts a connection-local `display_subscribe` message
+with `state_format` set to `cde2.live-state.v1`. On this connection an ordinary
+enriched state can use binary FP64 rows. Other clients continue receiving JSON.
+A reliable JSON `state_layout` precedes the first frame for a new layout. It
+contains the format, a positive revision and each row's static metadata in wire
+order, including its public index, identity, mass, radius and display fields.
+A membership, ordering or metadata change publishes a new layout. A late
+subscriber can bootstrap from a complete JSON snapshot before opting in.
+
+Each binary frame starts with the eight ASCII bytes `CDE2POS1`, then four
+little-endian uint32 values for layout revision, row count, UTF-8 JSON header
+length and data offset. The header is the original state object without its
+bodies. Its end is padded to the next eight-byte boundary. Each row contains
+`x y z vx vy vz ax ay az gax gay gaz ngax ngay ngaz` and the fourteen
+orbit fields `a e inc Omega omega f P n h d v rhill r_peri r_apo`, all
+little-endian doubles. Nonfinite slots decode to the JSON value null.
+The entire frame uses one immutable layout and can replace older ordinary
+frames within the same ordering boundary. Exact-event samples and frames
+whose fields do not fit this schema travel as full JSON. Future-trail
+binary messages keep their own magic and delivery rules.
+
 The bundled Dashboard requests `state_protocol: "cde2.maneuver-state-delta.v1"`
 on `maneuver.status`. A display TCP peer that accepts the request publishes a
 full `maneuver_state` with a `state_revision`. Each subsequent

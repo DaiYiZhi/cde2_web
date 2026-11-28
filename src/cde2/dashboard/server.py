@@ -14,6 +14,7 @@ from typing import Any, Callable
 
 from aiohttp import web, WSMsgType
 
+from cde2.dashboard.state_wire import PackedState, StateLayout, STATE_FORMAT, pack_state
 from cde2.maneuvers.state_stream import ManeuverStateCache, STATE_PROTOCOL
 from cde2.runtime.paths import runtime_paths
 
@@ -87,6 +88,8 @@ class _Client:
     task: asyncio.Task | None = None
     inflight_bytes: int = 0
     maneuver_deltas: bool = False
+    compact_states: bool = False
+    layout_revision: int = 0
 
 
 def _static_directory() -> Path:
@@ -135,7 +138,10 @@ class DashboardServer:
         self._client_state: dict[web.WebSocketResponse, _Client] = {}
         self._lock = threading.Lock()
         self._last_init: str | None = None
-        self._last_state: str | None = None
+        self._last_state: str | PackedState | None = None
+        self._last_state_kind = "state"
+        self._state_layout: StateLayout | None = None
+        self._layout_revision = 0
         self._last_future: str | None = None
         self._last_future_binary: bytes | None = None
         self._last_runtime_timing: str | None = None
@@ -155,6 +161,9 @@ class DashboardServer:
     def broadcast(self, data: dict[str, Any] | bytes) -> None:
         binary = isinstance(data, bytes)
         kind = "future_trails" if binary else data.get("type", "")
+        if kind == "state":
+            self._broadcast_state(data)
+            return
         if not binary:
             data = _json_safe(data)
         payload = data if binary else json.dumps(data, ensure_ascii=False, allow_nan=False)
@@ -163,10 +172,9 @@ class DashboardServer:
             if kind == "init":
                 self._last_init = payload
                 self._last_state = self._last_maneuver_state = None
+                self._state_layout = None
                 self._maneuver_view = None
                 self._last_future = self._last_future_binary = None
-            elif kind == "state":
-                self._last_state = payload
             elif kind == "future_trails":
                 self._last_future_binary = payload if binary else None
                 self._last_future = None if binary else payload
@@ -184,6 +192,7 @@ class DashboardServer:
                 self._last_future = self._last_future_binary = None
             elif kind == "stream_delivery" and not data.get("connected"):
                 self._last_init = self._last_state = self._last_maneuver_state = None
+                self._state_layout = None
                 self._maneuver_view = None
                 self._last_future = self._last_future_binary = None
             legacy = None
@@ -194,6 +203,38 @@ class DashboardServer:
                     self._enqueue(client, legacy)
                 else:
                     self._enqueue(client, message)
+
+    def _broadcast_state(self, data: dict) -> None:
+        with self._lock:
+            clients = self._client_state.values()
+            packed = None
+            if any(client.compact_states for client in clients):
+                packed = pack_state(data, self._state_layout, self._layout_revision % 0xffffffff + 1)
+            kind = "trajectory_event" if data.get("trajectory_events") or data.get("sample_kind") == 2 else "state"
+            self._last_state_kind = kind
+            legacy = None
+            if packed is None or any(not client.compact_states for client in clients):
+                legacy = _Message.create(json.dumps(_json_safe(data), ensure_ascii=False, allow_nan=False), kind)
+            if packed is None:
+                self._last_state = legacy.payload
+                for client in clients:
+                    self._enqueue(client, legacy)
+                return
+            self._state_layout = packed.layout
+            self._layout_revision = packed.layout.revision
+            self._last_state = packed
+            frame = _Message.create(packed.payload, "state")
+            catalog = None
+            for client in clients:
+                if not client.compact_states:
+                    self._enqueue(client, legacy)
+                    continue
+                if client.layout_revision != packed.layout.revision:
+                    if catalog is None:
+                        catalog = _Message.create(packed.layout.text)
+                    self._enqueue(client, catalog)
+                    client.layout_revision = packed.layout.revision
+                self._enqueue(client, frame)
 
     def _maneuver_snapshot(self):
         if self._maneuver_view is None:
@@ -255,7 +296,10 @@ class DashboardServer:
             # Registration and snapshot form one boundary with feed broadcasts.
             self.clients.add(ws)
             self._client_state[ws] = client
-            for payload, kind in ((self._last_init, "init"), (self._last_state, "state"),
+            latest_state = self._last_state
+            if isinstance(latest_state, PackedState):
+                latest_state = latest_state.legacy_json()
+            for payload, kind in ((self._last_init, "init"), (latest_state, self._last_state_kind),
                                   (self._last_runtime_timing, "runtime_timing"),
                                   (self._maneuver_snapshot(), "maneuver_state"),
                                   (self._last_future_binary or self._last_future, "future_trails")):
@@ -282,7 +326,16 @@ class DashboardServer:
             packet = json.loads(text)
         except json.JSONDecodeError:
             return
-        if not isinstance(packet, dict) or packet.get("type") != "command":
+        if not isinstance(packet, dict):
+            return
+        if packet.get("type") == "display_subscribe" and packet.get("state_format") == STATE_FORMAT:
+            with self._lock:
+                client = self._client_state.get(ws)
+                if client is not None:
+                    client.compact_states = True
+                    client.layout_revision = 0
+            return
+        if packet.get("type") != "command":
             return
         if packet.get("command") == "maneuver.status" and packet.get("state_protocol") == STATE_PROTOCOL:
             with self._lock:

@@ -2,6 +2,7 @@
 import asyncio
 import json
 import socket
+import struct
 from contextlib import asynccontextmanager
 from aiohttp import ClientSession, WSMsgType, web
 import pytest
@@ -41,6 +42,60 @@ async def receive_until(ws, predicate):
             packet = await ws.receive_json()
             if predicate(packet):
                 return packet
+
+
+def test_live_fp64_state_negotiates_per_socket_and_recovers_full_metadata():
+    from cde2.dashboard.orbital import ORBIT_KEYS
+    from cde2.dashboard.state_wire import FIELDS, STATE_FORMAT
+
+    async def run():
+        async with dashboard() as (server, session, url):
+            async with session.ws_connect(url) as modern, session.ws_connect(url) as legacy:
+                await modern.send_json({"type": "display_subscribe", "state_format": STATE_FORMAT})
+                await modern.send_json({"type": "command", "command": "ping"})
+                assert (await modern.receive_json())["type"] == "command_ack"
+                orbit = {key: i + .125 for i, key in enumerate(ORBIT_KEYS)}
+                orbit["P"] = None
+                row = {**dict.fromkeys(FIELDS, 0.), "idx": 17, "body_id": "ship", "x": 1e13 + .125,
+                       "tags": {"group": "ship", "value": True}, "display_name": "测试船", "orbit": orbit}
+                state = {"type": "state", "t": 1.e8, "authoritative_time_s": 1.e8 + .05, "bodies": [row]}
+                server.broadcast(state)
+                layout = await modern.receive_json()
+                assert layout["type"] == "state_layout" and layout["bodies"] == [
+                    {k: v for k, v in row.items() if k not in FIELDS and k != "orbit"}]
+                wire = await modern.receive_bytes()
+                magic, revision, count, length, offset = struct.unpack_from("<8sIIII", wire)
+                assert (magic, revision, count) == (b"CDE2POS1", layout["revision"], 1)
+                assert json.loads(wire[24:24+length]) == {k: v for k, v in state.items() if k != "bodies"}
+                assert len(wire) == offset + 29*8
+                assert struct.unpack_from("<d", wire, offset)[0] == row["x"]
+                assert await legacy.receive_json() == state
+                # Caller-owned nested metadata cannot mutate a retained frame.
+                row["tags"]["value"] = 1
+                async with session.ws_connect(url) as late:
+                    restored = await late.receive_json()
+                    assert restored == {**state, "bodies": [{**row, "tags": {"group": "ship", "value": True}}]}
+                    assert restored["bodies"][0]["tags"]["value"] is True
+                server.broadcast(state)
+                new_layout = await modern.receive_json()
+                assert new_layout["revision"] != revision and new_layout["bodies"][0]["tags"] == row["tags"]
+                assert type(new_layout["bodies"][0]["tags"]["value"]) is int
+                await modern.receive_bytes()
+                assert await legacy.receive_json() == state
+                row["vx"] = -1.5e-12
+                server.broadcast(state)
+                updated = await modern.receive_bytes()
+                assert struct.unpack_from("<d", updated, offset + 3*8)[0] == row["vx"]
+                assert await legacy.receive_json() == state
+                for exceptional in ({**state, "sample_kind": 2}, {**state, "bodies": [{"idx": 18, "x": 1}]}):
+                    server.broadcast(exceptional)
+                    assert await modern.receive_json() == await legacy.receive_json() == exceptional
+                server.broadcast({"type": "init", "bodies": []})
+                assert (await modern.receive_json())["type"] == "init"
+                server.broadcast(state)
+                assert (await modern.receive_json())["revision"] > new_layout["revision"]
+                await modern.receive_bytes()
+    asyncio.run(run())
 
 
 def test_sparse_status_mixed_clients_late_join_and_disconnect():

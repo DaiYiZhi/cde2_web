@@ -213,6 +213,48 @@ async function workerProbeX(page: Page): Promise<number> {
   return Number(bodyState?.["1"]?.x);
 }
 
+test("binary live states preserve double precision, catalog changes and ordered JSON fallback", async ({ page }) => {
+  const mock = await seedDashboard(page);
+  expect(mock.commands.some(p => p.type === "display_subscribe" && p.state_format === "cde2.live-state.v1")).toBe(true);
+  const meta = { ...SAMPLE_BODIES[1], body_id: "probe-id", display_name: "探测器" };
+  const catalog = { type: "state_layout", format: "cde2.live-state.v1", revision: 7, bodies: [meta] };
+  const frame = (revision: number, t: number, x: number) => {
+    const header = Buffer.from(JSON.stringify({ type: "state", t, authoritative_time_s: t + .25 }));
+    const offset = Math.ceil((24 + header.length) / 8) * 8;
+    const bytes = Buffer.alloc(offset + 29 * 8);
+    bytes.write("CDE2POS1"); bytes.writeUInt32LE(revision, 8); bytes.writeUInt32LE(1, 12);
+    bytes.writeUInt32LE(header.length, 16); bytes.writeUInt32LE(offset, 20); header.copy(bytes, 24);
+    for (let i = 0; i < 29; i++) bytes.writeDoubleLE(i + .125, offset + 8 * i);
+    bytes.writeDoubleLE(x, offset); bytes.writeDoubleLE(NaN, offset + 8 * 21);
+    return bytes;
+  };
+  const x = 1e13 + .125;
+  mock.send(catalog);
+  mock.sendBinary(frame(7, 1e8, x));
+  await expect.poll(() => workerProbeX(page)).toBe(x);
+  let snapshot = await exportWorkerSnapshot(page);
+  const first = (snapshot.bodyState as Record<string, JsonPacket>)["1"];
+  expect(first).toMatchObject({ body_id: "probe-id", display_name: "探测器", vx: 3.125, ngaz: 14.125,
+    orbit: { a: 15.125, P: null, r_apo: 28.125 } });
+  mock.sendBinary(frame(7, 1e8 + 1, x + .5));
+  await expect.poll(() => workerProbeX(page)).toBe(x + .5);
+  mock.send({ ...catalog, revision: 8, bodies: [{ ...meta, display_name: "新名字" }] });
+  mock.sendBinary(frame(7, 1e8 + 2, 999));
+  mock.sendBinary(frame(8, 1e8 + 2, 300).subarray(0, -8));
+  mock.send({ type: "command_ack", command: "barrier", ok: true });
+  await expect.poll(() => page.evaluate(async () => {
+    const path = "/static/src/stores/stream.ts";
+    return (await import(path)).useStreamStore().lastEvent?.command;
+  })).toBe("barrier");
+  expect(await workerProbeX(page)).toBe(x + .5);
+  mock.sendBinary(frame(8, 1e8 + 3, 432));
+  await expect.poll(() => workerProbeX(page)).toBe(432);
+  snapshot = await exportWorkerSnapshot(page);
+  expect((snapshot.bodyState as Record<string, JsonPacket>)["1"].display_name).toBe("新名字");
+  mock.send(statePacket(1e8 + 4, { x: 15.75 }));
+  await expect.poll(() => workerProbeX(page)).toBe(15.75);
+});
+
 test("dense binary future at a large epoch preserves coordinates and subsequent live positions", async ({ page }) => {
   const mock = await seedDashboard(page);
   const epoch = 1e8;

@@ -1,5 +1,6 @@
 import { toSceneAxes } from "../domain/viewCoordinates";
 import { sealTrajectoryEvents } from "../domain/trajectoryChunks";
+import { decodeLiveState, isLiveState, ORBIT_KEYS, readStateLayout, type LiveStateLayout } from "../domain/liveStateWire";
 
 type AnyRecord = Record<string, any>;
 type TrailPoint = AnyRecord;
@@ -41,7 +42,8 @@ interface WorkerConfig extends AnyRecord {
 }
 
 const GROUP_ORDER = ["star", "planet", "dwarf_planet", "moon", "asteroid", "kbo", "ship", "probe", "debris", "unknown"];
-const ORBIT_KEYS = ["a", "e", "inc", "Omega", "omega", "f", "P", "n", "h", "d", "v", "rhill", "r_peri", "r_apo"];
+let liveLayout: LiveStateLayout | null = null;
+let appliedLayout: LiveStateLayout | null = null;
 const DISPLAY_PARENT_IDS: Record<string, string[]> = {
   mercury: ["sun"],
   venus: ["sun"],
@@ -1192,6 +1194,7 @@ function rebuildBodiesFromMeta() {
 }
 
 function applyInit(packet: any) {
+  liveLayout = appliedLayout = null;
   state.streamInfo = {
     stream_instance_id: packet.stream_instance_id,
     context_revision: packet.context_revision,
@@ -1226,13 +1229,14 @@ function applyInit(packet: any) {
   scheduleTable(true);
 }
 
-function applyState(packet: any) {
+function applyState(packet: any, layout: LiveStateLayout | null = null) {
+  const updateCatalog = !layout || layout !== appliedLayout;
   const events = sealTrajectoryEvents(packet.trajectory_events,
     (packet.bodies || []).map((body: any) => body.body_id || body.id), (packet.bodies || []).length);
   state.simTime = num(packet.t, state.simTime);
   state.authoritativeTime = num(packet.authoritative_time_s, state.simTime);
   for (const raw of packet.bodies || []) {
-    upsertBodyMeta(raw);
+    if (updateCatalog) upsertBodyMeta(raw);
     state.bodyState.set(String(raw.idx), raw);
     if (raw.orbit) state.bodyOrbit.set(String(raw.idx), raw.orbit);
     const trail = state.trails.get(String(raw.idx)) || [];
@@ -1245,7 +1249,8 @@ function applyState(packet: any) {
     }
     if (!events.some(event => event.time_s === state.simTime)) appendTrailPoint(raw.idx, trail, point);
   }
-  rebuildBodiesFromMeta();
+  if (updateCatalog) rebuildBodiesFromMeta();
+  appliedLayout = layout;
   maybeCompactHistory(state.simTime);
   if (packet.energy != null) {
     state.energyHistory.push({ t: state.simTime, energy: packet.energy });
@@ -1312,8 +1317,11 @@ function applyManeuverPacket(packet: any) {
 }
 
 function handleBinaryPacket(buffer: any) {
-  if (!applyFutureTrailsBinary(buffer)) {
-    self.postMessage({ type: "parse_error", error: "Unsupported binary stream packet" });
+  try {
+    if (buffer instanceof ArrayBuffer && isLiveState(buffer)) applyState(decodeLiveState(buffer, liveLayout), liveLayout);
+    else if (!applyFutureTrailsBinary(buffer)) throw new Error("Unsupported binary stream packet");
+  } catch (error: any) {
+    self.postMessage({ type: "parse_error", error: error?.message || String(error) });
   }
 }
 
@@ -1345,6 +1353,7 @@ function applyRuntimeSeek(packet: any) {
 function handlePacket(packet: any) {
   if (!packet || typeof packet !== "object") return;
   if (packet.type === "init") applyInit(packet);
+  else if (packet.type === "state_layout") liveLayout = readStateLayout(packet);
   else if (packet.type === "state") applyState(packet);
   else if (packet.type === "future_trails") applyFutureTrails(packet);
   else if (packet.type === "runtime_timing") applyRuntimeTiming(packet);
@@ -1678,6 +1687,7 @@ function importManeuverTrails(source: any) {
 }
 
 function importState(snapshot: any) {
+  appliedLayout = null;
   if (!snapshot || typeof snapshot !== "object") return;
   state.bodies = Array.isArray(snapshot.bodies) ? snapshot.bodies.map((body: any) => ({ ...body })) : [];
   importPlainMap(state.bodyMeta, snapshot.bodyMeta);
