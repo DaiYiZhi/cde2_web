@@ -131,6 +131,14 @@ contact/collision detection. Production events must not be inferred in Python
 or the Dashboard from distance thresholds, orbit crossings, table state, or a
 REBOUND-only callback.
 
+With IAS15 and basic gravity, both full REBOUND producers treat a trailing block
+of zero-mass particles as test particles when every preceding particle has
+positive mass. The stream sets `N_active` after loading the scene or after the
+first massless spawn into an all-massive scene. These particles still feel every
+massive body and keep their original stream indices. An explicit archive
+partition, a mixed mass ordering, or custom test-particle, variational, collision
+or boundary settings retain their original behavior.
+
 ### Dashboard delivery under load
 
 Each browser has one WebSocket sender and a bounded outbox, including the

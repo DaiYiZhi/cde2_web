@@ -36,6 +36,7 @@ from cde2.runtime.timing import (
     runtime_seek_packet,
 )
 from cde2.runtime.paths import runtime_paths
+from cde2.streams.rebound_gravity import configure_stream_simulation
 
 PATHS = runtime_paths()
 ROOT = PATHS.app_root
@@ -213,7 +214,7 @@ def build_end_frame(sim: Any) -> bytes:
 
 # ─── 仿真构建 ────────────────────────────────────────────────
 
-def build_default_simulation() -> Any:
+def build_default_simulation(integrator: str | None = None) -> Any:
     sim = load_rebound_module().Simulation()
     sim.G = 1.0
     sim.integrator = "ias15"
@@ -222,11 +223,12 @@ def build_default_simulation() -> Any:
     sim.add(m=0.0, a=1.45, e=0.15, f=0.8, hash="test_0", r=0.012)
     sim.add(m=0.0, a=1.75, e=0.08, f=2.1, hash="test_1", r=0.012)
     sim.move_to_com()
-    return sim
+    return configure_stream_simulation(sim, integrator)
 
 
-def load_simulation(path: Path, snapshot: int) -> Any:
-    return load_rebound_module().Simulation(str(path), snapshot=snapshot)
+def load_simulation(path: Path, snapshot: int, integrator: str | None = None) -> Any:
+    sim = load_rebound_module().Simulation(str(path), snapshot=snapshot)
+    return configure_stream_simulation(sim, integrator)
 
 
 def stream_times(t_start: float, t_end: float, dt_out: float) -> Iterable[float]:
@@ -239,9 +241,10 @@ def stream_times(t_start: float, t_end: float, dt_out: float) -> Iterable[float]
 
 def run(args: argparse.Namespace) -> None:
     args._body_metadata = load_input_metadata(args.input)
-    sim = load_simulation(Path(args.input), args.snapshot) if args.input else build_default_simulation()
-    if args.integrator:
-        sim.integrator = args.integrator
+    if args.input:
+        sim = load_simulation(Path(args.input), args.snapshot, args.integrator)
+    else:
+        sim = build_default_simulation(args.integrator)
     if args.dt is not None:
         sim.dt = args.dt
 

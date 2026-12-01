@@ -43,6 +43,7 @@ from cde2.runtime.trajectory import TrajectorySchedule, publish_trajectory, disp
 from cde2.runtime.paths import runtime_paths
 from cde2.maneuvers.future import ManeuverFuture
 from cde2.streams.native_maneuvers import attach_rebound, refresh_rebound
+from cde2.streams.rebound_gravity import configure_stream_simulation, use_massless_test_particles
 
 # ---------------- 路径与全局变量 ----------------
 
@@ -341,7 +342,7 @@ def ensure_metadata_slot(args: argparse.Namespace, index: int) -> dict[str, Any]
     return metadata[index]
 
 
-def build_default_simulation() -> Any:
+def build_default_simulation(integrator: str | None = None) -> Any:
     """
     构建默认的 N 体仿真场景（当 --input 未指定时使用）。
     场景为一个类太阳系：
@@ -363,10 +364,10 @@ def build_default_simulation() -> Any:
     sim.add(m=0.0, a=1.45, e=0.15, f=0.8, hash="test_0", r=0.012)
     sim.add(m=0.0, a=1.75, e=0.08, f=2.1, hash="test_1", r=0.012)
     sim.move_to_com()                                # 将坐标原点移到质心
-    return sim
+    return configure_stream_simulation(sim, integrator)
 
 
-def load_simulation(path: Path, snapshot: int) -> Any:
+def load_simulation(path: Path, snapshot: int, integrator: str | None = None) -> Any:
     """从 REBOUND SimulationArchive 或二进制文件加载仿真。"""
     rebound_module = load_rebound_module()
     if path.suffix.lower() == ".json":
@@ -393,8 +394,9 @@ def load_simulation(path: Path, snapshot: int) -> Any:
             vx, vy, vz = vec(body.get("velocity"))
             sim.add(m=number(body.get("mass_kg", 0), "mass_kg", minimum=0),
                     r=number(body.get("radius", 0), "radius", minimum=0), x=x, y=y, z=z, vx=vx, vy=vy, vz=vz)
-        return sim
-    return rebound_module.Simulation(str(path), snapshot=snapshot)
+    else:
+        sim = rebound_module.Simulation(str(path), snapshot=snapshot)
+    return configure_stream_simulation(sim, integrator)
 
 # ---------------- 数据包构建 ----------------
 #
@@ -933,6 +935,7 @@ def apply_add_body_command(sim: Any, args: argparse.Namespace, command: dict[str
         sim.add(m=0.0, x=x, y=y, z=z, vx=vx, vy=vy, vz=vz, r=radius, hash=body_id)
     except Exception:
         sim.add(m=0.0, x=x, y=y, z=z, vx=vx, vy=vy, vz=vz, r=radius)
+    use_massless_test_particles(sim)
 
     meta = ensure_metadata_slot(args, index)
     meta.clear()
@@ -1011,11 +1014,9 @@ def run(args: argparse.Namespace) -> None:
     args._time_basis = stream_time_basis(args)
     # 加载仿真：指定输入文件则从文件加载，否则构建默认场景
     if args.input:
-        sim = load_simulation(Path(args.input), args.snapshot)
+        sim = load_simulation(Path(args.input), args.snapshot, args.integrator)
     else:
-        sim = build_default_simulation()
-    if args.integrator:
-        sim.integrator = args.integrator              # 覆盖默认积分器
+        sim = build_default_simulation(args.integrator)
     if args.dt is not None:
         sim.dt = args.dt
 
