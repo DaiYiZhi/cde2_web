@@ -1,0 +1,16 @@
+config_version=5
+
+[application]
+config/name="地月交会 · CDE2"
+run/main_scene="res://encounter.tscn"
+run/max_fps=60
+
+[display]
+window/size/viewport_width=1280
+window/size/viewport_height=760
+window/stretch/mode="canvas_items"
+
+[rendering]
+renderer/rendering_method="gl_compatibility"
+renderer/rendering_method.mobile="gl_compatibility"
+environment/defaults/default_clear_color=Color(0.027, 0.046, 0.074, 1)

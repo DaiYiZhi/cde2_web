@@ -4,6 +4,7 @@
 //   1. Stream mode, compatible with the cde2.streams.binary producer.
 //   2. Rail mode, reads CDE2TRK1 trajectory rails directly and drives Jolt at
 //      a fixed physics timestep.
+//   3. Encounter queries, sweeps SI spheres along the live game's relative trajectories.
 
 #include <Jolt/Jolt.h>
 #include <Jolt/RegisterTypes.h>
@@ -14,6 +15,10 @@
 #include <Jolt/Physics/Body/Body.h>
 #include <Jolt/Physics/Body/BodyCreationSettings.h>
 #include <Jolt/Physics/Collision/ContactListener.h>
+#include <Jolt/Physics/Collision/CollideShape.h>
+#include <Jolt/Physics/Collision/CollisionDispatch.h>
+#include <Jolt/Physics/Collision/CollisionCollectorImpl.h>
+#include <Jolt/Physics/Collision/ShapeCast.h>
 #include <Jolt/Physics/Collision/Shape/SphereShape.h>
 #include <Jolt/Physics/PhysicsSettings.h>
 #include <Jolt/Physics/PhysicsSystem.h>
@@ -765,6 +770,46 @@ struct PhysicsRuntime
     PhysicsSystem physics;
 };
 
+// The local game supplies both endpoints relative to the other body's center
+// in SI meters. Jolt decides contact even when both endpoints are separated.
+static int RunEncounterQueries()
+{
+    JoltFoundation foundation;
+    cout << "CDE2-JOLT-CAST-1" << endl;
+    float a, b, sx, sy, sz, ex, ey, ez;
+    while (cin >> a >> b >> sx >> sy >> sz >> ex >> ey >> ez)
+    {
+        if (!(a > 0 && b > 0) || !isfinite(a) || !isfinite(b) || !isfinite(sx) ||
+            !isfinite(sy) || !isfinite(sz) || !isfinite(ex) || !isfinite(ey) || !isfinite(ez))
+            throw runtime_error("Invalid encounter sphere");
+        SphereShape moving(a), other(b);
+        Vec3 start(sx, sy, sz), end(ex, ey, ez);
+        auto overlaps = [&](Vec3Arg offset) {
+            AnyHitCollisionCollector<CollideShapeCollector> hit;
+            CollisionDispatch::sCollideShapeVsShape(&moving, &other, Vec3::sOne(), Vec3::sOne(),
+                Mat44::sTranslation(offset), Mat44::sIdentity(), {}, {}, {}, hit);
+            return hit.HadHit();
+        };
+        bool at_end = overlaps(end);
+        float fraction = -1;
+        if (overlaps(start))
+            fraction = 0;
+        else if ((end - start).LengthSq() > 0)
+        {
+            ShapeCast cast(&moving, Vec3::sOne(), Mat44::sTranslation(start), end - start);
+            ClosestHitCollisionCollector<CastShapeCollector> hit;
+            CollisionDispatch::sCastShapeVsShapeLocalSpace(cast, {}, &other, Vec3::sOne(),
+                ShapeFilter(), Mat44::sIdentity(), {}, {}, hit);
+            if (hit.HadHit())
+                fraction = hit.mHit.mFraction;
+        }
+        if (fraction < 0 && at_end)
+            fraction = 1;
+        cout << setprecision(9) << fraction << ' ' << at_end << endl;
+    }
+    return cin.eof() ? 0 : 1;
+}
+
 static vector<BodyID> CreateKinematicBodies(PhysicsRuntime &runtime, const vector<BodyDesc> &bodies, float radius_scale)
 {
     vector<BodyID> ids;
@@ -1197,6 +1242,8 @@ int main(int argc, char **argv)
 {
     try
     {
+        if (argc == 2 && string(argv[1]) == "--encounter-casts")
+            return RunEncounterQueries();
         // Read-only numerical diagnostic before Jolt's display scaling/contact.
         if (argc>=4 && string(argv[1])=="--rail-query") {
             RailEphemerisProvider rails(argv[2]);

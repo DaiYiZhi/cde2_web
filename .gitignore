@@ -67,3 +67,4 @@ out/
 *.tlog
 *.lastbuildstate
 .pytest_cache/
+/src/frontend/godot/.godot/

@@ -16,6 +16,14 @@
       <strong>草稿有变更</strong><span>正在运行的进程继续使用其 active config；下次启动才会采用当前草稿。</span>
     </div>
 
+    <SectionCard title="地月交会 · Godot" description="驾驶「隼」在 10 艘飞船的地月系中完成一次月轨交会。碰撞后两艘船移出场景。">
+      <template #footer>
+        <button type="button" class="op-button op-button--primary" :disabled="!config.canRun || !runtime.canExecute('workflow.startGame') || Boolean(runtime.acting)" :title="actionHint('workflow.startGame')" @click="run('workflow.startGame')">启动 Godot 游戏</button>
+        <button type="button" class="op-button" :disabled="!runtime.process('game')?.runId || Boolean(runtime.safetyActing)" @click="run('process.stopGame')">关闭游戏</button>
+        <span v-if="!runtime.canExecute('workflow.startGame')">{{ runtime.actionReason('workflow.startGame') }}</span>
+      </template>
+    </SectionCard>
+
     <SectionCard title="完整本地演示" description="按固定端口安全启动 Jolt binary 链与 Dashboard JSONL 链。" accent>
       <div class="op-notice" data-testid="operator-demo-boundary">
         <strong>两条独立数据链</strong>

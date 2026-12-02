@@ -191,7 +191,7 @@ export interface FilePickResponse {
 }
 
 export type OperatorAction =
-  | "workflow.startRealtime" | "workflow.startDemo"
+  | "workflow.startRealtime" | "workflow.startDemo" | "workflow.startGame" | "process.stopGame"
   | "process.startDashboard" | "process.stopDashboard"
   | "process.startStreamer" | "process.stopStreamer"
   | "process.startJolt" | "process.stopJolt" | "process.stopJoltStreamer" | "process.buildJolt" | "process.stopJoltBuild"

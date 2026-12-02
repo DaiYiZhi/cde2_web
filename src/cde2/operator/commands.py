@@ -75,6 +75,9 @@ class CommandFactory:
         self.artifact_root = paths.artifact_root
         self.temp_root = paths.temp_root
 
+    def game(self, config: OperatorConfig) -> CommandSpec:
+        return self._spec("game", [str(self.python), "-m", "cde2.game"])
+
     def dashboard(self, config: OperatorConfig) -> CommandSpec:
         c = config.dashboard
         argv = [str(self.python), "-m", "cde2.dashboard"]
@@ -332,6 +335,7 @@ class CommandFactory:
     def all(self, config: OperatorConfig) -> dict[str, CommandSpec]:
         builders: tuple[tuple[str, Callable[[OperatorConfig], CommandSpec]], ...] = (
             ("dashboard", self.dashboard),
+            ("game", self.game),
             ("streamer", self.streamer),
             ("jolt", self.jolt),
             ("joltBuild", self.jolt_build),

@@ -1,0 +1,69 @@
+{
+  "schema": "cde2.physical-scene.v1",
+  "frame": "Earth-Moon barycentric demonstration inertial",
+  "units": { "position": "m", "velocity": "m/s", "mass": "kg", "time": "s" },
+  "G": 6.6743e-11,
+  "encounter": { "player": "ship01", "traffic": "ship02" },
+  "bodies": [
+    {
+      "body_id": "earth", "display_name": "地球", "mass_kg": 5.972168e+24, "radius": 6371000,
+      "position": [-4668304.886141762,0,0], "velocity": [0,-12.442460735,0],
+      "tags": {"group":"planet"}
+    },
+    {
+      "body_id": "moon", "display_name": "月球", "mass_kg": 7.342e+22, "radius": 1737400,
+      "position": [379731695.1138582,0,0], "velocity": [0,1012.101141983,0],
+      "tags": {"group":"moon"}
+    },
+    {
+      "body_id": "ship01", "display_name": "隼", "mass_kg": 0, "radius": 5.5,
+      "position": [381681695.1138582,0,0], "velocity": [0,2597.332834181,0],
+      "tags": {"group":"ship","primary":"moon","dynamic":true,"maneuver_dry_mass_kg":850,"maneuver_fuel_mass_kg":100}
+    },
+    {
+      "body_id": "ship02", "display_name": "雨燕", "mass_kg": 0, "radius": 5.5,
+      "position": [381681695.1138582,220,5], "velocity": [0,2589.332834181,0],
+      "tags": {"group":"ship","primary":"moon","dynamic":true,"maneuver_dry_mass_kg":850,"maneuver_fuel_mass_kg":100}
+    },
+    {
+      "body_id": "ship03", "display_name": "白鹭", "mass_kg": 0, "radius": 5.5,
+      "position": [380073329.0710877,1961374.253056975,276400.576542302], "velocity": [-1538.673584623,1274.8899924,37.032702785],
+      "tags": {"group":"ship","primary":"moon","dynamic":true,"maneuver_dry_mass_kg":850,"maneuver_fuel_mass_kg":100}
+    },
+    {
+      "body_id": "ship04", "display_name": "灰鹤", "mass_kg": 0, "radius": 5.5,
+      "position": [377781294.8686741,686640.99338994,-96762.749972249], "velocity": [-515.411760351,-423.415442844,202.295717436],
+      "tags": {"group":"ship","primary":"moon","dynamic":true,"maneuver_dry_mass_kg":850,"maneuver_fuel_mass_kg":100}
+    },
+    {
+      "body_id": "ship05", "display_name": "鸬鹚", "mass_kg": 0, "radius": 5.5,
+      "position": [378687439.5644025,-1856456.395240943,0], "velocity": [1321.981567097,268.487345689,0],
+      "tags": {"group":"ship","primary":"moon","dynamic":true,"maneuver_dry_mass_kg":850,"maneuver_fuel_mass_kg":100}
+    },
+    {
+      "body_id": "ship06", "display_name": "鱼鹰", "mass_kg": 0, "radius": 5.5,
+      "position": [381121672.5121726,-1675796.22757377,-236156.380021243], "velocity": [1155.939622214,1952.217384023,132.482962347],
+      "tags": {"group":"ship","primary":"moon","dynamic":true,"maneuver_dry_mass_kg":850,"maneuver_fuel_mass_kg":100}
+    },
+    {
+      "body_id": "ship07", "display_name": "翠鸟", "mass_kg": 0, "radius": 5.5,
+      "position": [1640376.57709858,3830042.087763647,-539736.788932145], "velocity": [-3836.143979828,6183.249649316,-873.108672976],
+      "tags": {"group":"ship","primary":"earth","dynamic":true,"maneuver_dry_mass_kg":850,"maneuver_fuel_mass_kg":100}
+    },
+    {
+      "body_id": "ship08", "display_name": "信天翁", "mass_kg": 0, "radius": 5.5,
+      "position": [-8858527.55432058,7164637.743185651,0], "velocity": [-5981.993928775,-3510.998488233,0],
+      "tags": {"group":"ship","primary":"earth","dynamic":true,"maneuver_dry_mass_kg":850,"maneuver_fuel_mass_kg":100}
+    },
+    {
+      "body_id": "ship09", "display_name": "夜鹰", "mass_kg": 0, "radius": 5.5,
+      "position": [-12704697.144833991,-4434620.121422852,-624935.071109943], "velocity": [3204.155719724,-5705.927624322,-802.336718399],
+      "tags": {"group":"ship","primary":"earth","dynamic":true,"maneuver_dry_mass_kg":850,"maneuver_fuel_mass_kg":100}
+    },
+    {
+      "body_id": "ship10", "display_name": "海燕", "mass_kg": 0, "radius": 5.5,
+      "position": [63713.493992046,-8835590.4134285,1245128.144492032], "velocity": [5549.993145916,2902.051567784,-410.716021461],
+      "tags": {"group":"ship","primary":"earth","dynamic":true,"maneuver_dry_mass_kg":850,"maneuver_fuel_mass_kg":100}
+    }
+  ]
+}

@@ -243,6 +243,7 @@ def assemble(
         shutil.copy2(flight_core.resolve(strict=True), python_target / "cde2/maneuvers/libcde2_flight_core.so")
 
         copy_tree(frontend.resolve(strict=True), stage / "frontend")
+        copy_tree(root / "src" / "frontend" / "godot", stage / "godot")
         (stage / "bin").mkdir()
         shutil.copy2(jolt.resolve(strict=True), stage / "bin" / "JoltConsumer")
         (stage / "bin" / "JoltConsumer").chmod((stage / "bin" / "JoltConsumer").stat().st_mode | stat.S_IXUSR)
@@ -264,6 +265,7 @@ def assemble(
             "toolchain": toolchain,
             "entrypoints": {
                 "operator": "cde2.operator",
+                "game": "cde2.game",
                 "dashboard": "cde2.dashboard",
                 "reboundStream": "cde2.streams.rebound",
                 "binaryStream": "cde2.streams.binary",

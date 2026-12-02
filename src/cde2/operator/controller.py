@@ -20,6 +20,7 @@ from typing import Any, Awaitable, Callable, Mapping
 
 from cde2.runtime.source_revision import git_source_revision, source_revision_state
 from cde2.runtime.timing import send_control_command
+from cde2.game import godot_binary
 
 from cde2.operator.commands import (
     DEMO_BINARY_CONTROL_PORT,
@@ -61,13 +62,13 @@ from cde2.operator.supervisor import (
 
 SAFE_ACTIONS = frozenset((
     "process.stopDashboard", "process.stopStreamer", "process.stopJolt",
-    "process.stopJoltStreamer", "process.stopJoltBuild",
+    "process.stopJoltStreamer", "process.stopJoltBuild", "process.stopGame",
     "ephemeris.stop",
     "system.stopAll", "system.shutdown", "system.openDashboard",
 ))
 
 ALL_ACTIONS = SAFE_ACTIONS | frozenset((
-    "workflow.startRealtime", "workflow.startDemo",
+    "workflow.startRealtime", "workflow.startDemo", "workflow.startGame",
     "process.startDashboard", "process.startStreamer", "process.startJolt", "process.buildJolt",
     "ephemeris.downloadKernels", "ephemeris.listKernels", "ephemeris.convert",
     "ephemeris.useDownloadKeys", "ephemeris.useReboundOutput", "ephemeris.useRailsOutput",
@@ -186,6 +187,10 @@ class OperatorController:
         actions: dict[str, dict[str, Any]] = {
             action: {"available": True} for action in sorted(ALL_ACTIONS)
         }
+        if not godot_binary():
+            actions["workflow.startGame"] = {
+                "available": False, "reason": "请在 WSL 安装 Godot 4.6，或通过 CDE2_GODOT 指定可执行文件。",
+            }
         if not (self.root / "tools" / "build" / "dev.py").is_file():
             actions["process.buildJolt"] = {
                 "available": False,
@@ -313,6 +318,11 @@ class OperatorController:
             return await self._start_realtime(params)
         if action == "workflow.startDemo":
             return await self._start_demo(params)
+        if action == "workflow.startGame":
+            record, created = await self._start("game", self.factory.game(self.config), self.config, params)
+            return {"runId": record.run_id, "created": created}
+        if action == "process.stopGame":
+            return await self._stop("game", run_id)
         if action == "process.startDashboard":
             spec = self.factory.dashboard(self.config)
             if self._should_preflight("dashboard", spec, params):
