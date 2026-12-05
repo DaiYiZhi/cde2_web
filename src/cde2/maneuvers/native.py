@@ -105,6 +105,8 @@ def library():
         "plan_fuel": (ct.c_double, [ct.c_void_p, ct.c_double]),
         "plan_next": (ct.c_double, [ct.c_void_p, ct.c_double, ct.c_double, ct.c_double]),
         "plan_active": (ct.c_int, [ct.c_void_p, ct.c_double]),
+        "plan_fuel_at": (ct.c_double, [ct.c_void_p, ct.c_double, ct.c_double, ct.c_int]),
+        "plan_active_at": (ct.c_int, [ct.c_void_p, ct.c_double, ct.c_double]),
         "plan_due": (ct.c_int, [ct.c_void_p, ct.c_double, ct.c_double, ct.POINTER(ct.c_int32), ct.c_size_t]),
         "burns": (ct.c_int, [ct.POINTER(rebound.Simulation), ct.POINTER(BurnInput), ct.c_size_t]),
         "kick": (ct.c_int, [ct.POINTER(rebound.Simulation), ct.c_void_p, ct.c_int32, ct.c_int32, ct.c_double]),
@@ -191,11 +193,11 @@ class NativePlan:
         self._finalizer = weakref.finalize(self, self.lib.cde2_fc_plan_free, self.handle)
         self._due_buffer = (ct.c_int32*len(segments))()
 
-    def remaining(self, elapsed):
-        return self.lib.cde2_fc_plan_fuel(self.handle, elapsed)
+    def remaining(self, now, epoch=0.0, *, left=False):
+        return self.lib.cde2_fc_plan_fuel_at(self.handle, now, epoch, left)
 
-    def active(self, elapsed):
-        index = self.lib.cde2_fc_plan_active(self.handle, elapsed)
+    def active(self, now, epoch=0.0):
+        index = self.lib.cde2_fc_plan_active_at(self.handle, now, epoch)
         return self.plan.segments[index] if index >= 0 else None
 
     def next_boundary(self, now, start, target):

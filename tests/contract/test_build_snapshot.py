@@ -94,6 +94,35 @@ def test_sync_rejects_a_file_set_change_after_snapshot(tmp_path: Path) -> None:
         )
 
 
+@pytest.mark.parametrize("replace_with_link", [False, True], ids=["retimed-file", "link-to-same-bytes"])
+def test_sync_rechecks_source_before_publishing_manifest(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, replace_with_link: bool,
+) -> None:
+    source_root = tmp_path / "source"
+    source_root.mkdir()
+    source, snapshot = _release_snapshot(source_root)
+    state = tmp_path / "state"
+    dev.sync_wsl_workspace(source_root, state, source_identity=snapshot)
+    manifest = state / "source-manifest.json"
+    original_manifest = manifest.read_bytes()
+    matches = dev._destination_matches
+
+    def edit_during_sync(destination: Path, metadata: dict[str, int | str]) -> bool:
+        result = matches(destination, metadata)
+        if replace_with_link:
+            original = source.rename(tmp_path / "original.py")
+            source.symlink_to(original)
+        else:
+            info = source.stat()
+            os.utime(source, ns=(info.st_atime_ns, info.st_mtime_ns + 1_000_000_000))
+        return result
+
+    monkeypatch.setattr(dev, "_destination_matches", edit_during_sync)
+    with pytest.raises(dev.DevError, match="source changed|not a regular file"):
+        dev.sync_wsl_workspace(source_root, state, source_revision="new", source_identity=snapshot)
+    assert manifest.read_bytes() == original_manifest
+
+
 def test_snapshot_reuse_rejects_records_that_do_not_match_the_digest(tmp_path: Path) -> None:
     source_root = tmp_path / "source"
     source_root.mkdir()

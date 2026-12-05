@@ -968,6 +968,12 @@ def test_start_requires_live_wsl_build_verification() -> None:
         'Invoke-WslDev -DevArguments @("verify-build", "--config", $Config)' in assertion_block,
         "current-build assertion delegates to the WSL content/artifact verifier",
     )
+    digest_only, live_verification = assertion_block.split("if ($SkipWslVerification)", 1)[1].split("else", 1)
+    check("Get-Cde2RuntimeInputDigest" in digest_only and assertion_block.count("Get-Cde2RuntimeInputDigest") == 1,
+          "only the digest-only path requests a separate source scan")
+    check('$verifiedRuntime -ne $runtimeDigest' in live_verification and
+          '$runtimeInputDigest -ne $manifest.runtimeInputDigest' in live_verification,
+          "live verification binds both WSL digests to the selected Windows installation")
 
 
 def test_state_root_reaches_installed_runtime_and_rejects_mounted_windows_state() -> None:

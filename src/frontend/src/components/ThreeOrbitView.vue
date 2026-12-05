@@ -16,11 +16,12 @@ import type { SceneRect } from "../domain/sceneSafeArea";
 import { toSceneAxes, fromSceneAxes } from "../domain/viewCoordinates";
 import type { ManeuverInteractionPort } from "../types/maneuvers";
 import { groupColor, type ScenePalette } from "../domain/visualTheme";
-import type { CameraState, Projection, TrailSegment, ViewerFrame, VisualMetadata } from "../types/dashboard";
+import type { BodyVisualPreview, CameraState, Projection, TrailSegment, ViewerFrame, VisualMetadata } from "../types/dashboard";
 
 interface Props {
   maneuverPort?: ManeuverInteractionPort;
   viewerFrame?: ViewerFrame | null;
+  visualPreview?: BodyVisualPreview | null;
   futureHorizon?: number;
   futureSamples?: number;
   futureAvailableHorizon?: number;
@@ -100,6 +101,8 @@ let gridAxes: readonly ["x" | "y" | "z", "x" | "y" | "z"] = ["x", "y"];
 
 const bodyMeshes = new Map<string, THREE.Mesh>();
 const previewMeshes = new Map<string, THREE.Mesh>();
+const iconMeshes = new Map<THREE.Mesh, number>();
+const orbitColors = new Map<string, string>();
 const historyLines = new Map<string, THREE.Line>();
 const futureLines = new Map<string, THREE.Line>();
 const maneuverLines = new Map<string, THREE.Line>();
@@ -183,18 +186,20 @@ function applyPalette(): void {
 function removeMissing<T extends THREE.Object3D>(map: Map<string, T>, liveKeys: Set<string>, disposeGeometry = true): void {
   for (const [key, object] of map) {
     if (liveKeys.has(key)) continue;
+    if (object instanceof THREE.Mesh) iconMeshes.delete(object);
+    object.userData.customMaterial?.dispose();
     if (disposeGeometry && "geometry" in object && object.geometry instanceof THREE.BufferGeometry) object.geometry.dispose();
     contentGroup?.remove(object);
     map.delete(key);
   }
 }
 
-function getGeometry(visual: VisualMetadata | null): THREE.BufferGeometry {
-  const key = String(visual?.geometry || "sphere");
+function getGeometry(key: string): THREE.BufferGeometry {
   const cached = geometryCache.get(key);
   if (cached) return cached;
   let geometry: THREE.BufferGeometry;
-  if (key === "box") geometry = new THREE.BoxGeometry(1, 1, 1);
+  if (key === "map-icon") geometry = new THREE.CircleGeometry(0.5, 4);
+  else if (key === "box") geometry = new THREE.BoxGeometry(1, 1, 1);
   else if (key === "cone") geometry = new THREE.ConeGeometry(1, 1, 20);
   else if (key === "cylinder" || key === "disk") geometry = new THREE.CylinderGeometry(1, 1, 1, 24);
   else if (key === "capsule") geometry = new THREE.CapsuleGeometry(1, 1, 12, 24);
@@ -209,21 +214,34 @@ function localForwardAxis(visual: VisualMetadata | null): THREE.Vector3 {
   return AXIS_VECTORS[axis] || (visual?.geometry === "cone" ? AXIS_VECTORS["-z"]! : AXIS_VECTORS["+z"]!);
 }
 
-function ensureBodyMesh(key: string, group: string, visual: VisualMetadata | null, preview = false): THREE.Mesh {
+function applyObjectColor(object: THREE.Mesh | THREE.Line, base: THREE.MeshBasicMaterial | THREE.LineBasicMaterial, color?: string): void {
+  if (color && /^#[0-9a-f]{6}$/i.test(color)) {
+    const material: typeof base = object.userData.customMaterial ??= base.clone();
+    if (material.userData.customColor !== color) {
+      material.color.set(color);
+      material.userData.customColor = color;
+    }
+    object.material = material;
+  } else if (object.material !== base) {
+    object.userData.customMaterial?.dispose();
+    delete object.userData.customMaterial;
+    object.material = base;
+  }
+}
+
+function ensureBodyMesh(key: string, group: string, geometryKey: string, preview: boolean, color?: string): THREE.Mesh {
   const map = preview ? previewMeshes : bodyMeshes;
   const kind = preview ? "preview" : "mesh";
   const material = getMaterial(kind, group, preview ? 0.46 : 1) as THREE.MeshBasicMaterial;
-  const geometry = getGeometry(visual);
+  const geometry = getGeometry(geometryKey);
   let mesh = map.get(key);
   if (!mesh) {
     mesh = new THREE.Mesh(geometry, material);
     if (preview) mesh.renderOrder = 4;
     map.set(key, mesh);
     contentGroup?.add(mesh);
-  } else {
-    if (mesh.material !== material) mesh.material = material;
-    if (mesh.geometry !== geometry) mesh.geometry = geometry;
-  }
+  } else if (mesh.geometry !== geometry) mesh.geometry = geometry;
+  applyObjectColor(mesh, material, color);
   return mesh;
 }
 
@@ -283,14 +301,21 @@ function applyVisualOrientation(mesh: THREE.Mesh, visual: VisualMetadata | null,
   if (Math.abs(direction.dot(VIEW_UP)) < 0.98) mesh.up.copy(VIEW_UP);
 }
 
-function ensureLine(map: Map<string, THREE.Line>, key: string, group: string, opacity: number, maneuver = false): THREE.Line {
-  const material = getMaterial(maneuver ? "maneuver" : "line", group, opacity) as THREE.LineBasicMaterial;
+function setLineColor(line: THREE.Line, group: string, opacity: number, maneuver: boolean): void {
+  const base = getMaterial(maneuver ? "maneuver" : "line", group, opacity);
+  applyObjectColor(line, base, maneuver ? undefined : orbitColors.get(line.userData.bodyKey));
+}
+
+function ensureLine(map: Map<string, THREE.Line>, key: string, group: string, idx: string, opacity: number, maneuver: boolean): THREE.Line {
   let line = map.get(key);
   if (!line) {
-    line = new THREE.Line(new THREE.BufferGeometry(), material);
+    line = new THREE.Line(new THREE.BufferGeometry(), getMaterial(maneuver ? "maneuver" : "line", group, opacity));
+    line.userData.bodyKey = idx;
     map.set(key, line);
     contentGroup?.add(line);
-  } else if (line.material !== material) line.material = material;
+  }
+  line.userData.group = group;
+  setLineColor(line, group, opacity, maneuver);
   return line;
 }
 
@@ -321,7 +346,7 @@ function updateLine(line: THREE.Line, points: Float32Array): void {
   geometry.boundingBox.setFromArray(points).getBoundingSphere(geometry.boundingSphere);
 }
 
-function updateMeshes(frame: ViewerFrame, preview: boolean): void {
+function updateMeshes(frame: ViewerFrame, preview: boolean, only?: Set<string>): void {
   const idxs = preview ? frame.previewBodyIdx : frame.bodyIdx;
   const positions = preview ? frame.previewBodyPositions : frame.bodyPositions;
   const radii = preview ? frame.previewBodyRadii : frame.bodyRadii;
@@ -333,16 +358,28 @@ function updateMeshes(frame: ViewerFrame, preview: boolean): void {
   const scale = Math.max(0, Number(frame.scale) || 0);
   for (let index = 0; index < idxs.length; index += 1) {
     const key = String(idxs[index]);
+    if (only && !only.has(key)) continue;
     live.add(key);
-    const visual = visuals[index] || null;
-    const mesh = ensureBodyMesh(key, groups[index] || "unknown", visual, preview);
+    const draft = props.visualPreview;
+    const visual = draft && String(draft.idx) === key ? draft.visual : visuals[index] || null;
+    if (!preview && visual?.orbit_color) orbitColors.set(key, visual.orbit_color);
+    const px = visual?.icon_size_px;
+    const icon = typeof px === "number" && px >= 4 && px <= 96;
+    const mesh = ensureBodyMesh(key, groups[index] || "unknown", icon ? "map-icon" : visual?.geometry || "sphere", preview,
+      visual?.geometry_color);
     mesh.position.set(positions[index * 3] || 0, positions[index * 3 + 1] || 0, positions[index * 3 + 2] || 0);
+    if (icon) {
+      iconMeshes.set(mesh, px);
+      mesh.visible = true;
+      continue;
+    }
+    iconMeshes.delete(mesh);
     const radius = Math.max(0, Number(radii[index]) || 0);
     applyVisualScale(mesh, visual, scale || 1, scale > 0 ? radius / scale : radius);
     applyVisualOrientation(mesh, visual, vecFromArray(velocities, index * 3), vecFromArray(relativePositions, index * 3));
     mesh.visible = mesh.scale.x > 0 && mesh.scale.y > 0 && mesh.scale.z > 0;
   }
-  removeMissing(preview ? previewMeshes : bodyMeshes, live, false);
+  if (!only) removeMissing(preview ? previewMeshes : bodyMeshes, live, false);
 }
 
 function updateLineMap(map: Map<string, THREE.Line>, segments: TrailSegment[], opacity: number, maneuver = false): void {
@@ -350,7 +387,7 @@ function updateLineMap(map: Map<string, THREE.Line>, segments: TrailSegment[], o
   for (const segment of segments || []) {
     const key = String(segment.idx) + (segment.part === undefined ? "" : ":" + segment.part);
     live.add(key);
-    const line = ensureLine(map, key, maneuver ? "maneuver" : segment.group, opacity, maneuver);
+    const line = ensureLine(map, key, maneuver ? "maneuver" : segment.group, String(segment.idx), opacity, maneuver);
     updateLine(line, segment.points);
     line.visible = segment.points.length >= 6;
   }
@@ -413,6 +450,8 @@ function drawGrid(): void {
   gridSignature = nextSignature;
   for (const child of gridGroup.children) (child as THREE.LineSegments).geometry.dispose();
   gridGroup.clear();
+  const gridOrigin = controls.target;
+  gridGroup.position.copy(gridOrigin);
   gridAxes = currentProjection === "xy" ? ["x", "y"] as const
     : currentProjection === "yz" ? ["y", "z"] as const
       : ["x", "z"] as const;
@@ -420,7 +459,7 @@ function drawGrid(): void {
   if (root.value) root.value.dataset.gridAxes = gridAxes.join("");
   const toScene = (x: number, y: number): THREE.Vector3 => {
     const point: [number,number,number] = currentProjection === "xy" ? [x,y,0] : currentProjection === "yz" ? [0,x,y] : [x,0,y];
-    return new THREE.Vector3(...toSceneAxes(point)).multiplyScalar(frameScale);
+    return new THREE.Vector3(...toSceneAxes(point)).multiplyScalar(frameScale).sub(gridOrigin);
   };
   const gridPoints: THREE.Vector3[] = [];
   const firstAxisPoints: THREE.Vector3[] = [];
@@ -509,6 +548,8 @@ function applyFrame(frame: ViewerFrame | null, force = false): void {
   }
   fitExtent = Math.max(1, Number(frame.fitExtent) || 1);
   frameScale = Math.max(1.0e-30, Number(frame.scale) || 1);
+  contentGroup.position.fromArray(frame.renderOrigin ?? [0, 0, 0]);
+  orbitColors.clear();
   updateMeshes(frame, false);
   updateMeshes(frame, true);
   updateLineMap(historyLines, frame.historySegments, 0.5);
@@ -573,6 +614,10 @@ function animate(): void {
   if (maneuverOverlay?.draw()) renderRequested = true;
   if (!renderRequested || !renderer || !scene || !camera) return;
   renderRequested = false;
+  for (const [mesh, size] of iconMeshes) {
+    mesh.quaternion.copy(camera.quaternion);
+    mesh.scale.setScalar(size * unitsPerPixel / camera.zoom);
+  }
   renderer.render(scene, camera);
   renderCount += 1;
   noteSceneFrame();
@@ -704,8 +749,15 @@ onBeforeUnmount(() => {
   disposeGroupChildren(gridGroup);
   for (const material of [gridMaterial, firstAxisMaterial, secondAxisMaterial]) material?.dispose();
   gridMaterial = firstAxisMaterial = secondAxisMaterial = null;
-  for (const object of [...bodyMeshes.values(), ...previewMeshes.values()]) contentGroup?.remove(object);
-  for (const object of [...historyLines.values(), ...futureLines.values(), ...maneuverLines.values()]) object.geometry.dispose();
+  for (const object of [...bodyMeshes.values(), ...previewMeshes.values()]) {
+    object.userData.customMaterial?.dispose();
+    contentGroup?.remove(object);
+  }
+  for (const object of [...historyLines.values(), ...futureLines.values(), ...maneuverLines.values()]) {
+    object.geometry.dispose();
+    object.userData.customMaterial?.dispose();
+  }
+  iconMeshes.clear();
   bodyMeshes.clear();
   previewMeshes.clear();
   historyLines.clear();
@@ -720,6 +772,22 @@ onBeforeUnmount(() => {
 });
 
 watch(() => props.viewerFrame, (frame) => applyFrame(frame));
+watch(() => props.visualPreview, (next, previous) => {
+  const frame = lastAppliedFrame;
+  if (!frame) return;
+  const affected = new Set<string>();
+  if (previous) affected.add(String(previous.idx));
+  if (next) affected.add(String(next.idx));
+  for (const key of affected) orbitColors.delete(key);
+  updateMeshes(frame, false, affected);
+  updateMeshes(frame, true, affected);
+  for (const [lines, opacity] of [[historyLines, 0.5], [futureLines, 0.84]] as const) {
+    for (const line of lines.values()) {
+      if (affected.has(line.userData.bodyKey)) setLineColor(line, line.userData.group, opacity, false);
+    }
+  }
+  requestRender();
+}, { deep: true });
 watch(() => [props.distanceUnit, props.timeUnit, props.futureHorizon, props.futureSamples, props.futureAvailableHorizon, props.futureDt], updateHud);
 watch(() => props.cameraState, applyCameraState);
 watch(() => props.projection, (projection) => setProjection(projection));

@@ -231,7 +231,7 @@ class ManeuverService:
             if samples > 8192 or samples != int(samples):
                 raise ManeuverError("invalid_request", "Samples must be an integer between 2 and 8192")
             if plan:
-                flight.validate(plan, now)
+                flight.validate(plan, now, epoch=effective)
                 selected = command.get("selected_node_id", command.get("selected_segment_id"))
                 if selected and not any(segment.id == selected for segment in plan.segments):
                     raise ManeuverError("invalid_node", "The selected preview node no longer exists")

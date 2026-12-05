@@ -10,7 +10,6 @@ from pathlib import Path
 import pytest
 
 from cde2.operator.commands import (
-    DEMO_BINARY_CONTROL_PORT,
     DEMO_DASHBOARD_STREAM_PORT,
     DEMO_DASHBOARD_WEB_PORT,
     DEMO_INPUT_PATH,
@@ -181,17 +180,16 @@ def test_workflow_preview_is_explicit_and_connectable() -> None:
     # The Dashboard is a display consumer: bounded coalescing and reconnect.
     assert option(streamer, "--tcp-delivery") == "display"
     kinds = [item["kind"] for item in preview.to_dict()["commands"]]
-    assert kinds[-6:] == [
+    assert [kind for kind in kinds if kind.startswith("workflow.")] == [
         "workflow.dashboard",
         "workflow.streamer",
         "workflow.demo.jolt",
-        "workflow.demo.joltStreamer",
         "workflow.demo.dashboard",
         "workflow.demo.streamer",
     ]
 
 
-def test_complete_demo_commands_use_fixed_independent_data_chains() -> None:
+def test_complete_demo_uses_one_live_producer_at_fixed_endpoints() -> None:
     factory = CommandFactory(ROOT, python=Path(sys.executable))
     base = default_config(ROOT)
     config = dataclasses.replace(
@@ -211,7 +209,6 @@ def test_complete_demo_commands_use_fixed_independent_data_chains() -> None:
     dashboard = factory.demo_dashboard(config).argv
     jsonl = factory.demo_streamer(config).argv
     jolt = factory.demo_jolt(config).argv
-    binary = factory.demo_jolt_streamer(config).argv
     user_rebound = factory.workflow_streamer(
         dataclasses.replace(
             config,
@@ -230,21 +227,17 @@ def test_complete_demo_commands_use_fixed_independent_data_chains() -> None:
         if value == "--control-target"
     ] == [
         f"127.0.0.1:{DEMO_JSONL_CONTROL_PORT}",
-        f"127.0.0.1:{DEMO_BINARY_CONTROL_PORT}",
     ]
     assert jsonl[1:3] == ("-m", "cde2.streams.rebound")
     assert option(jsonl, "--input") == factory.path(DEMO_INPUT_PATH)
     assert option(jsonl, "--port") == str(DEMO_DASHBOARD_STREAM_PORT)
     assert option(jsonl, "--control-port") == str(DEMO_JSONL_CONTROL_PORT)
     assert option(jsonl, "--tcp-delivery") == "display"
-    assert "--tcp-delivery" not in binary
+    assert option(jsonl, "--jolt-port") == str(DEMO_JOLT_STREAM_PORT)
+    assert float(option(jsonl, "--jolt-dt")) == config.jolt.physics_dt
     assert Path(jolt[0]).stem == "JoltConsumer"
     assert option(jolt, "--port") == str(DEMO_JOLT_STREAM_PORT)
-    assert binary[1:3] == ("-m", "cde2.streams.binary")
-    assert option(binary, "--input") == factory.path(DEMO_INPUT_PATH)
-    assert option(binary, "--port") == str(DEMO_JOLT_STREAM_PORT)
-    assert option(binary, "--control-port") == str(DEMO_BINARY_CONTROL_PORT)
-    assert "--realtime" in binary
+    assert "--jolt-port" not in user_rebound
     assert option(user_rebound, "--input") == factory.path(
         "temp/ephemeris/outputs/not-generated.bin"
     )
@@ -266,9 +259,11 @@ def test_validation_rejects_non_finite_and_boolean_numbers() -> None:
     payload["dashboard"]["webPort"] = True
     payload["streamer"]["dtOut"] = "nan"
     payload["jolt"]["physicsDt"] = "inf"
+    payload["jolt"]["positionScale"] = 0
+    payload["jolt"]["radiusScale"] = -1
     _, issues = parse_config(payload, ROOT)
     paths = {issue.path for issue in issues}
-    assert {"dashboard.webPort", "streamer.dtOut", "jolt.physicsDt"} <= paths
+    assert {"dashboard.webPort", "streamer.dtOut", "jolt.physicsDt", "jolt.positionScale", "jolt.radiusScale"} <= paths
 
 
 def test_validation_keeps_runtime_network_endpoints_on_loopback() -> None:

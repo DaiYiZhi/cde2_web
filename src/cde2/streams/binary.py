@@ -3,11 +3,12 @@
 REBOUND → Jolt 二进制桥接流。
 
 以紧凑二进制协议将 REBOUND 粒子轨迹流式输出到 Jolt 消费者（C++ 应用）。
-协议: rebound.jolt.kinematic.binary.v1
+协议: rebound.jolt.kinematic.binary.v2，支持输出 v1 快照
 
 帧类型:
   create_bodies (0x4A4F4C42)  — 初始化刚体（名称、半径、质量）
-  snapshot      (0x4A4F4C53)  — 每帧运动状态（索引、位置、速度）
+  snapshot      (0x4A4F4C44)  — 索引、双精度位置和速度；v1 (0x4A4F4C53) 使用单精度
+  discontinuity (0x4A4F4C52)  — 下一帧是时间跳转的终点
   end           (0x4A4F4C45)  — 仿真结束标记
 
 用法:
@@ -47,6 +48,9 @@ rebound = None
 # ─── 二进制协议 ──────────────────────────────────────────────
 MAGIC_CREATE_BODIES = 0x4A4F4C42
 MAGIC_SNAPSHOT      = 0x4A4F4C53
+MAGIC_SNAPSHOT_F64  = 0x4A4F4C44
+MAGIC_DISCONTINUITY = 0x4A4F4C52
+DISCONTINUITY_FRAME = struct.pack("<I", MAGIC_DISCONTINUITY)
 MAGIC_END           = 0x4A4F4C45
 
 # struct 格式 (little-endian)
@@ -54,6 +58,8 @@ FMT_CREATE_HDR  = "<II"       # magic(u32) + n_bodies(u32)
 FMT_BODY_ENTRY  = "<Hff"      # name_len(u16) + radius(f32) + mass(f32)
 FMT_SNAPSHOT_HDR = "<IdI"     # magic(u32) + time(f64) + n_bodies(u32)
 FMT_PARTICLE     = "<Iffffff"  # index(u32) + x,y,z,vx,vy,vz (6×f32)
+PARTICLE_F32 = struct.Struct(FMT_PARTICLE)
+PARTICLE_F64 = struct.Struct("<I6d")
 FMT_END          = "<Id"       # magic(u32) + time(f64)
 
 
@@ -192,19 +198,23 @@ def build_create_frame(sim: Any, args: argparse.Namespace) -> bytes:
 
 
 def build_snapshot_frame(sim: Any, args: argparse.Namespace) -> bytes:
-    scale = args.position_scale
+    return particle_snapshot(sim, args.position_scale, legacy=getattr(args, "snapshot_format", "f64") == "f32")
+
+
+def particle_snapshot(sim: Any, scale: float, *, legacy: bool = False) -> bytes:
     particles = list(sim.particles)
     n = len(particles)
-    header = struct.pack(FMT_SNAPSHOT_HDR, MAGIC_SNAPSHOT, float(sim.t), n)
-    buf = bytearray(n * 28)
+    row = PARTICLE_F32 if legacy else PARTICLE_F64
+    header = struct.pack(FMT_SNAPSHOT_HDR, MAGIC_SNAPSHOT if legacy else MAGIC_SNAPSHOT_F64, float(sim.t), n)
+    buf = bytearray(n * row.size)
     offset = 0
     for i, p in enumerate(particles):
-        struct.pack_into(FMT_PARTICLE, buf, offset,
+        row.pack_into(buf, offset,
             i,
             float(p.x) * scale, float(p.y) * scale, float(p.z) * scale,
             float(p.vx) * scale, float(p.vy) * scale, float(p.vz) * scale,
         )
-        offset += 28
+        offset += row.size
     return header + bytes(buf)
 
 
@@ -276,6 +286,7 @@ def run(args: argparse.Namespace) -> None:
                     else:
                         if seek.target_time > float(sim.t) + 1.0e-12:
                             sim.integrate(seek.target_time)
+                            sink.write_bytes(DISCONTINUITY_FRAME)
                         timing_snapshot = timing.set_paused(True) if seek.pause_after else timing.snapshot()
                         sink.write_bytes(build_snapshot_frame(sim, args))
                         pacer.reset(float(sim.t), timing_snapshot)
@@ -335,6 +346,8 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     )
     p.add_argument("--input", help="REBOUND SimulationArchive/bin 输入文件。")
     p.add_argument("--snapshot", type=int, default=-1, help="输入文件快照索引。")
+    p.add_argument("--snapshot-format", choices=("f64", "f32"), default="f64",
+                   help="Binary position/velocity precision; use f32 for legacy consumers.")
     p.add_argument("--integrator", help="覆盖积分器类型（如 ias15, leapfrog）。")
     p.add_argument("--dt", type=float, help="Fixed internal timestep for fixed-step integrators such as whfast.")
     p.add_argument("--t-end", type=float, default=20.0, help="仿真结束时间。")

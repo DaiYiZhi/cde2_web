@@ -350,6 +350,12 @@ watch(
   (config) => stream.configure(config),
   { deep: true, immediate: true },
 );
+watch(
+  [() => workspace.cameraState?.target[0] ?? 0, () => workspace.cameraState?.target[1] ?? 0,
+   () => workspace.cameraState?.target[2] ?? 0],
+  ([x, y, z]) => stream.setRenderOrigin([x, y, z]),
+  { immediate: true },
+);
 
 onMounted(() => {
   stream.initializeWorker();

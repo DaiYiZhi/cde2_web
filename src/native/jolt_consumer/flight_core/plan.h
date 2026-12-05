@@ -34,6 +34,11 @@ struct Segment {
     std::vector<FCThrustKey> thrust;
     std::vector<FCDirectionKey> direction;
     std::vector<double> integral;
+    double end_at(double epoch) const noexcept { return epoch+(data.start+data.duration); }
+    double elapsed_at(double now,double epoch) const noexcept {
+        if (now>=end_at(epoch)) return data.duration;
+        return std::max(0.,now-(epoch+data.start));
+    }
     double thrust_at(double t) const noexcept {
         if (thrust.empty()) return 0;
         t=std::clamp(t,0.,data.duration);
@@ -171,14 +176,21 @@ public:
         std::sort(events.begin(),events.end());
         events.erase(std::unique(events.begin(),events.end()),events.end());
     }
-    int index(double elapsed) const noexcept {
-        return static_cast<int>(std::upper_bound(starts.begin(),starts.end(),elapsed)-starts.begin())-1;
+    int index(double now,double epoch,bool left=false) const noexcept {
+        // A left limit includes a closing burn and excludes impulses at now.
+        auto it=left ? std::lower_bound(starts.begin(),starts.end(),now,
+                           [epoch](double start,double time) { return epoch+start<time; })
+                     : std::upper_bound(starts.begin(),starts.end(),now,
+                           [epoch](double time,double start) { return time<epoch+start; });
+        return static_cast<int>(it-starts.begin())-1;
     }
-    double remaining(double elapsed) const noexcept {
-        int i=index(elapsed);
+    double remaining(double now,double epoch,bool left=false) const noexcept {
+        int i=index(now,epoch,left);
         if (i<0) return fuel;
         const auto& s=segments[i];
-        double m=s.data.kind ? before[i]-s.impulse(elapsed-s.data.start)/(s.data.isp*g0) : after[i];
+        double m=after[i];
+        if (s.data.kind && now<s.end_at(epoch))
+            m=before[i]-s.impulse(s.elapsed_at(now,epoch))/(s.data.isp*g0);
         return fuel-std::min(fuel,std::max(0.,dry+fuel-m));
     }
     double next(double now,double start,double target) const noexcept {

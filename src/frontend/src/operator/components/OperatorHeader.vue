@@ -39,7 +39,7 @@ import { useOperatorUiStore } from "../stores/ui";
 import type { OperatorRoute, ProcessState } from "../types";
 const config = useOperatorConfigStore(); const runtime = useOperatorRuntimeStore(); const ui = useOperatorUiStore(); const logs = useOperatorLogsStore();
 const routes: Array<{ id: OperatorRoute; label: string }> = [{ id: "run", label: "运行" }, { id: "jolt", label: "Jolt" }, { id: "ephemeris", label: "星历" }, { id: "components", label: "组件" }];
-const statusItems = [{ key: "dashboard", label: "DB" }, { key: "streamer", label: "JSONL" }, { key: "jolt", label: "JOLT" }, { key: "jolt_streamer", label: "BIN" }];
+const statusItems = [{ key: "dashboard", label: "DB" }, { key: "streamer", label: "SIM" }, { key: "jolt", label: "JOLT" }];
 const stateLabels: Record<string, string> = { stopped: "停止", starting: "启动中", ready: "就绪", running: "运行", stopping: "停止中", succeeded: "完成", failed: "失败" };
 const stateLabel = (state?: ProcessState) => stateLabels[state || "stopped"] || state || "停止";
 const connectionLabel = computed(() => ({ connected: "事件在线", connecting: "连接中", disconnected: "事件离线" }[runtime.socketState]));

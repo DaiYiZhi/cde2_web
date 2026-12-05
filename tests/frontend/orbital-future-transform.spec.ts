@@ -7,12 +7,15 @@ type Sample = {
     scale: number;
     simTime: number;
     positionsAreFloat32: boolean;
+    bodyPositions: number[];
+    renderOrigin: number[];
     futureSegments: Array<{ idx: number; part: number; points: number[] }>;
     previewBodyIdx: number[];
     previewBodyPositions: number[];
     previewBodyVelocities: number[];
   };
   snapshot: Packet;
+  displayBodyOrbit: Packet;
 };
 
 async function openWorker(page: Page) {
@@ -20,6 +23,7 @@ async function openWorker(page: Page) {
   await page.evaluate(() => {
     const worker = new Worker("/static/src/workers/streamStore.worker.ts", { type: "module" });
     let latestFrame: any;
+    let displayBodyOrbit: any;
     let serial = 0;
     let failure: Error | undefined;
     const pending = new Map<string, { resolve: (value: any) => void; reject: (error: Error) => void; timer: number }>();
@@ -35,6 +39,7 @@ async function openWorker(page: Page) {
     worker.onmessage = ({ data }) => {
       if (data.type === "parse_error") fail(Error(data.error));
       if (data.type === "viewer_frame") latestFrame = data.frame;
+      if (data.type === "table_frame") displayBodyOrbit = data.displayBodyOrbit;
       if (data.type !== "export_state") return;
       const entry = pending.get(data.requestId);
       if (!entry) return;
@@ -46,6 +51,8 @@ async function openWorker(page: Page) {
           scale: latestFrame.scale,
           simTime: latestFrame.simTime,
           positionsAreFloat32: latestFrame.futureSegments.every((segment: any) => segment.points instanceof Float32Array),
+          bodyPositions: Array.from(latestFrame.bodyPositions),
+          renderOrigin: latestFrame.renderOrigin,
           futureSegments: latestFrame.futureSegments.map((segment: any) => ({
             idx: segment.idx, part: segment.part, points: Array.from(segment.points),
           })),
@@ -54,6 +61,7 @@ async function openWorker(page: Page) {
           previewBodyVelocities: Array.from(latestFrame.previewBodyVelocities),
         },
         snapshot: data.snapshot,
+        displayBodyOrbit,
       });
     };
     const send = (message: any) => {
@@ -95,6 +103,7 @@ async function openWorker(page: Page) {
           // export_state is a FIFO barrier after the explicit complete frame.
           // init/configure may also emit frames, so waiting for any frame is insufficient.
           worker.postMessage({ type: "request_viewer" });
+          worker.postMessage({ type: "request_table" });
           worker.postMessage({ type: "export_state", requestId });
         });
       },
@@ -129,6 +138,46 @@ const defaultConfig = {
 
 test.afterEach(async ({ page }) => {
   await page.evaluate(() => (window as any).__futureTransformProbe?.close());
+});
+
+test("unfocused view preserves metre offsets at one AU while panning", async ({ page }) => {
+  await openWorker(page);
+  const au = 149_597_870_700;
+  const bodies = [{ idx: 0, id: "leader" }, { idx: 1, id: "wing" }];
+  const at = (x: number) => ({ type: "set_render_origin", origin: [x, 0, 0] });
+  const view = await sample(page, [
+    ingest({ type: "init", bodies }), configure(defaultConfig), at(au),
+    ingest({ type: "state", t: 0, bodies: bodies.map((body, i) => ({ ...body, x: au + i, y: 0, z: 0 })) }),
+    ingest({ type: "future_trails", t0: 0, horizon: 1, trails: [
+      { ...bodies[0], points: [[0, au, 0, 0], [1, au + 2, 0, 0]] },
+    ] }),
+  ]);
+  expect(view.frame.renderOrigin).toEqual([au, 0, 0]);
+  expect([view.frame.bodyPositions[0], view.frame.bodyPositions[3]]).toEqual([0, 1]);
+  expect(xs(view)).toEqual([0, 2]);
+  const panned = await sample(page, [at(au + 3)]);
+  expect([panned.frame.bodyPositions[0], panned.frame.bodyPositions[3]]).toEqual([-3, -2]);
+  expect(xs(panned)).toEqual([-3, -1]);
+});
+
+test("table preserves equatorial periapsis and distinguishes unbound conics", async ({ page }) => {
+  await openWorker(page);
+  const bodies = [{ idx: 0, id: "primary", m: 1 }, { idx: 1, id: "ship", m: 0 }];
+  const stateAtPeri = (ecc: number) => ingest({ type: "state", t: 0, bodies: [
+    { ...bodies[0], x: 0, y: 0, z: 0 }, { ...bodies[1], x: 0, y: 4, z: 0, vx: Math.sqrt((1 + ecc) / 4) },
+  ] });
+  const view = await sample(page, [
+    ingest({ type: "init", G: 1, bodies }), configure(defaultConfig), stateAtPeri(1.75),
+  ]);
+  const hyperbola = view.displayBodyOrbit["1"];
+  expect(hyperbola.r_peri).toBeCloseTo(4, 13);
+  expect(hyperbola.a).toBeCloseTo(-4 / 0.75, 13);
+  expect(hyperbola.r_apo).toBeNull();
+  expect(hyperbola.omega).toBeCloseTo(1.5 * Math.PI, 13);
+  const parabola = (await sample(page, [stateAtPeri(1)])).displayBodyOrbit["1"];
+  expect(parabola.r_peri).toBeCloseTo(4, 13);
+  expect(parabola.a).toBeNull();
+  expect(parabola.r_apo).toBeNull();
 });
 
 for (const encoding of ["json", "binary"] as const) {

@@ -67,6 +67,10 @@ CDE2_API void cde2_fc_plan_free(void* plan);
 CDE2_API double cde2_fc_plan_fuel(void* plan, double elapsed);
 CDE2_API double cde2_fc_plan_next(void* plan, double now, double start, double target);
 CDE2_API int cde2_fc_plan_active(void* plan, double elapsed);
+/* Absolute-time queries use the same rounded boundaries as plan_next and plan_due.
+ * left != 0 selects the fuel immediately before any impulses at now. */
+CDE2_API double cde2_fc_plan_fuel_at(void* plan, double now, double epoch, int left);
+CDE2_API int cde2_fc_plan_active_at(void* plan, double now, double epoch);
 CDE2_API int cde2_fc_plan_due(void* plan, double now, double start, int32_t* output, size_t capacity);
 CDE2_API int cde2_fc_burns(struct reb_simulation*, const struct FCBurnInput*, size_t);
 CDE2_API int cde2_fc_kick(struct reb_simulation*, void* plan, int32_t segment, int32_t particle, double meters);

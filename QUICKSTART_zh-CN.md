@@ -125,17 +125,16 @@ HTML/JSON 与原始记录默认位于 `<TempRoot>/reports/orbital-validation-*`�
 `start` 只运行与当前可运行输入摘要完全匹配的已安装版本，并依次建立完整本地演示：
 
 1. 启动 WSL Operator；
-2. 启动 JoltConsumer listener 和独立 REBOUND binary producer；
-3. 启动 Dashboard listener 和默认 REBOUND JSONL stream；
-4. 所有组件通过 ready 检查后打印 URL 并打开 Dashboard。
+2. 启动 JoltConsumer、Dashboard，等待它们开始监听；
+3. 启动一个 REBOUND 实例，同时向 Dashboard 发送显示状态、向 Jolt 发送物理采样；
+4. 确认控制端口就绪、Dashboard 收到本次天体目录、Jolt 已处理首帧后，打印 URL 并打开 Dashboard。
 
 默认端口如下，全部只绑定 `127.0.0.1`：
 
 | 端口 | 用途 |
 |---|---|
 | `7777` | Dashboard JSONL 数据 listener |
-| `7778` | JSONL streamer 运行时控制 |
-| `7779` | binary streamer 运行时控制 |
+| `7778` | REBOUND 运行时控制 |
 | `7780` | JoltConsumer binary listener |
 | `8787` | Operator HTTP |
 | `8788` | Dashboard HTTP/WebSocket |
@@ -154,7 +153,7 @@ HTML/JSON 与原始记录默认位于 `<TempRoot>/reports/orbital-validation-*`�
 
 `stop` 是幂等操作，只停止 ownership 记录能够证明属于当前安装的进程；它不会强杀占用相同端口的未知进程。启动过程中任一步失败时，本次新建的组件会自动逆序回滚。
 
-> 当前功能边界：Jolt 是碰撞/接触事件的权威来源，但 Jolt 事件目前只进入 Jolt/Operator 日志，尚未回流 Dashboard 事件面板。Dashboard 上看不到 Jolt 事件不代表 binary 演示链未启动。
+> 在 Operator 的 Jolt 日志中查看权威接触事件。事件里的 `body_id` 对应 Dashboard 的天体 ID，时间为接触采样的仿真秒数。调整 Dashboard 的 FPS 或关闭浏览器都不会改变物理采样间隔。
 
 ### 试用原生机动
 

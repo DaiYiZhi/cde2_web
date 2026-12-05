@@ -121,8 +121,7 @@ std::vector<PreparedBurn> prepare_burns(Context& ctx,const std::vector<Burn>& bu
     for (const auto& burn:burns) {
         const auto& s=burn.plan->segments[burn.segment];
         PreparedBurn value;
-        value.mass_end=std::nextafter(burn.start+(s.data.start+s.data.duration),
-                                    -std::numeric_limits<double>::infinity());
+        value.mass_end=s.end_at(burn.start);
         // Equal keys preserve the interpolator's result for finite stage times.
         // Do not turn constant thrust into constant acceleration: fuel still varies.
         if (!s.thrust.empty() && std::all_of(s.thrust.begin(),s.thrust.end(),
@@ -141,7 +140,7 @@ bool burn_forces(Context& ctx,reb_simulation* sim) noexcept {
     for (size_t i=0;i<ctx.burns.size();++i) {
         const auto& burn=ctx.burns[i];
         const auto& s=burn.plan->segments[burn.segment];
-        double elapsed=sim->t-burn.start-s.data.start;
+        double elapsed=s.elapsed_at(sim->t,burn.start);
         double thrust;
         if constexpr (Specialized) {
             const auto& prepared=ctx.prepared_burns[i];
@@ -151,11 +150,10 @@ bool burn_forces(Context& ctx,reb_simulation* sim) noexcept {
         if (thrust<=0) continue;
         double mass_end;
         if constexpr (Specialized) mass_end=ctx.prepared_burns[i].mass_end;
-        else mass_end=std::nextafter(burn.start+(s.data.start+s.data.duration),
-                                     -std::numeric_limits<double>::infinity());
+        else mass_end=s.end_at(burn.start);
         double mass_time=std::min(sim->t,mass_end);
         // IAS15 stages may cross event endpoints; keep the complete plan lookup.
-        double mass=burn.plan->dry+burn.plan->remaining(mass_time-burn.start);
+        double mass=burn.plan->dry+burn.plan->remaining(mass_time,burn.start,mass_time==mass_end);
         Vec vector;
         int error;
         if constexpr (Specialized) {
@@ -243,12 +241,12 @@ void forces(reb_simulation* sim) noexcept {
     }
     for (const auto& burn:ctx->burns) {
         const auto& s=burn.plan->segments[burn.segment];
-        double elapsed=sim->t-burn.start-s.data.start;
+        double elapsed=s.elapsed_at(sim->t,burn.start);
         double thrust=s.thrust_at(elapsed);
         if (thrust<=0) continue;
-        double mass_time=std::min(sim->t,std::nextafter(burn.start+(s.data.start+s.data.duration),
-                                                      -std::numeric_limits<double>::infinity()));
-        double mass=burn.plan->dry+burn.plan->remaining(mass_time-burn.start);
+        double end=s.end_at(burn.start);
+        double mass_time=std::min(sim->t,end);
+        double mass=burn.plan->dry+burn.plan->remaining(mass_time,burn.start,mass_time==end);
         Vec vector;
         int error=direction(*ctx,sim,s,burn.particle,burn.meters,elapsed,vector);
         if (!error) {
@@ -483,16 +481,22 @@ int cde2_fc_plan_create(const FCSegment* segments,size_t n,const FCThrustKey* th
 }
 void cde2_fc_plan_free(void* plan) { delete static_cast<PlanHandle*>(plan); }
 double cde2_fc_plan_fuel(void* plan,double elapsed) {
-    return plan ? (*static_cast<PlanHandle*>(plan))->remaining(elapsed) : std::numeric_limits<double>::quiet_NaN();
+    return cde2_fc_plan_fuel_at(plan,elapsed,0.,0);
+}
+double cde2_fc_plan_fuel_at(void* plan,double now,double epoch,int left) {
+    return plan ? (*static_cast<PlanHandle*>(plan))->remaining(now,epoch,left!=0) : std::numeric_limits<double>::quiet_NaN();
 }
 double cde2_fc_plan_next(void* plan,double now,double start,double target) {
     return plan ? (*static_cast<PlanHandle*>(plan))->next(now,start,target) : target;
 }
 int cde2_fc_plan_active(void* plan,double elapsed) {
+    return cde2_fc_plan_active_at(plan,elapsed,0.);
+}
+int cde2_fc_plan_active_at(void* plan,double now,double epoch) {
     if (!plan) return -1;
     const auto& p=**static_cast<PlanHandle*>(plan);
-    int i=p.index(elapsed);
-    return i>=0 && p.segments[i].data.kind && elapsed<p.segments[i].data.start+p.segments[i].data.duration ? i : -1;
+    int i=p.index(now,epoch);
+    return i>=0 && p.segments[i].data.kind && now<p.segments[i].end_at(epoch) ? i : -1;
 }
 int cde2_fc_plan_due(void* plan,double now,double start,int32_t* output,size_t capacity) {
     if (!plan) return -1;

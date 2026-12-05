@@ -194,7 +194,7 @@ export type OperatorAction =
   | "workflow.startRealtime" | "workflow.startDemo" | "workflow.startGame" | "process.stopGame"
   | "process.startDashboard" | "process.stopDashboard"
   | "process.startStreamer" | "process.stopStreamer"
-  | "process.startJolt" | "process.stopJolt" | "process.stopJoltStreamer" | "process.buildJolt" | "process.stopJoltBuild"
+  | "process.startJolt" | "process.stopJolt" | "process.buildJolt" | "process.stopJoltBuild"
   | "ephemeris.downloadKernels" | "ephemeris.listKernels" | "ephemeris.convert" | "ephemeris.stop"
   | "ephemeris.useDownloadKeys" | "ephemeris.useReboundOutput" | "ephemeris.useRailsOutput"
   | "runtime.applyTiming" | "system.stopAll" | "system.shutdown" | "system.openDashboard";

@@ -205,6 +205,10 @@ export const useStreamStore = defineStore("stream", () => {
     postWorker({ type: "set_seek_preview", targetTime });
   }
 
+  function setRenderOrigin(origin: [number, number, number]): void {
+    postWorker({ type: "set_render_origin", origin });
+  }
+
   function setManeuverPreview(packet: UnknownRecord | null): void {
     postWorker({ type: "set_maneuver_preview", packet });
   }
@@ -275,6 +279,7 @@ export const useStreamStore = defineStore("stream", () => {
     connect,
     sendCommand,
     configure,
+    setRenderOrigin,
     setSeekPreview,
     setManeuverPreview,
     clearHistory,

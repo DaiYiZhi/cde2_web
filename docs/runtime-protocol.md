@@ -77,16 +77,16 @@ The Windows launcher starts the installed WSL runtime, which starts the loopback
 `workflow.startDemo`. The Operator performs fixed-port admission before
 starting anything, then starts and verifies components in this order:
 
-1. `JoltConsumer` binary listener on `127.0.0.1:7780`;
-2. `cde2.streams.binary`, using the installed `examples/inputs/many_body_100.bin`
-   and control port `127.0.0.1:7779`;
-3. Dashboard JSONL listener and HTTP/WebSocket server;
-4. `cde2.streams.rebound`, using the same example input, Dashboard data port
-   `127.0.0.1:7777`, and control port `127.0.0.1:7778`.
+1. Start the `JoltConsumer` binary listener on `127.0.0.1:7780`.
+2. Wait for the Dashboard JSONL listener on `127.0.0.1:7777` and its HTTP server.
+3. Start `cde2.streams.rebound` on the installed `examples/inputs/many_body_100.bin`.
+   It connects to both listeners and accepts timing and seek commands on `127.0.0.1:7778`.
 
-The workflow is ready only after the Dashboard HTTP server, both control
-listeners, both stream connections, and the Jolt client connection have been verified. The Windows launcher then opens the Dashboard and
-prints both URLs.
+Readiness requires the control listener's bind confirmation, a fresh body catalog
+received by the Dashboard, and Jolt's first successful physics update on a full live snapshot.
+The Windows launcher then prints both URLs and opens the Dashboard unless
+`-NoBrowser` was requested. The Operator response fields `runId` and
+`joltStreamerRunId` identify the same producer run.
 
 If any step fails, only processes created by that workflow are rolled back, in
 reverse order. An unknown fixed-port owner is reported and left untouched. Do
@@ -98,38 +98,25 @@ checks.
 | Address | Role | Protocol |
 |---|---|---|
 | `127.0.0.1:7777` | Dashboard stream listener | TCP JSONL |
-| `127.0.0.1:7778` | JSONL REBOUND runtime control | request/response JSON |
-| `127.0.0.1:7779` | binary REBOUND runtime control | request/response JSON |
+| `127.0.0.1:7778` | live REBOUND runtime control | request/response JSON |
 | `127.0.0.1:7780` | JoltConsumer stream listener | CDE2 binary frames |
 | `http://127.0.0.1:8787` | Operator UI/API | HTTP/WebSocket |
 | `http://127.0.0.1:8788` | Dashboard UI/stream | HTTP/WebSocket |
 
 Every endpoint is loopback-only.
 
-## Two independent demo chains
-
-The visualization chain is JSONL:
+## Live demo state and collision authority
 
 ```text
-cde2.streams.rebound
-  -> TCP JSONL :7777
-  -> cde2.dashboard
-  -> browser WebSocket :8788/ws
+cde2.streams.rebound (one simulation, control :7778)
+  ├─ display states / maneuver commands ↔ Dashboard :7777 → browser :8788/ws
+  └─ physical body catalog and samples → JoltConsumer :7780 → contact logs
 ```
 
-The collision chain is binary and independent:
-
-```text
-cde2.streams.binary
-  -> CDE2 binary frames :7780
-  -> JoltConsumer
-  -> authoritative contact/collision logs
-```
-
-REBOUND owns orbital integration and trajectory generation. Jolt owns physical
-contact/collision detection. Production events must not be inferred in Python
-or the Dashboard from distance thresholds, orbit crossings, table state, or a
-REBOUND-only callback.
+REBOUND owns orbital integration and trajectory generation. A body added in
+the Dashboard enters Jolt's catalog at the same simulation time, including
+while paused. Confirmed maneuvers affect subsequent live samples. A preview
+runs in isolation. Jolt owns physical contact/collision detection.
 
 With IAS15 and basic gravity, both full REBOUND producers treat a trailing block
 of zero-mass particles as test particles when every preceding particle has
@@ -186,8 +173,8 @@ current `snapshot`, `maneuver_state` and `runtime_timing`. Nothing queued for
 the previous consumer crosses that cut. Display snapshots omit per-body radius,
 visual, tag and display-name metadata; each carries the `metadata_revision` of
 the `create_bodies` it depends on, and the Dashboard rejects a snapshot whose
-baseline it has not received. The Binary Jolt chain does not use this sink and
-never applies display coalescing.
+baseline it has not received. The live producer writes every physical sample
+to a separate reliable Jolt connection, including during a display disconnect.
 
 A display TCP writer marks its `create_bodies` baseline with
 `tcp_delivery: "display"`. For that revision, the Dashboard reader checks for
@@ -219,6 +206,14 @@ The entire frame uses one immutable layout and can replace older ordinary
 frames within the same ordering boundary. Exact-event samples and frames
 whose fields do not fit this schema travel as full JSON. Future-trail
 binary messages keep their own magic and delivery rules.
+
+For equatorial orbits the ascending node is set to zero. The argument of
+periapsis is measured from inertial +X in the direction of motion. Circular
+orbits use zero argument of periapsis and measure phase from the node or +X.
+The periapsis distance uses angular momentum for every conic. Unbound orbits
+have a null apoapsis and period. A numerically parabolic orbit also has a null
+semimajor axis. The viewer subtracts its camera target in double precision
+before transferring body and trajectory positions as Float32 GPU vertices.
 
 The bundled Dashboard requests `state_protocol: "cde2.maneuver-state-delta.v1"`
 on `maneuver.status`. A display TCP peer that accepts the request publishes a
@@ -260,10 +255,8 @@ Rail/enrichment/JSON timings and RSS. It reads the selected Rail without
 adopting it or changing runtime configuration; it does not model a live dynamic
 spacecraft, GPU, or browser queues.
 
-The current demo proves binary producer/Jolt readiness and logs versioned Jolt
-collision events in Jolt/Operator logs. Those events are not yet forwarded to
-the Dashboard event feed. This is a documented limitation, not a readiness
-failure.
+Read authoritative contact events in the Jolt/Operator log. Forwarding those
+events to the Dashboard event feed is future work.
 
 ## Operator configuration and path semantics
 
@@ -305,20 +298,40 @@ roots.
 
 ## Runtime controls and maneuvers
 
-The Dashboard sends typed commands through the stream store. Timing controls
-are forwarded to the configured JSONL and binary control listeners and include:
+The Dashboard sends typed commands through the stream store. The demo uses
+one REBOUND control target for timing and seek. Runtime commands include
 
 - time scale;
 - output FPS;
 - pause/resume;
 - seek where the selected stream supports it;
-- create-body and maneuver commands;
+- create-body, appearance and maneuver commands;
 - future-trail parameters.
 
 Vue components must use `useStreamStore().sendCommand()` rather than write raw
 WebSocket payloads. A committed maneuver must reach the runtime that owns the
 dynamic entity, update authoritative state/velocity, and return in subsequent
 streamed state. Frontend-only offsets are previews.
+
+The body editor previews changes on the current and seek-preview models in both
+the Dashboard and its attached popout. Drafts travel over the window sync channel.
+Save sends `set_visual` with the stable `body_id`, a `request_id` and the complete
+`visual` object. REBOUND and Rail apply the edit even while paused and send a
+reliable `body_visuals` packet with `ok`, the same `request_id`, and a `bodies`
+array of `{idx, body_id, visual}` entries. A rejected edit carries an empty array
+and an `error`. New Dashboard clients receive the latest edits after their
+initial state. A new streamer connection includes the current visuals in its
+`create_bodies` baseline. Appearance edits preserve trajectory samples and
+maneuver revisions.
+
+`add_body`, `set_visual` and the stream catalog accept these optional visual fields.
+`icon_size_px` selects a camera-facing diamond with that diameter in CSS pixels
+(4–96). Omit it to draw the scaled geometry. `geometry_color` sets the sRGB
+`#RRGGBB` color of the body's model or map icon, including its seek preview.
+`orbit_color` sets the color of its history and predicted orbit in the same
+format. Each color defaults independently to the theme's group color.
+Maneuver overlays keep their planning colors. Collision
+radius and dynamics come from the body's physical properties.
 
 Native maneuvers execute in vendored REBOUND IAS15 for both physical REBOUND
 scenes and dynamic Rail overlays. Kinematic SPICE/Rail bodies cannot maneuver.
@@ -443,12 +456,51 @@ authority.
 
 ## Binary Jolt protocol
 
-`cde2.streams.binary` emits compact trajectory frames consumed by
-`JoltConsumer`. It is not JSONL and must not be sent to port `7777`.
-`JoltConsumer` creates native bodies and emits versioned
-`cde2.jolt.collision_begin.v1` records from its contact listener. Binary
-framing and TCP behavior are release-gated by `tests/native/`; a missing or
-skipped native test is failure.
+The demo enables the live output of `cde2.streams.rebound` with
+`--jolt-port 7780 --jolt-dt <simulation-seconds>`. The Operator takes this
+interval from `jolt.physics_dt`. It is independent of display FPS and
+Dashboard connectivity. Sampling includes the full simulation, even when the
+Dashboard hides the central body. Positions, velocities and sphere radii use
+metres and seconds for a physical input with declared units. An unlabelled
+archive keeps its native units. Both positions and radii are independent of the
+Dashboard's display scale settings.
+
+All fields are little-endian with no padding.
+
+| Frame | Contents |
+|---|---|
+| Live catalog `0x4A4F4C54` | uint32 count, then one entry per slot. Each entry is uint16 ID byte length, float32 positive sphere radius, then the UTF-8 ID bytes. IDs must be nonempty, unique and free of ASCII control characters below 0x20. Maximum 65,536 bodies and 16 MiB of ID bytes per catalog. |
+| Live snapshot `0x4A4F4C44` | float64 simulation time, uint32 count, then one 52-byte row per slot in order. Each row holds a uint32 slot and six float64 values in `x y z vx vy vz` order. Live times are nondecreasing. Commands can publish a new state at the same time. |
+| Discontinuity `0x4A4F4C52` | No payload. The immediately following snapshot supplies the destination poses of a seek. A missing or invalid snapshot terminates the stream with an error. |
+| End `0x4A4F4C45` | float64 final simulation time. |
+
+The first catalog and each replacement take effect with the next complete,
+validated snapshot. Omitted IDs leave the world. Surviving IDs keep their
+Jolt bodies and contact history even if the slot changes. Jolt uses
+double-precision world positions and reports the two stable IDs in
+`body_a.body_id` and `body_b.body_id` of a `cde2.jolt.collision_begin.v1`
+event. Its `simulation_time_s` and `step` identify the completed sample. For
+streamed contacts, `contact_time_s` gives the first contact along the sampled
+segment. An endpoint-only contact uses the sample time. Begins within a sample
+are emitted in contact-time order, with slot indices breaking ties.
+
+Native IAS15 supplies physical samples from each accepted trajectory window.
+Without native dense output, REBOUND advances to each physical sampling time.
+Between consecutive samples Jolt sweeps the two spheres using their relative
+linear motion. The consumer computes relative positions in double precision
+and clips long casts into the target's local frame. Curved paths are represented
+by the sequence of sampled chords. A continuous pass produces one begin, including
+when the bodies are already separated at the end of the interval. First poses,
+radius changes and same-time updates are evaluated at their endpoint. Seek sends
+the discontinuity marker, publishes its destination and restarts the sampling grid there.
+
+The standalone `cde2.streams.binary` producer and existing recordings use
+the fixed create frame `0x4A4F4C42`, followed by f64 snapshots or legacy
+`0x4A4F4C53` snapshots with six float32 values per row, and the same end
+frame. `--snapshot-format f32` writes the legacy snapshot format.
+Both snapshot formats support the discontinuity marker. Older recordings
+without the marker treat increasing sample times as continuous motion. Omitted
+slots in a partial fixed-catalog snapshot hold their last supplied pose.
 
 ## SPICE rails and dynamic overlays
 
@@ -456,6 +508,27 @@ Large solar-system bodies should be converted to `CDE2TRK1` candidates,
 explicitly adopted as durable Rail inputs, and sampled as kinematic bodies or
 trigger volumes. Dynamically created spacecraft, probes, debris, and player
 entities remain runtime-propagated.
+
+In standalone `JoltConsumer --rails` mode, a positive Rail radius defines
+a kinematic sphere. A zero-radius entry remains available as an origin or a
+trajectory reference. When a Rail contains both a planetary system
+barycenter and a positive-radius track for the planet itself, only the planet
+supplies that surface. A barycenter with a radius can stand in for a planet
+whose track is absent. This uses the `spice_target` codes or standard planet
+and barycenter names in the catalog. [NAIF body IDs](https://naif.jpl.nasa.gov/pub/naif/toolkit_docs/C/req/naif_ids.html)
+
+The ratio of `--radius-scale` to `--position-scale`
+converts stored radii to Rail position units. Both scales must be positive
+and finite. The radius scale defaults to the position scale, so applying a
+common scale preserves physical contact. Jolt checks candidate contacts
+against double-precision sphere centres and radii with zero speculative
+distance. A Rail `collision_begin` includes `penetration_depth` in the
+file's position units, with zero at tangency.
+The first pose and each subsequent collision substep use the Rail state at
+that simulation time, including the endpoint of the final physics step.
+The reader reuses the two neighboring knots and applies the file's linear
+or Hermite interpolation policy at each substep. Each begin records the
+simulation time of the substep that detected it.
 
 Upstream BSP/TLS inputs are not caches: their local authority is the ignored,
 read-only `third_party/ephemeris/kernels/` directory and every accepted file
@@ -531,10 +604,11 @@ reliable ordering barriers through both TCP and WebSocket delivery; historical
 and predicted geometry split at the two sides, including continuous force or
 revision boundaries. History compaction preserves retained event-side points.
 
-Dashboard and Operator timing commands add `output_scope: "display"`. Binary
-physical producers ignore `output_fps` in that scope while still applying time
-scale, pause and seek. Direct unscoped physical controls keep their existing
-behavior. Responses with `output_role: "physical"` do not overwrite Dashboard
+Dashboard and Operator timing commands add `output_scope: "display"`. The live
+producer applies `output_fps` to its display stream. Its Jolt samples stay on
+the configured simulation-time grid across FPS changes, time-scale changes and
+pause/resume. Standalone binary producers ignore display-scoped FPS and retain
+their direct unscoped controls. Responses with `output_role: "physical"` do not overwrite Dashboard
 display FPS. `CDE2BIN1`, `CDE2FT1`, P2 generation/sequence/coverage validation,
 preview confirmation, fuel commitment, revision boundaries and Jolt contact
 authority remain unchanged. Partial prediction chunks never acquire a token.
@@ -743,7 +817,7 @@ will not stop it without ownership evidence.
 ### Dashboard opens but shows no stream
 
 Inspect Operator state/logs for both `dashboard` and `streamer`. Complete
-`start` does not report ready until the JSONL producer connection is observed.
+`start` waits for the first body catalog received by the Dashboard.
 
 ### Jolt is ready but the Dashboard has no collision event
 

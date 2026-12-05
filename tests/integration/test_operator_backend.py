@@ -602,7 +602,7 @@ def test_authenticated_api_shapes_revision_conflict_and_safe_stop(tmp_path: Path
             assert isinstance(bootstrap["previews"]["commands"], list)
             assert {"key", "state", "runId"} <= bootstrap["processes"]["dashboard"].keys()
             assert "jolt_build" in bootstrap["processes"]
-            assert "jolt_streamer" in bootstrap["processes"]
+            assert "jolt_streamer" not in bootstrap["processes"]
             assert bootstrap["operatorInstance"]["id"]
 
             assert bootstrap["services"] == {"maneuvers": {"backend": "native"}}
@@ -874,23 +874,20 @@ def test_complete_demo_uses_listener_first_order_and_fixed_control_readiness(
         controller._wait_dashboard_ready = fake_dashboard_ready  # type: ignore[method-assign]
 
         result = await controller._start_demo({})
-        assert result["joltStreamerRunId"] == "jolt_streamer-run"
+        assert result["joltStreamerRunId"] == result["runId"] == "streamer-run"
         assert result["dashboardUrl"] == "http://127.0.0.1:8788"
         assert steps == [
             "preflight",
             "start:jolt",
             "log:jolt:Waiting for stream on 127.0.0.1:7780",
-            "ready:jolt",
-            "start:jolt_streamer",
-            "log:jolt_streamer:[rebound_binary_stream] runtime control listening on 127.0.0.1:7779",
-            "log:jolt:Client connected.",
-            "ready:jolt_streamer",
             "start:dashboard",
             "http:dashboard",
             "ready:dashboard",
             "start:streamer",
             "log:streamer:[rebound_to_jolt] runtime control listening on 127.0.0.1:7778",
-            "log:dashboard:[dashboard] CDE2 stream connected:",
+            "log:dashboard:[dashboard] CDE2 producer baseline received",
+            "log:jolt:[JoltConsumer] Live collision stream ready.",
+            "ready:jolt",
             "ready:streamer",
         ]
 
@@ -946,7 +943,7 @@ def test_complete_demo_failure_rolls_back_only_created_runs_in_reverse_order(
         with pytest.raises(OperatorError) as captured:
             await controller._start_demo({})
         assert captured.value.code == "readiness_timeout"
-        assert stopped == ["streamer", "dashboard", "jolt_streamer", "jolt"]
+        assert stopped == ["streamer", "dashboard", "jolt"]
 
     asyncio.run(scenario())
 
@@ -988,23 +985,23 @@ def test_complete_demo_force_restart_accepts_port_owned_by_same_managed_slot(
     tmp_path: Path,
 ) -> None:
     controller = OperatorController(ROOT, config_path=tmp_path / "config.json")
-    binary = SimpleNamespace(
+    streamer = SimpleNamespace(
         state="ready",
         command=CommandSpec(
-            kind="old-binary",
+            kind="workflow.demo.streamer",
             argv=(
                 sys.executable,
                 "-m",
-                "cde2.streams.binary",
+                "cde2.streams.rebound",
                 "--control-port",
-                "7779",
+                "7778",
             ),
             cwd=str(ROOT),
             visible=False,
         ),
     )
     controller.supervisor.record = (  # type: ignore[method-assign]
-        lambda slot: binary if slot == "jolt_streamer" else None
+        lambda slot: streamer if slot == "streamer" else None
     )
     controller._require_file = lambda value, field: None  # type: ignore[method-assign]
     checked: list[int] = []
@@ -1014,7 +1011,7 @@ def test_complete_demo_force_restart_accepts_port_owned_by_same_managed_slot(
 
     controller._preflight_demo(
         controller.factory.demo_config(controller.config),
-        {"jolt_streamer": True},
+        {"streamer": True},
     )
     assert checked == []
 
@@ -1111,7 +1108,6 @@ def test_idle_existing_operator_is_resumed_before_read_only_attachment(
         "demoIdle": True,
         "processStates": {
             "jolt": "stopped",
-            "jolt_streamer": "stopped",
             "dashboard": "stopped",
             "streamer": "stopped",
         },
@@ -1130,7 +1126,6 @@ def test_idle_existing_operator_is_resumed_before_read_only_attachment(
         "demoIdle": False,
         "processStates": {
             "jolt": "ready",
-            "jolt_streamer": "ready",
             "dashboard": "ready",
             "streamer": "ready",
         },
@@ -1179,7 +1174,6 @@ def test_resume_existing_operator_posts_start_demo_and_requires_ready(
         "demoIdle": True,
         "processStates": {
             "jolt": "stopped",
-            "jolt_streamer": "stopped",
             "dashboard": "stopped",
             "streamer": "stopped",
         },
@@ -1236,7 +1230,6 @@ def test_existing_partial_demo_is_not_mutated_by_another_start(
         "demoIdle": False,
         "processStates": {
             "jolt": "ready",
-            "jolt_streamer": "stopped",
             "dashboard": "stopped",
             "streamer": "stopped",
         },

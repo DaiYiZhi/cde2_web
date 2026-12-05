@@ -19,6 +19,7 @@ import platform
 import re
 import shlex
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -39,6 +40,9 @@ DEFAULT_ROOT = _find_default_root()
 for import_root in (DEFAULT_ROOT, DEFAULT_ROOT / "src"):
     if str(import_root) not in sys.path:
         sys.path.insert(0, str(import_root))
+from tools.build.source_digest import map_source_reads
+
+
 WSL_ENV_NAME = "cde2-wsl"
 WSL_STATE_ENV = "CDE2_WSL_STATE_ROOT"
 WSL_CONDA_BASE_ENV = "CDE2_WSL_CONDA_BASE"
@@ -99,7 +103,6 @@ MUTABLE_RUNTIME_SEEDS = (
 )
 LEGACY_OPERATOR_MIGRATION_MARKER = "legacy-operator-config-migration-v1.json"
 INSTALLED_OPERATOR_MIGRATION_MARKER = "operator/source-config-migration-v1.json"
-SYNC_HASH_LIMIT = 16 * 1024 * 1024
 BUILD_CONFIGS = ("Debug", "Release", "Distribution")
 QUICK_TESTS = (
     "tests/native/test_binary_protocol.py",
@@ -598,26 +601,14 @@ def _directory_artifact(path: Path, root: Path) -> dict[str, object]:
     }
 
 
-def _sync_metadata(
-    source: Path,
-    previous: dict[str, int | str] | None,
-    *,
-    expected_size: int | None = None,
-    expected_sha256: str | None = None,
-) -> dict[str, int | str]:
-    stat = source.stat()
-    if expected_size is not None and stat.st_size != expected_size:
-        raise DevError(f"source changed while its WSL snapshot was being prepared: {source}")
-    metadata: dict[str, int | str] = {"size": stat.st_size, "mtimeNs": stat.st_mtime_ns}
-    if expected_sha256 is not None:
-        metadata["sha256"] = expected_sha256
-    elif stat.st_size <= SYNC_HASH_LIMIT:
-        # DrvFS/9p metadata alone is not an authority boundary: an editor,
-        # checkout, or restore can replace a file with equal size and mtime.
-        # Rehash manageable source files on every sync so the shadow can never
-        # inherit a new revision label while retaining old executable content.
-        metadata["sha256"] = _sha256(source)
-    return metadata
+def _regular_source_stat(source: Path) -> os.stat_result:
+    try:
+        info = source.lstat()
+    except (FileNotFoundError, NotADirectoryError) as exc:
+        raise DevError(f"source identity file is missing: {source}") from exc
+    if not stat.S_ISREG(info.st_mode):
+        raise DevError(f"source identity file is not a regular file: {source}")
+    return info
 
 
 def _destination_matches(destination: Path, metadata: dict[str, int | str]) -> bool:
@@ -638,10 +629,10 @@ def _assert_source_snapshot_stable(
 ) -> None:
     """Reject ordinary source/file-set races without rereading file contents."""
 
-    for key, source in source_by_key.items():
-        stat = source.stat()
+    observed = map_source_reads(_regular_source_stat, source_by_key.values())
+    for (key, source), info in zip(source_by_key.items(), observed, strict=True):
         expected = metadata_by_key[key]
-        if stat.st_size != expected["size"] or stat.st_mtime_ns != expected["mtimeNs"]:
+        if info.st_size != expected["size"] or info.st_mtime_ns != expected["mtimeNs"]:
             raise DevError(f"source changed while its WSL snapshot was being synchronized: {source}")
 
     if source_identity.get("kind") not in {"git", "release"}:
@@ -894,19 +885,22 @@ def sync_wsl_workspace(
     for relative in MUTABLE_RUNTIME_SEEDS:
         old_files.pop(relative.as_posix(), None)
 
-    source_identity, source_records = _source_snapshot_records(source_root, source_identity)
+    source_identity, source_records = _source_snapshot_records(
+        source_root, source_identity, validate_source_paths=False,
+    )
     new_files: dict[str, dict[str, int | str]] = {}
     source_by_key: dict[str, Path] = {}
     record_by_key: dict[str, dict[str, object]] = {}
-    for source, record in source_records:
-        relative = source.relative_to(source_root)
-        key = relative.as_posix()
-        new_files[key] = _sync_metadata(
-            source,
-            old_files.get(key),
-            expected_size=int(record["size"]),
-            expected_sha256=str(record["sha256"]),
-        )
+    observed = map_source_reads(_regular_source_stat, (path for path, _ in source_records))
+    for (source, record), info in zip(source_records, observed, strict=True):
+        if info.st_size != record["size"]:
+            raise DevError(f"source changed while its WSL snapshot was being prepared: {source}")
+        key = source.relative_to(source_root).as_posix()
+        new_files[key] = {
+            "size": info.st_size,
+            "mtimeNs": info.st_mtime_ns,
+            "sha256": str(record["sha256"]),
+        }
         source_by_key[key] = source
         record_by_key[key] = record
 
@@ -1075,6 +1069,7 @@ def build_jolt(root: Path, config: str, jobs: int | None = None) -> Path:
         "-DJPH_USE_VK=OFF",
         "-DJPH_USE_CPU_COMPUTE=OFF",
         "-DCPP_EXCEPTIONS_ENABLED=ON",
+        "-DDOUBLE_PRECISION=ON",
         "-DTARGET_UNIT_TESTS=OFF",
         "-DTARGET_HELLO_WORLD=OFF",
         "-DTARGET_PERFORMANCE_TEST=OFF",

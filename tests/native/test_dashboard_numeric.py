@@ -43,6 +43,33 @@ def test_display_matches_python_for_normal_singular_and_unbound_orbits(monkeypat
         assert actual_gravity[key] == pytest.approx(expected, rel=3e-14, abs=1e-15)
 
 
+@pytest.mark.parametrize("scale", [1.0, 1e-18])
+@pytest.mark.parametrize("ecc", [0.0, 0.5, 1.0, 1.75])
+@pytest.mark.parametrize("sense", [1, -1])
+def test_equatorial_conics_at_positive_y(monkeypatch, scale, ecc, sense):
+    # At periapsis, v² = mu * (1+e)/r. Rescaling lengths also rescales mu.
+    mu = scale**3
+    rp = 4 * scale
+    bodies = [{"m": 1, "idx": 0},
+              {"idx": 1, "y": rp, "vx": -sense * scale * math.sqrt((1 + ecc) / 4)}]
+    monkeypatch.setenv("CDE2_FLIGHT_BACKEND", "python")
+    for orbit in (compute_orbital_elements(mu, bodies)[1], compute_frame(bodies, mu)[0][1]):
+        assert orbit["inc"] == pytest.approx(0 if sense == 1 else math.pi)
+        assert orbit["Omega"] == 0
+        longitude = math.pi / 2 if sense == 1 else 3 * math.pi / 2
+        assert orbit["omega"] == pytest.approx(longitude if ecc else 0)
+        assert math.remainder(orbit["f"] - (0 if ecc else longitude), math.tau) == pytest.approx(0, abs=1e-14)
+        assert orbit["r_peri"] / rp == pytest.approx(1)
+        if ecc == 1:
+            assert orbit["a"] is None
+        else:
+            assert orbit["a"] / rp == pytest.approx(1 / (1 - ecc))
+        if ecc < 1:
+            assert orbit["r_apo"] / rp == pytest.approx((1 + ecc) / (1 - ecc))
+        else:
+            assert orbit["r_apo"] is None and orbit["P"] is None
+
+
 def test_display_primary_massless_empty_and_bad_numeric_inputs(monkeypatch):
     bodies = [{"m": 0, "idx": 1}, {"x": 1, "vy": 1, "m": 1, "idx": 2},
               {"x": "bad", "vy": None, "m": -1, "idx": 3}]

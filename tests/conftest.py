@@ -3,7 +3,7 @@
 import pytest
 
 
-MANDATORY_MANEUVER_SUITES = {"test_native_maneuvers.py", "test_maneuver_runtime.py"}
+MANDATORY_MANEUVER_SUITES = {"test_native_maneuvers.py", "test_maneuver_runtime.py", "test_live_jolt_stream.py"}
 
 
 def pytest_sessionfinish(session: pytest.Session, exitstatus: int) -> None:

@@ -1,6 +1,6 @@
 <template>
   <div class="op-page" data-testid="operator-jolt-page">
-    <div class="op-page__intro"><div><p class="op-eyebrow">COLLISION RUNTIME</p><h1>JoltConsumer</h1><p>构建并运行权威碰撞/接触 runtime。完整演示中的 Jolt 使用独立 binary stream；碰撞事件当前只写入 Jolt 日志，尚未回流 Dashboard。data/rails 下的标准 Rail 直读与 binary stream 监听互斥。</p></div><div class="op-intro-processes"><ProcessCard process-key="jolt" label="Jolt" short="JO" /><ProcessCard process-key="jolt_streamer" label="Binary" short="BS" /><ProcessCard process-key="jolt_build" label="Build" short="BL" /></div></div>
+    <div class="op-page__intro"><div><p class="op-eyebrow">COLLISION RUNTIME</p><h1>JoltConsumer</h1><p>完整演示中，Jolt 从执行机动的 REBOUND 实例接收物理采样，并把接触事件写入 Jolt 日志。独立运行时也可直接读取 data/rails 下的 Rail。</p></div><div class="op-intro-processes"><ProcessCard process-key="jolt" label="Jolt" short="JO" /><ProcessCard process-key="jolt_build" label="Build" short="BL" /></div></div>
 
     <SectionCard title="运行模式" description="选择 JoltConsumer 的输入协议。" accent>
       <div class="op-segmented" role="group" aria-label="Jolt mode">
@@ -17,7 +17,6 @@
       <template #footer>
         <button v-if="runtime.actionAvailable('process.startJolt')" type="button" class="op-button op-button--primary" :disabled="!config.canRun || !runtime.canExecute('process.startJolt') || Boolean(runtime.acting)" :title="actionHint('process.startJolt')" @click="run('process.startJolt')">启动 JoltConsumer</button>
         <button v-if="runtime.actionAvailable('process.stopJolt')" type="button" class="op-button op-button--danger" :disabled="Boolean(runtime.safetyActing) || !runtime.canStop('jolt')" @click="run('process.stopJolt')">停止</button>
-        <button v-if="runtime.actionAvailable('process.stopJoltStreamer')" type="button" class="op-button op-button--danger" :disabled="Boolean(runtime.safetyActing) || !runtime.canStop('jolt_streamer')" @click="run('process.stopJoltStreamer')">停止 Binary Streamer</button>
       </template>
     </SectionCard>
 

@@ -24,12 +24,15 @@
       </template>
 
       <div class="form-section-title">Appearance</div>
-      <label class="field"><span>Geometry</span><select :value="geometry" @change="setGeometry"><option v-for="item in VISUAL_GEOMETRIES" :key="item" :value="item">{{ item }}</option></select></label>
-      <label v-for="field in visualFields" :key="field" class="field"><span>{{ field }} {{ workspace.distanceUnit }}</span><NumericInput :model-value="visualDimensionDisplay(field)" min="0" step="any" @update:model-value="setVisualDimension(field, $event)" /></label>
-      <label class="field"><span>Orient</span><select v-model="orientationMode"><option v-for="item in VISUAL_ORIENTATION_MODES" :key="item" :value="item">{{ item }}</option></select></label>
-      <label class="field"><span>Axis</span><select v-model="forwardAxis"><option v-for="item in VISUAL_FORWARD_AXES" :key="item" :value="item">{{ item }}</option></select></label>
-      <template v-if="orientationMode === 'euler'">
-        <label v-for="key in eulerKeys" :key="key" class="field"><span>{{ key }} deg</span><NumericInput :model-value="orientationNumber(key)" step="any" @update:model-value="setOrientationNumber(key, $event)" /></label>
+      <MapVisualFields v-model="runtime.spawn.visual" :group="runtime.spawn.group" />
+      <template v-if="runtime.spawn.visual.icon_size_px == null">
+        <label class="field"><span>Geometry</span><select :value="geometry" @change="setGeometry"><option v-for="item in VISUAL_GEOMETRIES" :key="item" :value="item">{{ item }}</option></select></label>
+        <label v-for="field in visualFields" :key="field" class="field"><span>{{ field }} {{ workspace.distanceUnit }}</span><NumericInput :model-value="visualDimensionDisplay(field)" min="0" step="any" @update:model-value="setVisualDimension(field, $event)" /></label>
+        <label class="field"><span>Orient</span><select v-model="orientationMode"><option v-for="item in VISUAL_ORIENTATION_MODES" :key="item" :value="item">{{ item }}</option></select></label>
+        <label class="field"><span>Axis</span><select v-model="forwardAxis"><option v-for="item in VISUAL_FORWARD_AXES" :key="item" :value="item">{{ item }}</option></select></label>
+        <template v-if="orientationMode === 'euler'">
+          <label v-for="key in eulerKeys" :key="key" class="field"><span>{{ key }} deg</span><NumericInput :model-value="orientationNumber(key)" step="any" @update:model-value="setOrientationNumber(key, $event)" /></label>
+        </template>
       </template>
     </div>
     <div class="panel-actions"><button class="primary" type="button" :disabled="!stream.isConnected" @click="runtime.sendAddBody">Create body</button></div>
@@ -39,6 +42,7 @@
 <script setup lang="ts">
 import { computed } from "vue";
 import NumericInput from "./NumericInput.vue";
+import MapVisualFields from "./MapVisualFields.vue";
 import {
   VISUAL_DIMENSION_FIELDS,
   VISUAL_FORWARD_AXES,

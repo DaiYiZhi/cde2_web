@@ -47,7 +47,7 @@ def compute_orbital_elements(
         primary_index = 0
 
     primary = bodies[primary_index]
-    results: list[dict[str, float]] = []
+    results: list[dict[str, OrbitValue]] = []
     for i, body in enumerate(bodies):
         if i == primary_index:
             results.append(_primary_orbit())
@@ -83,43 +83,34 @@ def _orbit_for_body(G: float, body: dict[str, Any], primary: dict[str, Any]) -> 
 
         evec = _sub(_scale(_cross(v, hvec), 1.0 / mu), _scale(r, 1.0 / rmag))
         ecc = _norm(evec)
-        energy = 0.5 * vmag * vmag - mu / rmag
-        semi_major = -mu / (2.0 * energy) if abs(energy) > 1e-30 else math.inf
+        tolerance = 8 * math.ulp(1.0)
+        kinetic, potential = 0.5 * vmag * vmag, mu / rmag
+        energy = kinetic - potential
+        semi_major = -mu / (2 * energy) if abs(energy) > tolerance * max(kinetic, potential) else None
+        has_node = nmag > tolerance * hmag
+        has_peri = ecc > tolerance * max(1.0, vmag * hmag / mu)
+        normal = _scale(hvec, 1.0 / hmag)
+        axis = nvec if has_node else (1.0, 0.0, 0.0)
 
-        inc = _safe_acos(hvec[2] / hmag)
-        Omega = _normalize_angle(math.atan2(nvec[1], nvec[0])) if nmag > 0.0 else 0.0
+        def in_plane_angle(a, b):
+            return _normalize_angle(math.atan2(_dot(_cross(a, b), normal), _dot(a, b)))
 
-        if nmag > 0.0 and ecc > 1e-15:
-            omega = _safe_acos(_dot(nvec, evec) / (nmag * ecc))
-            if evec[2] < 0.0:
-                omega = 2.0 * math.pi - omega
-        else:
-            omega = 0.0
-
-        if ecc > 1e-15:
-            true_anomaly = _safe_acos(_dot(evec, r) / (ecc * rmag))
-            if _dot(r, v) < 0.0:
-                true_anomaly = 2.0 * math.pi - true_anomaly
-        elif nmag > 0.0:
-            true_anomaly = _safe_acos(_dot(nvec, r) / (nmag * rmag))
-            if r[2] < 0.0:
-                true_anomaly = 2.0 * math.pi - true_anomaly
-        else:
-            true_anomaly = _normalize_angle(math.atan2(r[1], r[0]))
-
-        if math.isfinite(semi_major) and semi_major > 0.0:
-            mean_motion = math.sqrt(mu / (semi_major * semi_major * semi_major))
+        inc = math.atan2(nmag, hvec[2])
+        Omega = _normalize_angle(math.atan2(nvec[1], nvec[0])) if has_node else 0.0
+        omega = in_plane_angle(axis, evec) if has_peri else 0.0
+        true_anomaly = in_plane_angle(evec if has_peri else axis, r)
+        r_peri = (hmag / mu) * (hmag / (1.0 + ecc))
+        if semi_major is not None and semi_major > 0.0:
+            mean_motion = math.sqrt(mu / semi_major) / semi_major
             period = 2.0 * math.pi / mean_motion if mean_motion > 0.0 else None
-            r_peri = semi_major * (1.0 - ecc)
-            r_apo = semi_major * (1.0 + ecc) if ecc < 1.0 else 0.0
+            r_apo = semi_major * (1.0 + ecc)
         else:
             mean_motion = 0.0
             period = None
-            r_peri = 0.0
-            r_apo = 0.0
+            r_apo = None
 
         rhill = 0.0
-        if math.isfinite(semi_major) and semi_major > 0.0 and primary_mass > 0.0 and body_mass > 0.0:
+        if semi_major is not None and semi_major > 0.0 and primary_mass > 0.0 and body_mass > 0.0:
             rhill = semi_major * (body_mass / (3.0 * primary_mass)) ** (1.0 / 3.0)
 
         return {
@@ -183,10 +174,6 @@ def _scale(a: tuple[float, float, float], scale: float) -> tuple[float, float, f
 
 def _sub(a: tuple[float, float, float], b: tuple[float, float, float]) -> tuple[float, float, float]:
     return (a[0] - b[0], a[1] - b[1], a[2] - b[2])
-
-
-def _safe_acos(value: float) -> float:
-    return math.acos(max(-1.0, min(1.0, value)))
 
 
 def _normalize_angle(value: float) -> float:

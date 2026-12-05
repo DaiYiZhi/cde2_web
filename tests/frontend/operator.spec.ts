@@ -64,9 +64,8 @@ function commands() {
     { kind: "workflow.dashboard", argv: ["python", "-m", "cde2.dashboard"], cwd: "/workspace", display: "python -m cde2.dashboard --listen 127.0.0.1:7777" },
     { kind: "workflow.streamer", argv: ["python", "-m", "cde2.streams.rebound"], cwd: "/workspace", display: "python -m cde2.streams.rebound --mode tcp --port 7777" },
     { kind: "workflow.demo.jolt", argv: ["/workspace/bin/JoltConsumer"], cwd: "/workspace", display: "/workspace/bin/JoltConsumer --port 7780" },
-    { kind: "workflow.demo.joltStreamer", argv: ["python", "-m", "cde2.streams.binary"], cwd: "/workspace", display: "python -m cde2.streams.binary --mode tcp --port 7780 --control-port 7779" },
     { kind: "workflow.demo.dashboard", argv: ["python", "-m", "cde2.dashboard"], cwd: "/workspace", display: "python -m cde2.dashboard --listen 127.0.0.1:7777 --port 8788" },
-    { kind: "workflow.demo.streamer", argv: ["python", "-m", "cde2.streams.rebound"], cwd: "/workspace", display: "python -m cde2.streams.rebound --mode tcp --port 7777 --control-port 7778" },
+    { kind: "workflow.demo.streamer", argv: ["python", "-m", "cde2.streams.rebound"], cwd: "/workspace", display: "python -m cde2.streams.rebound --mode tcp --port 7777 --control-port 7778 --jolt-port 7780" },
     { kind: "dashboard", argv: ["python", "-m", "cde2.dashboard"], cwd: "/workspace", display: "python -m cde2.dashboard --listen 127.0.0.1:7777" },
     { kind: "streamer", argv: ["python", "-m", "cde2.streams.rebound"], cwd: "/workspace", display: "python -m cde2.streams.rebound --mode tcp --port 7777" },
     { kind: "jolt", argv: ["/workspace/bin/JoltConsumer"], cwd: "/workspace", display: "/workspace/bin/JoltConsumer --rails data/rails/solar_system_de440.trk" },
@@ -103,7 +102,6 @@ async function installOperatorMock(page: Page): Promise<MockOperator> {
     dashboard: { key: "dashboard", state: "running", runId: "dash-run-1", pid: 4100, activeConfigRevision: 7 },
     streamer: { key: "streamer", state: "stopped" },
     jolt: { key: "jolt", state: "stopped" },
-    jolt_streamer: { key: "jolt_streamer", state: "stopped" },
     jolt_build: { key: "jolt_build", state: "running", runId: "build-run-1", pid: 4200 },
     ephemeris: { key: "ephemeris", state: "stopped" },
   };
@@ -249,12 +247,12 @@ test("hydrates WSL values, previews once per edit, accepts manual paths, and pre
   await expect(drawer).toContainText("dashboard");
 });
 
-test("complete demo action explains the independent Jolt binary chain", async ({ page }) => {
+test("complete demo uses one simulation for display and physical samples", async ({ page }) => {
   const mock = await openOperator(page);
   const boundary = page.getByTestId("operator-demo-boundary");
-  await expect(boundary).toContainText("两条独立数据链");
+  await expect(boundary).toContainText("碰撞与画面共享仿真状态");
   await expect(boundary).toContainText("Jolt 日志");
-  await expect(boundary).toContainText("尚未回流 Dashboard");
+  await expect(boundary).toContainText("新建飞船和已执行的机动");
   await page.getByRole("button", { name: "启动完整演示", exact: true }).click();
   await expect.poll(() => mock.actions.some((action) => action.action === "workflow.startDemo")).toBe(true);
 });

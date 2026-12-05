@@ -158,6 +158,11 @@ class Segment:
     def end_s(self) -> float:
         return self.start_s + self.duration_s
 
+    def elapsed_at(self, now: float, epoch: float) -> float:
+        if now >= epoch + self.end_s:
+            return self.duration_s
+        return max(0.0, now - (epoch + self.start_s))
+
     def thrust(self, elapsed: float) -> float:
         if not self.thrust_curve:
             return 0.0
@@ -201,14 +206,36 @@ class Plan:
                 "body_id": self.body_id, "scene_frame": self.scene_frame, "segments": [s.to_dict() for s in self.segments]}
 
     def fuel_used(self, fuel: float, dry: float, elapsed: float = math.inf) -> float:
+        return self.fuel_used_at(fuel, dry, elapsed, 0.0)
+
+    def validate_times(self, epoch: float) -> None:
+        previous_end = 0.0
+        for segment in self.segments:
+            start = epoch + segment.start_s
+            if not math.isfinite(epoch + segment.end_s) or (
+                    segment.start_s > previous_end and start <= epoch + previous_end):
+                raise ManeuverError("time_precision", "Segment boundaries cannot be represented at this plan epoch")
+            offsets = {t for t, _ in segment.thrust_curve}
+            offsets.update(t for t, _ in segment.direction.keys)
+            offsets.add(segment.duration_s)
+            previous = start
+            for offset in sorted(offsets - {0.0}):
+                boundary = epoch + (segment.start_s + offset)
+                if boundary <= previous:
+                    raise ManeuverError("time_precision", "Distinct maneuver times coincide at this plan epoch")
+                previous = boundary
+            previous_end = segment.end_s
+
+    def fuel_used_at(self, fuel: float, dry: float, now: float, epoch: float, *, left: bool = False) -> float:
         mass = dry + fuel
         for segment in self.segments:
-            if elapsed < segment.start_s:
+            start = epoch + segment.start_s
+            if now < start or (left and now == start):
                 break
             if segment.kind == "impulse":
                 mass *= math.exp(-segment.delta_v_m_s/(segment.isp_s*G0))
             else:
-                mass -= segment.impulse_ns(elapsed-segment.start_s)/(segment.isp_s*G0)
+                mass -= segment.impulse_ns(segment.elapsed_at(now, epoch))/(segment.isp_s*G0)
             if mass < dry - 1e-9:
                 raise ManeuverError("insufficient_fuel", "The complete plan exceeds the available propellant")
         return min(fuel, max(0.0, dry+fuel-mass))

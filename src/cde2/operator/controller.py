@@ -23,7 +23,6 @@ from cde2.runtime.timing import send_control_command
 from cde2.game import godot_binary
 
 from cde2.operator.commands import (
-    DEMO_BINARY_CONTROL_PORT,
     DEMO_DASHBOARD_STREAM_PORT,
     DEMO_DASHBOARD_WEB_PORT,
     DEMO_HOST,
@@ -62,7 +61,7 @@ from cde2.operator.supervisor import (
 
 SAFE_ACTIONS = frozenset((
     "process.stopDashboard", "process.stopStreamer", "process.stopJolt",
-    "process.stopJoltStreamer", "process.stopJoltBuild", "process.stopGame",
+    "process.stopJoltBuild", "process.stopGame",
     "ephemeris.stop",
     "system.stopAll", "system.shutdown", "system.openDashboard",
 ))
@@ -347,8 +346,6 @@ class OperatorController:
             return {"runId": record.run_id, "created": created}
         if action == "process.stopJolt":
             return await self._stop("jolt", run_id)
-        if action == "process.stopJoltStreamer":
-            return await self._stop("jolt_streamer", run_id)
         if action == "process.buildJolt":
             requested = self.factory.jolt_build(self.config)
             if not self._should_preflight("jolt_build", requested, params):
@@ -451,7 +448,7 @@ class OperatorController:
         if current is None or current.run_id != run_id:
             raise RunConflict(f"runId does not match the active {slot} run")
         cancel_workflow = slot in (
-            "dashboard", "streamer", "jolt", "jolt_streamer"
+            "dashboard", "streamer", "jolt"
         ) and self._workflow_lock.locked()
         if cancel_workflow:
             self._workflow_cancel.set()
@@ -558,10 +555,8 @@ class OperatorController:
     async def _start_demo(self, params: Mapping[str, Any]) -> dict[str, Any]:
         """Start the complete, fixed-port browser and Jolt demonstration.
 
-        Listener/producer ordering is deliberate.  JoltConsumer must be
-        waiting before the binary REBOUND producer connects, and Dashboard
-        must own its JSONL port before the visualization producer starts.
-        Every admission check happens before the first process is mutated.
+        Both listeners must be ready before the shared REBOUND producer starts.
+        Admission precedes all mutations, and rollback covers only this invocation.
         """
         if self._workflow_lock.locked():
             raise OperatorError(409, "workflow_running", "another workflow is already starting")
@@ -570,7 +565,6 @@ class OperatorController:
             config = self.factory.demo_config(self.config)
             specs = {
                 "jolt": self.factory.demo_jolt(self.config),
-                "jolt_streamer": self.factory.demo_jolt_streamer(self.config),
                 "dashboard": self.factory.demo_dashboard(self.config),
                 "streamer": self.factory.demo_streamer(self.config),
             }
@@ -598,57 +592,15 @@ class OperatorController:
                         "JoltConsumer binary listener",
                         self._workflow_cancel,
                     )
-                    if not await self.supervisor.mark_ready("jolt", jolt.run_id):
-                        raise OperatorError(
-                            409, "jolt_stopped", "JoltConsumer stopped during startup"
-                        )
 
-                # A reused Jolt run can already contain an old "Client
-                # connected" line.  Capture the sequence before admitting a
-                # replacement producer so a stale marker cannot produce a
-                # false-positive readiness result.
-                _, jolt_connection_after, _ = self.supervisor.logs.query(
-                    after=0, limit=5000, run_id=jolt.run_id
-                )
-
-                self._check_workflow_cancelled()
-                binary, binary_created = await self._start(
-                    "jolt_streamer", specs["jolt_streamer"], config, params
-                )
-                records["jolt_streamer"] = binary
-                if binary_created:
-                    created.append(("jolt_streamer", binary.run_id))
-                self._check_workflow_cancelled()
-                await self._wait_for_process_log(
-                    binary,
-                    f"[rebound_binary_stream] runtime control listening on {DEMO_HOST}:{DEMO_BINARY_CONTROL_PORT}",
-                    "binary REBOUND control listener",
-                    self._workflow_cancel,
-                )
-                if jolt_created or binary_created or binary.state != "ready":
-                    await self._wait_for_process_log(
-                        jolt,
-                        "Client connected.",
-                        "JoltConsumer binary client",
-                        self._workflow_cancel,
-                        after=(
-                            jolt_connection_after
-                            if jolt_created or binary_created
-                            else 0
-                        ),
-                    )
-                if not await self.supervisor.mark_ready("jolt_streamer", binary.run_id):
-                    raise OperatorError(
-                        409,
-                        "jolt_streamer_stopped",
-                        "binary REBOUND streamer stopped during startup",
-                    )
+                connection_after = self.events.sequence
 
                 self._check_workflow_cancelled()
                 dashboard, was_created = await self._start(
                     "dashboard", specs["dashboard"], config, params
                 )
                 records["dashboard"] = dashboard
+                dashboard_created = was_created
                 if was_created:
                     created.append(("dashboard", dashboard.run_id))
                 self._check_workflow_cancelled()
@@ -664,18 +616,23 @@ class OperatorController:
                 if was_created:
                     created.append(("streamer", streamer.run_id))
                 self._check_workflow_cancelled()
-                await self._wait_for_process_log(
-                    streamer,
-                    f"[rebound_to_jolt] runtime control listening on {DEMO_HOST}:{DEMO_JSONL_CONTROL_PORT}",
-                    "Dashboard JSONL control listener",
-                    self._workflow_cancel,
-                )
-                await self._wait_for_process_log(
-                    dashboard,
-                    "[dashboard] CDE2 stream connected:",
-                    "Dashboard JSONL producer connection",
-                    self._workflow_cancel,
-                )
+                if was_created or streamer.state != "ready":
+                    await self._wait_for_process_log(
+                        streamer, f"[rebound_to_jolt] runtime control listening on {DEMO_HOST}:{DEMO_JSONL_CONTROL_PORT}",
+                        "REBOUND control listener", self._workflow_cancel,
+                    )
+                if dashboard_created or was_created:
+                    await self._wait_for_process_log(
+                        dashboard, "[dashboard] CDE2 producer baseline received", "first live Dashboard body catalog",
+                        self._workflow_cancel, after=connection_after,
+                    )
+                if jolt_created or was_created or jolt.state != "ready":
+                    await self._wait_for_process_log(
+                        jolt, "[JoltConsumer] Live collision stream ready.", "first complete live Jolt snapshot",
+                        self._workflow_cancel, after=connection_after,
+                    )
+                if not await self.supervisor.mark_ready("jolt", jolt.run_id):
+                    raise OperatorError(409, "jolt_stopped", "JoltConsumer stopped during startup")
                 if not await self.supervisor.mark_ready("streamer", streamer.run_id):
                     raise OperatorError(409, "streamer_stopped", "JSONL streamer stopped during startup")
 
@@ -692,7 +649,7 @@ class OperatorController:
                     "runId": streamer.run_id,
                     "dashboardRunId": dashboard.run_id,
                     "joltRunId": jolt.run_id,
-                    "joltStreamerRunId": binary.run_id,
+                    "joltStreamerRunId": streamer.run_id,
                     "dashboardUrl": self.dashboard_url(),
                     "message": (
                         "complete demo is ready; Jolt collision events are available in "
@@ -735,14 +692,6 @@ class OperatorController:
             ):
                 self._require_fixed_demo_port(
                     DEMO_HOST, DEMO_JOLT_STREAM_PORT, "workflow.demo.joltStreamPort"
-                )
-        if needs_preflight.get("jolt_streamer"):
-            self._require_file(config.streamer.input_path, "streamer.inputPath")
-            if not self._active_command_owns_demo_port(
-                "jolt_streamer", "--control-port", str(DEMO_BINARY_CONTROL_PORT)
-            ):
-                self._require_fixed_demo_port(
-                    DEMO_HOST, DEMO_BINARY_CONTROL_PORT, "workflow.demo.binaryControlPort"
                 )
         if needs_preflight.get("dashboard"):
             if not self._active_command_owns_demo_port(
@@ -874,32 +823,22 @@ class OperatorController:
     ) -> None:
         config = record.active_config.dashboard
         deadline = asyncio.get_running_loop().time() + self.workflow_timeout
-        web_ready = False
-        targets: set[tuple[str, int]] = set()
-        if config.source == "listen":
-            targets.add((_connect_host(config.listen_host), config.listen_port))
-        while not web_ready or targets:
+        if config.source == "listen" and record.state != "ready":
+            await self._wait_for_process_log(
+                record, f"[dashboard] listening for CDE2 JSONL on {config.listen_host}:{config.listen_port}",
+                "Dashboard stream listener", cancel_event,
+            )
+        while True:
             if cancel_event is not None and cancel_event.is_set():
                 raise asyncio.CancelledError
             if record.state in FINAL_STATES:
                 raise OperatorError(409, "dashboard_failed", record.error or "dashboard exited during startup")
-            if not web_ready:
-                web_ready = await _http_reachable(f"http://127.0.0.1:{config.web_port}/")
-            for target in tuple(targets):
-                if await _tcp_reachable(*target):
-                    targets.discard(target)
-            if web_ready and not targets:
+            url = f"http://127.0.0.1:{config.web_port}/"
+            if await _http_reachable(url):
                 return
             if asyncio.get_running_loop().time() >= deadline:
-                raise OperatorError(
-                    409,
-                    "readiness_timeout",
-                    "dashboard did not become ready before timeout",
-                    details={
-                        "waitingFor": ([f"http://127.0.0.1:{config.web_port}/"] if not web_ready else [])
-                        + [f"{host}:{port}" for host, port in sorted(targets)]
-                    },
-                )
+                raise OperatorError(409, "readiness_timeout", "dashboard HTTP listener timed out",
+                                    details={"waitingFor": [url]})
             await asyncio.sleep(0.1)
 
     async def _rollback(self, created: list[tuple[str, str]]) -> list[dict[str, Any]]:
@@ -1022,9 +961,6 @@ class OperatorController:
             )
             if stream.control_port > 0:
                 targets.append((stream.control_host or "127.0.0.1", stream.control_port))
-            binary_record = self.supervisor.record("jolt_streamer")
-            if binary_record and binary_record.state in ACTIVE_STATES:
-                targets.append((DEMO_HOST, DEMO_BINARY_CONTROL_PORT))
             jolt_record = self.supervisor.record("jolt")
             jolt = (
                 jolt_record.active_config.jolt
@@ -1431,7 +1367,7 @@ def _managed_listener_endpoints(
                 host, raw_port = listen.rsplit(":", 1)
                 add(slot, host, raw_port)
             add(slot, "127.0.0.1", _command_option(argv, "--port"))
-        elif slot in ("streamer", "jolt_streamer"):
+        elif slot == "streamer":
             add(
                 slot,
                 _command_option(argv, "--control-host") or "127.0.0.1",

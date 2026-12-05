@@ -50,15 +50,13 @@ Process topology (all on `127.0.0.1`, started by the Operator's `workflow.startD
 ```text
 Operator (cde2.operator, :8787)  supervises everything below; owns config-v4 and process ownership records
 
-Visualization chain (JSONL):
-  cde2.streams.rebound (control :7778) -> TCP JSONL :7777 -> cde2.dashboard (:8788, WebSocket /ws) -> browser
-
-Collision chain (binary, independent):
-  cde2.streams.binary (control :7779) -> CDE2 binary frames :7780 -> JoltConsumer (C++) -> collision logs
+cde2.streams.rebound (one live simulation, control :7778)
+  -> TCP JSONL :7777 -> cde2.dashboard (:8788, WebSocket /ws) -> browser
+  -> binary catalog and physical samples :7780 -> JoltConsumer (C++) -> collision logs
 ```
 
 - `src/cde2/streams/`: producers. `rebound.py` handles REBOUND scenes, `rails.py` samples kinematic SPICE rails
-  (`CDE2TRK1`) with dynamic overlays, and `binary.py` feeds Jolt. `native_maneuvers.py` connects the streamers to the
+  (`CDE2TRK1`) with dynamic overlays, and `jolt_output.py` publishes live REBOUND states to Jolt. `binary.py` also supports standalone fixed-catalog streams. `native_maneuvers.py` connects the streamers to the
   maneuver service.
 - `src/cde2/maneuvers/`: plan model, storage, isolated preview processes, and the service that owns
   preview/confirm/revision semantics. `native.py` binds to the C++ flight core.

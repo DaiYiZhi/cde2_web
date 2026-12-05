@@ -7,8 +7,7 @@
 
     <section class="op-process-grid" aria-label="主要进程状态">
       <ProcessCard process-key="dashboard" label="Dashboard" short="DB" />
-      <ProcessCard process-key="streamer" label="JSONL Streamer" short="JS" />
-      <ProcessCard process-key="jolt_streamer" label="Binary Streamer" short="BS" />
+      <ProcessCard process-key="streamer" label="仿真数据流" short="SIM" />
       <ProcessCard process-key="jolt" label="JoltConsumer" short="JO" />
     </section>
 
@@ -24,10 +23,10 @@
       </template>
     </SectionCard>
 
-    <SectionCard title="完整本地演示" description="按固定端口安全启动 Jolt binary 链与 Dashboard JSONL 链。" accent>
+    <SectionCard title="完整本地演示" description="由同一份 REBOUND 实况驱动 Dashboard 和 Jolt。" accent>
       <div class="op-notice" data-testid="operator-demo-boundary">
-        <strong>两条独立数据链</strong>
-        <span>JoltConsumer 从 7780 接收独立 binary stream；Dashboard 从 7777 接收 JSONL。Jolt 碰撞事件目前只显示在 Jolt 日志中，尚未回流 Dashboard 事件面板。原生机动由 REBOUND 数据流执行。</span>
+        <strong>碰撞与画面共享仿真状态</strong>
+        <span>Jolt 从 7780 接收物理采样，Dashboard 从 7777 接收显示帧。新建飞船和已执行的机动会进入碰撞检测。接触事件可在 Jolt 日志中查看。</span>
       </div>
       <template #footer>
         <button type="button" class="op-button op-button--primary" :disabled="!config.canRun || Boolean(runtime.acting)" @click="run('workflow.startDemo')">{{ runtime.acting === "workflow.startDemo" ? "编排中…" : "启动完整演示" }}</button>

@@ -1,4 +1,4 @@
-import { computed, markRaw, ref, shallowRef } from "vue";
+import { computed, markRaw, ref, shallowRef, watch } from "vue";
 import { defineStore } from "pinia";
 import {
   DEFAULT_TRAJECTORY,
@@ -21,6 +21,7 @@ import {
 import { useStreamStore } from "./stream";
 import type {
   BodyIndex,
+  BodyVisualPreview,
   CameraState,
   DashboardCommand,
   DisplayFrame,
@@ -116,6 +117,7 @@ export const useWorkspaceStore = defineStore("workspace", () => {
   // null until the user first enters window mode; then derived from the tiles.
   const windowLayout = ref<WindowRect[] | null>(null);
   const cameraState = shallowRef<CameraState | null>(null);
+  const visualPreview = ref<BodyVisualPreview | null>(null);
   const isViewerWindow = new URLSearchParams(window.location.search).get("viewer") === "1";
 
   let channel: BroadcastChannel | null = null;
@@ -521,6 +523,18 @@ export const useWorkspaceStore = defineStore("workspace", () => {
     else if (cameraTimer == null) cameraTimer = window.setTimeout(send, SYNC_THROTTLE_MS);
   }
 
+  function broadcastVisualPreview(preview: BodyVisualPreview | null, targetWindowId?: string): void {
+    if (isViewerWindow || !channel) return;
+    postSync({ kind: "visual_preview", session: maneuverSessionId, syncVersion: ++syncVersion,
+      targetWindowId, preview: preview ? plainClone(preview) : null });
+  }
+
+  function releaseVisualPreview(): void {
+    if (visualPreview.value) broadcastVisualPreview(null);
+  }
+
+  watch(visualPreview, (preview) => broadcastVisualPreview(preview), { deep: true });
+
   function acceptPeerMessage(message: UnknownRecord): boolean {
     const source = String(message.sourceWindowId || "");
     if (!source || source === windowId) return false;
@@ -551,6 +565,11 @@ export const useWorkspaceStore = defineStore("workspace", () => {
     if (!isRecord(value) || value.sourceWindowId === windowId) return;
     if (value.targetWindowId && value.targetWindowId !== windowId) return;
     const kind = String(value.kind || "");
+    if (kind === "visual_preview_request") {
+      if (value.session === maneuverSessionId && visualPreview.value)
+        broadcastVisualPreview(visualPreview.value, String(value.sourceWindowId));
+      return;
+    }
     if (kind === "snapshot_request") {
       void handleSnapshotRequest(value);
       return;
@@ -570,7 +589,16 @@ export const useWorkspaceStore = defineStore("workspace", () => {
       return;
     }
     if (!acceptPeerMessage(value)) return;
-    if (kind === "shared_settings") applySharedSettings(value.settings);
+    if (kind === "visual_preview" && isViewerWindow && !value.sourceIsViewer && value.session === maneuverSessionId) {
+      const edit = value.preview;
+      if (edit == null) visualPreview.value = null;
+      else if (isRecord(edit) && (typeof edit.idx === "number" || typeof edit.idx === "string")
+        && typeof edit.bodyId === "string" && isRecord(edit.visual)) {
+        visualPreview.value = { idx: edit.idx, bodyId: edit.bodyId, visual: edit.visual,
+          streamId: typeof edit.streamId === "string" ? edit.streamId : undefined };
+      }
+    }
+    else if (kind === "shared_settings") applySharedSettings(value.settings);
     else if (kind === "camera_state" && isCameraState(value.cameraState)) setCameraState(value.cameraState, false);
     else if (kind === "clear_history") stream.clearHistory();
   }
@@ -579,8 +607,10 @@ export const useWorkspaceStore = defineStore("workspace", () => {
     if (!("BroadcastChannel" in window) || channel) return;
     channel = markRaw(new BroadcastChannel(SYNC_CHANNEL_NAME));
     channel.onmessage = (event: MessageEvent<unknown>) => handleSyncMessage(event.data);
+    window.addEventListener("pagehide", releaseVisualPreview);
     postSync({ kind: "hello" });
     if (isViewerWindow) {
+      postSync({ kind: "visual_preview_request", session: maneuverSessionId });
       const requestId = `snapshot_${Date.now().toString(36)}_${Math.random().toString(36).slice(2)}`;
       pendingSnapshotRequestId = requestId;
       pendingSnapshotResponderId = null;
@@ -609,6 +639,8 @@ export const useWorkspaceStore = defineStore("workspace", () => {
   }
 
   function dispose(): void {
+    releaseVisualPreview();
+    window.removeEventListener("pagehide", releaseVisualPreview);
     if (settingsTimer != null) window.clearTimeout(settingsTimer);
     if (cameraTimer != null) window.clearTimeout(cameraTimer);
     if (snapshotTimer != null) window.clearTimeout(snapshotTimer);
@@ -647,6 +679,7 @@ export const useWorkspaceStore = defineStore("workspace", () => {
     snapSize,
     windowLayout,
     cameraState,
+    visualPreview,
     isViewerWindow,
     selectedTimeSeconds,
     restore,

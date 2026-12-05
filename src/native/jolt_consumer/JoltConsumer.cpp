@@ -2,7 +2,7 @@
 //
 // Modes:
 //   1. Stream mode, compatible with the cde2.streams.binary producer.
-//   2. Rail mode, reads CDE2TRK1 trajectory rails directly and drives Jolt at
+//   2. Rail mode, reads CDE2TRK1/CDE2TRK2 trajectory rails and drives Jolt at
 //      a fixed physics timestep.
 //   3. Encounter queries, sweeps SI spheres along the live game's relative trajectories.
 
@@ -55,8 +55,11 @@ using socklen_t = int;
 #include <iomanip>
 #include <iostream>
 #include <limits>
+#include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
+#include <set>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -71,7 +74,10 @@ using namespace JPH;
 using namespace std;
 
 constexpr uint32_t MAGIC_CREATE_BODIES = 0x4A4F4C42;
+constexpr uint32_t MAGIC_CATALOG       = 0x4A4F4C54;
 constexpr uint32_t MAGIC_SNAPSHOT      = 0x4A4F4C53;
+constexpr uint32_t MAGIC_SNAPSHOT_F64  = 0x4A4F4C44;
+constexpr uint32_t MAGIC_DISCONTINUITY = 0x4A4F4C52;
 constexpr uint32_t MAGIC_END           = 0x4A4F4C45;
 constexpr char     RAIL_MAGIC[]        = "CDE2TRK1";
 
@@ -83,6 +89,15 @@ struct ParticleState
     float    vx, vy, vz;
 };
 static_assert(sizeof(ParticleState) == 28, "ParticleState must be 28 bytes");
+
+struct ParticleStateF64
+{
+    uint32_t body_index;
+    double x, y, z;
+    double vx, vy, vz;
+};
+static_assert(sizeof(ParticleStateF64) == 52);
+static_assert(sizeof(Real) == sizeof(double), "Orbital positions require a double-precision Jolt build");
 
 struct RailState
 {
@@ -167,61 +182,91 @@ public:
     }
 };
 
+using SourceIndexPair = pair<uint64_t, uint64_t>;
+
 class CollisionEventListener final : public ContactListener
 {
 public:
+    explicit CollisionEventListener(const vector<double> *rail_radii) : mRailRadii(rail_radii) {}
+
+    ValidateResult OnContactValidate(const Body &a, const Body &b, RVec3Arg,
+                                     const CollideShapeResult &) override
+    {
+        // Rail sphere shapes are rounded outwards for Jolt's float narrow phase.
+        // At a planetary surface even a centimetre of clearance can round to zero.
+        if (mRailRadii && RailPenetration(a, b) < 0)
+            return ValidateResult::RejectAllContactsForThisBodyPair;
+        return ValidateResult::AcceptAllContactsForThisBodyPair;
+    }
+
     void OnContactAdded(
         const Body &inBody1,
         const Body &inBody2,
-        const ContactManifold &,
+        const ContactManifold &manifold,
         ContactSettings &) override
     {
-        uint64_t source_a = static_cast<uint64_t>(inBody1.GetUserData());
-        uint64_t source_b = static_cast<uint64_t>(inBody2.GetUserData());
-        if (source_b < source_a)
-            swap(source_a, source_b);
-
-        // Jolt invokes contact callbacks from worker threads.  Keep stdout on
-        // the main thread and only enqueue the immutable source-index pair
-        // here; PhysicsSystem::Update joins all jobs before Drain returns.
+        const uint64_t a = inBody1.GetUserData(), b = inBody2.GetUserData();
+        const double depth = mRailRadii ? RailPenetration(inBody1, inBody2) : manifold.mPenetrationDepth;
+        // Update joins the Jolt workers before the main thread drains the events.
         lock_guard<mutex> lock(mMutex);
-        mPendingBegins.emplace_back(source_a, source_b);
+        mPendingBegins.try_emplace(minmax(a, b), depth);
     }
 
-    vector<pair<uint64_t, uint64_t>> DrainBegins()
+    map<SourceIndexPair, double> DrainBegins()
     {
-        vector<pair<uint64_t, uint64_t>> events;
-        {
-            lock_guard<mutex> lock(mMutex);
-            events.swap(mPendingBegins);
-        }
-        sort(events.begin(), events.end());
-        events.erase(unique(events.begin(), events.end()), events.end());
+        map<SourceIndexPair, double> events;
+        lock_guard<mutex> lock(mMutex);
+        events.swap(mPendingBegins);
         return events;
     }
 
 private:
+    double RailPenetration(const Body &a, const Body &b) const
+    {
+        const double radii = (*mRailRadii)[a.GetUserData()] + (*mRailRadii)[b.GetUserData()];
+        return radii - (a.GetCenterOfMassPosition() - b.GetCenterOfMassPosition()).Length();
+    }
+
+    const vector<double> *mRailRadii;
     mutex mMutex;
-    vector<pair<uint64_t, uint64_t>> mPendingBegins;
+    map<SourceIndexPair, double> mPendingBegins;
 };
 
-static void EmitCollisionBeginEvents(CollisionEventListener &listener, double simulation_time_s, uint64_t step)
+struct StreamBody
 {
-    for (const auto &[source_a, source_b] : listener.DrainBegins())
-    {
-        ostringstream event;
-        event << "{\"schema\":\"cde2.jolt.collision_begin.v1\","
-              << "\"type\":\"collision_begin\","
-              << "\"body_a\":{\"user_data\":" << source_a << ",\"source_index\":" << source_a << "},"
-              << "\"body_b\":{\"user_data\":" << source_b << ",\"source_index\":" << source_b << "},"
-              << "\"simulation_time_s\":";
-        if (std::isfinite(simulation_time_s))
-            event << setprecision(17) << simulation_time_s;
-        else
-            event << "null";
-        event << ",\"step\":" << step << '}';
-        cout << event.str() << endl;
-    }
+    string name;
+    float radius;
+    BodyID id;
+    DVec3 previous = DVec3::sZero();
+    DVec3 position = DVec3::sZero();
+    bool sampled = false;
+};
+
+static void EmitCollisionBegin(SourceIndexPair pair, double simulation_time_s, uint64_t step,
+                               const vector<StreamBody> *catalog = nullptr,
+                               optional<double> contact_time_s = nullopt,
+                               optional<double> penetration_depth = nullopt)
+{
+    ostringstream event;
+    event << setprecision(17) << "{\"schema\":\"cde2.jolt.collision_begin.v1\",\"type\":\"collision_begin\"";
+    auto body = [&](const char *key, uint64_t index) {
+        event << ",\"" << key << "\":{\"user_data\":" << index << ",\"source_index\":" << index;
+        if (catalog) event << ",\"body_id\":" << quoted(catalog->at(index).name);
+        event << '}';
+    };
+    body("body_a", pair.first);
+    body("body_b", pair.second);
+    event << ",\"simulation_time_s\":";
+    if (std::isfinite(simulation_time_s))
+        event << simulation_time_s;
+    else
+        event << "null";
+    if (contact_time_s && isfinite(*contact_time_s))
+        event << ",\"contact_time_s\":" << *contact_time_s;
+    if (penetration_depth)
+        event << ",\"penetration_depth\":" << *penetration_depth;
+    event << ",\"step\":" << step << '}';
+    cout << event.str() << endl;
 }
 
 static void TraceImpl(const char *inFMT, ...)
@@ -252,7 +297,7 @@ struct Options
     double time_scale = 1.0;
     double duration_seconds = -1.0;
     double position_scale = 1.0e-11;
-    float radius_scale = 1.0f;
+    optional<double> radius_scale;
     string origin_body;
     uint threads = max(1u, thread::hardware_concurrency() > 1 ? thread::hardware_concurrency() - 1 : 1u);
     uint collision_steps = 1;
@@ -263,14 +308,32 @@ struct BodyDesc
 {
     string id;
     string display_name;
-    float radius = 1.0f;
-    float mass = 1.0f;
+    double radius = 1.0;
+    double mass = 1.0;
+    int planet_target = 0;
 };
 
 static string ToLower(string value)
 {
     transform(value.begin(), value.end(), value.begin(), [](unsigned char c) { return (char)tolower(c); });
     return value;
+}
+
+// Numeric IDs and standard SPICE target names both occur in Rail metadata.
+// A planetary system barycenter has ID n and its planet has ID n * 100 + 99.
+static int RailPlanetTarget(string name, double code)
+{
+    static const string planets[] = {"mercury", "venus", "earth", "mars", "jupiter",
+                                     "saturn", "uranus", "neptune", "pluto"};
+    name = ToLower(std::move(name));
+    for (int system = 1; system <= 9; ++system)
+    {
+        const string &planet = planets[system - 1];
+        const int center = system * 100 + 99;
+        if (code == system || name == to_string(system) || name == planet + " barycenter") return system;
+        if (code == center || name == to_string(center) || name == planet) return center;
+    }
+    return 0;
 }
 
 static bool ReadAll(SOCKET sock, char *buf, size_t n)
@@ -610,8 +673,10 @@ public:
             for(const auto& obj:meta.json.at("bodies").array) {
                 BodyDesc body;body.id=obj.at("body_id").string();
                 body.display_name=obj.object.count("display_name")?obj.at("display_name").string():body.id;
-                body.radius=obj.object.count("radius")?float(obj.at("radius").numeric()):1.f;
-                body.mass=obj.object.count("mass_kg")?float(obj.at("mass_kg").numeric()):1.f;
+                if (obj.object.count("radius")) body.radius = obj.at("radius").numeric();
+                if (obj.object.count("mass_kg")) body.mass = obj.at("mass_kg").numeric();
+                if (auto target = obj.object.find("spice_target"); target != obj.object.end())
+                    body.planet_target = RailPlanetTarget(target->second.text, target->second.number);
                 mBodies.push_back(body);
             }
         } else if (!policy.empty() && policy!="linear-v1" && policy!="linear_or_hermite_runtime") {
@@ -625,8 +690,9 @@ public:
             BodyDesc body;
             body.id = JsonString(obj, "body_id", "rail_body");
             body.display_name = JsonString(obj, "display_name", body.id);
-            body.radius = (float)JsonNumber(obj, "radius", 1.0);
-            body.mass = (float)JsonNumber(obj, "mass_kg", 1.0);
+            body.radius = JsonNumber(obj, "radius", 1.0);
+            body.mass = JsonNumber(obj, "mass_kg", 1.0);
+            body.planet_target = RailPlanetTarget(JsonString(obj, "spice_target"), JsonNumber(obj, "spice_target"));
             mBodies.push_back(body);
         }
         if (mBodies.size() != mBodyCount)
@@ -674,7 +740,8 @@ public:
             cde2_rail::Interval q;
             if(!cde2_rail::interval(time_seconds,mFrameCount,mSampleDt,true,mStart,mEnd,q))
                 throw runtime_error("Rail query outside coverage");
-            auto a=ReadFrame(uint32_t(q.left)), b=ReadFrame(uint32_t(q.left+1));
+            const auto &a = ReadFrame(uint32_t(q.left));
+            const auto &b = ReadFrame(uint32_t(q.left + 1));
             vector<RailState> out(mBodyCount);
             for(uint32_t i=0;i<mBodyCount;++i)
                 if(!cde2_rail::evaluate(reinterpret_cast<const double*>(&a[i]),reinterpret_cast<const double*>(&b[i]),
@@ -692,8 +759,8 @@ public:
             return ReadFrame(mFrameCount - 1);
 
         double alpha = position - (double)left;
-        vector<RailState> a = ReadFrame(left);
-        vector<RailState> b = ReadFrame(left + 1);
+        const auto &a = ReadFrame(left);
+        const auto &b = ReadFrame(left + 1);
         vector<RailState> out(mBodyCount);
         for (uint32_t i = 0; i < mBodyCount; ++i)
         {
@@ -708,15 +775,27 @@ public:
     }
 
 private:
-    vector<RailState> ReadFrame(uint32_t frame_index)
+    struct CachedFrame
     {
-        vector<RailState> states(mBodyCount);
-        uint64_t offset = mDataOffset + (uint64_t)frame_index * (uint64_t)mBodyCount * sizeof(RailState);
-        mFile.seekg((streamoff)offset, ios::beg);
-        mFile.read(reinterpret_cast<char *>(states.data()), (streamsize)(states.size() * sizeof(RailState)));
+        uint32_t index = numeric_limits<uint32_t>::max();
+        vector<RailState> states;
+    };
+    CachedFrame mFrames[2];
+
+    const vector<RailState> &ReadFrame(uint32_t frame_index)
+    {
+        // Consecutive knots occupy different slots. Both references stay valid
+        // through interpolation, including reverse and out-of-order queries.
+        auto &frame = mFrames[frame_index % 2];
+        if (frame.index == frame_index) return frame.states;
+        frame.states.resize(mBodyCount);
+        const uint64_t offset = mDataOffset + uint64_t(frame_index) * mBodyCount * sizeof(RailState);
+        mFile.seekg(streamoff(offset), ios::beg);
+        mFile.read(reinterpret_cast<char *>(frame.states.data()), streamsize(frame.states.size() * sizeof(RailState)));
         if (!mFile)
             throw runtime_error("Failed to read rail frame");
-        return states;
+        frame.index = frame_index;
+        return frame.states;
     }
 
     ifstream mFile;
@@ -753,11 +832,16 @@ public:
 
 struct PhysicsRuntime
 {
-    explicit PhysicsRuntime(uint threads)
+    explicit PhysicsRuntime(uint threads, const vector<double> *rail_radii = nullptr)
         : temp_allocator(32 * 1024 * 1024),
-          job_system(cMaxPhysicsJobs, cMaxPhysicsBarriers, max(1u, threads))
+          job_system(cMaxPhysicsJobs, cMaxPhysicsBarriers, max(1u, threads)),
+          contact_listener(rail_radii)
     {
         physics.Init(65536, 0, 65536, 10240, bp_layer, obj_vs_bp, obj_vs_obj);
+        auto settings = physics.GetPhysicsSettings();
+        settings.mSpeculativeContactDistance = 0;
+        if (rail_radii) settings.mUseBodyPairContactCache = false;
+        physics.SetPhysicsSettings(settings);
         physics.SetContactListener(&contact_listener);
     }
 
@@ -770,72 +854,148 @@ struct PhysicsRuntime
     PhysicsSystem physics;
 };
 
-// The local game supplies both endpoints relative to the other body's center
-// in SI meters. Jolt decides contact even when both endpoints are separated.
+struct SphereSweep
+{
+    double fraction;
+    bool started_in_contact;
+    bool ends_in_contact;
+};
+
+// Narrow phase shared by the query service and the binary stream. Both ends
+// are centers of A relative to B, evaluated at the same two simulation times.
+static SphereSweep CastRelativeSpheres(float radius_a, float radius_b, DVec3Arg from, DVec3Arg to)
+{
+    SphereShape moving(radius_a), other(radius_b);
+    const double radius = double(radius_a) + radius_b;
+    auto overlaps = [&](DVec3Arg offset) {
+        for (uint axis = 0; axis < 3; ++axis)
+            if (abs(offset[axis]) > radius) return false;
+        AnyHitCollisionCollector<CollideShapeCollector> hit;
+        CollisionDispatch::sCollideShapeVsShape(&moving, &other, Vec3::sOne(), Vec3::sOne(),
+            Mat44::sTranslation(Vec3(offset)), Mat44::sIdentity(), {}, {}, {}, hit);
+        return hit.HadHit();
+    };
+    const bool at_end = overlaps(to);
+    if (overlaps(from)) return {0, true, at_end};
+
+    // Jolt's local shape cast uses floats. Clip long paths in double to a
+    // conservative box around the target before converting to that frame.
+    const DVec3 delta = to - from;
+    double lo = 0, hi = 1;
+    for (uint axis = 0; axis < 3; ++axis)
+    {
+        const double bound = 2 * radius;
+        if (delta[axis] == 0)
+        {
+            if (abs(from[axis]) > bound) return {-1, false, false};
+            continue;
+        }
+        double t0 = (-bound - from[axis]) / delta[axis];
+        double t1 = (bound - from[axis]) / delta[axis];
+        if (t0 > t1) swap(t0, t1);
+        lo = max(lo, t0);
+        hi = min(hi, t1);
+        if (lo > hi) return {-1, false, false};
+    }
+    auto point = [&](double t) -> Vec3 {
+        if (t == 0) return Vec3(from);
+        if (t == 1) return Vec3(to);
+        return Vec3(float(fma(t, delta.GetX(), from.GetX())),
+                    float(fma(t, delta.GetY(), from.GetY())),
+                    float(fma(t, delta.GetZ(), from.GetZ())));
+    };
+    const Vec3 start = point(lo), direction = point(hi) - start;
+    if (direction.LengthSq() > 0)
+    {
+        ShapeCast cast(&moving, Vec3::sOne(), Mat44::sTranslation(start), direction);
+        ClosestHitCollisionCollector<CastShapeCollector> hit;
+        CollisionDispatch::sCastShapeVsShapeLocalSpace(cast, {}, &other, Vec3::sOne(),
+            ShapeFilter(), Mat44::sIdentity(), {}, {}, hit);
+        if (hit.HadHit())
+            return {fma(double(hit.mHit.mFraction), hi - lo, lo), false, at_end};
+    }
+    return {at_end ? 1.0 : -1.0, false, at_end};
+}
+
 static int RunEncounterQueries()
 {
     JoltFoundation foundation;
     cout << "CDE2-JOLT-CAST-1" << endl;
-    float a, b, sx, sy, sz, ex, ey, ez;
+    float a, b;
+    double sx, sy, sz, ex, ey, ez;
     while (cin >> a >> b >> sx >> sy >> sz >> ex >> ey >> ez)
     {
         if (!(a > 0 && b > 0) || !isfinite(a) || !isfinite(b) || !isfinite(sx) ||
             !isfinite(sy) || !isfinite(sz) || !isfinite(ex) || !isfinite(ey) || !isfinite(ez))
             throw runtime_error("Invalid encounter sphere");
-        SphereShape moving(a), other(b);
-        Vec3 start(sx, sy, sz), end(ex, ey, ez);
-        auto overlaps = [&](Vec3Arg offset) {
-            AnyHitCollisionCollector<CollideShapeCollector> hit;
-            CollisionDispatch::sCollideShapeVsShape(&moving, &other, Vec3::sOne(), Vec3::sOne(),
-                Mat44::sTranslation(offset), Mat44::sIdentity(), {}, {}, {}, hit);
-            return hit.HadHit();
-        };
-        bool at_end = overlaps(end);
-        float fraction = -1;
-        if (overlaps(start))
-            fraction = 0;
-        else if ((end - start).LengthSq() > 0)
-        {
-            ShapeCast cast(&moving, Vec3::sOne(), Mat44::sTranslation(start), end - start);
-            ClosestHitCollisionCollector<CastShapeCollector> hit;
-            CollisionDispatch::sCastShapeVsShapeLocalSpace(cast, {}, &other, Vec3::sOne(),
-                ShapeFilter(), Mat44::sIdentity(), {}, {}, hit);
-            if (hit.HadHit())
-                fraction = hit.mHit.mFraction;
-        }
-        if (fraction < 0 && at_end)
-            fraction = 1;
-        cout << setprecision(9) << fraction << ' ' << at_end << endl;
+        const auto hit = CastRelativeSpheres(a, b, DVec3(sx, sy, sz), DVec3(ex, ey, ez));
+        cout << setprecision(17) << hit.fraction << ' ' << hit.ends_in_contact << endl;
     }
     return cin.eof() ? 0 : 1;
 }
 
-static vector<BodyID> CreateKinematicBodies(PhysicsRuntime &runtime, const vector<BodyDesc> &bodies, float radius_scale)
+struct RailCollisionGeometry
 {
-    vector<BodyID> ids;
-    ids.reserve(bodies.size());
+    vector<double> radii;
+    double rail_units_per_jolt_unit = 1;
+
+    RailCollisionGeometry(const vector<BodyDesc> &bodies, double radius_factor)
+    {
+        set<int> planet_centers;
+        for (const auto &body : bodies)
+            if (body.radius > 0 && body.planet_target > 9) planet_centers.insert(body.planet_target);
+        double smallest = numeric_limits<double>::infinity();
+        for (const auto &body : bodies)
+        {
+            const double radius = body.radius * radius_factor;
+            if (!isfinite(radius) || body.radius < 0 || (body.radius > 0 && radius == 0))
+                throw runtime_error("Invalid Rail collision radius for " + body.id);
+            const int target = body.planet_target;
+            const bool duplicate_surface = target > 0 && target <= 9 && planet_centers.count(target * 100 + 99);
+            const double collision_radius = duplicate_surface ? 0.0 : radius;
+            radii.push_back(collision_radius);
+            if (collision_radius > 0) smallest = min(smallest, collision_radius);
+        }
+        // A common display scale cancels from the contact condition. Keep the
+        // smallest sphere near unit size without rounding its surface in double.
+        if (isfinite(smallest)) rail_units_per_jolt_unit = scalbn(1.0, ilogb(smallest));
+        for (double &radius : radii) radius /= rail_units_per_jolt_unit;
+    }
+};
+
+static vector<BodyID> CreateKinematicBodies(PhysicsRuntime &runtime, const vector<BodyDesc> &bodies,
+                                            const RailCollisionGeometry &geometry)
+{
+    vector<BodyID> ids(bodies.size());
     BodyInterface &body_interface = runtime.physics.GetBodyInterface();
 
     for (size_t i = 0; i < bodies.size(); ++i)
     {
-        float radius = max(0.001f, bodies[i].radius * radius_scale);
-        BodyCreationSettings settings(new SphereShape(radius), RVec3::sZero(), Quat::sIdentity(), EMotionType::Kinematic, Layers::MOVING);
+        if (geometry.radii[i] == 0) continue; // Reference point with no collision surface.
+        // Jolt shapes use float radii. Cover the exact surface even at a tangent;
+        // OnContactValidate checks every candidate against the original sphere.
+        const float proxy_radius = nextafterf(float(geometry.radii[i]), numeric_limits<float>::infinity());
+        if (!isfinite(proxy_radius)) throw runtime_error("Rail sphere exceeds Jolt range: " + bodies[i].id);
+        BodyCreationSettings settings(new SphereShape(proxy_radius), RVec3::sZero(), Quat::sIdentity(), EMotionType::Kinematic, Layers::MOVING);
         settings.mUserData = (uint64_t)i;
         settings.mCollideKinematicVsNonDynamic = true;
-        ids.push_back(body_interface.CreateAndAddBody(settings, EActivation::Activate));
-        cout << "[JoltConsumer] body " << i << ": " << bodies[i].display_name << " radius=" << radius << " source_mass=" << bodies[i].mass << endl;
+        settings.mAllowSleeping = false;
+        // Rail poses are prescribed. Computing inertia from an astronomical
+        // volume can overflow even when the contact geometry fits in Jolt.
+        settings.mOverrideMassProperties = EOverrideMassProperties::MassAndInertiaProvided;
+        settings.mMassPropertiesOverride.mMass = 1.0f;
+        settings.mMassPropertiesOverride.mInertia = Mat44::sIdentity();
+        ids[i] = body_interface.CreateAndAddBody(settings, EActivation::Activate);
+        if (ids[i].IsInvalid()) throw runtime_error("Could not create Rail body " + bodies[i].id);
+        cout << "[JoltConsumer] body " << i << ": " << bodies[i].display_name << " source_radius=" << bodies[i].radius << " source_mass=" << bodies[i].mass << endl;
     }
     return ids;
 }
 
-static void DestroyBodies(PhysicsRuntime &runtime, const vector<BodyID> &ids)
+static void RemoveAndDestroyBody(BodyInterface &physics, BodyID id)
 {
-    BodyInterface &body_interface = runtime.physics.GetBodyInterface();
-    for (BodyID id : ids)
-    {
-        body_interface.RemoveBody(id);
-        body_interface.DestroyBody(id);
-    }
+    physics.RemoveBody(id);
+    physics.DestroyBody(id);
 }
 
 static int FindBodyIndex(const vector<BodyDesc> &bodies, const string &name)
@@ -851,15 +1011,14 @@ static int FindBodyIndex(const vector<BodyDesc> &bodies, const string &name)
     return -1;
 }
 
-static RVec3 ToJoltPosition(const RailState &state, const RailState *origin, double scale)
+static RVec3 ToJoltPosition(const RailState &state, const RailState *origin, double rail_units_per_jolt_unit)
 {
     double ox = origin ? origin->x : 0.0;
     double oy = origin ? origin->y : 0.0;
     double oz = origin ? origin->z : 0.0;
-    return RVec3(
-        static_cast<float>((state.x - ox) * scale),
-        static_cast<float>((state.y - oy) * scale),
-        static_cast<float>((state.z - oz) * scale));
+    return RVec3((state.x - ox) / rail_units_per_jolt_unit,
+                 (state.y - oy) / rail_units_per_jolt_unit,
+                 (state.z - oz) / rail_units_per_jolt_unit);
 }
 
 static int RunRailMode(const Options &options)
@@ -877,11 +1036,15 @@ static int RunRailMode(const Options &options)
         timing_log << setprecision(17);
     }
     JoltFoundation foundation;
-    PhysicsRuntime runtime(options.threads);
     RailEphemerisProvider rails(options.rails_path);
     rails.RequireCoverage(0,options.duration_seconds>=0?options.duration_seconds:rails.Duration());
 
-    vector<BodyID> ids = CreateKinematicBodies(runtime, rails.Bodies(), options.radius_scale);
+    const double radius_factor = options.radius_scale.value_or(options.position_scale) / options.position_scale;
+    if (!isfinite(radius_factor) || radius_factor <= 0)
+        throw runtime_error("Invalid Rail radius to position scale ratio");
+    const RailCollisionGeometry geometry(rails.Bodies(), radius_factor);
+    PhysicsRuntime runtime(options.threads, &geometry.radii);
+    vector<BodyID> ids = CreateKinematicBodies(runtime, rails.Bodies(), geometry);
     int origin_index = FindBodyIndex(rails.Bodies(), options.origin_body);
     double duration = options.duration_seconds >= 0.0 ? min(options.duration_seconds, rails.Duration()) : rails.Duration();
 
@@ -899,7 +1062,8 @@ static int RunRailMode(const Options &options)
     RuntimeTiming timing(options.time_scale, options.physics_dt);
     StartControlThread(options.control_port, timing);
     auto wall_start = chrono::steady_clock::now();
-    double sim_time = 0.0;
+    double sim_time = 0.0, previous_time = 0.0;
+    vector<RVec3> positions(ids.size(), RVec3::sZero());
     uint64_t step_count = 0;
     uint64_t pacing_step_count = 0;
     uint64_t seen_timing_version = timing.version.load();
@@ -923,30 +1087,41 @@ static int RunRailMode(const Options &options)
         }
         auto step_begin = timing_log.is_open() ? chrono::steady_clock::now() : chrono::steady_clock::time_point{};
         double scale = timing.time_scale.load();
-        vector<RailState> states = rails.Sample(sim_time);
-        const RailState *origin = origin_index >= 0 ? &states[(size_t)origin_index] : nullptr;
-        for (size_t i = 0; i < states.size() && i < ids.size(); ++i)
-        {
-            RVec3 position = ToJoltPosition(states[i], origin, options.position_scale);
-            if (step_count == 0)
-                body_interface.SetPositionAndRotation(ids[i], position, Quat::sIdentity(), EActivation::Activate);
-            else
-                body_interface.MoveKinematic(ids[i], position, Quat::sIdentity(), (float)options.physics_dt);
-        }
-
-        auto physics_begin = timing_log.is_open() ? chrono::steady_clock::now() : chrono::steady_clock::time_point{};
-        runtime.physics.Update((float)options.physics_dt, options.collision_steps, &runtime.temp_allocator, &runtime.job_system);
-        auto physics_end = timing_log.is_open() ? chrono::steady_clock::now() : chrono::steady_clock::time_point{};
-
+        const uint substeps = step_count == 0 ? 1 : options.collision_steps;
+        const float substep_dt = float(options.physics_dt / substeps);
+        chrono::duration<double, milli> physics_time{};
         ++step_count;
-        EmitCollisionBeginEvents(runtime.contact_listener, sim_time, step_count);
+        for (uint substep = 1; substep <= substeps; ++substep)
+        {
+            // Jolt tests contacts before integrating velocities. Install the
+            // prescribed pose first so the last sample is checked at its own time.
+            const double fraction = double(substep) / substeps;
+            const double sample_time = substep == substeps ? sim_time : fma(fraction, sim_time - previous_time, previous_time);
+            const auto states = rails.Sample(sample_time);
+            const RailState *origin = origin_index >= 0 ? &states[size_t(origin_index)] : nullptr;
+            for (size_t i = 0; i < ids.size(); ++i)
+            {
+                if (ids[i].IsInvalid()) continue;
+                const RVec3 position = ToJoltPosition(states[i], origin, geometry.rail_units_per_jolt_unit);
+                if (positions[i] == position) continue;
+                body_interface.SetPosition(ids[i], position, EActivation::Activate);
+                positions[i] = position;
+            }
+            auto physics_begin = timing_log.is_open() ? chrono::steady_clock::now() : chrono::steady_clock::time_point{};
+            runtime.physics.Update(substep_dt, 1, &runtime.temp_allocator, &runtime.job_system);
+            if (timing_log.is_open()) physics_time += chrono::steady_clock::now() - physics_begin;
+            for (const auto &[pair, depth] : runtime.contact_listener.DrainBegins())
+                EmitCollisionBegin(pair, sample_time, step_count, nullptr, nullopt,
+                                   depth * geometry.rail_units_per_jolt_unit);
+        }
+        previous_time = sim_time;
         if (timing_log.is_open())
         {
             auto step_end = chrono::steady_clock::now();
             timing_log << step_count << ',' << sim_time << ','
                        << chrono::duration<double>(step_begin.time_since_epoch()).count() << ','
                        << chrono::duration<double>(step_end.time_since_epoch()).count() << ','
-                       << chrono::duration<double, milli>(physics_end - physics_begin).count() << ','
+                       << physics_time.count() << ','
                        << chrono::duration<double, milli>(step_end - step_begin).count() << '\n';
             if (step_count % 600 == 0)
                 timing_log.flush();
@@ -965,7 +1140,8 @@ static int RunRailMode(const Options &options)
         }
     }
 
-    DestroyBodies(runtime, ids);
+    for (BodyID id : ids)
+        if (!id.IsInvalid()) RemoveAndDestroyBody(runtime.physics.GetBodyInterface(), id);
     cout << "[JoltConsumer] Rail mode done. steps=" << step_count << endl;
     return 0;
 }
@@ -1015,19 +1191,132 @@ static SOCKET AcceptClient(uint16_t port)
     return client_sock;
 }
 
+// A live catalog takes effect with its next complete snapshot. Surviving
+// bodies retain their Jolt handles and therefore their contact history.
+static bool ReadLiveCatalog(SOCKET sock, vector<StreamBody> &catalog)
+{
+    uint32_t count;
+    if (!ReadAll(sock, (char *)&count, sizeof(count)) || count > 65536) return false;
+    catalog.resize(count);
+    set<string> names;
+    size_t name_bytes = 0;
+    for (auto &body : catalog)
+    {
+        uint16_t length;
+        if (!ReadAll(sock, (char *)&length, sizeof(length)) || length == 0 ||
+            !ReadAll(sock, (char *)&body.radius, sizeof(body.radius)) ||
+            !isfinite(body.radius) || body.radius <= 0) return false;
+        name_bytes += length;
+        if (name_bytes > 16 * 1024 * 1024) return false;
+        body.name.resize(length);
+        if (!ReadAll(sock, body.name.data(), length) ||
+            any_of(body.name.begin(), body.name.end(), [](unsigned char c) { return c < 0x20; }) ||
+            !names.insert(body.name).second) return false;
+    }
+    return true;
+}
+
+static void ApplyLiveCatalog(BodyInterface &physics, vector<StreamBody> &current,
+                             vector<StreamBody> &next, const vector<ParticleStateF64> &snapshot)
+{
+    map<string, size_t> slots;
+    for (size_t i = 0; i < next.size(); ++i) slots.emplace(next[i].name, i);
+    for (const auto &old : current)
+    {
+        auto it = slots.find(old.name);
+        if (it == slots.end())
+        {
+            RemoveAndDestroyBody(physics, old.id);
+        }
+        else
+        {
+            auto &retained = next[it->second];
+            retained.id = old.id;
+            physics.SetUserData(old.id, it->second);
+            if (retained.radius != old.radius)
+                physics.SetShape(old.id, new SphereShape(retained.radius), false, EActivation::Activate);
+            retained.position = old.position;
+            retained.sampled = old.sampled && retained.radius == old.radius;
+        }
+    }
+    for (size_t i = 0; i < next.size(); ++i)
+    {
+        auto &body = next[i];
+        if (!body.id.IsInvalid()) continue;
+        const auto &p = snapshot[i];
+        BodyCreationSettings settings(new SphereShape(body.radius), RVec3(p.x, p.y, p.z),
+                                      Quat::sIdentity(), EMotionType::Kinematic, Layers::MOVING);
+        settings.mUserData = i;
+        settings.mCollideKinematicVsNonDynamic = true;
+        body.id = physics.CreateAndAddBody(settings, EActivation::Activate);
+        if (body.id.IsInvalid()) throw runtime_error("Jolt could not create streamed body " + body.name);
+    }
+    current.swap(next);
+    next.clear();
+}
+
+static void FindSweptBegins(const vector<StreamBody> &bodies, map<SourceIndexPair, double> &fractions)
+{
+    struct Bounds { DVec3 low, high; size_t slot; };
+    vector<Bounds> bounds;
+    bounds.reserve(bodies.size());
+    DVec3 low = DVec3::sReplicate(numeric_limits<double>::max()), high = -low;
+    bool moved = false;
+    for (size_t i = 0; i < bodies.size(); ++i)
+    {
+        const auto &body = bodies[i];
+        if (!body.sampled) continue; // No path before the body's first pose or across a resize.
+        const DVec3 r = DVec3::sReplicate(body.radius);
+        bounds.push_back({DVec3::sMin(body.previous, body.position) - r,
+                          DVec3::sMax(body.previous, body.position) + r, i});
+        low = DVec3::sMin(low, body.position);
+        high = DVec3::sMax(high, body.position);
+        moved |= body.previous != body.position;
+    }
+    if (!moved || bounds.size() < 2) return;
+    const DVec3 spread = high - low;
+    uint axis = spread[1] > spread[0] ? 1 : 0;
+    if (spread[2] > spread[axis]) axis = 2;
+    sort(bounds.begin(), bounds.end(), [axis](const Bounds &a, const Bounds &b) {
+        return a.low[axis] < b.low[axis];
+    });
+    for (size_t i = 0; i < bounds.size(); ++i)
+    {
+        const Bounds &a = bounds[i];
+        for (size_t j = i + 1; j < bounds.size(); ++j)
+        {
+            const Bounds &b = bounds[j];
+            if (b.low[axis] > a.high[axis]) break;
+            if (DVec3::sGreater(a.low, b.high).TestAnyTrue() ||
+                DVec3::sGreater(b.low, a.high).TestAnyTrue()) continue;
+            const auto &first = bodies[a.slot];
+            const auto &second = bodies[b.slot];
+            const DVec3 from = first.previous - second.previous;
+            const DVec3 to = first.position - second.position;
+            if (from == to) continue;
+            const auto hit = CastRelativeSpheres(first.radius, second.radius, from, to);
+            if (hit.fraction >= 0 && !hit.started_in_contact)
+                fractions.emplace(minmax(a.slot, b.slot), hit.fraction);
+        }
+    }
+}
+
 static int RunStreamMode(const Options &options)
 {
     SOCKET client_sock = AcceptClient(options.port);
 
     JoltFoundation foundation;
     PhysicsRuntime runtime(options.threads);
-    vector<BodyID> body_ids;
+    vector<StreamBody> bodies, pending_catalog;
+    bool live = false, catalog_pending = false;
     BodyInterface &body_interface = runtime.physics.GetBodyInterface();
 
     double prev_time = 0.0;
     bool first_snapshot = true;
     uint32_t snapshot_count = 0;
     bool running = true;
+    bool received_end = false;
+    vector<ParticleStateF64> snapshot;
     RuntimeTiming timing(options.time_scale, options.physics_dt);
     StartControlThread(options.control_port, timing);
 
@@ -1036,19 +1325,23 @@ static int RunStreamMode(const Options &options)
         uint32_t magic = 0;
         if (!ReadAll(client_sock, (char *)&magic, sizeof(magic)))
             break;
+        const bool discontinuity = magic == MAGIC_DISCONTINUITY;
+        if (discontinuity && (!ReadAll(client_sock, (char *)&magic, sizeof(magic)) ||
+            (magic != MAGIC_SNAPSHOT && magic != MAGIC_SNAPSHOT_F64)))
+            break;
 
         switch (magic)
         {
         case MAGIC_CREATE_BODIES:
         {
             uint32_t n_bodies = 0;
-            if (!ReadAll(client_sock, (char *)&n_bodies, sizeof(n_bodies)))
+            if (live || !ReadAll(client_sock, (char *)&n_bodies, sizeof(n_bodies)))
             {
                 running = false;
                 break;
             }
             cout << "[JoltConsumer] Creating " << n_bodies << " streamed kinematic bodies..." << endl;
-            body_ids.reserve(n_bodies);
+            bodies.reserve(n_bodies);
 
             for (uint32_t i = 0; i < n_bodies; ++i)
             {
@@ -1072,58 +1365,99 @@ static int RunStreamMode(const Options &options)
                     }
                 }
 
-                BodyCreationSettings settings(new SphereShape(max(0.001f, radius)), RVec3::sZero(), Quat::sIdentity(), EMotionType::Kinematic, Layers::MOVING);
+                radius = max(0.001f, radius);
+                BodyCreationSettings settings(new SphereShape(radius), RVec3::sZero(), Quat::sIdentity(), EMotionType::Kinematic, Layers::MOVING);
                 settings.mUserData = (uint64_t)i;
                 settings.mCollideKinematicVsNonDynamic = true;
-                body_ids.push_back(body_interface.CreateAndAddBody(settings, EActivation::Activate));
+                bodies.push_back({name, radius, body_interface.CreateAndAddBody(settings, EActivation::Activate)});
                 cout << "[JoltConsumer] body " << i << ": " << name << endl;
             }
             break;
         }
 
+        case MAGIC_CATALOG:
+            if (catalog_pending || (!live && (!bodies.empty() || !first_snapshot)) ||
+                !ReadLiveCatalog(client_sock, pending_catalog))
+                running = false;
+            else
+                live = catalog_pending = true;
+            break;
+
         case MAGIC_SNAPSHOT:
+        case MAGIC_SNAPSHOT_F64:
         {
             double snap_time = 0.0;
             uint32_t n_bodies = 0;
+            const size_t count = catalog_pending ? pending_catalog.size() : bodies.size();
             if (!ReadAll(client_sock, (char *)&snap_time, sizeof(snap_time)) ||
-                !ReadAll(client_sock, (char *)&n_bodies, sizeof(n_bodies)))
+                !ReadAll(client_sock, (char *)&n_bodies, sizeof(n_bodies)) ||
+                !isfinite(snap_time) || n_bodies > count ||
+                (live && (magic != MAGIC_SNAPSHOT_F64 || n_bodies != count || (!first_snapshot && snap_time < prev_time))))
             {
                 running = false;
                 break;
             }
 
-            while (timing.paused.load())
-                this_thread::sleep_for(chrono::milliseconds(50));
-            double bridge_scale = timing.time_scale.load();
-            bool is_first_snapshot = first_snapshot;
-            double dt = is_first_snapshot ? options.physics_dt : max(options.physics_dt, (snap_time - prev_time) * bridge_scale);
-            prev_time = snap_time;
-            first_snapshot = false;
-
-            for (uint32_t i = 0; i < n_bodies; ++i)
+            snapshot.resize(n_bodies);
+            for (auto &ps : snapshot)
             {
-                ParticleState ps;
-                if (!ReadAll(client_sock, (char *)&ps, sizeof(ps)))
+                if (magic == MAGIC_SNAPSHOT_F64)
+                {
+                    running = ReadAll(client_sock, (char *)&ps, sizeof(ps));
+                }
+                else
+                {
+                    ParticleState old;
+                    running = ReadAll(client_sock, (char *)&old, sizeof(old));
+                    if (running) ps = {old.body_index, old.x, old.y, old.z, old.vx, old.vy, old.vz};
+                }
+                if (!running || ps.body_index >= count || (live && ps.body_index != size_t(&ps - snapshot.data())) ||
+                    !isfinite(ps.x) || !isfinite(ps.y) || !isfinite(ps.z) ||
+                    !isfinite(ps.vx) || !isfinite(ps.vy) || !isfinite(ps.vz))
                 {
                     running = false;
                     break;
                 }
-                if (ps.body_index < (uint32_t)body_ids.size())
-                {
-                    RVec3 position(ps.x, ps.y, ps.z);
-                    // Stream snapshots are authoritative external states.  A
-                    // kinematic sweep reaches its target only after Update,
-                    // which attributes a newly overlapping pair to the next
-                    // snapshot.  Teleport before Update so ContactListener
-                    // events carry the timestamp/sequence of the snapshot
-                    // that actually introduced the overlap.
-                    body_interface.SetPositionAndRotation(body_ids[ps.body_index], position, Quat::sIdentity(), EActivation::Activate);
-                }
+            }
+            if (!running) break;
+            if (catalog_pending)
+            {
+                ApplyLiveCatalog(body_interface, bodies, pending_catalog, snapshot);
+                catalog_pending = false;
             }
 
+            while (timing.paused.load())
+                this_thread::sleep_for(chrono::milliseconds(50));
+            const bool continuous = !first_snapshot && !discontinuity && snap_time > prev_time;
+            const double dt = continuous ? max(options.physics_dt, (snap_time - prev_time) * timing.time_scale.load()) : options.physics_dt;
+            for (auto &body : bodies)
+                body.previous = body.position; // A missing row in a legacy partial update holds its last pose.
+            for (const auto &ps : snapshot)
+            {
+                auto &body = bodies[ps.body_index];
+                body.position = DVec3(ps.x, ps.y, ps.z);
+                body_interface.SetPositionAndRotation(body.id, body.position, Quat::sIdentity(), EActivation::Activate);
+            }
+            map<SourceIndexPair, double> fractions;
+            if (continuous)
+                FindSweptBegins(bodies, fractions);
+            for (const auto &ps : snapshot)
+                bodies[ps.body_index].sampled = true;
             runtime.physics.Update((float)dt, options.collision_steps, &runtime.temp_allocator, &runtime.job_system);
             ++snapshot_count;
-            EmitCollisionBeginEvents(runtime.contact_listener, snap_time, snapshot_count);
+            for (const auto &begin : runtime.contact_listener.DrainBegins())
+                fractions.emplace(begin.first, 1.0); // A cast entering an overlapping endpoint already has an earlier fraction.
+            vector<pair<double, SourceIndexPair>> begins;
+            for (const auto &[pair, fraction] : fractions)
+                begins.emplace_back(fraction, pair);
+            sort(begins.begin(), begins.end());
+            for (const auto &[fraction, pair] : begins)
+                EmitCollisionBegin(pair, snap_time, snapshot_count, live ? &bodies : nullptr,
+                    fraction == 1 ? snap_time : fma(fraction, snap_time - prev_time, prev_time));
+            prev_time = snap_time;
+            first_snapshot = false;
+            if (live && snapshot_count == 1)
+                cout << "[JoltConsumer] Live collision stream ready." << endl;
             if (snapshot_count % 60 == 0)
                 cout << "[JoltConsumer] t=" << snap_time << " (" << snapshot_count << " snapshots)" << endl;
             break;
@@ -1132,7 +1466,8 @@ static int RunStreamMode(const Options &options)
         case MAGIC_END:
         {
             double end_time = 0.0;
-            if (ReadAll(client_sock, (char *)&end_time, sizeof(end_time)))
+            received_end = !catalog_pending && ReadAll(client_sock, (char *)&end_time, sizeof(end_time)) && isfinite(end_time);
+            if (received_end)
                 cout << "[JoltConsumer] End frame received at t=" << end_time << endl;
             running = false;
             break;
@@ -1145,12 +1480,18 @@ static int RunStreamMode(const Options &options)
         }
     }
 
-    DestroyBodies(runtime, body_ids);
+    for (const auto &body : bodies)
+        RemoveAndDestroyBody(body_interface, body.id);
     shutdown(client_sock, SHUT_RDWR);
     closesocket(client_sock);
 #ifdef _WIN32
     WSACleanup();
 #endif
+    if (!received_end)
+    {
+        cerr << "[JoltConsumer] Incomplete or invalid stream." << endl;
+        return 1;
+    }
     cout << "[JoltConsumer] Stream mode done." << endl;
     return 0;
 }
@@ -1161,15 +1502,15 @@ static void PrintUsage()
          << "  JoltConsumer.exe --port 7777 --time-scale 1\n"
          << "  JoltConsumer.exe --rails data\\rails\\solar_system_de440.trk --physics-dt 0.0166667 --time-scale 3600 --position-scale 1e-11\n"
          << "\nOptions:\n"
-         << "  --rails <path>          Run fixed-step rail mode from CDE2TRK1 cache.\n"
+         << "  --rails <path>          Run fixed-step rail mode from a CDE2TRK1 or CDE2TRK2 cache.\n"
          << "  --timing-log <path>     New CSV file for rail step diagnostics; opt-in.\n"
          << "  --port <port>           Stream mode TCP port.\n"
          << "  --control-port <port>   Optional localhost runtime timing control port.\n"
          << "  --physics-dt <seconds>  Fixed Jolt timestep for rail mode.\n"
          << "  --time-scale <scale>    Rail seconds per wall/physics second.\n"
          << "  --duration <seconds>    Rail mode duration; default uses cache duration.\n"
-         << "  --position-scale <s>    Scale rail positions into Jolt local units.\n"
-         << "  --radius-scale <s>      Scale rail radii.\n"
+         << "  --position-scale <s>    Rail position scale; equal position/radius scales preserve geometry.\n"
+         << "  --radius-scale <s>      Rail radius scale; defaults to the position scale.\n"
          << "  --origin-body <id>      Keep this body at local origin.\n"
          << "  --threads <n>           Jolt worker threads.\n"
          << "  --collision-steps <n>   Jolt collision substeps per Update.\n"
@@ -1207,10 +1548,15 @@ static Options ParseArgs(int argc, char **argv)
             options.time_scale = atof(need_value("--time-scale"));
         else if (arg == "--duration")
             options.duration_seconds = atof(need_value("--duration"));
-        else if (arg == "--position-scale")
-            options.position_scale = atof(need_value("--position-scale"));
-        else if (arg == "--radius-scale")
-            options.radius_scale = (float)atof(need_value("--radius-scale"));
+        else if (arg == "--position-scale" || arg == "--radius-scale")
+        {
+            char *end = nullptr;
+            const double scale = strtod(need_value(arg.c_str()), &end);
+            if (*end || !isfinite(scale) || scale <= 0)
+                throw runtime_error(arg + " must be finite and positive");
+            if (arg == "--position-scale") options.position_scale = scale;
+            else options.radius_scale = scale;
+        }
         else if (arg == "--origin-body")
             options.origin_body = need_value("--origin-body");
         else if (arg == "--threads")

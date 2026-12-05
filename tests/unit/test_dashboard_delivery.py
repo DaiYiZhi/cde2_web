@@ -44,6 +44,31 @@ async def receive_until(ws, predicate):
                 return packet
 
 
+def test_paused_visual_edits_survive_browser_reconnect_with_existing_forecast():
+    async def run():
+        async with dashboard() as (server, session, url):
+            init = {"type": "init", "bodies": [{"idx": 1, "body_id": "ship"}]}
+            state = {"type": "state", "t": 7, "bodies": [{"idx": 1, "visual": {"geometry": "box"}}]}
+            future = {"type": "future_trails", "t": 7, "trails": []}
+            for packet in (init, state, future):
+                server.broadcast(packet)
+            for size in (16, 28):
+                row = {"idx": 1, "body_id": "ship", "visual": {"icon_size_px": size}}
+                server.broadcast({"type": "body_visuals", "ok": True, "request_id": str(size), "bodies": [row]})
+            async with session.ws_connect(url) as late:
+                assert await late.receive_json() == init
+                assert await late.receive_json() == state
+                assert await late.receive_json() == {"type": "body_visuals", "ok": True, "bodies": [row]}
+                assert await late.receive_json() == future
+            server.broadcast(init)
+            server.broadcast(state)
+            server.broadcast(future)
+            async with session.ws_connect(url) as fresh:
+                assert [await fresh.receive_json() for _ in range(3)] == [init, state, future]
+
+    asyncio.run(run())
+
+
 def test_live_fp64_state_negotiates_per_socket_and_recovers_full_metadata():
     from cde2.dashboard.orbital import ORBIT_KEYS
     from cde2.dashboard.state_wire import FIELDS, STATE_FORMAT

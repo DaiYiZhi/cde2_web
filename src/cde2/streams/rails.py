@@ -43,6 +43,7 @@ from cde2.runtime.time_basis import time_basis_from_metadata
 from cde2.runtime.delivery import TCPSink
 from cde2.runtime.trajectory import TrajectorySchedule, publish_trajectory, display_metadata
 from cde2.runtime.paths import runtime_paths
+from cde2.streams.visual import normalize_visual, visual_result
 
 
 PATHS = runtime_paths()
@@ -1043,76 +1044,6 @@ def default_future_every(args: argparse.Namespace) -> float:
     return MIN_FUTURE_EVERY
 
 
-VISUAL_GEOMETRIES = {"sphere", "box", "cone", "cylinder", "capsule", "disk"}
-VISUAL_ORIENTATION_MODES = {"velocity", "velocity_reverse", "orbit_normal", "orbit_normal_reverse", "euler"}
-VISUAL_FORWARD_AXES = {"+x", "-x", "+y", "-y", "+z", "-z"}
-VISUAL_DIMENSION_KEYS = ("radius", "width", "height", "depth", "thickness")
-
-
-def _positive_float(value: Any, fallback: float) -> float:
-    try:
-        parsed = float(value)
-    except (TypeError, ValueError):
-        return fallback
-    return parsed if parsed > 0.0 else fallback
-
-
-def normalize_visual(value: Any, radius: float) -> dict[str, Any]:
-    source = value if isinstance(value, dict) else {}
-    geometry = str(source.get("geometry") or source.get("type") or "sphere").strip().lower()
-    if geometry not in VISUAL_GEOMETRIES:
-        geometry = "sphere"
-
-    default_radius = max(float(radius or 0.0), 1.0e-9)
-    dims_source = source.get("dimensions") if isinstance(source.get("dimensions"), dict) else source
-    dimensions: dict[str, float] = {}
-    for key in VISUAL_DIMENSION_KEYS:
-        if key in dims_source:
-            dimensions[key] = _positive_float(dims_source.get(key), default_radius)
-
-    if geometry == "sphere":
-        dimensions = {"radius": dimensions.get("radius", default_radius)}
-    elif geometry == "box":
-        edge = default_radius * 2.0
-        dimensions = {
-            "width": dimensions.get("width", edge),
-            "height": dimensions.get("height", edge),
-            "depth": dimensions.get("depth", edge),
-        }
-    elif geometry in {"cone", "cylinder", "capsule"}:
-        dimensions = {
-            "radius": dimensions.get("radius", default_radius),
-            "height": dimensions.get("height", default_radius * 4.0),
-        }
-    elif geometry == "disk":
-        dimensions = {
-            "radius": dimensions.get("radius", default_radius),
-            "thickness": dimensions.get("thickness", default_radius * 0.2),
-        }
-
-    orientation_source = source.get("orientation") if isinstance(source.get("orientation"), dict) else {}
-    mode = str(orientation_source.get("mode") or source.get("orientation_mode") or "velocity").strip().lower()
-    if mode not in VISUAL_ORIENTATION_MODES:
-        mode = "velocity"
-    axis = str(
-        orientation_source.get("forward_axis")
-        or orientation_source.get("forwardAxis")
-        or source.get("forward_axis")
-        or source.get("forwardAxis")
-        or ("-z" if geometry == "cone" else "+z")
-    ).strip().lower()
-    if axis not in VISUAL_FORWARD_AXES:
-        axis = "-z" if geometry == "cone" else "+z"
-    orientation = {"mode": mode, "forward_axis": axis}
-    for key in ("yaw", "pitch", "roll"):
-        try:
-            orientation[key] = float(orientation_source.get(key, source.get(key, 0.0)))
-        except (TypeError, ValueError):
-            orientation[key] = 0.0
-
-    return {"geometry": geometry, "dimensions": dimensions, "orientation": orientation}
-
-
 def _valid_frame_idx(table: RailTable, dynamic_bodies: list[dict[str, Any]], frame_idx: int) -> bool:
     if 0 <= frame_idx < table.body_count:
         return True
@@ -1123,21 +1054,21 @@ def _frame_idx_by_id(table: RailTable, dynamic_bodies: list[dict[str, Any]], fra
     wanted = _normalize_id(frame_id)
     if not wanted:
         return -1
+    alias = -1
     for i, body in enumerate(table.bodies):
-        candidates = {
-            _normalize_id(body.get("body_id")),
-            _normalize_id(body.get("display_name")),
-        }
-        if wanted in candidates:
+        body_id = body.get("body_id", f"rail_{i}")
+        if body_id == frame_id:
             return i
+        if alias < 0 and wanted in {_normalize_id(body_id), _normalize_id(body.get("display_name"))}:
+            alias = i
     for body in dynamic_bodies:
-        candidates = {
-            _normalize_id(body.get("body_id")),
-            _normalize_id(body.get("display_name")),
-        }
-        if wanted in candidates:
-            return int(body.get("source_index", -1))
-    return -1
+        idx = int(body.get("source_index", -1))
+        body_id = body.get("body_id", f"dynamic_{idx}")
+        if body_id == frame_id:
+            return idx
+        if alias < 0 and wanted in {_normalize_id(body_id), _normalize_id(body.get("display_name"))}:
+            alias = idx
+    return alias
 
 
 def resolve_command_frame_idx(
@@ -1282,27 +1213,28 @@ def apply_set_visual_command(
     args: argparse.Namespace,
     command: dict[str, Any],
     dynamic_bodies: list[dict[str, Any]],
-) -> bool:
+) -> dict | None:
     if command.get("type") != "command" or command.get("command") != "set_visual":
-        return False
-    idx = resolve_command_body_idx(table, dynamic_bodies, command)
+        return None
+    idx = (_frame_idx_by_id(table, dynamic_bodies, command["body_id"]) if command.get("body_id")
+           else resolve_command_body_idx(table, dynamic_bodies, command))
     if 0 <= idx < table.body_count:
         body = table.bodies[idx]
         radius = float(body.get("radius", args.default_radius)) * args.radius_scale
         body["visual"] = normalize_visual(command.get("visual"), radius)
         print(f"[rails_to_jolt] updated visual for {body.get('body_id', f'rail_{idx}')!r}", file=sys.stderr)
-        return True
+        return visual_result(command, idx, body.get("body_id", f"rail_{idx}"), body["visual"])
     for body in dynamic_bodies:
         if int(body.get("source_index", -1)) == idx:
             radius = float(body.get("radius", args.default_radius)) * args.radius_scale
             body["visual"] = normalize_visual(command.get("visual"), radius)
             print(f"[rails_to_jolt] updated visual for {body.get('body_id', f'dynamic_{idx}')!r}", file=sys.stderr)
-            return True
+            return visual_result(command, idx, body.get("body_id", f"dynamic_{idx}"), body["visual"])
     print(
         f"[rails_to_jolt] rejected set_visual for {command.get('body_id')!r}/{command.get('idx')!r}: body not found",
         file=sys.stderr,
     )
-    return False
+    return visual_result(command)
 
 
 def apply_future_settings(args: argparse.Namespace, command: dict[str, Any]) -> bool:
@@ -1461,10 +1393,9 @@ def run(args: argparse.Namespace) -> None:
                 return packet, seek.target_time
 
 
-            def process_commands(t: float, states: list[tuple[float, float, float, float, float, float]]) -> tuple[bool, bool, bool, bool, bool, float | None]:
+            def process_commands(t: float, states: list[tuple[float, float, float, float, float, float]]) -> tuple[bool, bool, bool, bool, float | None]:
                 settings_changed = False
                 topology_changed = False
-                visual_changed = False
                 maneuver_changed = False
                 timing_changed = False
                 seek_target: float | None = None
@@ -1492,8 +1423,9 @@ def run(args: argparse.Namespace) -> None:
                         elif apply_add_body_command(table, args, command, t, states, dynamic_bodies):
                             topology_changed = True
                             maneuver_service.invalidate()
-                        elif apply_set_visual_command(table, args, command, dynamic_bodies):
-                            visual_changed = True
+                        elif (visual := apply_set_visual_command(table, args, command, dynamic_bodies)) is not None:
+                            response = visual
+                            sink.write(visual)
                         else:
                             response = maneuver_service.handle(command, t)
                             if response is not None:
@@ -1503,7 +1435,7 @@ def run(args: argparse.Namespace) -> None:
                         if response is None:
                             response = runtime_seek_packet(ok=False, error="unsupported runtime command")
                         responder.respond(response)
-                return settings_changed, topology_changed, visual_changed, maneuver_changed, timing_changed, seek_target
+                return settings_changed, topology_changed, maneuver_changed, timing_changed, seek_target
 
             apply_timing_status(timing_snapshot.packet(ok=True))
             status_stream.write_topology(create_packet(table, args, dynamic_bodies))
@@ -1560,7 +1492,7 @@ def run(args: argparse.Namespace) -> None:
                     status_stream.publish()
                     maneuver_changed = False
                     timing_changed = drain_control_statuses()
-                    settings_changed, topology_changed, visual_changed, command_maneuver_changed, command_timing_changed, seek_target = process_commands(t, states)
+                    settings_changed, topology_changed, command_maneuver_changed, command_timing_changed, seek_target = process_commands(t, states)
                     maneuver_changed = maneuver_changed or command_maneuver_changed
                     timing_changed = timing_changed or command_timing_changed
                     if timing_changed:
@@ -1594,8 +1526,6 @@ def run(args: argparse.Namespace) -> None:
                         sink.write(snapshot_packet(table, states, t, args, dynamic_bodies))
                         if request_future_if_idle(future_worker, t, args, dynamic_bodies):
                             next_future_t = t + effective_future_every(args, dt_out)
-                    elif visual_changed and not topology_changed:
-                        sink.write(snapshot_packet(table, states, t, args, dynamic_bodies))
                     if future_worker is not None:
                         packet = future_worker.pop_ready()
                         if packet is not None:
@@ -1614,7 +1544,7 @@ def run(args: argparse.Namespace) -> None:
                         break
                     while True:
                         timing_changed = drain_control_statuses()
-                        settings_changed, topology_changed, visual_changed, command_maneuver_changed, command_timing_changed, seek_target = process_commands(t, states)
+                        settings_changed, topology_changed, command_maneuver_changed, command_timing_changed, seek_target = process_commands(t, states)
                         if timing_changed or command_timing_changed:
                             next_future_t = min(next_future_t, t + effective_future_every(args, dt_out))
                         if seek_target is not None:
@@ -1636,8 +1566,6 @@ def run(args: argparse.Namespace) -> None:
                             status_stream.write_topology(create_packet(table, args, dynamic_bodies))
                             sink.write(snapshot_packet(table, states, t, args, dynamic_bodies))
                             status_stream.publish()
-                        elif visual_changed:
-                            sink.write(snapshot_packet(table, states, t, args, dynamic_bodies))
                         timing_snapshot = timing.snapshot()
                         if not timing_snapshot.paused or t >= t_end:
                             break

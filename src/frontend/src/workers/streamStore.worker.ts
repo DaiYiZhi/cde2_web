@@ -137,6 +137,8 @@ const config: WorkerConfig = {
 };
 
 let viewerTimer: ReturnType<typeof setTimeout> | null = null;
+const zeroOrigin: [number, number, number] = [0, 0, 0];
+let renderOrigin = zeroOrigin;
 let tableTimer: ReturnType<typeof setTimeout> | null = null;
 let lastViewerPostAt = 0;
 let lastTablePostAt = 0;
@@ -309,7 +311,7 @@ function defaultVisual(radius: any = 0) {
 }
 
 function bodyVisual(body: any, meta: any) {
-  const visual = body?.visual && typeof body.visual === "object" ? body.visual : meta?.visual;
+  const visual = meta?.visual ?? body?.visual;
   if (visual && typeof visual === "object") return visual;
   const radius = body?.r != null ? body.r : meta?.r;
   return defaultVisual(radius);
@@ -366,13 +368,10 @@ function sub3(a: any, b: any) {
   return [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
 }
 
-function safeAcos(value: any) {
-  return Math.acos(Math.max(-1, Math.min(1, value)));
-}
-
 function normalizeAngle(value: any) {
   const twoPi = Math.PI * 2;
-  return ((value % twoPi) + twoPi) % twoPi;
+  const angle = value % twoPi;
+  return angle < 0 ? angle + twoPi : angle;
 }
 
 function computeDisplayOrbit(body: any, primary: any) {
@@ -395,42 +394,33 @@ function computeDisplayOrbit(body: any, primary: any) {
     const nmag = norm3(nvec);
     const evec = sub3(scale3(cross3(v, hvec), 1 / mu), scale3(r, 1 / rmag));
     const ecc = norm3(evec);
-    const energy = 0.5 * vmag * vmag - mu / rmag;
-    const semiMajor = Math.abs(energy) > 1.0e-30 ? -mu / (2 * energy) : Infinity;
-
-    const inc = safeAcos(hvec[2] / hmag);
-    const Omega = nmag > 0 ? normalizeAngle(Math.atan2(nvec[1], nvec[0])) : 0;
-
-    let omega = 0;
-    if (nmag > 0 && ecc > 1.0e-15) {
-      omega = safeAcos(dot3(nvec, evec) / (nmag * ecc));
-      if (evec[2] < 0) omega = Math.PI * 2 - omega;
-    }
-
-    let trueAnomaly = 0;
-    if (ecc > 1.0e-15) {
-      trueAnomaly = safeAcos(dot3(evec, r) / (ecc * rmag));
-      if (dot3(r, v) < 0) trueAnomaly = Math.PI * 2 - trueAnomaly;
-    } else if (nmag > 0) {
-      trueAnomaly = safeAcos(dot3(nvec, r) / (nmag * rmag));
-      if (r[2] < 0) trueAnomaly = Math.PI * 2 - trueAnomaly;
-    } else {
-      trueAnomaly = normalizeAngle(Math.atan2(r[1], r[0]));
-    }
+    const tolerance = 8 * Number.EPSILON;
+    const kinetic = 0.5 * vmag * vmag, potential = mu / rmag;
+    const energy = kinetic - potential;
+    const semiMajor = Math.abs(energy) > tolerance * Math.max(kinetic, potential) ? -mu / (2 * energy) : null;
+    const hasNode = nmag > tolerance * hmag;
+    const hasPeri = ecc > tolerance * Math.max(1, vmag * hmag / mu);
+    const normal = scale3(hvec, 1 / hmag);
+    const axis = hasNode ? nvec : [1, 0, 0];
+    const inPlaneAngle = (from: number[], to: number[]) =>
+      normalizeAngle(Math.atan2(dot3(cross3(from, to), normal), dot3(from, to)));
+    const inc = Math.atan2(nmag, hvec[2]);
+    const Omega = hasNode ? normalizeAngle(Math.atan2(nvec[1], nvec[0])) : 0;
+    const omega = hasPeri ? inPlaneAngle(axis, evec) : 0;
+    const trueAnomaly = inPlaneAngle(hasPeri ? evec : axis, r);
 
     let meanMotion = 0;
     let period = null;
-    let rPeri = 0;
-    let rApo = 0;
-    if (Number.isFinite(semiMajor) && semiMajor > 0) {
-      meanMotion = Math.sqrt(mu / (semiMajor * semiMajor * semiMajor));
+    const rPeri = (hmag / mu) * (hmag / (1 + ecc));
+    let rApo = null;
+    if (semiMajor != null && semiMajor > 0) {
+      meanMotion = Math.sqrt(mu / semiMajor) / semiMajor;
       period = meanMotion > 0 ? Math.PI * 2 / meanMotion : null;
-      rPeri = semiMajor * (1 - ecc);
-      rApo = ecc < 1 ? semiMajor * (1 + ecc) : 0;
+      rApo = semiMajor * (1 + ecc);
     }
 
     let rhill = 0;
-    if (Number.isFinite(semiMajor) && semiMajor > 0 && primaryMass > 0 && bodyMassValue > 0) {
+    if (semiMajor != null && semiMajor > 0 && primaryMass > 0 && bodyMassValue > 0) {
       rhill = semiMajor * Math.pow(bodyMassValue / (3 * primaryMass), 1 / 3);
     }
 
@@ -1353,6 +1343,27 @@ function applyRuntimeSeek(packet: any) {
 function handlePacket(packet: any) {
   if (!packet || typeof packet !== "object") return;
   if (packet.type === "init") applyInit(packet);
+  else if (packet.type === "body_visuals") {
+    let changed = false;
+    for (const row of packet.bodies || []) {
+      const key = String(row.idx);
+      const meta = state.bodyMeta.get(key);
+      if (!meta || meta.bodyId !== row.body_id || !row.visual || typeof row.visual !== "object") continue;
+      meta.visual = row.visual;
+      const current = state.bodyState.get(key);
+      if (current) current.visual = row.visual;
+      changed = true;
+    }
+    if (changed) {
+      state.catalogVersion += 1;
+      state.version += 1;
+      scheduleViewer(true);
+      scheduleTable(true);
+    }
+    if (packet.request_id) self.postMessage({ type: "event", event: {
+      type: "body_visuals", request_id: packet.request_id, ok: packet.ok, error: packet.error,
+    } });
+  }
   else if (packet.type === "state_layout") liveLayout = readStateLayout(packet);
   else if (packet.type === "state") applyState(packet);
   else if (packet.type === "future_trails") applyFutureTrails(packet);
@@ -1393,16 +1404,16 @@ function computeFitExtent(toFutureViewPoint: (point: any) => AnyRecord) {
   return extent;
 }
 
-function writeVec(out: any, offset: any, point: any, scale: any) {
+function writeVec(out: Float32Array, offset: number, point: any, scale: number, origin = zeroOrigin) {
   const value = toSceneAxes([point.x,point.y,point.z]);
-  out[offset] = value[0] * scale;
-  out[offset + 1] = value[1] * scale;
-  out[offset + 2] = value[2] * scale;
+  out[offset] = value[0] * scale - origin[0];
+  out[offset + 1] = value[1] * scale - origin[1];
+  out[offset + 2] = value[2] * scale - origin[2];
 }
 
 function buildLineArray(points: any, transform: any, scale: any) {
   const out = new Float32Array(points.length * 3);
-  for (let i = 0; i < points.length; i += 1) writeVec(out, i * 3, transform(points[i], i), scale);
+  for (let i = 0; i < points.length; i += 1) writeVec(out, i * 3, transform(points[i], i), scale, renderOrigin);
   return out;
 }
 
@@ -1449,7 +1460,7 @@ function buildViewerFrame() {
     bodyVisuals[i] = bodyVisual(currentBody, meta);
     bodyRadii[i] = currentRadius(current, meta, scale);
     if (point) {
-      writeVec(bodyPositions, i * 3, toViewPoint(point), scale);
+      writeVec(bodyPositions, i * 3, toViewPoint(point), scale, renderOrigin);
       writeVec(bodyRelativePositions, i * 3, toReferencePoint(point), scale);
     }
     if (currentBody) {
@@ -1503,7 +1514,7 @@ function buildViewerFrame() {
     previewBodyGroups[i] = group;
     previewBodyVisuals[i] = bodyVisual(currentBody, meta);
     previewBodyRadii[i] = currentRadius(currentBody, meta, scale);
-    writeVec(previewBodyPositions, i * 3, toFutureViewPoint(point), scale);
+    writeVec(previewBodyPositions, i * 3, toFutureViewPoint(point), scale, renderOrigin);
     writeVec(previewBodyRelativePositions, i * 3, futureTransform.toReference(point), scale);
     const motion = futureMotionVectorForBodyAt(meta.idx, point.t, toFutureViewPoint) || relativeVelocityForBody(currentBody || {});
     writeVec(previewBodyVelocities, i * 3, motion, scale);
@@ -1519,6 +1530,7 @@ function buildViewerFrame() {
 
   const frame = {
     focusOrigin: [futureTransform.focus.x, futureTransform.focus.y, futureTransform.focus.z],
+    renderOrigin,
     version: state.version,
     simTime: state.simTime,
     authoritativeTime: state.authoritativeTime,
@@ -1847,5 +1859,13 @@ self.onmessage = (event) => {
     postViewer(true);
   }
   else if (message.type === "request_table") postTable(true);
+  else if (message.type === "set_render_origin") {
+    const origin = message.origin;
+    if (Array.isArray(origin) && origin.length === 3 && origin.every(Number.isFinite) &&
+        origin.some((v: number, i: number) => v !== renderOrigin[i])) {
+      renderOrigin = [origin[0], origin[1], origin[2]];
+      scheduleViewer(false);
+    }
+  }
   else if (message.type === "request_viewer") postViewer(true);
 };

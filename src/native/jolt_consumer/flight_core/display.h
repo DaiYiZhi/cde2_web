@@ -23,29 +23,26 @@ inline void display_orbit(decltype(&reb_orbit_from_particle_err) orbit_fn,
     double nm=std::sqrt(dot(node,node));
     Vec e=plus(times(cross(v,h),1./mu),times(r,-1./d));
     double ecc=std::sqrt(dot(e,e));
-    double energy=.5*speed*speed-mu/d;
-    double a=std::abs(energy)>1e-30 ? -mu/(2*energy) : std::numeric_limits<double>::infinity();
+    constexpr double tolerance=8*std::numeric_limits<double>::epsilon();
+    double kinetic=.5*speed*speed,potential=mu/d,energy=kinetic-potential;
+    double a=std::abs(energy)>tolerance*std::max(kinetic,potential) ? -mu/(2*energy) : nan;
     const double pi=std::acos(-1.),tau=2*pi;
-    auto acos_safe=[](double value) { return std::acos(std::max(-1.,std::min(1.,value))); };
     auto angle=[tau](double value) { double result=std::fmod(value,tau); return result<0 ? result+tau : result; };
-    double inc=acos_safe(h[2]/hm),omega=0,f=0;
-    double ascending=nm>0 ? angle(std::atan2(node[1],node[0])) : 0;
-    if (nm>0 && ecc>1e-15) {
-        omega=acos_safe(dot(node,e)/(nm*ecc));
-        if (e[2]<0) omega=tau-omega;
-    }
-    if (ecc>1e-15) {
-        f=acos_safe(dot(e,r)/(ecc*d));
-        if (dot(r,v)<0) f=tau-f;
-    } else if (nm>0) {
-        f=acos_safe(dot(node,r)/(nm*d));
-        if (r[2]<0) f=tau-f;
-    } else f=angle(std::atan2(r[1],r[0]));
-    double n=0,period=nan,peri=0,apo=0,hill=0;
+    const Vec normal=times(h,1./hm);
+    auto in_plane_angle=[&](Vec from,Vec to) {
+        return angle(std::atan2(dot(cross(from,to),normal),dot(from,to)));
+    };
+    bool has_node=nm>tolerance*hm,has_peri=ecc>tolerance*std::max(1.,speed*hm/mu);
+    Vec axis=has_node ? node : Vec{1,0,0};
+    double inc=std::atan2(nm,h[2]);
+    double ascending=has_node ? angle(std::atan2(node[1],node[0])) : 0;
+    double omega=has_peri ? in_plane_angle(axis,e) : 0;
+    double f=in_plane_angle(has_peri ? e : axis,r);
+    double peri=(hm/mu)*(hm/(1+ecc)),n=0,period=nan,apo=nan,hill=0;
     if (std::isfinite(a) && a>0) {
-        n=std::sqrt(mu/(a*a*a));
+        n=std::sqrt(mu/a)/a;
         if (n>0) period=tau/n;
-        peri=a*(1-ecc); apo=ecc<1 ? a*(1+ecc) : 0;
+        apo=a*(1+ecc);
         if (pm>0 && bm>0) hill=a*std::pow(bm/(3*pm),1./3.);
     }
     const double result[]={a,ecc,inc,ascending,omega,f,period,n,hm,d,speed,hill,peri,apo};

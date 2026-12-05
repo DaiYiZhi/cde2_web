@@ -260,6 +260,11 @@ Jolt TCP e2e、完整 Playwright 或 release gate。
 - WSL artifact/payload manifest 文件清单与哈希完全一致；
 - active toolchain fingerprint 与 build 时一致。
 
+`start` 在一次 WSL 验证中取得当前源码的 runtime input digest 和经过校验的
+runtime digest，两者都必须与 Windows 选中的安装一致。源码快照并发读取并计算
+每个文件的 SHA-256，按原有路径顺序生成摘要。同步会校验 shadow 内容，并在写入
+清单前再次核对源码文件的类型、大小、修改时间和路径集合。
+
 不要手工编辑 `current.json`、manifest、shadow 或 installation。不要从另一
 clone 复制 artifact。源码或环境发生有效变化后重新 build 即可，新版本会以
 新 digest 并存安装，旧版本保留供诊断/回滚。

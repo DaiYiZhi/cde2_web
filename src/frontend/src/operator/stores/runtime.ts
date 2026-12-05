@@ -117,7 +117,7 @@ export const useOperatorRuntimeStore = defineStore("operatorRuntime", {
     async execute(action: OperatorAction, options: { runId?: string; params?: Record<string, unknown> } = {}): Promise<ActionResponse | null> {
       const safetyActions = new Set<OperatorAction>([
         "process.stopGame",
-        "process.stopDashboard", "process.stopStreamer", "process.stopJolt", "process.stopJoltStreamer", "process.stopJoltBuild", "ephemeris.stop",
+        "process.stopDashboard", "process.stopStreamer", "process.stopJolt", "process.stopJoltBuild", "ephemeris.stop",
         "system.stopAll", "system.shutdown",
       ]);
       const isSafetyAction = safetyActions.has(action);
@@ -130,7 +130,7 @@ export const useOperatorRuntimeStore = defineStore("operatorRuntime", {
       const config = useOperatorConfigStore();
       const safeAgainstInvalidDraft = new Set<OperatorAction>([
         "process.stopGame",
-        "process.stopDashboard", "process.stopStreamer", "process.stopJolt", "process.stopJoltStreamer", "process.stopJoltBuild", "ephemeris.stop",
+        "process.stopDashboard", "process.stopStreamer", "process.stopJolt", "process.stopJoltBuild", "ephemeris.stop",
         "system.stopAll", "system.shutdown", "system.openDashboard",
       ]);
       if (config.dirty && !safeAgainstInvalidDraft.has(action)) {
@@ -145,7 +145,6 @@ export const useOperatorRuntimeStore = defineStore("operatorRuntime", {
         const stopSlots: Partial<Record<OperatorAction, string>> = {
           "process.stopGame": "game",
           "process.stopDashboard": "dashboard", "process.stopStreamer": "streamer", "process.stopJolt": "jolt",
-          "process.stopJoltStreamer": "jolt_streamer",
           "process.stopJoltBuild": "jolt_build",
           "ephemeris.stop": "ephemeris",
         };

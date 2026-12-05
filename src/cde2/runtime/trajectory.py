@@ -46,11 +46,21 @@ class TrajectorySchedule:
                 break
         return result
 
+    def display_due(self, reached: float) -> bool:
+        """Without dense output, display at most once per accepted physical state."""
+        if self.output_anchor + self.output_index * self.output_dt > reached:
+            return False
+        passed = math.floor((reached - self.output_anchor) / self.output_dt)
+        self.output_index = max(self.output_index + 1, passed + 1)
+        return True
 
-def publish_trajectory(flight, target, schedule, sampler, emit, *, event_body_ids=()):
+
+def publish_trajectory(flight, target, schedule, sampler, emit, *, event_body_ids=(), on_window=None):
     """Consume each bounded sealed window before allowing its cache replacement."""
     while float(flight.sim.t) < target:
         event = flight.advance_to_boundary(target, event_body_ids=(*sampler.body_ids, *event_body_ids))
+        if on_window is not None:
+            on_window(flight.sim, sampler, event)
         reached = float(flight.sim.t)
         identity = flight.native.trajectory_info()["step_hash"]
         while times := schedule.times(reached, min(8192, 262144//max(1, len(sampler.ids)))):

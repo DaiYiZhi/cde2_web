@@ -140,6 +140,123 @@ async function viewerApplyCount(page: Page): Promise<number> {
   return Number(await page.getByTestId("three-viewer").getAttribute("data-apply-count"));
 }
 
+function observeRenderedMap(): void {
+  // Read the geometry and camera used for the completed WebGL draw.
+  const hook = new EventTarget();
+  (window as any).__THREE_DEVTOOLS__ = hook;
+  hook.addEventListener("observe", (event) => {
+    const scene = (event as CustomEvent).detail;
+    if (!scene.isScene) return;
+    scene.onAfterRender = (renderer: any, _scene: any, camera: any) => {
+      const metrics = { icons: [] as number[], geometries: [] as string[], bodyColors: [] as string[], colors: [] as string[],
+        zoom: camera.zoom, viewportWidth: renderer.domElement.clientWidth };
+      scene.traverse((object: any) => {
+        if (object.isMesh && object.visible) {
+          metrics.geometries.push(object.geometry.type);
+          metrics.bodyColors.push(object.material.color.getHexString());
+          if (object.geometry.type === "CircleGeometry") {
+            const extent = (x: number) => object.localToWorld(object.position.clone().set(x, 0, 0)).project(camera).x;
+            metrics.icons.push(Math.abs(extent(0.5) - extent(-0.5)) * renderer.domElement.clientWidth / 2);
+          }
+        }
+        if (object.isLine && object.userData.bodyKey === "1") metrics.colors.push(object.material.color.getHexString());
+      });
+      (window as any).__mapVisual = metrics;
+    };
+  });
+}
+
+test("paused appearance edits preview, cancel and save fixed-pixel icons and orbit colors", async ({ page }) => {
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await page.addInitScript(observeRenderedMap);
+  const mock = await openMockDashboard(page);
+  const bodies = [
+    { idx: 0, id: "Earth", body_id: "earth", m: 1e24, r: 1, tags: { group: "planet" } },
+    { idx: 1, id: "Surveyor", body_id: "ship_a", m: 0, r: .1, tags: { group: "probe" },
+      visual: { geometry: "sphere", dimensions: { radius: .1 } } },
+    { idx: 2, id: "Relay", body_id: "relay", m: 0, r: .1, tags: { group: "probe" } },
+  ];
+  mock.send({ ...initPacket(false), bodies });
+  for (const t of [0, 60]) mock.send({ type: "state", t, bodies: bodies.map((b, i) =>
+    ({ ...b, display_name: b.id, x: i * (10 + t / 60), y: i * 2, z: 0, vx: 0, vy: i, vz: 0 })) });
+  mock.send({ type: "future_trails", t: 60, t0: 60, horizon: 120, dt: 60,
+    trails: [{ idx: 1, points: [[60, 11, 2, 0], [120, 12, 3, 0], [180, 11, 4, 0]] }] });
+  mock.send({ type: "runtime_timing", paused: true, time_scale: 1, output_fps: 30 });
+  const metrics = () => page.evaluate(() => (window as any).__mapVisual as
+    { icons: number[]; geometries: string[]; bodyColors: string[]; colors: string[]; zoom: number; viewportWidth: number } | undefined);
+  await expect.poll(async () => (await metrics())?.colors.length).toBe(2);
+  const initialColors = (await metrics())!.colors;
+  await page.getByLabel("Jump", { exact: true }).fill("t=120");
+  const dialog = page.locator("dialog.visual-dialog");
+  const tintedMeshes = async () => (await metrics())?.bodyColors.filter(color => color === "26b873").length;
+  const open = async () => {
+    await page.locator(".body-name-cell .body-name").filter({ hasText: /^Surveyor$/ }).click({ button: "right" });
+    await page.getByRole("button", { name: "Edit Visual" }).click();
+    await expect(dialog).toBeVisible();
+  };
+  const chooseIcon = async () => {
+    await dialog.getByLabel("Map symbol").selectOption("icon");
+    await dialog.getByLabel("Icon size (px)").fill("28");
+    await dialog.getByLabel("Orbit color").selectOption("custom");
+    await dialog.getByLabel("Trail color").fill("#f524ab");
+    await expect.poll(async () => (await metrics())?.icons.map(Math.round)).toEqual([28, 28]);
+    await expect.poll(async () => (await metrics())?.colors).toEqual(["f524ab", "f524ab"]);
+  };
+  const chooseBodyColor = async () => {
+    await dialog.getByLabel("Geometry color").selectOption("custom");
+    await dialog.getByLabel("Body color").fill("#26b873");
+    // The live body and its seek preview share the edit. Relay is in the same group.
+    await expect.poll(tintedMeshes).toBe(2);
+  };
+  await open();
+  await dialog.getByRole("combobox", { name: "Geometry", exact: true }).selectOption("box");
+  await expect.poll(async () => (await metrics())?.geometries).toContain("BoxGeometry");
+  await chooseBodyColor();
+  expect((await metrics())?.colors).toEqual(initialColors);
+  await chooseIcon();
+  await expect.poll(tintedMeshes).toBe(2);
+  await page.keyboard.press("Escape");
+  await expect(dialog).not.toBeVisible();
+  await expect.poll(async () => (await metrics())?.icons).toEqual([]);
+  await expect.poll(async () => (await metrics())?.colors).toEqual(initialColors);
+  await expect.poll(tintedMeshes).toBe(0);
+  expect(mock.commands.filter(c => c.command === "set_visual")).toHaveLength(0);
+
+  await open();
+  await chooseIcon();
+  await chooseBodyColor();
+  await dialog.getByRole("button", { name: "Save" }).click();
+  await expect.poll(() => mock.commands.filter(c => c.command === "set_visual").length).toBe(1);
+  const command = mock.commands.find(c => c.command === "set_visual")!;
+  expect(command.body_id).toBe("ship_a");
+  expect(command.visual).toMatchObject({ icon_size_px: 28, orbit_color: "#f524ab", geometry_color: "#26b873" });
+  mock.send({ type: "body_visuals", ok: true, request_id: command.request_id,
+    bodies: [{ idx: 1, body_id: command.body_id, visual: command.visual }] });
+  await expect(dialog).not.toBeVisible();
+  await open();
+  await expect(dialog.getByLabel("Icon size (px)")).toHaveValue("28");
+  await expect(dialog.getByLabel("Body color")).toHaveValue("#26b873");
+  await dialog.getByLabel("Geometry color").selectOption("group");
+  await expect.poll(tintedMeshes).toBe(0);
+  expect((await metrics())?.colors).toEqual(["f524ab", "f524ab"]);
+  await dialog.getByLabel("Orbit color").selectOption("group");
+  await expect.poll(async () => (await metrics())?.colors).toEqual(initialColors);
+  await dialog.getByRole("button", { name: "Close" }).click();
+  await expect.poll(tintedMeshes).toBe(2);
+  await expect.poll(async () => (await metrics())?.colors).toEqual(["f524ab", "f524ab"]);
+  const initialZoom = (await metrics())!.zoom;
+  const view = (await page.getByTestId("scene-viewport").boundingBox())!;
+  await page.mouse.move(view.x + view.width / 2, view.y + view.height / 2);
+  await page.mouse.wheel(0, -600);
+  await expect.poll(async () => (await metrics())?.zoom).toBeGreaterThan(initialZoom);
+  await expect.poll(async () => (await metrics())?.icons.map(Math.round)).toEqual([28, 28]);
+  await page.getByRole("button", { name: "XZ", exact: true }).click();
+  await expect(page.getByTestId("three-viewer")).toHaveAttribute("data-grid-axes", "xz");
+  await page.setViewportSize({ width: 1280, height: 720 });
+  await expect.poll(async () => (await metrics())?.viewportWidth).toBe(1280);
+  await expect.poll(async () => (await metrics())?.icons.map(Math.round)).toEqual([28, 28]);
+});
+
 test("repeated trajectory updates release or reuse WebGL buffers", async ({ page }) => {
   await page.addInitScript(() => {
     const stats = { created: 0, deleted: 0 };
@@ -854,6 +971,7 @@ test("unknown events keep stable ids, a 500 item cap, and a 50 row view", async 
 
 async function openPopoutHarness(browser: Browser): Promise<void> {
   const context = await browser.newContext({ viewport: { width: 1440, height: 900 } });
+  await context.addInitScript(observeRenderedMap);
   const sockets: WebSocketRoute[] = [];
   await context.routeWebSocket(/\/ws$/, (socket) => { sockets.push(socket); });
   const page = await context.newPage();
@@ -913,6 +1031,14 @@ async function openPopoutHarness(browser: Browser): Promise<void> {
   await expect(popup.getByRole("button", { name: "XZ", exact: true })).toHaveClass(/active/);
   await expect(page.getByTestId("three-viewer")).toHaveAttribute("data-projection", "xz");
   await expect(popup.getByTestId("three-viewer")).toHaveAttribute("data-projection", "xz");
+  await probeRow.click({ button: "right" });
+  await page.getByRole("button", { name: "Edit Visual" }).click();
+  const editor = page.locator("dialog.visual-dialog");
+  await editor.getByLabel("Map symbol").selectOption("icon");
+  const popupIcons = () => popup.evaluate(() => (window as any).__mapVisual?.icons.map(Math.round));
+  await expect.poll(popupIcons).toEqual([18]);
+  await editor.getByRole("button", { name: "Close" }).click();
+  await expect.poll(popupIcons).toEqual([]);
   await context.close();
 }
 

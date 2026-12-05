@@ -20,7 +20,6 @@ from cde2.operator.models import OperatorConfig, ValidationIssue, _default_jolt_
 DEMO_HOST = "127.0.0.1"
 DEMO_DASHBOARD_STREAM_PORT = 7777
 DEMO_JSONL_CONTROL_PORT = 7778
-DEMO_BINARY_CONTROL_PORT = 7779
 DEMO_JOLT_STREAM_PORT = 7780
 DEMO_DASHBOARD_WEB_PORT = 8788
 DEMO_INPUT_PATH = "examples/inputs/many_body_100.bin"
@@ -206,11 +205,8 @@ class CommandFactory:
     def demo_config(self, config: OperatorConfig) -> OperatorConfig:
         """Return the fixed, loopback-only configuration for the complete demo.
 
-        The demo intentionally runs two independent REBOUND consumers from the
-        same installed example: JSONL feeds the browser Dashboard, while the
-        compact binary stream feeds JoltConsumer.  Keeping both the input and
-        ports fixed makes admission and rollback deterministic and prevents a
-        disposable user-selected input from breaking the installed demo.
+        Both outputs share the same live simulation and command boundary.
+        Fixed listener ports allow admission to finish before spawning processes.
         """
         dashboard = dataclasses.replace(
             config.dashboard,
@@ -218,10 +214,7 @@ class CommandFactory:
             listen_host=DEMO_HOST,
             listen_port=DEMO_DASHBOARD_STREAM_PORT,
             web_port=DEMO_DASHBOARD_WEB_PORT,
-            control_targets=(
-                f"{DEMO_HOST}:{DEMO_JSONL_CONTROL_PORT}",
-                f"{DEMO_HOST}:{DEMO_BINARY_CONTROL_PORT}",
-            ),
+            control_targets=(f"{DEMO_HOST}:{DEMO_JSONL_CONTROL_PORT}",),
         )
         streamer = dataclasses.replace(
             config.streamer,
@@ -259,42 +252,17 @@ class CommandFactory:
             self.jolt(self.demo_config(config)), kind="workflow.demo.jolt"
         )
 
-    def demo_jolt_streamer(self, config: OperatorConfig) -> CommandSpec:
-        demo = self.demo_config(config)
-        c = demo.streamer
-        argv = [str(self.python), "-m", "cde2.streams.binary"]
-        if c.input_path:
-            argv += ["--input", self.path(c.input_path)]
-        argv += ["--snapshot", str(c.snapshot)]
-        if c.integrator:
-            argv += ["--integrator", c.integrator]
-        if c.dt is not None:
-            argv += ["--dt", _number(c.dt)]
-        argv += [
-            "--t-end", _number(c.t_end),
-            "--dt-out", _number(c.dt_out),
-            "--position-scale", _number(c.position_scale, decimal_integer=True),
-            "--radius-scale", _number(c.radius_scale, decimal_integer=True),
-            "--default-radius", _number(c.default_radius),
-            "--time-scale", _number(demo.runtime.time_scale, decimal_integer=True),
-            "--mode", "tcp",
-            "--host", DEMO_HOST,
-            "--port", str(DEMO_JOLT_STREAM_PORT),
-            "--control-host", DEMO_HOST,
-            "--control-port", str(DEMO_BINARY_CONTROL_PORT),
-            "--realtime",
-        ]
-        return self._spec("workflow.demo.joltStreamer", argv)
-
     def demo_dashboard(self, config: OperatorConfig) -> CommandSpec:
         return dataclasses.replace(
             self.dashboard(self.demo_config(config)), kind="workflow.demo.dashboard"
         )
 
     def demo_streamer(self, config: OperatorConfig) -> CommandSpec:
-        return dataclasses.replace(
-            self.streamer(self.demo_config(config)), kind="workflow.demo.streamer"
-        )
+        demo = self.demo_config(config)
+        streamer = self.streamer(demo)
+        return dataclasses.replace(streamer, kind="workflow.demo.streamer", argv=(
+            *streamer.argv, "--jolt-port", str(DEMO_JOLT_STREAM_PORT), "--jolt-dt", _number(demo.jolt.physics_dt),
+        ))
 
     def kernels_download(self, config: OperatorConfig) -> CommandSpec:
         argv = [str(self.python), "tools/ephemeris/download_spice_kernels.py"]
@@ -352,7 +320,6 @@ class CommandFactory:
             self.streamer(workflow_config), kind="workflow.streamer"
         )
         commands["workflow.demo.jolt"] = self.demo_jolt(config)
-        commands["workflow.demo.joltStreamer"] = self.demo_jolt_streamer(config)
         commands["workflow.demo.dashboard"] = self.demo_dashboard(config)
         commands["workflow.demo.streamer"] = self.demo_streamer(config)
         return commands

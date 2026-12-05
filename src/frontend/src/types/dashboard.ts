@@ -19,8 +19,18 @@ export interface VisualOrientation extends UnknownRecord {
 
 export interface VisualMetadata extends UnknownRecord {
   geometry?: string;
+  geometry_color?: string;
+  icon_size_px?: number;
+  orbit_color?: string;
   dimensions?: Record<string, number>;
   orientation?: VisualOrientation;
+}
+
+export interface BodyVisualPreview {
+  idx: BodyIndex;
+  bodyId: string;
+  streamId?: string;
+  visual: VisualMetadata;
 }
 
 export interface BodyMetadata extends UnknownRecord {
@@ -55,18 +65,21 @@ export interface BodyState extends UnknownRecord {
 }
 
 export interface OrbitState extends UnknownRecord {
-  a?: number;
-  e?: number;
-  inc?: number;
-  Omega?: number;
-  omega?: number;
-  f?: number;
-  P?: number;
+  a?: number | null;
+  e?: number | null;
+  inc?: number | null;
+  Omega?: number | null;
+  omega?: number | null;
+  f?: number | null;
+  P?: number | null;
+  n?: number | null;
+  h?: number | null;
   h_orb?: number;
-  d?: number;
-  r_peri?: number;
-  r_apo?: number;
-  rhill?: number;
+  d?: number | null;
+  v?: number | null;
+  r_peri?: number | null;
+  r_apo?: number | null;
+  rhill?: number | null;
 }
 
 export interface RuntimeTimingStatus extends UnknownRecord {
@@ -134,6 +147,8 @@ export interface TrailSegment {
 
 export interface ViewerFrame {
   focusOrigin?: [number, number, number];
+  /** Scene-axis translation of the local Float32 positions and line vertices. */
+  renderOrigin?: [number, number, number];
   version: number;
   simTime: number;
   G: number;
@@ -193,6 +208,7 @@ export interface WorkerConfig {
 
 export type WorkerRequest =
   | { type: "set_maneuver_preview"; packet: UnknownRecord | null }
+  | { type: "set_render_origin"; origin: [number, number, number] }
   | { type: "configure"; config: WorkerConfig }
   | { type: "ingest"; text: string }
   | { type: "ingest_binary"; buffer: ArrayBuffer }
@@ -302,6 +318,8 @@ function isFloat32Array(value: unknown): value is Float32Array {
 }
 
 function hasViewerArrays(value: UnknownRecord): boolean {
+  if (value.renderOrigin !== undefined && !(Array.isArray(value.renderOrigin) &&
+      value.renderOrigin.length === 3 && value.renderOrigin.every(Number.isFinite))) return false;
   const arrays = [
     "bodyIdx",
     "bodyIds",

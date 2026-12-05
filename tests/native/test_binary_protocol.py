@@ -25,18 +25,19 @@ PYTHON = sys.executable
 
 # ─── 二进制协议常量 ──────────────────────────────────────────
 MAGIC_CREATE_BODIES = 0x4A4F4C42
-MAGIC_SNAPSHOT      = 0x4A4F4C53
+MAGIC_SNAPSHOT      = 0x4A4F4C44
+MAGIC_DISCONTINUITY = 0x4A4F4C52
 MAGIC_END           = 0x4A4F4C45
 
 FMT_CREATE_HDR   = "<II"
 FMT_SNAPSHOT_HDR = "<IdI"
-FMT_PARTICLE     = "<Iffffff"
+FMT_PARTICLE     = "<I6d"
 FMT_END          = "<Id"
 
 # 帧结构大小（不包含可变部分）
 CREATE_HDR_SIZE   = 8   # magic(u32)+n_bodies(u32)
 SNAPSHOT_HDR_SIZE = 16  # magic(u32)+time(f64)+n_bodies(u32)
-PARTICLE_SIZE     = 28  # index(u32)+xyz(3f)+vxyz(3f)
+PARTICLE_SIZE     = 52  # index(u32)+xyz(3d)+vxyz(3d)
 END_SIZE          = 12  # magic(u32)+time(f64)
 
 passed = 0
@@ -126,6 +127,13 @@ def read_binary_frames(path: Path) -> list[dict[str, Any]]:
                 offset += 10 + name_len
             frame["size"] = offset - start
             frames.append(frame)
+
+        elif magic == MAGIC_DISCONTINUITY:
+            if data[offset + 4:offset + 8] != struct.pack("<I", MAGIC_SNAPSHOT):
+                fail("A discontinuity must precede a complete snapshot")
+                break
+            frames.append({"type": "discontinuity", "offset": offset, "size": 4})
+            offset += 4
 
         elif magic == MAGIC_SNAPSHOT:
             time_val = struct.unpack_from("<d", data, offset + 4)[0]
@@ -322,7 +330,7 @@ def test_struct_sizes() -> None:
     print("\n-- test_struct_sizes --")
     check(struct.calcsize(FMT_CREATE_HDR) == 8, "create header = 8 bytes")
     check(struct.calcsize(FMT_SNAPSHOT_HDR) == 16, "snapshot header = 16 bytes")
-    check(struct.calcsize(FMT_PARTICLE) == 28, "particle = 28 bytes")
+    check(struct.calcsize(FMT_PARTICLE) == 52, "particle = 52 bytes")
     check(struct.calcsize(FMT_END) == 12, "end frame = 12 bytes")
     check(struct.calcsize("<H") == 2, "u16 = 2 bytes")
     check(struct.calcsize("<f") == 4, "f32 = 4 bytes")
@@ -335,13 +343,13 @@ def test_magic_values() -> None:
     print("\n-- test_magic_values --")
     check(MAGIC_CREATE_BODIES == 0x4A4F4C42,
           f"CREATE magic = 0x{MAGIC_CREATE_BODIES:08X}")
-    check(MAGIC_SNAPSHOT == 0x4A4F4C53,
+    check(MAGIC_SNAPSHOT == 0x4A4F4C44,
           f"SNAPSHOT magic = 0x{MAGIC_SNAPSHOT:08X}")
     check(MAGIC_END == 0x4A4F4C45,
           f"END magic = 0x{MAGIC_END:08X}")
     # 确保 magic 值互不相同
-    magics = {MAGIC_CREATE_BODIES, MAGIC_SNAPSHOT, MAGIC_END}
-    check(len(magics) == 3, "all magic values are distinct")
+    magics = {MAGIC_CREATE_BODIES, MAGIC_SNAPSHOT, MAGIC_DISCONTINUITY, MAGIC_END}
+    check(len(magics) == 4, "all magic values are distinct")
 
 
 def test_stream_consistency() -> None:

@@ -208,14 +208,13 @@ exact-lock project environment。
 
 ## Loopback and process ownership
 
-Operator、Dashboard、JSONL/binary control 和 Jolt 都只能绑定
+演示中的 Operator、Dashboard、REBOUND 控制服务和 Jolt 都只能绑定
 `127.0.0.1`：
 
 | Port | Owner |
 |---:|---|
 | 7777 | Dashboard JSONL listener |
-| 7778 | JSONL REBOUND control |
-| 7779 | binary REBOUND control |
+| 7778 | REBOUND runtime control |
 | 7780 | JoltConsumer binary listener |
 | 8787 | Operator HTTP/API |
 | 8788 | Dashboard HTTP/WebSocket |
@@ -264,7 +263,7 @@ KSP 节点扩展只改草稿，不直接改场景中的实际位置或速度。
 ## Invariant product boundaries
 
 - Jolt 是 physical contact/collision event authority；Dashboard 不推断生产碰撞。
-- 当前 Jolt binary chain 与 Dashboard JSONL chain 并行；Jolt events 只进日志，尚未回流 Dashboard。
+- 演示中的一个 REBOUND 实例同时给 Dashboard 和 Jolt 供数。Jolt 按独立的仿真时间间隔采样，接触事件写入 Jolt/Operator 日志。
 - 大型 SPICE/rail bodies 保持 kinematic；dynamic overlays 由 REBOUND/Jolt/flight dynamics 驱动。
 - 高频 `time`/`t` 保持相对秒；绝对时间只使用 `time_basis`。
 - Unreal source、plugins 和 bridge 始终留在 `cde2_unreal`。

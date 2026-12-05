@@ -39,7 +39,7 @@ Run the following commands from the repository root in Windows PowerShell:
 | `doctor` | Reports Windows, WSL, Conda, dependency, installation, and port readiness; it remains usable before the project environments exist. |
 | `build` | Checks and compiles first-party code, builds Release JoltConsumer and the native maneuver runtime, then installs an immutable runnable version. It does not run tests or modify tracked source. |
 | `test` | Requires a current matching build and runs the complete release gate. `test -Quick` is only the shorter edit-loop check. |
-| `start` | Starts the installed Operator, Dashboard, REBOUND JSONL, and independent Jolt binary demo chains, waits for readiness, and remains in the foreground for owned-process cleanup. |
+| `start` | Starts the installed Operator and a demo in which one REBOUND simulation feeds the Dashboard and Jolt. Waits for the first Jolt update and keeps the foreground session open for cleanup. |
 | `stop` | Idempotently stops only processes proven to belong to this checkout/run; unknown port owners are never killed. |
 | `package` | From a clean checkout at one exact SemVer tag, rebuilds and tests before creating a deterministic local source release. It does not publish remotely. |
 

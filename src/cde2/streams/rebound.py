@@ -17,7 +17,7 @@ import sys
 import threading
 import time
 from concurrent.futures import Future, ThreadPoolExecutor
-from contextlib import AbstractContextManager
+from contextlib import AbstractContextManager, ExitStack
 from pathlib import Path
 from typing import Any, Iterable, Sequence
 
@@ -41,8 +41,10 @@ from cde2.runtime.time_basis import time_basis_from_metadata, utcgregorian_at
 from cde2.runtime.delivery import TCPSink
 from cde2.runtime.trajectory import TrajectorySchedule, publish_trajectory, display_metadata
 from cde2.runtime.paths import runtime_paths
+from cde2.streams.visual import normalize_visual, visual_result
 from cde2.maneuvers.future import ManeuverFuture
 from cde2.streams.native_maneuvers import attach_rebound, refresh_rebound
+from cde2.streams.jolt_output import JoltOutput
 from cde2.streams.rebound_gravity import configure_stream_simulation, use_massless_test_particles
 
 # ---------------- 路径与全局变量 ----------------
@@ -255,76 +257,6 @@ def metadata_radius(args: argparse.Namespace, index: int) -> float | None:
     return None
 
 # ---------------- 仿真构建 ----------------
-
-VISUAL_GEOMETRIES = {"sphere", "box", "cone", "cylinder", "capsule", "disk"}
-VISUAL_ORIENTATION_MODES = {"velocity", "velocity_reverse", "orbit_normal", "orbit_normal_reverse", "euler"}
-VISUAL_FORWARD_AXES = {"+x", "-x", "+y", "-y", "+z", "-z"}
-VISUAL_DIMENSION_KEYS = ("radius", "width", "height", "depth", "thickness")
-
-
-def _positive_float(value: Any, fallback: float) -> float:
-    try:
-        parsed = float(value)
-    except (TypeError, ValueError):
-        return fallback
-    return parsed if parsed > 0.0 else fallback
-
-
-def normalize_visual(value: Any, radius: float) -> dict[str, Any]:
-    source = value if isinstance(value, dict) else {}
-    geometry = str(source.get("geometry") or source.get("type") or "sphere").strip().lower()
-    if geometry not in VISUAL_GEOMETRIES:
-        geometry = "sphere"
-
-    default_radius = max(float(radius or 0.0), 1.0e-9)
-    dims_source = source.get("dimensions") if isinstance(source.get("dimensions"), dict) else source
-    dimensions: dict[str, float] = {}
-    for key in VISUAL_DIMENSION_KEYS:
-        if key in dims_source:
-            dimensions[key] = _positive_float(dims_source.get(key), default_radius)
-
-    if geometry == "sphere":
-        dimensions = {"radius": dimensions.get("radius", default_radius)}
-    elif geometry == "box":
-        edge = default_radius * 2.0
-        dimensions = {
-            "width": dimensions.get("width", edge),
-            "height": dimensions.get("height", edge),
-            "depth": dimensions.get("depth", edge),
-        }
-    elif geometry in {"cone", "cylinder", "capsule"}:
-        dimensions = {
-            "radius": dimensions.get("radius", default_radius),
-            "height": dimensions.get("height", default_radius * 4.0),
-        }
-    elif geometry == "disk":
-        dimensions = {
-            "radius": dimensions.get("radius", default_radius),
-            "thickness": dimensions.get("thickness", default_radius * 0.2),
-        }
-
-    orientation_source = source.get("orientation") if isinstance(source.get("orientation"), dict) else {}
-    mode = str(orientation_source.get("mode") or source.get("orientation_mode") or "velocity").strip().lower()
-    if mode not in VISUAL_ORIENTATION_MODES:
-        mode = "velocity"
-    axis = str(
-        orientation_source.get("forward_axis")
-        or orientation_source.get("forwardAxis")
-        or source.get("forward_axis")
-        or source.get("forwardAxis")
-        or ("-z" if geometry == "cone" else "+z")
-    ).strip().lower()
-    if axis not in VISUAL_FORWARD_AXES:
-        axis = "-z" if geometry == "cone" else "+z"
-    orientation = {"mode": mode, "forward_axis": axis}
-    for key in ("yaw", "pitch", "roll"):
-        try:
-            orientation[key] = float(orientation_source.get(key, source.get(key, 0.0)))
-        except (TypeError, ValueError):
-            orientation[key] = 0.0
-
-    return {"geometry": geometry, "dimensions": dimensions, "orientation": orientation}
-
 
 def body_visual(args: argparse.Namespace, index: int, radius: float) -> dict[str, Any]:
     return normalize_visual(body_metadata(args, index).get("visual"), radius)
@@ -857,16 +789,20 @@ def _frame_idx_by_id(sim: Any, args: argparse.Namespace, frame_id: Any) -> int:
     wanted = _normalize_id(frame_id)
     if not wanted:
         return -1
+    alias = -1
     for i, p in enumerate(sim.particles):
         meta = body_metadata(args, i)
+        body_id = particle_name(i, p, args)
+        if body_id == frame_id:
+            return i
         candidates = {
-            _normalize_id(particle_name(i, p, args)),
+            _normalize_id(body_id),
             _normalize_id(meta.get("body_id")),
             _normalize_id(meta.get("display_name")),
         }
-        if wanted in candidates:
-            return i
-    return -1
+        if alias < 0 and wanted in candidates:
+            alias = i
+    return alias
 
 
 def resolve_command_frame_idx(sim: Any, args: argparse.Namespace, command: dict[str, Any]) -> int:
@@ -965,21 +901,22 @@ def apply_add_body_command(sim: Any, args: argparse.Namespace, command: dict[str
     return True
 
 
-def apply_set_visual_command(sim: Any, args: argparse.Namespace, command: dict[str, Any]) -> bool:
+def apply_set_visual_command(sim: Any, args: argparse.Namespace, command: dict[str, Any]) -> dict | None:
     if command.get("type") != "command" or command.get("command") != "set_visual":
-        return False
-    index = resolve_command_body_idx(sim, args, command)
+        return None
+    index = (_frame_idx_by_id(sim, args, command["body_id"]) if command.get("body_id")
+             else resolve_command_body_idx(sim, args, command))
     if not (0 <= index < len(sim.particles)):
         print(
             f"[rebound_to_jolt] rejected set_visual for {command.get('body_id')!r}/{command.get('idx')!r}: body not found",
             file=sys.stderr,
         )
-        return False
+        return visual_result(command)
     radius = (metadata_radius(args, index) or particle_radius(sim.particles[index], args.default_radius)) * args.radius_scale
     meta = ensure_metadata_slot(args, index)
     meta["visual"] = normalize_visual(command.get("visual"), radius)
     print(f"[rebound_to_jolt] updated visual for {particle_name(index, sim.particles[index], args)!r}", file=sys.stderr)
-    return True
+    return visual_result(command, index, particle_name(index, sim.particles[index], args), meta["visual"])
 
 
 def stream_times(t_start: float, t_end: float, dt_out: float) -> Iterable[float]:
@@ -1026,12 +963,18 @@ def run(args: argparse.Namespace) -> None:
     args.time_scale = timing_snapshot.time_scale
     args.dt_out = timing_snapshot.dt_out
     control_server = RuntimeControlServer(args.control_host, args.control_port, timing, name="rebound_to_jolt")
-    control_server.start()
     pacer = RealtimePacer()
     pacer.reset(float(sim.t), timing_snapshot)
     trajectory_schedule = TrajectorySchedule(float(sim.t))
 
-    with make_sink(args) as sink:
+    with ExitStack() as resources:
+        resources.callback(maneuver_service.close)
+        resources.callback(control_server.close)
+        control_server.start()
+        sink = resources.enter_context(make_sink(args))
+        jolt = None
+        if getattr(args, "jolt_port", 0):
+            jolt = resources.enter_context(JoltOutput(args, float(sim.t)))
         status_stream = ManeuverStateStream(maneuver_service, sink)
         if isinstance(sink, TCPSink):
             sink.set_baseline(lambda: [
@@ -1071,6 +1014,8 @@ def run(args: argparse.Namespace) -> None:
                     args._maneuver_flight.advance(seek.target_time)
                 else:
                     sim.integrate(seek.target_time)
+                if jolt is not None:
+                    jolt.seek(sim)
             maneuver_service.invalidate()
             timing_snapshot = timing.set_paused(True) if seek.pause_after else timing.snapshot()
             packet = runtime_seek_packet(
@@ -1087,12 +1032,11 @@ def run(args: argparse.Namespace) -> None:
             trajectory_schedule = TrajectorySchedule(float(sim.t))
             return packet, True
 
-        def process_commands() -> tuple[bool, bool, bool, bool, bool]:
+        def process_commands() -> tuple[bool, bool, bool, bool]:
             for completed in maneuver_service.poll():
                 sink.write(completed)
             settings_changed = False
             topology_changed = False
-            visual_changed = False
             timing_changed = False
             seek_changed = False
             pending: list[tuple[dict[str, Any], RuntimeCommandRequest | None]] = [
@@ -1116,22 +1060,29 @@ def run(args: argparse.Namespace) -> None:
                         topology_changed = True
                         refresh_rebound(args, sim)
                         maneuver_service.invalidate()
-                    elif apply_set_visual_command(sim, args, command):
-                        visual_changed = True
+                        if jolt is not None:
+                            jolt.topology(sim, args)
+                    elif (visual := apply_set_visual_command(sim, args, command)) is not None:
+                        response = visual
+                        sink.write(visual)
                     else:
                         response = maneuver_service.handle(command, float(sim.t))
                         if response is not None:
                             status_stream.write_result(command, response, from_peer=responder is None)
                             settings_changed = settings_changed or (response.get("ok") and command.get("command") in {"maneuver.commit", "maneuver.update", "maneuver.abort"})
                             if response.get("ok") and command.get("command") in {"maneuver.commit", "maneuver.update", "maneuver.abort"}:
+                                if jolt is not None:
+                                    jolt.snapshot(sim)
                                 sink.write(snapshot_packet(sim, args))
                 if responder is not None:
                     if response is None:
                         response = runtime_seek_packet(ok=False, error="unsupported runtime command")
                     responder.respond(response)
-            return settings_changed, topology_changed, visual_changed, timing_changed, seek_changed
+            return settings_changed, topology_changed, timing_changed, seek_changed
 
         apply_timing_status(timing_snapshot.packet(ok=True))
+        if jolt is not None:
+            jolt.topology(sim, args)
         # 初始握手：先声明刚体属性，再发送初始状态
         status_stream.write_topology(create_packet(sim, args))
         status_stream.publish()
@@ -1165,7 +1116,7 @@ def run(args: argparse.Namespace) -> None:
             # 以固定 cadence 推进仿真
             while float(sim.t) + 1.0e-12 < args.t_end:
                 timing_changed = drain_control_statuses()
-                settings_changed, topology_changed, visual_changed, command_timing_changed, seek_changed = process_commands()
+                settings_changed, topology_changed, command_timing_changed, seek_changed = process_commands()
                 timing_changed = timing_changed or command_timing_changed
                 if timing_changed:
                     future_every = effective_future_every(args, args.dt_out)
@@ -1183,9 +1134,6 @@ def run(args: argparse.Namespace) -> None:
                         sink.write(snapshot_packet(sim, args))
                     if future_worker is not None and future_worker.request(sim, args):
                         next_future_t = float(sim.t) + future_every
-                if visual_changed and not topology_changed:
-                    status_stream.write_topology(create_packet(sim, args))
-                    sink.write(snapshot_packet(sim, args))
 
                 timing_snapshot = timing.snapshot()
                 if timing_snapshot.paused:
@@ -1195,6 +1143,7 @@ def run(args: argparse.Namespace) -> None:
 
                 flight = args._maneuver_flight
                 dense_display = flight is not None and flight.native is not None
+                emit_snapshot = not dense_display
                 if dense_display:
                     from cde2.maneuvers.native import NativeSampler
                     trajectory_schedule.configure_output(float(sim.t), timing_snapshot)
@@ -1215,18 +1164,26 @@ def run(args: argparse.Namespace) -> None:
                             pacer.wait(t, timing)
                         sink.write(packet)
 
-                    publish_trajectory(flight, target_t, trajectory_schedule, sampler, emit)
-                elif flight is not None:
-                    target_t = min(float(sim.t) + timing_snapshot.dt_out, args.t_end)
-                    args._maneuver_flight.advance(target_t)
+                    publish_trajectory(flight, target_t, trajectory_schedule, sampler, emit,
+                                       on_window=jolt.accepted_window if jolt is not None else None)
                 else:
-                    target_t = min(float(sim.t) + timing_snapshot.dt_out, args.t_end)
-                    sim.integrate(target_t)
+                    if jolt is not None:
+                        trajectory_schedule.configure_output(float(sim.t), timing_snapshot)
+                        target_t = min(jolt.next_time, args.t_end)
+                    else:
+                        target_t = min(float(sim.t) + timing_snapshot.dt_out, args.t_end)
+                    if flight is not None:
+                        flight.advance(target_t)
+                    else:
+                        sim.integrate(target_t)
+                    if jolt is not None:
+                        jolt.endpoint(sim)
+                        emit_snapshot = trajectory_schedule.display_due(float(sim.t)) or target_t == args.t_end
                 status_stream.publish()
-                if not dense_display:
+                if emit_snapshot:
                     sink.write(snapshot_packet(sim, args))
                 timing_changed = drain_control_statuses()
-                settings_changed, topology_changed, visual_changed, command_timing_changed, seek_changed = process_commands()
+                settings_changed, topology_changed, command_timing_changed, seek_changed = process_commands()
                 timing_changed = timing_changed or command_timing_changed
                 if timing_changed:
                     future_every = effective_future_every(args, args.dt_out)
@@ -1244,9 +1201,6 @@ def run(args: argparse.Namespace) -> None:
                         sink.write(snapshot_packet(sim, args))
                     if future_worker is not None and future_worker.request(sim, args):
                         next_future_t = float(sim.t) + future_every
-                if visual_changed and not topology_changed:
-                    status_stream.write_topology(create_packet(sim, args))
-                    sink.write(snapshot_packet(sim, args))
                 if future_worker is not None:
                     packet = future_worker.pop_ready()
                     if packet is not None:
@@ -1272,10 +1226,10 @@ def run(args: argparse.Namespace) -> None:
                 if packet is not None:
                     sink.write_future(packet, args)
                 future_worker.close()
-            maneuver_service.close()
-            control_server.close()
 
         # 仿真结束标记
+        if jolt is not None:
+            jolt.finish(sim)
         sink.write({"type": "end", "schema": SCHEMA, "time": float(sim.t)})
 
 # ---------------- 命令行参数解析 ----------------
@@ -1305,6 +1259,8 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--time-scale", type=float, default=1.0, help="实时模式下，每秒墙钟时间对应的仿真时间。")
     parser.add_argument("--control-host", default="127.0.0.1", help="Runtime control listen host.")
     parser.add_argument("--control-port", type=int, default=0, help="Runtime control TCP port; 0 disables.")
+    parser.add_argument("--jolt-port", type=int, default=0, help="Send live physical states to this loopback Jolt port (0 disables).")
+    parser.add_argument("--jolt-dt", type=float, default=0.1, help="Collision sampling interval in simulation time.")
     parser.add_argument("--epoch-utcgregorian", default="", help="Optional stream epoch override in UTCGregorian or UTC text.")
     parser.add_argument("--future-horizon", type=float, default=0.0, help="Future trail horizon in simulation seconds; 0 disables.")
     parser.add_argument("--future-samples", type=int, default=128, help="Samples per future trail packet.")

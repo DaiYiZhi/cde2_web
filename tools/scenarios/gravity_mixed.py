@@ -33,6 +33,7 @@ from pathlib import Path
 from typing import Any
 
 from cde2.runtime.paths import runtime_paths
+from cde2.streams.binary import build_snapshot_frame as build_jolt_snapshot_binary
 
 PATHS = runtime_paths()
 ROOT = PATHS.app_root
@@ -43,13 +44,10 @@ rebound = None
 SCHEMA = "rebound.jolt.kinematic.v1"
 
 MAGIC_CREATE_BODIES = 0x4A4F4C42
-MAGIC_SNAPSHOT      = 0x4A4F4C53
 MAGIC_END           = 0x4A4F4C45
 
 FMT_CREATE_HDR   = "<II"
 FMT_BODY_ENTRY   = "<Hff"
-FMT_SNAPSHOT_HDR = "<IdI"
-FMT_PARTICLE     = "<Iffffff"
 FMT_END          = "<Id"
 
 
@@ -347,20 +345,6 @@ def build_jolt_create_binary(sim: Any, args: argparse.Namespace) -> bytes:
     return header + b"".join(entries)
 
 
-def build_jolt_snapshot_binary(sim: Any, args: argparse.Namespace) -> bytes:
-    scale = args.position_scale
-    particles = list(sim.particles)
-    header = struct.pack(FMT_SNAPSHOT_HDR, MAGIC_SNAPSHOT, float(sim.t), len(particles))
-    body_data: list[bytes] = []
-    for i, p in enumerate(particles):
-        body_data.append(struct.pack(FMT_PARTICLE,
-            i,
-            float(p.x) * scale, float(p.y) * scale, float(p.z) * scale,
-            float(p.vx) * scale, float(p.vy) * scale, float(p.vz) * scale,
-        ))
-    return header + b"".join(body_data)
-
-
 def build_jolt_end_binary(sim: Any) -> bytes:
     return struct.pack(FMT_END, MAGIC_END, float(sim.t))
 
@@ -547,6 +531,8 @@ def parse_args() -> argparse.Namespace:
                         help=f"Output file prefix (default {DEFAULT_OUTPUT_PREFIX})")
     parser.add_argument("--binary", action="store_true",
                         help="Also output Jolt binary stream (*_jolt.bin)")
+    parser.add_argument("--snapshot-format", choices=("f64", "f32"), default="f64",
+                        help="Binary position/velocity precision (f32 for legacy consumers)")
     return parser.parse_args()
 
 

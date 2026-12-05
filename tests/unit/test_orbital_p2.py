@@ -363,8 +363,13 @@ def test_reliable_close_drains_the_queue_and_unsupported_values_fail_explicitly(
             sink.close(); client.close()
 
 
-def test_feed_announces_one_delivery_session_and_rejects_telemetry_without_its_baseline():
+def test_feed_announces_one_delivery_session_and_rejects_telemetry_without_its_baseline(capsys):
     seen = []
+    probe, listener = socket.socketpair()
+    with probe, listener:
+        probe.shutdown(socket.SHUT_WR)
+        _read_jsonl_socket(listener, seen.append)
+    assert "producer baseline received" not in capsys.readouterr().out
     lines = [{"type": "create_bodies", "metadata_revision": 1, "stream_instance_id": "s", "bodies": []},
              {"type": "snapshot", "metadata_revision": 1, "time": 1, "bodies": []},
              {"type": "create_bodies", "metadata_revision": 2, "stream_instance_id": "s", "bodies": []},
@@ -379,3 +384,4 @@ def test_feed_announces_one_delivery_session_and_rejects_telemetry_without_its_b
     assert [p for p in seen if p["type"] == "stream_delivery"] == [
         {"type": "stream_delivery", "connected": True, "stream_instance_id": "s"}]
     assert [p["t"] for p in seen if p["type"] == "state"] == [1, 2]
+    assert capsys.readouterr().out.count("producer baseline received") == 1

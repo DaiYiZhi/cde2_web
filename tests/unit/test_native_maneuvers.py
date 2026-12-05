@@ -451,6 +451,87 @@ def test_impulse_and_burn_event_boundaries_do_not_depend_on_output_frames():
     assert a.nodes[1]["editable"]["delta_v"] is False
 
 
+@pytest.mark.parametrize("backend", ["native", "python"])
+def test_decimal_epoch_boundaries_match_analytic_burn_and_terminal_impulse(monkeypatch, backend):
+    monkeypatch.setenv("CDE2_FLIGHT_BACKEND", backend)
+    runtime = flight()
+    epoch = 10000.0
+    runtime.sim.t = epoch
+    raw = definition(duration=1.0)
+    burn = raw["segments"][0]
+    burn["start_s"] = 61.3
+    kick = definition(kind="impulse")["segments"][0]
+    kick.update(id="kick", start_s=70.3)
+    raw["segments"].append(kick)
+    plan = parse_plan(raw)
+    ignition, cutoff, impulse = (epoch+t for t in (61.3, 62.3, 70.3))
+    assert ignition-epoch < burn["start_s"] and impulse-epoch < kick["start_s"]
+
+    preview = calculate(runtime.snapshot(), {"command": "maneuver.preview", "purpose": "confirm",
+        "plan": raw, "effective_time_s": epoch, "horizon_s": 80, "samples": 2, "required_body_ids": ["ship"]})
+    runtime.schedule(plan, epoch)
+    runtime.advance(ignition)
+    execution = runtime.executions["ship"]
+    assert execution.active(math.nextafter(ignition, -math.inf)) is None
+    assert execution.active(ignition).id == burn["id"]
+    runtime.advance(cutoff)
+    assert execution.active(math.nextafter(cutoff, -math.inf)).id == burn["id"]
+    assert execution.active(cutoff) is None
+
+    exhaust = 300*G0
+    burn_mass = 950.0 - 100.0/exhaust
+    burn_dv = exhaust*math.log(950.0/burn_mass)
+    assert runtime.state("ship", cutoff)[1][0] == pytest.approx(burn_dv, abs=1e-10)
+    runtime.advance(epoch+68)
+    assert runtime.state("ship", epoch+68)[1][0] == pytest.approx(burn_dv, abs=1e-10)
+    assert execution.fuel_at(impulse, 850, left=True) == pytest.approx(burn_mass-850, abs=1e-11)
+    runtime.advance(epoch+80)
+    remaining = burn_mass*math.exp(-kick["delta_v_m_s"]/exhaust) - 850
+    expected_velocity = [burn_dv+kick["delta_v_m_s"], 1, 0]
+    assert execution.applied == {"kick"} and execution.status == "completed"
+    assert runtime.state("ship", epoch+80)[1] == pytest.approx(expected_velocity, abs=1e-10)
+    assert preview["final_states"]["ship"][1] == pytest.approx(expected_velocity, abs=1e-10)
+    assert runtime.crafts["ship"].fuel_mass_kg == pytest.approx(remaining, abs=1e-11)
+    assert preview["crafts"][0]["fuel_mass_kg"] == pytest.approx(remaining, abs=1e-11)
+
+
+def test_collapsed_burn_interval_rejected_before_scheduling():
+    runtime = flight()
+    epoch = float(2**40)
+    with pytest.raises(ManeuverError, match="coincide"):
+        runtime.schedule(parse_plan(definition(duration=math.ulp(epoch)/4)), epoch)
+    assert not runtime.executions and runtime.crafts["ship"].fuel_mass_kg == 100
+
+
+@pytest.mark.parametrize("backend", ["native", "python"])
+@pytest.mark.parametrize("already_fired", [False, True])
+def test_revision_at_decimal_impulse_only_keeps_executed_fuel(monkeypatch, backend, already_fired):
+    monkeypatch.setenv("CDE2_FLIGHT_BACKEND", backend)
+    runtime = flight()
+    epoch = 10000.0
+    runtime.sim.t = epoch
+    boundary = epoch + 61.3
+    original = definition(kind="impulse")
+    original["segments"][0]["start_s"] = 61.3
+    original["segments"].append(dict(definition()["segments"][0], id="later", start_s=120))
+    runtime.schedule(parse_plan(original), epoch)
+    if already_fired:
+        runtime.advance(boundary)
+    revised = definition(kind="impulse", revision=2)
+    revised["segments"][0].update(id="new_kick", delta_v_m_s=5)
+    preview = calculate(runtime.snapshot(), {"plan": revised, "replace_active": True,
+        "effective_time_s": boundary, "horizon_s": 80, "samples": 2})
+    runtime.schedule(parse_plan(revised), boundary, replace=True)
+    runtime.advance(boundary + 1)
+
+    delta_v = 25 if already_fired else 5
+    fuel = 950 * math.exp(-delta_v / (300 * G0)) - 850
+    assert runtime.state("ship", boundary + 1)[1][0] == pytest.approx(delta_v, abs=1e-11)
+    assert preview["final_states"]["ship"][1][0] == pytest.approx(delta_v, abs=1e-11)
+    assert runtime.crafts["ship"].fuel_mass_kg == pytest.approx(fuel, abs=1e-11)
+    assert preview["crafts"][0]["fuel_mass_kg"] == pytest.approx(fuel, abs=1e-11)
+
+
 def test_live_revision_preserves_spent_fuel_and_past_state():
     runtime = flight()
     runtime.schedule(parse_plan(definition(duration=60)), 0)

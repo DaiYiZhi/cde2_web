@@ -79,21 +79,25 @@
         </label>
       </div>
 
-      <dialog ref="visualDialog" class="visual-dialog" @close="handleVisualDialogClose" @cancel="handleVisualDialogClose">
+      <dialog ref="visualDialog" class="visual-dialog" @close="handleVisualDialogClose">
         <form v-if="visualDraft && contextBody" v-liquid-glass method="dialog" class="dialog-card glass-surface" @submit.prevent>
           <div class="panel-header"><span>Visual · {{ contextBody.id }}</span><button type="button" @click="closeVisualEditor">Close</button></div>
-          <div class="compact-form visual-form">
-            <label class="field"><span>Geometry</span><select :value="visualDraft.geometry" @change="setVisualGeometry"><option v-for="item in VISUAL_GEOMETRIES" :key="item" :value="item">{{ item }}</option></select></label>
-            <label v-for="field in visualFields" :key="field" class="field"><span>{{ field }} {{ workspace.distanceUnit }}</span><NumericInput :model-value="visualDimensionDisplay(field)" min="0" step="any" @update:model-value="setVisualDimension(field, $event)" /></label>
-            <label class="field"><span>Orient</span><select :value="visualDraft.orientation?.mode || 'velocity'" @change="setOrientationField('mode', ($event.target as HTMLSelectElement).value)"><option v-for="item in VISUAL_ORIENTATION_MODES" :key="item" :value="item">{{ item }}</option></select></label>
-            <label class="field"><span>Axis</span><select :value="visualDraft.orientation?.forward_axis || defaultForwardAxis(String(visualDraft.geometry))" @change="setOrientationField('forward_axis', ($event.target as HTMLSelectElement).value)"><option v-for="item in VISUAL_FORWARD_AXES" :key="item" :value="item">{{ item }}</option></select></label>
-            <template v-if="visualDraft.orientation?.mode === 'euler'">
-              <label v-for="key in eulerKeys" :key="key" class="field"><span>{{ key }} deg</span><NumericInput :model-value="Number(visualDraft.orientation?.[key] || 0)" step="any" @update:model-value="setOrientationField(key, $event)" /></label>
+          <fieldset class="compact-form visual-form" :disabled="!!pendingVisual">
+            <MapVisualFields :model-value="visualDraft" :group="bodyGroup(contextBody)" @update:model-value="visualDraft = $event" />
+            <template v-if="visualDraft.icon_size_px == null">
+              <label class="field"><span>Geometry</span><select :value="visualDraft.geometry" @change="setVisualGeometry"><option v-for="item in VISUAL_GEOMETRIES" :key="item" :value="item">{{ item }}</option></select></label>
+              <label v-for="field in visualFields" :key="field" class="field"><span>{{ field }} {{ workspace.distanceUnit }}</span><NumericInput :model-value="visualDimensionDisplay(field)" min="0" step="any" @update:model-value="setVisualDimension(field, $event)" /></label>
+              <label class="field"><span>Orient</span><select :value="visualDraft.orientation?.mode || 'velocity'" @change="setOrientationField('mode', ($event.target as HTMLSelectElement).value)"><option v-for="item in VISUAL_ORIENTATION_MODES" :key="item" :value="item">{{ item }}</option></select></label>
+              <label class="field"><span>Axis</span><select :value="visualDraft.orientation?.forward_axis || defaultForwardAxis(String(visualDraft.geometry))" @change="setOrientationField('forward_axis', ($event.target as HTMLSelectElement).value)"><option v-for="item in VISUAL_FORWARD_AXES" :key="item" :value="item">{{ item }}</option></select></label>
+              <template v-if="visualDraft.orientation?.mode === 'euler'">
+                <label v-for="key in eulerKeys" :key="key" class="field"><span>{{ key }} deg</span><NumericInput :model-value="Number(visualDraft.orientation?.[key] || 0)" step="any" @update:model-value="setOrientationField(key, $event)" /></label>
+              </template>
             </template>
-          </div>
+          </fieldset>
           <div class="panel-actions">
-            <button type="button" @click="resetVisualDraft">Sphere</button>
-            <button class="primary" type="button" @click="saveVisual">Save</button>
+            <span v-if="visualError" role="alert">{{ visualError }}</span>
+            <button type="button" :disabled="!!pendingVisual" @click="resetVisualDraft">Sphere</button>
+            <button class="primary" type="button" :disabled="!!pendingVisual" @click="saveVisual">{{ pendingVisual ? "Saving…" : "Save" }}</button>
           </div>
         </form>
       </dialog>
@@ -102,8 +106,9 @@
 </template>
 
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, reactive, ref } from "vue";
+import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from "vue";
 import NumericInput from "./NumericInput.vue";
+import MapVisualFields from "./MapVisualFields.vue";
 import {
   GROUP_LABELS,
   GROUP_ORDER,
@@ -141,7 +146,15 @@ const scrollRow = ref(0);
 const viewportRows = ref(0);
 let viewportObserver: ResizeObserver | undefined;
 const visualDialog = ref<HTMLDialogElement | null>(null);
-const visualDraft = ref<VisualMetadata | null>(null);
+const visualDraft = computed({
+  get: () => workspace.visualPreview?.visual ?? null,
+  set: (visual: VisualMetadata | null) => {
+    if (workspace.visualPreview && visual) workspace.visualPreview.visual = visual;
+  },
+});
+const pendingVisual = ref("");
+const visualError = ref("");
+let saveTimer: number | undefined;
 const eulerKeys: EulerKey[] = ["yaw", "pitch", "roll"];
 const contextMenu = reactive({ open: false, x: 0, y: 0, idx: null as BodyIndex | null });
 
@@ -346,11 +359,12 @@ function toggleTrajectory(idx: BodyIndex, event: Event): void {
 
 function visualForMeta(meta: BodyMetadata): VisualMetadata {
   const stateVisual = displayState(meta.idx).visual;
-  return cloneVisual(stateVisual || meta.visual, Number(meta.r) || 0.02);
+  return cloneVisual(meta.visual || stateVisual, Number(meta.r) || 0.02);
 }
 
 function visualLabel(meta: BodyMetadata): string {
-  return String(visualForMeta(meta).geometry || "sphere").toUpperCase().slice(0, 4);
+  const visual = meta.visual || displayState(meta.idx).visual;
+  return visual?.icon_size_px ? "ICON" : String(visual?.geometry || "sphere").toUpperCase().slice(0, 4);
 }
 
 function displayFrameBadge(idx: BodyIndex): string {
@@ -404,7 +418,11 @@ function setContextDisplayFrame(event: Event): void {
 
 function openVisualEditor(): void {
   if (!contextBody.value) return;
-  visualDraft.value = visualForMeta(contextBody.value);
+  const meta = contextBody.value;
+  const instance = stream.tableFrame.streamInfo.stream_instance_id;
+  workspace.visualPreview = { idx: meta.idx, bodyId: meta.bodyId || meta.id, visual: visualForMeta(meta),
+    streamId: typeof instance === "string" ? instance : undefined };
+  visualError.value = "";
   closeContextMenu();
   visualDialog.value?.showModal();
   emit("overlay-change", true);
@@ -416,7 +434,9 @@ function closeVisualEditor(): void {
 
 function handleVisualDialogClose(): void {
   emit("overlay-change", false);
-  visualDraft.value = null;
+  workspace.visualPreview = null;
+  pendingVisual.value = "";
+  window.clearTimeout(saveTimer);
 }
 
 function ensureVisualDimensions(): Record<string, number> {
@@ -456,10 +476,35 @@ function resetVisualDraft(): void {
 }
 
 function saveVisual(): void {
-  if (!contextBody.value || !visualDraft.value) return;
-  if (runtime.sendSetVisual(contextBody.value.idx, contextBody.value.id, visualDraft.value)) closeVisualEditor();
+  const edit = workspace.visualPreview;
+  if (!edit || pendingVisual.value) return;
+  const requestId = crypto.randomUUID();
+  visualError.value = "";
+  if (!runtime.sendSetVisual(edit.idx, edit.bodyId, edit.visual, requestId)) {
+    visualError.value = "Could not send the appearance change.";
+    return;
+  }
+  pendingVisual.value = requestId;
+  saveTimer = window.setTimeout(() => {
+    pendingVisual.value = "";
+    visualError.value = "The streamer has not confirmed this change.";
+  }, 8000);
 }
 
+watch(() => stream.lastEvent, (event) => {
+  if (!pendingVisual.value || event?.request_id !== pendingVisual.value) return;
+  if (event.type !== "body_visuals" && !(event.type === "command_ack" && event.ok === false)) return;
+  window.clearTimeout(saveTimer);
+  pendingVisual.value = "";
+  if (event.ok) closeVisualEditor();
+  else visualError.value = String(event.error || "The streamer rejected this change.");
+}, { flush: "sync" });
+
+watch([() => contextBody.value?.bodyId || contextBody.value?.id, () => stream.tableFrame.streamInfo.stream_instance_id,
+  () => stream.status], ([id, instance, status], [, previousInstance]) => {
+  const edit = workspace.visualPreview;
+  if (edit && (edit.bodyId !== id || instance !== previousInstance || status !== "connected")) closeVisualEditor();
+});
 function handleEscape(event: KeyboardEvent): void {
   if (event.key === "Escape") closeContextMenu();
 }
@@ -480,6 +525,6 @@ onBeforeUnmount(() => {
   viewportObserver?.disconnect();
   document.removeEventListener("click", closeContextMenu);
   document.removeEventListener("keydown", handleEscape);
-  emit("overlay-change", false);
+  if (visualDialog.value?.open) handleVisualDialogClose();
 });
 </script>

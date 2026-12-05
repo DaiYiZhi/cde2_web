@@ -10,16 +10,20 @@ and shared by the WSL build manifest and the Windows installation record.
 from __future__ import annotations
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import json
 import os
 from pathlib import Path, PurePosixPath
 import shutil
+import stat
 import subprocess
-from typing import Iterable
+from typing import Callable, Iterable, Iterator, TypeVar
 
 
 BUFFER_SIZE = 1024 * 1024
+_T = TypeVar("_T")
+_R = TypeVar("_R")
 RELEASE_MANIFEST = "CDE2_RELEASE.json"
 GITLESS_EXCLUDED_ROOTS = {
     ".git", ".codex", ".vscode", ".vs", ".venv", ".conda", "dist",
@@ -144,29 +148,37 @@ def source_paths(root: Path) -> list[str]:
     )
 
 
+def map_source_reads(read: Callable[[_T], _R], items: Iterable[_T]) -> Iterator[_R]:
+    """Overlap independent DrvFS reads and yield results in input order."""
+    with ThreadPoolExecutor(max_workers=16) as pool:
+        yield from pool.map(read, items)
+
+
 def _digest_files(root: Path, names: Iterable[str]) -> tuple[str, list[dict[str, object]]]:
-    digest = hashlib.sha256()
-    records: list[dict[str, object]] = []
-    for name in names:
+    def read_record(name: str) -> dict[str, object]:
         relative = PurePosixPath(name)
         if relative.is_absolute() or ".." in relative.parts:
             raise RuntimeError(f"unsafe source path: {name!r}")
         path = root.joinpath(*relative.parts)
-        if path.is_symlink():
+        try:
+            info = path.lstat()
+        except (FileNotFoundError, NotADirectoryError):
+            info = None
+        if info is not None and stat.S_ISLNK(info.st_mode):
             raise RuntimeError(f"source symlinks are not supported: {name}")
-        if not path.is_file():
-            file_hash = hashlib.sha256(b"<missing>").hexdigest()
-            size = -1
-        else:
-            file_hash = _sha256_file(path)
-            size = path.stat().st_size
-        digest.update(name.encode("utf-8"))
+        if info is None or not stat.S_ISREG(info.st_mode):
+            return {"path": name, "size": -1, "sha256": hashlib.sha256(b"<missing>").hexdigest()}
+        return {"path": name, "size": info.st_size, "sha256": _sha256_file(path)}
+
+    digest = hashlib.sha256()
+    records = list(map_source_reads(read_record, names))
+    for record in records:
+        digest.update(str(record["path"]).encode("utf-8"))
         digest.update(b"\0")
         # Keep this byte contract identical in Windows and WSL: path UTF-8,
         # NUL, lowercase SHA-256 hex ASCII, NUL.
-        digest.update(file_hash.encode("ascii"))
+        digest.update(str(record["sha256"]).encode("ascii"))
         digest.update(b"\0")
-        records.append({"path": name, "size": size, "sha256": file_hash})
     return digest.hexdigest(), records
 
 

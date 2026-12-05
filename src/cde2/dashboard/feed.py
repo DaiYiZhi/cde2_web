@@ -234,7 +234,7 @@ def dispatch_packet(packet: dict, broadcast: Callable[[dict], None]) -> bool:
         broadcast(convert_future_trails(packet))
     elif ptype in {"maneuver_result", "maneuver_state", "maneuver_state_delta", "maneuver_event"}:
         broadcast(packet)
-    elif ptype in {"runtime_timing", "runtime_seek"}:
+    elif ptype in {"runtime_timing", "runtime_seek", "body_visuals"}:
         broadcast(packet)
     elif ptype == "end":
         broadcast({"type": "end", "t": packet.get("time", 0.0)})
@@ -359,6 +359,7 @@ def _read_jsonl_socket(sock: socket.socket, broadcast: Callable[[dict | bytes], 
                 # The first baseline of a connection is the reconnect cut;
                 # later topology updates are not new delivery sessions.
                 announced = True
+                print("[dashboard] CDE2 producer baseline received", flush=True)
                 broadcast({"type": "stream_delivery", "connected": True,
                            "stream_instance_id": packet.get("stream_instance_id")})
 

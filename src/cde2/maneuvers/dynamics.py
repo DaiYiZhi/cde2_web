@@ -61,19 +61,25 @@ class Execution:
         self.__dict__.update(state)
         self._compiled = None
 
-    def fuel_at(self, t: float, dry: float) -> float:
+    def fuel_at(self, t: float, dry: float, *, left: bool = False) -> float:
         if (self._compiled is not None and self._compiled.plan is self.plan and self._compiled.dry == dry
                 and self._compiled.fuel == self.initial_fuel_kg):
-            return self._compiled.remaining(t-self.start_time_s)
-        return self.initial_fuel_kg - self.plan.fuel_used(self.initial_fuel_kg, dry, t-self.start_time_s)
+            return self._compiled.remaining(t, self.start_time_s, left=left)
+        return self.initial_fuel_kg - self.plan.fuel_used_at(self.initial_fuel_kg, dry, t, self.start_time_s, left=left)
+
+    def committed_fuel_at(self, t: float, dry: float) -> float:
+        """An impulse exactly at t counts only after its velocity kick succeeded."""
+        fired = any(segment.id in self.applied and self.start_time_s + segment.start_s == t
+                    for segment in self.plan.segments)
+        return self.fuel_at(t, dry, left=not fired)
 
     def active(self, t: float) -> Segment | None:
         if self.status not in {"scheduled", "running"}:
             return None
-        elapsed = t-self.start_time_s
         if self._compiled is not None and self._compiled.plan is self.plan:
-            return self._compiled.active(elapsed)
-        return next((s for s in self.plan.segments if s.kind == "burn" and s.start_s <= elapsed < s.end_s), None)
+            return self._compiled.active(t, self.start_time_s)
+        return next((s for s in self.plan.segments if s.kind == "burn"
+                     and self.start_time_s + s.start_s <= t < self.start_time_s + s.end_s), None)
 
 
 class FlightDynamics:
@@ -162,7 +168,7 @@ class FlightDynamics:
         reference = self.state(direction.reference_body_id, t, sim) if direction.reference_body_id else None
         return direction.at(elapsed, position, velocity, reference)
 
-    def validate(self, plan: Plan, t: float, *, fuel: float | None = None) -> None:
+    def validate(self, plan: Plan, t: float, *, epoch: float | None = None, fuel: float | None = None) -> None:
         craft = self.crafts.get(plan.body_id)
         if craft is None:
             raise ManeuverError("ineligible_target", "Only runtime-owned dynamic spacecraft accept maneuvers")
@@ -170,6 +176,7 @@ class FlightDynamics:
             raise ManeuverError("integrator_required", "Select IAS15 to enable native maneuvers")
         if plan.scene_frame != self.units.frame:
             raise ManeuverError("frame_mismatch", "The plan must be explicitly bound to this scene's inertial frame")
+        plan.validate_times(t if epoch is None else epoch)
         plan.fuel_used(craft.fuel_mass_kg if fuel is None else fuel, craft.dry_mass_kg)
         for segment in plan.segments:
             if segment.direction.reference_body_id:
@@ -189,14 +196,14 @@ class FlightDynamics:
                 raise ManeuverError("revision_conflict", "The active plan revision changed")
             if plan.body_id in self.replacements:
                 raise ManeuverError("revision_pending", "A confirmed revision is already scheduled")
-            self.validate(plan, now, fuel=old.fuel_at(math.nextafter(start, -math.inf), craft.dry_mass_kg))
+            self.validate(plan, now, epoch=start, fuel=old.committed_fuel_at(start, craft.dry_mass_kg))
             self.replacements[plan.body_id] = (start, plan)
         else:
             if active or plan.body_id in self.replacements:
                 raise ManeuverError("plan_active", "This spacecraft already has an active plan")
             if old is not None and old.plan.id == plan.id and plan.revision <= old.plan.revision:
                 raise ManeuverError("revision_conflict", "A previously executed revision cannot be submitted again")
-            self.validate(plan, now)
+            self.validate(plan, now, epoch=start)
             self.executions[plan.body_id] = Execution(plan, start, craft.fuel_mass_kg)
 
     def abort(self, body_id: str, reason: str = "user_abort") -> None:
@@ -242,7 +249,7 @@ class FlightDynamics:
             if start <= now:
                 old = self.executions[body_id]
                 craft = self.crafts[body_id]
-                craft.fuel_mass_kg = old.fuel_at(math.nextafter(start, -math.inf), craft.dry_mass_kg)
+                craft.fuel_mass_kg = old.committed_fuel_at(start, craft.dry_mass_kg)
                 self.history.append({"plan": old.plan.to_dict(), "start_time_s": old.start_time_s, "replaced_at_s": start})
                 self.executions[body_id] = Execution(plan, start, craft.fuel_mass_kg)
                 del self.replacements[body_id]
@@ -280,6 +287,7 @@ class FlightDynamics:
                     if active is not None:
                         self._forces[body_id] = active
             except ManeuverError as exc:
+                craft.fuel_mass_kg = execution.committed_fuel_at(now, craft.dry_mass_kg)
                 self.abort(body_id, f"{exc.code}: {exc}")
         self.history = self.history[-256:]
         self.nodes = self.nodes[-2048:]
@@ -300,14 +308,15 @@ class FlightDynamics:
             try:
                 execution = self.executions[body_id]
                 craft = self.crafts[body_id]
-                elapsed = float(sim.t)-execution.start_time_s-segment.start_s
+                elapsed = segment.elapsed_at(float(sim.t), execution.start_time_s)
                 thrust = segment.thrust(elapsed)
                 if thrust <= 0:
                     continue
                 # The closing endpoint belongs to this burn until _due applies
                 # any impulse at the same instant. Do not spend that impulse early.
-                mass_time = min(float(sim.t), math.nextafter(execution.start_time_s + segment.end_s, -math.inf))
-                mass = craft.dry_mass_kg + execution.fuel_at(mass_time, craft.dry_mass_kg)
+                end = execution.start_time_s + segment.end_s
+                mass_time = min(float(sim.t), end)
+                mass = craft.dry_mass_kg + execution.fuel_at(mass_time, craft.dry_mass_kg, left=mass_time == end)
                 direction = self.direction(segment.direction, body_id, float(sim.t), elapsed, sim)
                 acceleration = scale(direction, thrust/mass/self.units.meters_per_unit)
                 if not all(math.isfinite(value) for value in acceleration):
@@ -382,10 +391,6 @@ class FlightDynamics:
                     self.abort(body_id, error)
                 self._due()
                 continue
-            for body_id, execution in self.executions.items():
-                if execution.status in {"scheduled", "running"}:
-                    craft = self.crafts[body_id]
-                    craft.fuel_mass_kg = execution.fuel_at(boundary, craft.dry_mass_kg)
             self._due()
 
     def snapshot(self) -> dict[str, Any]:
@@ -436,10 +441,6 @@ class FlightDynamics:
         if now == event_time:
             ids = tuple(dict.fromkeys((*self.crafts, *event_body_ids)))
             event = {"time_s": now, "kind": "exact-event", "left": {body: self.state(body, now) for body in ids}}
-        for body_id, execution in self.executions.items():
-            if execution.status in {"scheduled", "running"}:
-                craft = self.crafts[body_id]
-                craft.fuel_mass_kg = execution.fuel_at(now, craft.dry_mass_kg)
         self._due()
         if event is not None:
             event["right"] = {body: self.state(body, now) for body in event["left"]}
@@ -456,7 +457,7 @@ class FlightDynamics:
                            "status": execution.status if execution else "idle", "plan": execution.plan.to_dict() if execution else None,
                            "start_time_s": execution.start_time_s if execution else None,
                            "segment_id": segment.id if segment else None,
-                           "thrust_n": segment.thrust(float(self.sim.t)-execution.start_time_s-segment.start_s) if segment and execution else 0,
+                           "thrust_n": segment.thrust(segment.elapsed_at(float(self.sim.t), execution.start_time_s)) if segment and execution else 0,
                            "pending_revision": self.replacements[body_id][1].revision if body_id in self.replacements else None,
                            "error": execution.error if execution else ""})
         return result

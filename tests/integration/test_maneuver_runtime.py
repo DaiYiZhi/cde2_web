@@ -29,7 +29,7 @@ def plan(frame, revision=1):
 
 @contextmanager
 def streamer(tmp_path, backend, *, command_channel=None, broadcast=None, input_path=None, rail_body_count=1,
-             delivery="reliable", grouped=False):
+             delivery="reliable", grouped=False, extra_args=()):
     input_path = input_path or ROOT / "examples/inputs/maneuver_earth_orbit.json"
     if backend in ("rails", "hermite"):
         input_path = tmp_path / "earth.trk"
@@ -63,6 +63,7 @@ def streamer(tmp_path, backend, *, command_channel=None, broadcast=None, input_p
             args += ["--rail-grouping", "rail-dependencies-v1", "--rail-group-workers", "4"]
         if backend == "rebound":
             args.append("--include-static-source")
+        args.extend(extra_args)
         process = subprocess.Popen(args, cwd=ROOT, env=env, stdout=subprocess.DEVNULL, stderr=stderr)
         connection = None
         channel = command_channel or StreamCommandChannel()
@@ -83,11 +84,15 @@ def streamer(tmp_path, backend, *, command_channel=None, broadcast=None, input_p
             thread.start()
             def send(command, **fields):
                 assert channel.send({"type": "command", "target": "streamer", "command": command, **fields})
-                if grouped and command == "add_body" and fields.get("body_id") == "ship":
-                    for i in (1, 2):
-                        assert channel.send({"type": "command", "target": "streamer", "command": "add_body",
-                                             "body_id": f"coast_{i}", "group": "ship", "x": 8000000+i*1000,
-                                             "vy": 7058.686})
+            def disconnect():
+                nonlocal connection
+                server.close()
+                channel.detach(connection)
+                connection.shutdown(socket.SHUT_RDWR)
+                connection.close()
+                connection = None
+                thread.join(timeout=2)
+            send.disconnect = disconnect
             def reconnect():
                 nonlocal connection, thread
                 channel.detach(connection)
@@ -178,6 +183,60 @@ def test_display_reconnect_continues_physics_and_recovers_lost_command_result(tm
         assert receive(lambda p: p.get("request_id") == "expired")["delivery_status"] == "resync_required"
 
 
+@pytest.mark.parametrize("backend", ["rebound", "rails"])
+def test_paused_display_publishes_visual_edit_without_advancing_physics(tmp_path, backend):
+    with streamer(tmp_path, backend, delivery="display") as (send, receive, _process):
+        initial = receive(lambda p: p["type"] == "create_bodies")
+        send("runtime_timing", paused=True)
+        receive(lambda p: p["type"] == "runtime_timing" and p.get("paused"))
+        earth = next(b for b in initial["bodies"] if b["body_id"] == "earth")
+        send("set_visual", body_id="earth", request_id="edit-earth",
+             visual={"geometry": "box", "icon_size_px": 24, "geometry_color": "#26B873", "orbit_color": "#EF20A9"})
+        edit = receive(lambda p: p.get("request_id") == "edit-earth", timeout=4)
+        assert edit["type"] == "body_visuals" and edit["ok"]
+        assert edit["bodies"][0]["idx"] == earth["source_index"]
+        assert edit["bodies"][0]["visual"]["orbit_color"] == "#ef20a9"
+        assert edit["bodies"][0]["visual"]["geometry_color"] == "#26b873"
+        assert edit["bodies"][0]["visual"]["icon_size_px"] == 24
+        send("set_visual", body_id="missing", idx=earth["source_index"], request_id="missing", visual={})
+        assert not receive(lambda p: p.get("request_id") == "missing")["ok"]
+        send("add_body", body_id="survey", display_name="scout", group="ship", x=7100000, vy=7400, radius=3,
+             visual={"icon_size_px": 18, "geometry_color": "#01AB3C", "orbit_color": "#234567"})
+        catalog = receive(lambda p: p["type"] == "create_bodies" and any(b["body_id"] == "survey" for b in p["bodies"]))
+        catalog_bodies = {b["body_id"]: b for b in catalog["bodies"]}
+        assert catalog_bodies["earth"]["visual"] == edit["bodies"][0]["visual"]
+        assert catalog_bodies["earth"]["shape"] == earth["shape"]
+        assert catalog_bodies["survey"]["visual"]["icon_size_px"] == 18
+        assert catalog_bodies["survey"]["visual"]["orbit_color"] == "#234567"
+        assert catalog_bodies["survey"]["visual"]["geometry_color"] == "#01ab3c"
+        assert catalog_bodies["survey"]["shape"]["radius"] == 3
+        send("add_body", body_id="scout", group="ship", x=7300000, vy=7300)
+        catalog = receive(lambda p: p["type"] == "create_bodies" and any(b["body_id"] == "scout" for b in p["bodies"]))
+        send("set_visual", body_id="earth", request_id="reset", visual={"geometry": "sphere"})
+        reset = receive(lambda p: p.get("request_id") == "reset")["bodies"][0]["visual"]
+        assert not {"icon_size_px", "orbit_color", "geometry_color"}.intersection(reset)
+        send("runtime_timing", paused=False)
+        snapshot = receive(lambda p: p["type"] == "snapshot")
+        assert snapshot["metadata_revision"] == catalog["metadata_revision"]
+        send("set_visual", body_id="scout", request_id="running", visual={"geometry_color": "invalid", "orbit_color": "#123456"})
+        live = receive(lambda p: p.get("request_id") == "running")
+        assert live["bodies"][0]["body_id"] == "scout"
+        assert live["bodies"][0]["visual"]["orbit_color"] == "#123456"
+        assert "geometry_color" not in live["bodies"][0]["visual"]
+
+
+def add_rail_test_ships(send, receive, grouped):
+    send("add_body", body_id="ship", group="ship", x=7000000, vy=7546.053)
+    expected = {"ship"}
+    if grouped:
+        for index in (1, 2):
+            body_id = f"coast_{index}"
+            send("add_body", body_id=body_id, group="ship", x=8000000 + index * 1000, vy=7058.686)
+            expected.add(body_id)
+    return receive(lambda p: p["type"] == "create_bodies"
+                   and expected.issubset(p["maneuver_capabilities"]["target_ids"]))
+
+
 @pytest.mark.parametrize("backend,grouped", [("rebound", False), ("rails", False), ("hermite", False),
                                             ("rails", True), ("hermite", True)])
 def test_preview_commit_updates_authoritative_stream_while_paused(tmp_path, backend, grouped):
@@ -188,8 +247,7 @@ def test_preview_commit_updates_authoritative_stream_while_paused(tmp_path, back
         send("runtime_timing", paused=True)
         assert receive(lambda p: p["type"] == "runtime_timing" and p.get("paused"))["ok"]
         if backend in ("rails", "hermite"):
-            send("add_body", body_id="ship", group="ship", x=7000000, y=0, z=0, vx=0, vy=7546.053, vz=0)
-            created = receive(lambda p: p["type"] == "create_bodies" and "ship" in p["maneuver_capabilities"]["target_ids"])
+            created = add_rail_test_ships(send, receive, grouped)
             assert created["stream_instance_id"] == instance
         def command(name, **fields):
             request_id = uuid.uuid4().hex
@@ -244,8 +302,7 @@ def test_running_revision_keeps_old_thrust_until_confirmed_future_boundary(tmp_p
         send("runtime_timing", paused=True)
         receive(lambda p: p["type"] == "runtime_timing" and p.get("paused"))
         if backend in ("rails", "hermite"):
-            send("add_body", body_id="ship", group="ship", x=7000000, y=0, z=0, vx=0, vy=7546.053, vz=0)
-            receive(lambda p: p["type"] == "create_bodies" and "ship" in p["maneuver_capabilities"]["target_ids"])
+            add_rail_test_ships(send, receive, grouped)
 
         def command(name, **fields):
             request_id = uuid.uuid4().hex
@@ -360,8 +417,7 @@ def test_hermite_tcp_one_hundred_preview_commit_execution_cycles(tmp_path, backe
         initial=receive(lambda p:p['type']=='create_bodies')
         send('runtime_timing',paused=True)
         receive(lambda p:p['type']=='runtime_timing' and p.get('paused'))
-        send('add_body',body_id='ship',group='ship',x=7000000,vy=7546.053)
-        receive(lambda p:p['type']=='create_bodies' and 'ship' in p['maneuver_capabilities']['target_ids'])
+        add_rail_test_ships(send, receive, grouped)
         def command(name,**fields):
             request_id=uuid.uuid4().hex
             send(name,request_id=request_id,stream_instance_id=initial['stream_instance_id'],body_id='ship',**fields)

@@ -345,8 +345,8 @@ def calculate(snapshot: dict[str, Any], request: dict[str, Any], *, cache: Predi
             craft = snapshot["crafts"][plan.body_id]
             fuel = craft.fuel_mass_kg
             if request.get("replace_active"):
-                fuel = snapshot["executions"][plan.body_id].fuel_at(math.nextafter(start, -math.inf), craft.dry_mass_kg)
-            flight.validate(plan, initial_t, fuel=fuel)
+                fuel = snapshot["executions"][plan.body_id].committed_fuel_at(start, craft.dry_mass_kg)
+            flight.validate(plan, initial_t, epoch=start, fuel=fuel)
         if plan and not cache_hit:
             flight.schedule(plan, start, replace=bool(request.get("replace_active")))
         end = local_start+horizon if interactive else max(initial_t+horizon, start+plan.duration_s if plan else initial_t)

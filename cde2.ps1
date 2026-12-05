@@ -700,7 +700,6 @@ function Write-OrchestratorBuildManifest {
 function Assert-OrchestratorBuildCurrent {
     param([switch]$SkipWslVerification)
 
-    $runtimeInputDigest = Get-Cde2RuntimeInputDigest
     $currentPath = Join-Path $InstallRoot "current.json"
     if (-not (Test-Path -LiteralPath $currentPath -PathType Leaf)) {
         throw "No current $Config build manifest exists. Run: .\cde2.ps1 build -Config $Config"
@@ -711,6 +710,9 @@ function Assert-OrchestratorBuildCurrent {
     }
     $runtimeDigest = [string]$current.runtimeDigest
     $bindingDigest = [string]$current.bindingDigest
+    if ($runtimeDigest -notmatch '^[0-9a-f]{64}$') {
+        throw "The selected runtime has an invalid digest. Run: .\cde2.ps1 build -Config $Config"
+    }
     if ($bindingDigest -notmatch '^[0-9a-f]{64}$') {
         throw "The selected runtime has an invalid host-binding digest. Run: .\cde2.ps1 build -Config $Config"
     }
@@ -721,7 +723,6 @@ function Assert-OrchestratorBuildCurrent {
     $manifest = Get-Content -LiteralPath $manifestPath -Raw -Encoding UTF8 | ConvertFrom-Json
     if ($manifest.schema -ne "cde2.orchestrator-build.v3" -or
         $manifest.runtimeDigest -ne $runtimeDigest -or
-        $manifest.runtimeInputDigest -ne $runtimeInputDigest -or
         $manifest.config -ne $Config -or
         -not ([string]$manifest.sourceRoot).Equals($script:Cde2Root, [StringComparison]::OrdinalIgnoreCase)) {
         throw "Build manifest is stale or uses a different configuration. Run: .\cde2.ps1 build -Config $Config"
@@ -786,10 +787,23 @@ function Assert-OrchestratorBuildCurrent {
     if ($dispatcherHash -ne [string]$manifest.installation.dispatcherSha256) {
         throw "The stable runtime dispatcher was modified. Run: .\cde2.ps1 build -Config $Config"
     }
-    if (-not $SkipWslVerification) {
-        # Keep WSL verification progress visible even though Invoke-Cde2Start
-        # discards this function's manifest return value with Out-Null.
-        Invoke-WslDev -DevArguments @("verify-build", "--config", $Config) | Out-Host
+    if ($SkipWslVerification) {
+        $runtimeInputDigest = Get-Cde2RuntimeInputDigest
+    }
+    else {
+        # The live verifier derives both digests from its locked source snapshot.
+        $verification = @(Invoke-WslDev -DevArguments @("verify-build", "--config", $Config) | ForEach-Object {
+            Write-Host $_
+            $_
+        })
+        $runtimeInputDigest = Get-BuildOutputValue -Output $verification -Name "runtime-input-digest"
+        $verifiedRuntime = Get-BuildOutputValue -Output $verification -Name "runtime-digest"
+        if ($verifiedRuntime -ne $runtimeDigest) {
+            throw "WSL verified a different runtime than the selected installation. Run: .\cde2.ps1 build -Config $Config"
+        }
+    }
+    if ($runtimeInputDigest -notmatch '^[0-9a-f]{64}$' -or $runtimeInputDigest -ne $manifest.runtimeInputDigest) {
+        throw "The selected runtime does not match the current source. Run: .\cde2.ps1 build -Config $Config"
     }
     return $manifest
 }
@@ -935,7 +949,7 @@ function Invoke-Cde2Doctor {
         Add-DoctorCheck "current immutable build" $false $_.Exception.Message "Run .\cde2.ps1 build -Config $Config"
     }
 
-    foreach ($port in @(7777, 7778, 7779, 7780, 8787, 8788)) {
+    foreach ($port in @(7777, 7778, 7780, 8787, 8788)) {
         $owner = Get-LoopbackPortOwnerDetail -Port $port
         $occupied = -not [string]::IsNullOrWhiteSpace($owner)
         if (-not $occupied) { $owner = "available" }

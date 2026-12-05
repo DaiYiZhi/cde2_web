@@ -138,6 +138,7 @@ class DashboardServer:
         self._client_state: dict[web.WebSocketResponse, _Client] = {}
         self._lock = threading.Lock()
         self._last_init: str | None = None
+        self._visual_edits: dict[int, dict] = {}
         self._last_state: str | PackedState | None = None
         self._last_state_kind = "state"
         self._state_layout: StateLayout | None = None
@@ -171,10 +172,15 @@ class DashboardServer:
         with self._lock:
             if kind == "init":
                 self._last_init = payload
+                self._visual_edits.clear()
                 self._last_state = self._last_maneuver_state = None
                 self._state_layout = None
                 self._maneuver_view = None
                 self._last_future = self._last_future_binary = None
+            elif kind == "body_visuals" and data.get("ok"):
+                for row in data.get("bodies", []):
+                    if isinstance(row, dict) and isinstance(row.get("idx"), int) and isinstance(row.get("visual"), dict):
+                        self._visual_edits[row["idx"]] = row
             elif kind == "future_trails":
                 self._last_future_binary = payload if binary else None
                 self._last_future = None if binary else payload
@@ -191,6 +197,7 @@ class DashboardServer:
             elif kind == "runtime_seek" and data.get("ok"):
                 self._last_future = self._last_future_binary = None
             elif kind == "stream_delivery" and not data.get("connected"):
+                self._visual_edits.clear()
                 self._last_init = self._last_state = self._last_maneuver_state = None
                 self._state_layout = None
                 self._maneuver_view = None
@@ -299,7 +306,10 @@ class DashboardServer:
             latest_state = self._last_state
             if isinstance(latest_state, PackedState):
                 latest_state = latest_state.legacy_json()
+            visuals = (json.dumps({"type": "body_visuals", "ok": True, "bodies": list(self._visual_edits.values())})
+                       if self._visual_edits else None)
             for payload, kind in ((self._last_init, "init"), (latest_state, self._last_state_kind),
+                                  (visuals, "body_visuals"),
                                   (self._last_runtime_timing, "runtime_timing"),
                                   (self._maneuver_snapshot(), "maneuver_state"),
                                   (self._last_future_binary or self._last_future, "future_trails")):

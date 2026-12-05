@@ -776,7 +776,7 @@ def _existing_operator_status(
                       and state.get("sourceDigest") == expected_source_digest
                       and state.get("buildConfig") == expected_build_config)
         processes = bootstrap.get("processes")
-        ready_slots = ("jolt", "jolt_streamer", "dashboard", "streamer")
+        ready_slots = ("jolt", "dashboard", "streamer")
         process_states = {
             slot: (
                 processes[slot].get("state")
@@ -787,7 +787,7 @@ def _existing_operator_status(
         }
         process_ready = all(state == "ready" for state in process_states.values())
         process_idle = all(state in FINAL_STATES for state in process_states.values())
-        complete_ready = bool(process_ready)
+        complete_ready = process_ready and all(processes[slot].get("kind") == f"workflow.demo.{slot}" for slot in ready_slots)
         previews = bootstrap.get("previews")
         return {
             "compatible": compatible,

@@ -298,11 +298,12 @@ export const useRuntimeStore = defineStore("runtime", () => {
     }
   }
 
-  function sendSetVisual(idx: BodyIndex, bodyId: string, visual: VisualMetadata): boolean {
+  function sendSetVisual(idx: BodyIndex, bodyId: string, visual: VisualMetadata, requestId: string): boolean {
     return send({
       type: "command",
       target: "streamer",
       command: "set_visual",
+      request_id: requestId,
       idx,
       source_index: idx,
       body_id: bodyId,

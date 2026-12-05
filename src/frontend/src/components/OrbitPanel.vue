@@ -3,6 +3,7 @@
     <ThreeOrbitView
       ref="viewer"
       :viewer-frame="stream.viewerFrame"
+      :visual-preview="visualPreview"
       :future-horizon="workspace.trajectoryDefault.futureHorizon"
       :future-samples="workspace.trajectoryDefault.futureSamples"
       :future-available-horizon="stream.tableFrame.futureAvailableHorizon"
@@ -48,6 +49,7 @@ import type { SceneRect } from "../domain/sceneSafeArea";
 import { useStreamStore } from "../stores/stream";
 import { useWorkspaceStore } from "../stores/workspace";
 import type { Projection } from "../types/dashboard";
+import { sameBodyIndex } from "../types/dashboard";
 import ThreeOrbitView from "./ThreeOrbitView.vue";
 import ManeuverNodeCard from "./ManeuverNodeCard.vue";
 import { useManeuverInteractionStore } from "../stores/maneuverInteraction";
@@ -59,6 +61,12 @@ const props = withDefaults(defineProps<{ overlayActive?: boolean; safeArea?: Sce
 const emit = defineEmits<{ (event: "reset-layout"): void }>();
 const stream = useStreamStore();
 const workspace = useWorkspaceStore();
+const visualPreview = computed(() => {
+  const edit = workspace.visualPreview;
+  if (!edit || (edit.streamId && edit.streamId !== stream.tableFrame.streamInfo.stream_instance_id)) return null;
+  const body = stream.catalog.find(meta => sameBodyIndex(meta.idx, edit.idx));
+  return body && (body.bodyId || body.id) === edit.bodyId ? edit : null;
+});
 const interaction = useManeuverInteractionStore();
 function toggleManeuvers(): void { void interaction.port.execute({op:"visual",enabled:!interaction.state.visual}).catch((cause)=>{interaction.localError=String(cause);}); }
 const projections: Projection[] = ["xy", "xz", "yz"];

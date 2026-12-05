@@ -1,10 +1,25 @@
 from __future__ import annotations
 
+import hashlib
 import json
 from pathlib import Path
 
 from tools.build import source_digest
 from tools.release import package_source
+
+
+def test_source_reads_preserve_digest_order_and_deleted_paths(tmp_path: Path) -> None:
+    names = ["航 天.txt", "deleted.txt", "a.txt"]
+    (tmp_path / names[0]).write_bytes(b"first")
+    (tmp_path / names[2]).write_bytes(b"last")
+    digest, records = source_digest._digest_files(tmp_path, names)
+
+    expected = hashlib.sha256()
+    for name, content in zip(names, (b"first", b"<missing>", b"last"), strict=True):
+        expected.update(name.encode("utf-8") + b"\0")
+        expected.update(hashlib.sha256(content).hexdigest().encode("ascii") + b"\0")
+    assert digest == expected.hexdigest()
+    assert [(record["path"], record["size"]) for record in records] == list(zip(names, (5, -1, 4)))
 
 
 def test_gitless_release_uses_embedded_identity_and_detects_changes(tmp_path: Path) -> None:
