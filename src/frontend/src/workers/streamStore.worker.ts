@@ -1,10 +1,10 @@
 import { toSceneAxes } from "../domain/viewCoordinates";
 import { sealTrajectoryEvents } from "../domain/trajectoryChunks";
-import { decodeLiveState, isLiveState, ORBIT_KEYS, readStateLayout, type LiveStateLayout } from "../domain/liveStateWire";
+import { decodeLiveState, isLiveState, isKinematicState, ORBIT_KEYS, readStateLayout, type LiveStateLayout } from "../domain/liveStateWire";
 
 type AnyRecord = Record<string, any>;
 type TrailPoint = AnyRecord;
-type Trail = TrailPoint[] & { _lastSampleT?: number | null };
+type Trail = TrailPoint[] & { _lastSampleT?: number | null; _breakNext?: boolean };
 
 interface WorkerState {
   bodies: AnyRecord[];
@@ -43,6 +43,8 @@ interface WorkerConfig extends AnyRecord {
 
 const GROUP_ORDER = ["star", "planet", "dwarf_planet", "moon", "asteroid", "kbo", "ship", "probe", "debris", "unknown"];
 let liveLayout: LiveStateLayout | null = null;
+let kinematicLayout: LiveStateLayout | null = null;
+let diagnosticsPending = false;
 let appliedLayout: LiveStateLayout | null = null;
 const DISPLAY_PARENT_IDS: Record<string, string[]> = {
   mercury: ["sun"],
@@ -600,7 +602,30 @@ function tableBaseState(raw: any, meta: any) {
 
 function relativeComponent(body: any, reference: any, key: any) {
   if (!reference) return body[key];
+  if (body[key] == null || reference[key] == null) return null;
   return num(body[key]) - num(reference[key]);
+}
+
+function updateKinematicDiagnostics() {
+  if (!diagnosticsPending || !kinematicLayout) return;
+  diagnosticsPending = false;
+  const bodies = kinematicLayout.bodies;
+  const sources = bodies.filter(b => b.m > 0);
+  const primary = state.bodies.length ? bodyStateByIdx(state.bodies[0]!.idx) : null;
+  for (const body of bodies) {
+    let gx = 0, gy = 0, gz = 0;
+    for (const source of sources) {
+      if (source.idx === body.idx) continue;
+      const dx = source.x - body.x, dy = source.y - body.y, dz = source.z - body.z;
+      const r2 = dx * dx + dy * dy + dz * dz;
+      if (!r2) continue;
+      const factor = state.G * source.m / (r2 * Math.sqrt(r2));
+      gx += dx * factor; gy += dy * factor; gz += dz * factor;
+    }
+    body.gax = gx; body.gay = gy; body.gaz = gz;
+    body.ax = gx + body.ngax; body.ay = gy + body.ngay; body.az = gz + body.ngaz;
+    state.bodyOrbit.set(String(body.idx), computeDisplayOrbit(body, primary));
+  }
 }
 
 function displayStateForBody(raw: any, meta: any, frame: any) {
@@ -664,7 +689,7 @@ function trailPointAtTime(trail: any, time: any) {
     if (mt < time) lo = mid + 1;
     else hi = mid - 1;
   }
-  if (hi >= 0 && lo < trail.length) return interpolatePoint(trail[hi], trail[lo], time);
+  if (hi >= 0 && lo < trail.length && !trail[lo].break_before) return interpolatePoint(trail[hi], trail[lo], time);
   if (lo < trail.length && sameTime(trail[lo]?.t, time)) return trail[lo];
   if (hi >= 0 && sameTime(trail[hi]?.t, time)) return trail[hi];
   return null;
@@ -693,10 +718,6 @@ function toReferencePoint(point: any, trail: any = null, index: any = 0) {
   return subtractPoint(point, ref);
 }
 
-function toViewPoint(point: any, trail: any = null, index: any = 0) {
-  return subtractPoint(toReferencePoint(point, trail, index), focusCenterPoint());
-}
-
 function motionVectorFromTrail(point: any, trail: any) {
   if (!point || !Array.isArray(trail) || trail.length < 2) return null;
   const currentT = Number(point.t != null ? point.t : state.simTime);
@@ -705,6 +726,7 @@ function motionVectorFromTrail(point: any, trail: any) {
   let previousIndex = -1;
   for (let i = trail.length - 1; i >= 0; i -= 1) {
     const candidate = trail[i];
+    if (candidate?.break_before && candidate.t >= currentT) break;
     const candidateT = Number(candidate?.t);
     if (!candidate || !Number.isFinite(candidateT) || candidateT >= currentT - 1.0e-9) continue;
     previous = candidate;
@@ -860,8 +882,10 @@ function sampleWindow(source: any, first: any, last: any, maxPoints: any) {
     const point = getPoint(i);
     if (point) out.push(point);
   }
-  const lastPoint = getPoint(last);
-  if (lastPoint && out[out.length - 1] !== lastPoint) out.push(lastPoint);
+  if ((last - first) % stride !== 0) {
+    const lastPoint = getPoint(last);
+    if (lastPoint) out.push(lastPoint);
+  }
   return out;
 }
 
@@ -883,13 +907,15 @@ function visibleFuturePoints(idx: any) {
   const current = currentBodyPoint(idx);
   let windowPoints = sampleWindow(trail, first, last, settings.futureSamples);
   const events = (trail.events || []).filter((event: any) => event.time_s >= start && event.time_s <= end);
-  const eventTimes = new Set(events.map((event: any) => event.time_s));
-  windowPoints = windowPoints.filter((point: any) => !eventTimes.has(point.t));
-  for (const event of events) for (const side of ["left", "right"]) {
-    const point = event[side][trail.id]?.[0];
-    if (point) windowPoints.push({ t: event.time_s, x: point[0], y: point[1], z: point[2] });
+  if (events.length) {
+    const eventTimes = new Set(events.map((event: any) => event.time_s));
+    windowPoints = windowPoints.filter((point: any) => !eventTimes.has(point.t));
+    for (const event of events) for (const side of ["left", "right"]) {
+      const point = event[side][trail.id]?.[0];
+      if (point) windowPoints.push({ t: event.time_s, x: point[0], y: point[1], z: point[2] });
+    }
+    windowPoints.sort((a: any, b: any) => a.t-b.t);
   }
-  windowPoints.sort((a: any, b: any) => a.t-b.t);
   if (!current) return windowPoints;
   const currentTime = num(state.simTime);
   const tolerance = Math.max(1, Math.abs(currentTime)) * 1.0e-9;
@@ -1038,7 +1064,11 @@ function appendTrailPoint(idx: any, trail: any, point: any) {
     trail.push(next);
     state.totalHistoryPoints += 1;
   };
-  if (point.event_side || !Number.isFinite(currentT) || interval <= 0 || trail.length === 0) {
+  if (trail._breakNext) {
+    point.break_before = true;
+    trail._breakNext = false;
+  }
+  if (point.break_before || point.event_side || !Number.isFinite(currentT) || interval <= 0 || trail.length === 0) {
     point.sampled = true;
     pushPoint(point);
     if (Number.isFinite(currentT)) trail._lastSampleT = currentT;
@@ -1096,7 +1126,7 @@ function compactTrailByAge(idx: any, trail: any, now: any, force: any) {
   const tail = trail[trail.length - 1];
   for (const point of trail) {
     if (!point) continue;
-    if (point.event_side || point === tail || point.t == null || point.sampled === false) {
+    if (point.break_before || point.event_side || point === tail || point.t == null || point.sampled === false) {
       out.push(point);
       continue;
     }
@@ -1129,6 +1159,7 @@ function compactTrailByAge(idx: any, trail: any, now: any, force: any) {
   }
   if (changed) {
     state.totalHistoryPoints -= trail.length - out.length;
+    inertialHistory.delete(trail);
     trail.length = 0;
     trail.push(...out);
     refreshTrailSampleTime(trail);
@@ -1184,7 +1215,13 @@ function rebuildBodiesFromMeta() {
 }
 
 function applyInit(packet: any) {
+  if (packet.stream_instance_id !== state.streamInfo.stream_instance_id) state.energyHistory = [];
   liveLayout = appliedLayout = null;
+  diagnosticsPending = false;
+  kinematicLayout = Number.isInteger(packet.metadata_revision) ? {
+    revision: packet.metadata_revision, kinematic: true,
+    bodies: (packet.bodies || []).map((b: AnyRecord) => ({ ...b, display_name: b.id, id: b.body_id || b.id })),
+  } : null;
   state.streamInfo = {
     stream_instance_id: packet.stream_instance_id,
     context_revision: packet.context_revision,
@@ -1220,7 +1257,8 @@ function applyInit(packet: any) {
 }
 
 function applyState(packet: any, layout: LiveStateLayout | null = null) {
-  const updateCatalog = !layout || layout !== appliedLayout;
+  const updateCatalog = !layout || (!layout.kinematic && layout !== appliedLayout);
+  diagnosticsPending = !!layout?.kinematic;
   const events = sealTrajectoryEvents(packet.trajectory_events,
     (packet.bodies || []).map((body: any) => body.body_id || body.id), (packet.bodies || []).length);
   state.simTime = num(packet.t, state.simTime);
@@ -1230,6 +1268,7 @@ function applyState(packet: any, layout: LiveStateLayout | null = null) {
     state.bodyState.set(String(raw.idx), raw);
     if (raw.orbit) state.bodyOrbit.set(String(raw.idx), raw.orbit);
     const trail = state.trails.get(String(raw.idx)) || [];
+    if (packet.trajectory_break) trail._breakNext = true;
     state.trails.set(String(raw.idx), trail);
     const point = point3D(raw);
     point.t = state.simTime;
@@ -1242,8 +1281,9 @@ function applyState(packet: any, layout: LiveStateLayout | null = null) {
   if (updateCatalog) rebuildBodiesFromMeta();
   appliedLayout = layout;
   maybeCompactHistory(state.simTime);
-  if (packet.energy != null) {
-    state.energyHistory.push({ t: state.simTime, energy: packet.energy });
+  const energyTime = packet.energy_time_s ?? state.simTime;
+  if (packet.energy != null && state.energyHistory.at(-1)?.t !== energyTime) {
+    state.energyHistory.push({ t: energyTime, energy: packet.energy });
     if (state.energyHistory.length > 500) state.energyHistory.shift();
   }
   state.version += 1;
@@ -1308,7 +1348,8 @@ function applyManeuverPacket(packet: any) {
 
 function handleBinaryPacket(buffer: any) {
   try {
-    if (buffer instanceof ArrayBuffer && isLiveState(buffer)) applyState(decodeLiveState(buffer, liveLayout), liveLayout);
+    if (buffer instanceof ArrayBuffer && isKinematicState(buffer)) applyState(decodeLiveState(buffer, kinematicLayout), kinematicLayout);
+    else if (buffer instanceof ArrayBuffer && isLiveState(buffer)) applyState(decodeLiveState(buffer, liveLayout), liveLayout);
     else if (!applyFutureTrailsBinary(buffer)) throw new Error("Unsupported binary stream packet");
   } catch (error: any) {
     self.postMessage({ type: "parse_error", error: error?.message || String(error) });
@@ -1332,7 +1373,17 @@ function applyRuntimeTiming(packet: any) {
 
 function applyRuntimeSeek(packet: any) {
   const target = num(packet.target_time, NaN);
-  if (packet.ok !== false && Number.isFinite(target)) state.simTime = state.authoritativeTime = target;
+  if (packet.ok !== false && Number.isFinite(target)) {
+    if (target !== packet.previous_time) {
+      for (const trail of state.trails.values()) {
+        const last = trail.at(-1);
+        if (last && last.t === target) last.break_before = true;
+        else trail._breakNext = true;
+      }
+      scheduleViewer(true);
+    }
+    state.simTime = state.authoritativeTime = target;
+  }
   if (packet.ok !== false && "paused" in packet) {
     state.runtimeTiming = { ...state.runtimeTiming, paused: Boolean(packet.paused) };
   }
@@ -1350,6 +1401,8 @@ function handlePacket(packet: any) {
       const meta = state.bodyMeta.get(key);
       if (!meta || meta.bodyId !== row.body_id || !row.visual || typeof row.visual !== "object") continue;
       meta.visual = row.visual;
+      const catalogRow = kinematicLayout?.bodies.find(b => b.idx === row.idx && b.body_id === row.body_id);
+      if (catalogRow) catalogRow.visual = row.visual;
       const current = state.bodyState.get(key);
       if (current) current.visual = row.visual;
       changed = true;
@@ -1388,22 +1441,6 @@ function extentOfPoint(extent: any, point: any) {
   return Math.max(extent, Math.abs(point.x), Math.abs(point.y), Math.abs(point.z));
 }
 
-function computeFitExtent(toFutureViewPoint: (point: any) => AnyRecord) {
-  if (config.viewExtentOverride != null && config.viewExtentOverride > 0) return config.viewExtentOverride;
-  let extent = 1;
-  for (const meta of state.bodies) {
-    const trail = state.trails.get(String(meta.idx)) || [];
-    for (let i = 0; i < trail.length; i += 1) extent = extentOfPoint(extent, toViewPoint(trail[i], trail, i));
-    for (const point of visibleFuturePoints(meta.idx)) extent = extentOfPoint(extent, toFutureViewPoint(point));
-    const current = currentBodyPoint(meta.idx);
-    if (current) extent = extentOfPoint(extent, toViewPoint(current));
-  }
-  for (const entry of buildSeekPreviewEntries()) {
-    extent = extentOfPoint(extent, toFutureViewPoint(entry.point));
-  }
-  return extent;
-}
-
 function writeVec(out: Float32Array, offset: number, point: any, scale: number, origin = zeroOrigin) {
   const value = toSceneAxes([point.x,point.y,point.z]);
   out[offset] = value[0] * scale - origin[0];
@@ -1411,17 +1448,84 @@ function writeVec(out: Float32Array, offset: number, point: any, scale: number, 
   out[offset + 2] = value[2] * scale - origin[2];
 }
 
-function buildLineArray(points: any, transform: any, scale: any) {
-  const out = new Float32Array(points.length * 3);
-  for (let i = 0; i < points.length; i += 1) writeVec(out, i * 3, transform(points[i], i), scale, renderOrigin);
+function buildLineArray(points: any, transform: any, scale: number, first = 0, end = points.length) {
+  const out = new Float32Array((end - first) * 3);
+  for (let i = first; i < end; i++) writeVec(out, (i-first) * 3, transform(points[i], i), scale, renderOrigin);
   return out;
 }
 
-function buildViewerFrame() {
+let automaticScale = 8;
+const inertialHistory = new WeakMap<Trail, {
+  first: TrailPoint; scale: number; origin: typeof renderOrigin; points: Float32Array;
+  stable: number; extent: number; breaks: number[];
+}>();
+
+function startsHistorySegment(trail: Trail, index: number) {
+  const point = trail[index]!;
+  return point.break_before || (point.event_side === "right" && point.t === trail[index - 1]?.t);
+}
+
+function inertialHistorySegments(trail: Trail, scale: number) {
+  const count = trail.length;
+  let cache = inertialHistory.get(trail);
+  if (!cache || cache.first !== trail[0] || cache.scale !== scale || cache.origin !== renderOrigin) {
+    cache = { first: trail[0]!, scale, origin: renderOrigin, points: new Float32Array(3 * count),
+      stable: 0, extent: 1, breaks: [] };
+    inertialHistory.set(trail, cache);
+  }
+  if (cache.points.length < count * 3) {
+    const grown = new Float32Array(Math.max(count * 3, cache.points.length * 2));
+    grown.set(cache.points);
+    cache.points = grown;
+  }
+  // Sampling can replace the live tail. Only the preceding vertices are immutable.
+  for (let i = cache.stable; i < count - 1; i++) {
+    const point = trail[i]!;
+    writeVec(cache.points, i * 3, point, scale, renderOrigin);
+    cache.extent = extentOfPoint(cache.extent, point);
+    if (i > 0 && startsHistorySegment(trail, i)) cache.breaks.push(i);
+  }
+  cache.stable = count - 1;
+  const tail = trail[count - 1]!;
+  writeVec(cache.points, (count - 1) * 3, tail, scale, renderOrigin);
+  // Transfer a tight copy. The Worker retains its own growing prefix.
+  const points = cache.points.slice(0, count * 3);
+  const ends = cache.breaks.slice();
+  if (startsHistorySegment(trail, count - 1)) ends.push(count - 1);
+  ends.push(count);
+  const segments = [];
+  let start = 0;
+  for (const end of ends) {
+    if (end - start >= 2) segments.push(points.subarray(start * 3, end * 3));
+    start = end;
+  }
+  return {segments, buffer: points.buffer, extent: extentOfPoint(cache.extent, tail)};
+}
+
+function buildViewerFrame(): {frame: AnyRecord; transfers: ArrayBuffer[]} {
   const futureTransform = createFutureFrameTransform();
-  const toFutureViewPoint = futureTransform.toView;
-  const fitExtent = computeFitExtent(toFutureViewPoint);
-  const scale = 8 / Math.max(1.0e-30, fitExtent);
+  const fixedExtent = config.viewExtentOverride && config.viewExtentOverride > 0 ? config.viewExtentOverride : null;
+  let fitExtent = fixedExtent ?? 1;
+  const scale = fixedExtent ? 8 / fixedExtent : automaticScale;
+  function measured(point: AnyRecord) {
+    if (fixedExtent == null) fitExtent = extentOfPoint(fitExtent, point);
+    return point;
+  }
+  const toFutureViewPoint = (point: any) => measured(futureTransform.toView(point));
+  const currentReference = currentReferencePoint();
+  const refTrail = config.referenceBodyIdx == null ? undefined : state.trails.get(String(config.referenceBodyIdx));
+  const references = new Map<number, AnyRecord | null>();
+  const toHistoryViewPoint = (point: any, history = false) => {
+    let reference: AnyRecord | null = currentReference;
+    if (history && refTrail?.length && point.t != null) {
+      const cached = references.get(point.t);
+      if (cached === undefined) {
+        reference = trailPointAtTime(refTrail, point.t) || currentReference;
+        if (references.size <= refTrail.length) references.set(point.t, reference);
+      } else reference = cached;
+    }
+    return measured(subtractPoint(subtractPoint(point, reference), futureTransform.focus));
+  };
   const count = state.bodies.length;
   const bodyPositions = new Float32Array(count * 3);
   const bodyRadii = new Float32Array(count);
@@ -1460,7 +1564,7 @@ function buildViewerFrame() {
     bodyVisuals[i] = bodyVisual(currentBody, meta);
     bodyRadii[i] = currentRadius(current, meta, scale);
     if (point) {
-      writeVec(bodyPositions, i * 3, toViewPoint(point), scale, renderOrigin);
+      writeVec(bodyPositions, i * 3, toHistoryViewPoint(point), scale, renderOrigin);
       writeVec(bodyRelativePositions, i * 3, toReferencePoint(point), scale);
     }
     if (currentBody) {
@@ -1468,38 +1572,44 @@ function buildViewerFrame() {
       writeVec(bodyVelocities, i * 3, motion, scale);
     }
 
-    if (trail.length >= 2) {
+    if (trail.length >= 2 && config.referenceBodyIdx == null && config.focusBodyIdx == null) {
+      const history = inertialHistorySegments(trail, scale);
+      if (!fixedExtent) fitExtent = Math.max(fitExtent, history.extent);
+      if (history.segments.length) transfers.push(history.buffer);
+      history.segments.forEach((points, part) => historySegments.push({ idx: meta.idx, group, part, points }));
+    } else if (trail.length >= 2) {
       let first = 0, part = 0;
       for (let end = 1; end <= trail.length; end++) {
-        if (end < trail.length && !(trail[end].event_side === "right" && trail[end].t === trail[end-1].t)) continue;
+        if (end < trail.length && !startsHistorySegment(trail, end)) continue;
         if (end-first >= 2) {
-          const points = buildLineArray(trail.slice(first, end),
-            (point: any, index: any) => toViewPoint(point, trail, first+index), scale);
+          const points = buildLineArray(trail,
+            (point: any) => toHistoryViewPoint(point, true), scale, first, end);
           transfers.push(points.buffer);
           historySegments.push({ idx: meta.idx, group, part: part++, points });
-        }
+        } else toHistoryViewPoint(trail[first], true);
         first = end;
       }
     }
 
     const futurePoints = visibleFuturePoints(meta.idx);
+    if (futurePoints.length === 1) toFutureViewPoint(futurePoints[0]);
     if (futurePoints.length >= 2) {
       // The two exact sides have equal time. Each begins a distinct line.
       let first = 0, part = 0;
       for (let end = 1; end <= futurePoints.length; end++) {
         if (end < futurePoints.length && futurePoints[end].t > futurePoints[end-1].t) continue;
         if (end-first >= 2) {
-          const points = buildLineArray(futurePoints.slice(first, end), toFutureViewPoint, scale);
+          const points = buildLineArray(futurePoints, toFutureViewPoint, scale, first, end);
           transfers.push(points.buffer);
           futureSegments.push({ idx: meta.idx, group, part: part++, points });
-        }
+        } else toFutureViewPoint(futurePoints[first]);
         first = end;
       }
     }
 
     const maneuverPoints = visibleManeuverPoints(meta.idx);
     if (maneuverPoints.length >= 2) {
-      const points = buildLineArray(maneuverPoints, toFutureViewPoint, scale);
+      const points = buildLineArray(maneuverPoints, futureTransform.toView, scale);
       transfers.push(points.buffer);
       const maneuverTrail = maneuverTrailForBody(meta.idx);
       maneuverSegments.push({ idx: meta.idx, group, kind: maneuverTrail?.kind || "finite_burn_preview", points });
@@ -1516,7 +1626,7 @@ function buildViewerFrame() {
     previewBodyRadii[i] = currentRadius(currentBody, meta, scale);
     writeVec(previewBodyPositions, i * 3, toFutureViewPoint(point), scale, renderOrigin);
     writeVec(previewBodyRelativePositions, i * 3, futureTransform.toReference(point), scale);
-    const motion = futureMotionVectorForBodyAt(meta.idx, point.t, toFutureViewPoint) || relativeVelocityForBody(currentBody || {});
+    const motion = futureMotionVectorForBodyAt(meta.idx, point.t, futureTransform.toView) || relativeVelocityForBody(currentBody || {});
     writeVec(previewBodyVelocities, i * 3, motion, scale);
   }
   if (previewCount > 0) {
@@ -1528,6 +1638,13 @@ function buildViewerFrame() {
     );
   }
 
+  if (fixedExtent == null) {
+    const nextScale = 8 / 2 ** Math.min(1023, Math.ceil(Math.log2(fitExtent)));
+    if (scale !== nextScale) {
+      automaticScale = nextScale;
+      return buildViewerFrame();
+    }
+  }
   const frame = {
     focusOrigin: [futureTransform.focus.x, futureTransform.focus.y, futureTransform.focus.z],
     renderOrigin,
@@ -1623,6 +1740,7 @@ function exportManeuverTrailMap() {
 }
 
 function exportState(requestId: any = null) {
+  updateKinematicDiagnostics();
   self.postMessage({
     type: "export_state",
     requestId,
@@ -1754,6 +1872,7 @@ function postTable(force: any = false) {
     return;
   }
   lastTablePostAt = now;
+  updateKinematicDiagnostics();
   const displayMaps = buildDisplayTableMaps();
   const message: AnyRecord = {
     type: "table_frame",
@@ -1803,6 +1922,7 @@ function scheduleTable(force: any = false) {
 
 function clearHistory() {
   for (const trail of state.trails.values()) {
+    inertialHistory.delete(trail);
     trail.length = 0;
     trail._lastSampleT = null;
   }

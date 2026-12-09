@@ -250,7 +250,7 @@ def trajectory_lists(value: dict, *, start=0, stop=None) -> dict:
 
 def calculate(snapshot: dict[str, Any], request: dict[str, Any], *, cache: PredictionCache | None = None,
               on_progress: Callable[[dict], None] | None = None, array_output: bool = False,
-              incremental: bool = False) -> dict[str, Any]:
+              incremental: bool = False, check_active=None) -> dict[str, Any]:
     import numpy as np
     from .native import enabled
     if snapshot.get("numerical_policy") not in (None, SAMPLING_POLICY, EXACT_POLICY):
@@ -293,10 +293,15 @@ def calculate(snapshot: dict[str, Any], request: dict[str, Any], *, cache: Predi
             prefix = {**plan_value, "segments": plan_value["segments"][:index]}
             prefix_key = hashlib.sha256(json.dumps({"snapshot": base_identity,
                 "numerical_policy": sampling_policy, "backend": "native" if native_backend else "python",
-                "plan": prefix, "effective": start, "boundary": local_start,
+                "plan": prefix, "effective": start,
                 "required_body_ids": request.get("required_body_ids", []),
                 "replace": bool(request.get("replace_active"))}, sort_keys=True).encode()).hexdigest()
-            cached = cache.prefixes.get(prefix_key)
+            # The selected node has not fired at a strictly earlier checkpoint.
+            candidates = [key for key in cache.prefixes if isinstance(key, tuple)
+                          and key[0] == prefix_key and key[1] < local_start]
+            if candidates:
+                restored_key = max(candidates, key=lambda key: key[1])
+                cached = cache.prefixes[restored_key]
     cache_hit = cached is not None
     from .reuse import physical_key, BranchBuilder
     branch_key = None
@@ -329,7 +334,7 @@ def calculate(snapshot: dict[str, Any], request: dict[str, Any], *, cache: Predi
             flight.replacements[plan.body_id] = (boundary, plan)
         else:
             flight.executions[plan.body_id].plan = plan
-        cache.prefixes.move_to_end(prefix_key)
+        cache.prefixes.move_to_end(restored_key)
     else:
         if flight is None:
             flight, table = restore(snapshot, cache, timings)
@@ -382,6 +387,8 @@ def calculate(snapshot: dict[str, Any], request: dict[str, Any], *, cache: Predi
         published = 0
 
         def advance(t: float) -> None:
+            if check_active:
+                check_active()
             integration = time.perf_counter()
             flight.advance(t)
             timings["integration"] += (time.perf_counter()-integration)*1000
@@ -464,11 +471,11 @@ def calculate(snapshot: dict[str, Any], request: dict[str, Any], *, cache: Predi
                 advance(min(boundary, float(flight.sim.t)+30.0))
                 if time.perf_counter()-began >= budget_s:
                     if prefix_key is not None and cache is not None:
-                        cache.put_prefix(prefix_key, flight, snapshot)
+                        cache.put_prefix((prefix_key, float(flight.sim.t)), flight, snapshot)
                     sample(float(flight.sim.t))
                     return packet(False)
             if prefix_key is not None and cache is not None:
-                cache.put_prefix(prefix_key, flight, snapshot)
+                cache.put_prefix((prefix_key, float(flight.sim.t)), flight, snapshot)
             times.clear()
             sample_kinds.clear()
         output_times = [local_start+(end-local_start)*i/(samples-1) for i in range(samples)]
@@ -522,6 +529,8 @@ def calculate(snapshot: dict[str, Any], request: dict[str, Any], *, cache: Predi
             window = 30.0 if interactive else 300.0
             window_end = min(end, float(flight.sim.t)+window)
             while float(flight.sim.t) < end:
+                if check_active:
+                    check_active()
                 integration = time.perf_counter()
                 before = float(flight.sim.t)
                 event = flight.advance_to_boundary(window_end, event_body_ids=body_ids)
@@ -561,6 +570,8 @@ def calculate(snapshot: dict[str, Any], request: dict[str, Any], *, cache: Predi
 
         i = 0
         while i < len(output_times):
+            if check_active:
+                check_active()
             t = output_times[i]
             batched = False
             if sampler is not None and not interactive and t > float(flight.sim.t):
@@ -613,7 +624,8 @@ def calculate(snapshot: dict[str, Any], request: dict[str, Any], *, cache: Predi
             table.close()
 
 
-def _child(connection: Any, snapshot: FrozenSnapshot | None = None, request: dict[str, Any] | None = None) -> None:
+def _child(connection: Any, snapshot: FrozenSnapshot | None = None, request: dict[str, Any] | None = None,
+           generation=None) -> None:
     cache = PredictionCache()
     persistent = snapshot is None
     try:
@@ -631,15 +643,24 @@ def _child(connection: Any, snapshot: FrozenSnapshot | None = None, request: dic
             # The persistent mailbox drains continuously, so a stalled frame is
             # a failure. A disposable job is read only when its owner polls.
             deadline = 2.0 if persistent else float(request.get("_send_timeout", 30))
+            def check_active():
+                if generation is not None and generation.value != request["_generation"]:
+                    raise InterruptedError("Prediction superseded")
+
             def deliver(frame: dict) -> int:
+                check_active()
+                if generation is not None:
+                    frame["_generation"] = request["_generation"]
                 return send_frame(connection, frame, timeout=deadline)
             try:
+                check_active()
                 def progress(value: dict) -> None:
                     chunks.emit(value, key)
                 chunks = ChunkWriter(request.get("_job_id"), request.get("_generation"), deliver)
                 incremental = persistent and future_format is None
                 value = calculate(snapshot.restore(), request, cache=cache, array_output=True,
-                                  on_progress=progress if incremental else None, incremental=incremental)
+                                  on_progress=progress if incremental else None, incremental=incremental,
+                                  check_active=check_active if generation is not None else None)
                 if future_format is not None:
                     from cde2.runtime.future_wire import packet_from_prediction
                     value = packet_from_prediction(value, **future_format)
@@ -647,6 +668,8 @@ def _child(connection: Any, snapshot: FrozenSnapshot | None = None, request: dic
                     chunks.emit(value, key, terminal=True)
                 else:
                     deliver({"ok": True, "progress": False, key: value})
+            except InterruptedError:
+                pass
             except DeliveryLost:
                 # Never append a frame after a partial one; the owner reports
                 # the closed pipe as a crash and replaces this process.
@@ -654,6 +677,8 @@ def _child(connection: Any, snapshot: FrozenSnapshot | None = None, request: dic
             except Exception as exc:
                 try:
                     deliver({"ok": False, "code": getattr(exc, "code", "prediction_failed"), "error": str(exc)})
+                except InterruptedError:
+                    pass
                 except DeliveryLost:
                     return
             if not persistent:
@@ -684,12 +709,14 @@ def _reap(process: Any, connection: Any) -> None:
 class _ResultMailbox:
     """Decode pipe frames off the flight loop, retaining latest progress + final."""
 
-    def __init__(self, connection: Any) -> None:
+    def __init__(self, connection: Any, activity=None) -> None:
         self.connection = connection
+        self.activity = activity
         self.messages: deque[dict] = deque()
         self.lock = threading.Lock()
         self.error: str | None = None
         self.assembler: ChunkReader | None = None
+        self.generation = None
         self.pending_bytes = 0
         self.reader = threading.Thread(target=self._receive, name="cde2-prediction-results", daemon=True)
         self.reader.start()
@@ -700,6 +727,8 @@ class _ResultMailbox:
                 payload = self.connection.recv_bytes(MAX_BYTES)
                 result = pickle.loads(payload)
                 with self.lock:
+                    if "_generation" in result and result.pop("_generation") != self.generation:
+                        continue
                     if result.get("schema") == CHUNK_SCHEMA:
                         if self.assembler is None:
                             raise ValueError("Prediction generation was not admitted")
@@ -715,6 +744,8 @@ class _ResultMailbox:
                             raise ValueError("Prediction mailbox exceeds budget")
                         # Deltas are ordered and never latest-only coalesced.
                         self.messages.append(result)
+                        if self.activity is not None:
+                            self.activity.set()
                         continue
                     if result.get("progress"):
                         if self.messages and self.messages[-1].get("progress"):
@@ -726,8 +757,12 @@ class _ResultMailbox:
                         # start until the owner consumes this terminal message.
                         # Therefore at most one progress and one final coexist.
                         self.messages.append(result)
+                    if self.activity is not None:
+                        self.activity.set()
         except (EOFError, OSError, ValueError, KeyError, TypeError, pickle.UnpicklingError) as exc:
             self.error = str(exc) or "Prediction process exited unexpectedly"
+            if self.activity is not None:
+                self.activity.set()
 
     def pop(self) -> dict | None:
         if not self.lock.acquire(blocking=False):
@@ -742,18 +777,53 @@ class _ResultMailbox:
 
 
 class PredictionWorker:
-    def __init__(self, *, name: str = "cde2-prediction", retain_blocks: bool = False) -> None:
+    def __init__(self, *, name: str = "cde2-prediction", retain_blocks: bool = False, activity=None) -> None:
         context = mp.get_context("spawn")
         self.connection, writer = context.Pipe()
-        self.process = context.Process(target=_child, args=(writer,), name=name, daemon=True)
+        # One parent writer and one child reader on the supported 64-bit runtime.
+        # A terminated child must never leave a semaphore locked.
+        self.current = context.RawValue("Q", 0)
+        self.process = context.Process(target=_child, args=(writer, None, None, self.current), name=name, daemon=True)
         self.process.start()
         writer.close()
         self.closed = False
         self.active: PredictionJob | None = None
         self.reaper: threading.Thread | None = None
-        self.mailbox = _ResultMailbox(self.connection)
+        self.mailbox = _ResultMailbox(self.connection, activity)
         self.generation = 0
         self.retain_blocks = retain_blocks
+        self.condition = threading.Condition()
+        self.queued = None
+        self.writer = threading.Thread(target=self._send_jobs, name="cde2-prediction-submit", daemon=True)
+        self.writer.start()
+
+    def _send_jobs(self):
+        while True:
+            with self.condition:
+                self.condition.wait_for(lambda: self.closed or self.queued is not None)
+                if self.closed:
+                    return
+                job, request, payload = self.queued
+                self.queued = None
+            try:
+                self.connection.send_bytes(request)
+                self.connection.send_bytes(payload)
+            except (OSError, ValueError) as exc:
+                job.send_error = str(exc)
+            finally:
+                del job, request, payload
+
+    def cancel(self, job):
+        if self.active is not job:
+            return
+        self.active = None
+        self.current.value = 0
+        with self.condition:
+            self.queued = None
+        with self.mailbox.lock:
+            self.mailbox.generation = self.mailbox.assembler = None
+            self.mailbox.messages.clear()
+            self.mailbox.pending_bytes = 0
 
     def submit(self, snapshot: dict | FrozenSnapshot, request: dict, timeout: float = 30) -> PredictionJob:
         if self.closed or self.active is not None:
@@ -762,9 +832,11 @@ class PredictionWorker:
         if len(frozen.payload) > MAX_BYTES:
             raise ValueError("Prediction snapshot exceeds byte budget")
         self.generation += 1
+        self.current.value = self.generation
         request = {**request, "snapshot_id": frozen.identity, "_job_id": uuid.uuid4().hex,
                    "_generation": self.generation}
         with self.mailbox.lock:
+            self.mailbox.generation = self.generation
             self.mailbox.assembler = ChunkReader(request["_job_id"], self.generation, retain_blocks=self.retain_blocks)
         # Freeze both frames before returning: the caller may mutate its request
         # immediately while the pipe writer waits for the worker to import.
@@ -778,18 +850,17 @@ class PredictionWorker:
         self.active = job
         # A large binary snapshot can exceed the OS pipe buffer while a newly
         # spawned worker imports modules. Keep that write off the flight loop.
-        def send() -> None:
-            try:
-                self.connection.send_bytes(request_bytes)
-                self.connection.send_bytes(frozen.payload)
-            except (OSError, ValueError) as exc:
-                job.send_error = str(exc)
-        threading.Thread(target=send, name="cde2-prediction-submit", daemon=True).start()
+        with self.condition:
+            self.queued = (job, request_bytes, frozen.payload)
+            self.condition.notify()
         return job
 
     def close(self, *, wait: bool = False) -> None:
         if not self.closed:
-            self.closed = True
+            with self.condition:
+                self.closed = True
+                self.queued = None
+                self.condition.notify()
             if self.process.is_alive():
                 self.process.terminate()
             self.reaper = threading.Thread(target=_reap, args=(self.process, self.connection), name="cde2-prediction-reaper", daemon=True)
@@ -841,11 +912,14 @@ class PredictionJob:
         elif not self.process.is_alive():
             result = {"ok": False, "code": "prediction_crashed", "error": f"Prediction process exited ({self.process.exitcode})"}
         if result is not None and not result.get("progress"):
-            if self.worker is not None and result.get("code") not in {"prediction_crashed", "prediction_timeout"}:
-                self.closed = True
-                self.worker.active = None
-            else:
+            if self.worker is None:
                 self.close()
+            else:
+                self.closed = True
+                if result.get("code") in {"prediction_crashed", "prediction_timeout"}:
+                    self.worker.close()
+                else:
+                    self.worker.active = None
         return result
 
     def close(self) -> None:
@@ -853,7 +927,7 @@ class PredictionJob:
             return
         self.closed = True
         if self.worker is not None:
-            self.worker.close()
+            self.worker.cancel(self)
         else:
             if self.process.is_alive():
                 self.process.terminate()

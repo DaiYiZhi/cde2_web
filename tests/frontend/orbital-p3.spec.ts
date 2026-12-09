@@ -26,11 +26,15 @@ test("live event sides survive history compaction and split rendered geometry", 
         bodies: [{ idx: 0, id: "ship", x: t, y: 0, z: 0 }],
         ...(t === 1 ? { trajectory_events: [{ time_s: 1, kind: "exact-event", continuous: false,
           left: { ship: [[1, 0, 0], [1, 0, 0]] }, right: { ship: [[1, 0, 0], [2, 0, 0]] } }] } : {}) });
+      // Both real streamers publish the destination before acknowledging the seek.
+      send({ type: "state", t: 80, trajectory_break: true, bodies: [{ idx: 0, id: "ship", x: 80, y: 0, z: 0 }] });
+      send({ type: "runtime_seek", ok: true, previous_time: 2, target_time: 80 });
+      send({ type: "state", t: 81, bodies: [{ idx: 0, id: "ship", x: 81, y: 0, z: 0 }] });
       worker.postMessage({ type: "compact_history" });
       worker.postMessage({ type: "export_state" });
     });
   });
-  expect(result).toEqual({ parts: 2, sides: ["left", "right"], authority: 3 });
+  expect(result).toEqual({ parts: 3, sides: ["left", "right"], authority: 81 });
 });
 
 test("sealed chunks reuse projections, split exact events and retain public copy isolation", async ({ page }, testInfo) => {

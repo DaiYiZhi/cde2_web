@@ -19,8 +19,9 @@ from typing import Any, Sequence
 
 from cde2.maneuvers.state_stream import ManeuverStateStream
 from cde2.maneuvers.service import ManeuverService
-from cde2.maneuvers.future import ManeuverFuture
+from cde2.maneuvers.future import ManeuverFuture, refresh_future_worker
 from cde2.streams.native_maneuvers import attach_rail_flight, rail_snapshot
+from cde2.streams.rail_contacts import RailFlightContacts
 from cde2.streams.rail_gravity import (
     G_BY_DISTANCE_UNIT, RailForces, source_gravity_constant, gravity_sources, dynamic_acceleration,
 )
@@ -41,9 +42,10 @@ from cde2.runtime.timing import (
 )
 from cde2.runtime.time_basis import time_basis_from_metadata
 from cde2.runtime.delivery import TCPSink
-from cde2.runtime.trajectory import TrajectorySchedule, publish_trajectory, display_metadata
+from cde2.runtime.trajectory import TrajectorySchedule, publish_trajectory, sample_header, endpoint_thrust
 from cde2.runtime.paths import runtime_paths
-from cde2.streams.visual import normalize_visual, visual_result
+from cde2.streams.visual import normalize_visual, visual_result, stream_visual
+from cde2.streams.identity import normalize_id as _normalize_id, sanitize_body_id as _sanitize_body_id
 
 
 PATHS = runtime_paths()
@@ -210,22 +212,6 @@ def _body_tag_optional_float(body: dict[str, Any], key: str) -> float | None:
         except (TypeError, ValueError):
             pass
     return None
-
-
-def _normalize_id(value: Any) -> str:
-    return str(value or "").strip().lower()
-
-
-def _sanitize_body_id(value: Any, fallback: str) -> str:
-    raw = str(value or "").strip() or fallback
-    cleaned = []
-    for char in raw:
-        if char.isalnum() or char in ("_", "-", "."):
-            cleaned.append(char)
-        elif char.isspace():
-            cleaned.append("_")
-    body_id = "".join(cleaned).strip("._-")
-    return body_id or fallback
 
 
 def _unique_dynamic_body_id(table: RailTable, dynamic_bodies: list[dict[str, Any]], requested: str, fallback: str) -> str:
@@ -543,7 +529,7 @@ def snapshot_packet(
                 "angular_velocity": [0.0, 0.0, 0.0],
                 "mass": float(meta.get("mass_kg", 0.0)),
                 "radius": radius,
-                "visual": normalize_visual(meta.get("visual"), radius),
+                "visual": stream_visual(args, i, meta.get("visual"), radius),
                 "display_name": meta.get("display_name"),
                 "tags": tags,
             }
@@ -565,8 +551,8 @@ def snapshot_packet(
                 "angular_velocity": [0.0, 0.0, 0.0],
                 "mass": 0.0,
                 "radius": float(body.get("radius", args.default_radius)) * args.radius_scale,
-                "visual": normalize_visual(
-                    body.get("visual"),
+                "visual": stream_visual(
+                    args, body["source_index"], body.get("visual"),
                     float(body.get("radius", args.default_radius)) * args.radius_scale,
                 ),
                 "display_name": body.get("display_name"),
@@ -574,6 +560,7 @@ def snapshot_packet(
             }
         )
     return {"type": "snapshot", "schema": SCHEMA, "time": t, "bodies": bodies,
+            **endpoint_thrust(getattr(args, "_maneuver_flight", None), t, args.position_scale),
             "authoritative_time_s": t, "sampling_kind": "exact-output-stops",
             "metadata_revision": getattr(args, "_metadata_revision", 0)}
 
@@ -984,6 +971,7 @@ class FutureTrailWorker:
     def __init__(self, rail_path: str) -> None:
         self._native = ManeuverFuture()
         self._rail_path = rail_path
+        self._table = None
         self._executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="future-rails")
         self._pending: Future[dict[str, Any] | bytes | None] | None = None
 
@@ -994,13 +982,26 @@ class FutureTrailWorker:
         if self._pending is not None and not self._pending.done():
             return False
         self._pending = self._executor.submit(
-            future_trails_packet_from_path,
-            self._rail_path,
+            self._predict,
             t,
             args,
             clone_dynamic_bodies(dynamic_bodies),
         )
         return True
+
+    def _predict(self, t, args, bodies):
+        path = Path(self._rail_path)
+        if self._table is None or self._table.file_stat != RailTable._stat_key(path.stat()):
+            self._close_table()
+            self._table = RailTable(path)
+        if should_write_binary_future(getattr(args, "mode", "stdout"), getattr(args, "future_wire_format", "auto")):
+            return future_trails_binary_packet(self._table, t, args, bodies)
+        return future_trails_packet(self._table, t, args, bodies)
+
+    def _close_table(self):
+        if self._table is not None:
+            self._table.close()
+            self._table = None
 
     def pop_ready(self, wait: bool = False) -> dict[str, Any] | bytes | None:
         if self._native.job is not None:
@@ -1018,9 +1019,18 @@ class FutureTrailWorker:
             self._pending = None
 
     def close(self, wait: bool = False) -> None:
+        if self._pending is not None:
+            self._pending.cancel()
         self._native.close()
-        self._executor.shutdown(wait=wait, cancel_futures=True)
+        self._executor.submit(self._close_table)
+        self._executor.shutdown(wait=wait)
         self._pending = None
+
+    def invalidate(self):
+        self._native.invalidate()
+        if self._pending is not None:
+            self._pending.cancel()
+            self._pending = None
 
 
 def _float_setting(value: Any, fallback: float) -> float:
@@ -1320,8 +1330,9 @@ def run(args: argparse.Namespace) -> None:
                                            snapshot=lambda: rail_snapshot(args, table, dynamic_bodies))
         args._maneuver_service = maneuver_service
         dynamic_runtime = RailDrivenReboundRuntime(table, args, dynamic_bodies, 0.0) if dynamic_backend(args) == "rebound" else None
-        with make_sink(args) as sink:
+        with make_sink(args) as sink, RailFlightContacts(table) as contacts:
             status_stream = ManeuverStateStream(maneuver_service, sink)
+            maneuver_service.activity = timing.activity
             def authority_snapshot():
                 flight = args._maneuver_flight
                 at = float(flight.sim.t) if flight is not None else t
@@ -1332,6 +1343,7 @@ def run(args: argparse.Namespace) -> None:
                 return snapshot_packet(table, table.sample(at), at, args, bodies)
 
             if isinstance(sink, TCPSink):
+                sink.activity = timing.activity
                 sink.set_baseline(lambda: [
                     {**create_packet(table, args, dynamic_bodies), **maneuver_service.capabilities()},
                     authority_snapshot(),
@@ -1367,6 +1379,7 @@ def run(args: argparse.Namespace) -> None:
                     return packet, None
                 if seek is None:
                     return None, None
+                contacts.topology(dynamic_bodies, t, table.sample(t))
                 target_states = table.sample(seek.target_time)
                 dynamic_runtime = advance_dynamic_bodies(
                     table,
@@ -1378,6 +1391,7 @@ def run(args: argparse.Namespace) -> None:
                 )
                 maneuver_service.invalidate()
                 last_dynamic_t = seek.target_time
+                contacts.reset(seek.target_time, target_states, dynamic_bodies)
                 timing_snapshot = timing.set_paused(True) if seek.pause_after else timing.snapshot()
                 packet = runtime_seek_packet(
                     ok=True,
@@ -1386,7 +1400,8 @@ def run(args: argparse.Namespace) -> None:
                     delta_seconds=seek.delta_seconds,
                     paused=timing_snapshot.paused,
                 )
-                sink.write(snapshot_packet(table, target_states, seek.target_time, args, dynamic_bodies))
+                sink.write({**snapshot_packet(table, target_states, seek.target_time, args, dynamic_bodies),
+                            "trajectory_break": seek.previous_time != seek.target_time})
                 sink.write(packet)
                 status_stream.baseline_after_cut()
                 pacer.reset(seek.target_time, timing_snapshot)
@@ -1418,6 +1433,8 @@ def run(args: argparse.Namespace) -> None:
                             response = seek_packet
                             if command_seek_target is not None:
                                 seek_target = command_seek_target
+                                t = seek_target
+                                states = table.sample(t)
                         elif apply_future_settings(args, command):
                             settings_changed = True
                         elif apply_add_body_command(table, args, command, t, states, dynamic_bodies):
@@ -1435,10 +1452,13 @@ def run(args: argparse.Namespace) -> None:
                         if response is None:
                             response = runtime_seek_packet(ok=False, error="unsupported runtime command")
                         responder.respond(response)
+                if topology_changed:
+                    contacts.topology(dynamic_bodies, t, states)
                 return settings_changed, topology_changed, maneuver_changed, timing_changed, seek_target
 
             apply_timing_status(timing_snapshot.packet(ok=True))
             status_stream.write_topology(create_packet(table, args, dynamic_bodies))
+            contacts.topology(dynamic_bodies, 0.0, table.sample(0.0))
             future_worker = FutureTrailWorker(args.input) if args.future_horizon > 0.0 else None
             next_future_t = 0.0
             last_dynamic_t = 0.0
@@ -1450,15 +1470,15 @@ def run(args: argparse.Namespace) -> None:
             def refresh_future_after_seek(t: float) -> None:
                 nonlocal future_worker, next_future_t, trajectory_schedule
                 trajectory_schedule = TrajectorySchedule(t)
-                if future_worker is not None:
-                    future_worker.close()
-                future_worker = FutureTrailWorker(args.input) if args.future_horizon > 0.0 else None
+                future_worker = refresh_future_worker(future_worker, args.future_horizon, FutureTrailWorker, args.input)
                 if future_worker is not None:
                     if request_future_if_idle(future_worker, t, args, dynamic_bodies):
                         next_future_t = t + effective_future_every(args, dt_out)
                 else:
                     next_future_t = float("inf")
 
+            sampler = None
+            sampler_revision = None
             try:
                 t = 0.0
                 while t <= t_end + 1.0e-12:
@@ -1468,27 +1488,51 @@ def run(args: argparse.Namespace) -> None:
                                      and flight.native is not None and dynamic_runtime is not None)
                     if dense_display:
                         from cde2.maneuvers.native import NativeSampler
-                        sampler = NativeSampler(flight, [str(body["body_id"]) for body in dynamic_bodies])
-                        sampler.meters = 1.0
+                        if sampler is None or sampler.flight is not flight or sampler_revision != args._metadata_revision:
+                            sampler = NativeSampler(flight, [str(body["body_id"]) for body in dynamic_bodies])
+                            sampler.meters = 1.0
+                            sampler_revision = args._metadata_revision
 
                         def emit(sample_t, rows, authority, *, sample_kind, step_hash, event=None):
-                            sampled = [{**body, "state": tuple(row), "t0": sample_t}
-                                       for body, row in zip(dynamic_bodies, rows)]
-                            packet = snapshot_packet(table, table.sample(sample_t), sample_t, args, sampled)
-                            packet.update(authoritative_time_s=authority)
-                            packet.update(display_metadata(maneuver_service, sample_kind, step_hash, event,
-                                args.position_scale/flight.units.meters_per_unit))
+                            import numpy as np
+                            header = sample_header(maneuver_service, sampler, rows, sample_t, authority,
+                                                   sample_kind, step_hash, event, args.position_scale)
+                            rail_rows = table.sample(sample_t)
                             if args.realtime:
                                 pacer.wait(sample_t, timing)
+                            if getattr(sink, "kinematics", False) and event is None:
+                                visible = np.concatenate((np.asarray(rail_rows).reshape(-1, 6), rows))
+                                sink.write_kinematics(visible, args.position_scale, args._metadata_revision, header)
+                                return
+                            sampled = [{**body, "state": tuple(row), "t0": sample_t}
+                                       for body, row in zip(dynamic_bodies, rows)]
+                            packet = snapshot_packet(table, rail_rows, sample_t, args, sampled)
+                            packet.update(header, type="snapshot", time=sample_t)
                             sink.write(packet)
 
-                        publish_trajectory(flight, t, trajectory_schedule, sampler, emit,
+                        reached = publish_trajectory(flight, t, trajectory_schedule, sampler, emit, single_window=args.realtime,
+                            on_window=contacts.accepted_window if dynamic_bodies and contacts.process is not None else None,
                             event_body_ids=[body.get("body_id", f"rail_{i}") for i, body in enumerate(table.bodies)])
+                        if reached != t:
+                            t = reached
+                            states = table.sample(t)
                         dynamic_runtime.write_back(dynamic_bodies, t)
                     else:
                         dynamic_runtime = advance_dynamic_bodies(table, args, dynamic_bodies, last_dynamic_t, t, dynamic_runtime)
+                    contacts.endpoint(t, states, dynamic_bodies)
+                    last_dynamic_t = t
                     if not dense_display or t == 0:
-                        sink.write(snapshot_packet(table, states, t, args, dynamic_bodies))
+                        if getattr(sink, "kinematics", False):
+                            rows = states
+                            if dynamic_bodies:
+                                import numpy as np
+                                rows = np.concatenate((np.asarray(states).reshape(-1, 6),
+                                                       [dynamic_state_at(body, t) for body in dynamic_bodies]))
+                            sink.write_kinematics(rows, args.position_scale, args._metadata_revision,
+                                {"type": "state", "t": t, "authoritative_time_s": t, "sampling_kind": "exact-output-stops",
+                                 **endpoint_thrust(flight, t, args.position_scale)})
+                        else:
+                            sink.write(snapshot_packet(table, states, t, args, dynamic_bodies))
                     status_stream.publish()
                     maneuver_changed = False
                     timing_changed = drain_control_statuses()
@@ -1506,16 +1550,12 @@ def run(args: argparse.Namespace) -> None:
                         dynamic_runtime = advance_dynamic_bodies(table, args, dynamic_bodies, t, t, dynamic_runtime)
                         status_stream.write_topology(create_packet(table, args, dynamic_bodies))
                         sink.write(snapshot_packet(table, states, t, args, dynamic_bodies))
-                        if future_worker is not None:
-                            future_worker.close()
-                        future_worker = FutureTrailWorker(args.input) if args.future_horizon > 0.0 else None
+                        future_worker = refresh_future_worker(future_worker, args.future_horizon, FutureTrailWorker, args.input)
                         if args.future_horizon > 0.0:
                             if request_future_if_idle(future_worker, t, args, dynamic_bodies):
                                 next_future_t = t + effective_future_every(args, dt_out)
                     if settings_changed:
-                        if future_worker is not None:
-                            future_worker.close()
-                        future_worker = FutureTrailWorker(args.input) if args.future_horizon > 0.0 else None
+                        future_worker = refresh_future_worker(future_worker, args.future_horizon, FutureTrailWorker, args.input)
                         if future_worker is not None:
                             if request_future_if_idle(future_worker, t, args, dynamic_bodies):
                                 next_future_t = t + effective_future_every(args, dt_out)
@@ -1539,10 +1579,10 @@ def run(args: argparse.Namespace) -> None:
                         if lag_warning_count < 5 and lag > 1:
                             print(f"[rails_to_jolt] realtime lag {lag:.2f}s", file=sys.stderr)
                             lag_warning_count += 1
-                    last_dynamic_t = t
                     if t >= t_end:
                         break
                     while True:
+                        timing.activity.clear()
                         timing_changed = drain_control_statuses()
                         settings_changed, topology_changed, command_maneuver_changed, command_timing_changed, seek_target = process_commands(t, states)
                         if timing_changed or command_timing_changed:
@@ -1553,9 +1593,7 @@ def run(args: argparse.Namespace) -> None:
                             refresh_future_after_seek(t)
                             continue
                         if settings_changed:
-                            if future_worker is not None:
-                                future_worker.close()
-                            future_worker = FutureTrailWorker(args.input) if args.future_horizon > 0.0 else None
+                            future_worker = refresh_future_worker(future_worker, args.future_horizon, FutureTrailWorker, args.input)
                             if future_worker is not None:
                                 if request_future_if_idle(future_worker, t, args, dynamic_bodies):
                                     next_future_t = t + effective_future_every(args, dt_out)
@@ -1569,8 +1607,10 @@ def run(args: argparse.Namespace) -> None:
                         timing_snapshot = timing.snapshot()
                         if not timing_snapshot.paused or t >= t_end:
                             break
+                        if future_worker is not None and (ready := future_worker.pop_ready()) is not None:
+                            sink.write_future(ready, args)
                         pacer.reset(t, timing_snapshot)
-                        time.sleep(0.05)
+                        maneuver_service.wait_paused()
                     if t >= t_end:
                         break
                     current_timing = timing.snapshot()

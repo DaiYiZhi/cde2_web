@@ -248,6 +248,22 @@ function Invoke-Cde2InstalledDoctor {
     Write-Host "[doctor] installed runtime is ready" -ForegroundColor Green
 }
 
+function Open-Cde2Dashboard {
+    param(
+        [Parameter(Mandatory = $true)][string]$Url,
+        [Parameter(Mandatory = $true)][string]$DiagnosticPath
+    )
+    try {
+        Start-Process -FilePath $Url -Verb Open -ErrorAction Stop
+    }
+    catch {
+        $message = "[start] The demo is running. Open $Url in your browser. Windows could not open the default browser: $($_.Exception.Message)"
+        Write-Warning $message
+        try { [IO.File]::WriteAllText($DiagnosticPath, $message) }
+        catch { Write-Warning "[start] Could not write the browser diagnostic to $DiagnosticPath." }
+    }
+}
+
 function Invoke-Cde2InstalledStart {
     New-Item -ItemType Directory -Force -Path $DataRoot, $TempRoot, $EphemerisRoot, (Join-Path $EphemerisRoot "kernels") | Out-Null
     $process = $null
@@ -276,11 +292,15 @@ function Invoke-Cde2InstalledStart {
                 $ready = $true
                 $operatorMatch = [Regex]::Match($stdout, 'http://127\.0\.0\.1:8787/#token=[A-Za-z0-9_-]+')
                 $operatorUrl = if ($operatorMatch.Success) { $operatorMatch.Value } else { "http://127.0.0.1:8787" }
-                Write-Host "[start] Dashboard: http://127.0.0.1:8788" -ForegroundColor Green
+                $dashboardUrl = "http://127.0.0.1:8788"
+                Write-Host "[start] Dashboard: $dashboardUrl" -ForegroundColor Green
                 Write-Host "[start] Operator:  $operatorUrl" -ForegroundColor Green
                 Write-Host "[start] Runtime:   $runtimeDigest"
                 Write-Host "[start] Jolt events remain in Jolt/Operator logs; they are not forwarded to the Dashboard yet."
-                if (-not $NoBrowser) { Start-Process "http://127.0.0.1:8788" }
+                if (-not $NoBrowser) {
+                    $browserLog = Join-Path $logRoot "$runtimeDigest-$runId.browser.log"
+                    Open-Cde2Dashboard -Url $dashboardUrl -DiagnosticPath $browserLog
+                }
                 Write-Host "[start] Press Ctrl+C to stop components owned by this run."
             }
             $process.Refresh()

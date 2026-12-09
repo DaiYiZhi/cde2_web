@@ -35,6 +35,7 @@ class ManeuverService:
         self.result_bytes = 0
         self.pending: tuple[PredictionJob, dict, int] | None = None
         self.worker: PredictionWorker | None = None
+        self.activity = None
         self.waiting_preview: tuple[FrozenSnapshot, dict, dict, int] | None = None
         self.waiting_reference: tuple[FrozenSnapshot, dict, dict, int] | None = None
         self.store = PlanStore(runtime_paths().data_root)
@@ -312,7 +313,7 @@ class ManeuverService:
                 self.worker.mailbox.error is not None or not self.worker.process.is_alive()):
             self.worker.close()
         if self.worker is None or self.worker.closed:
-            self.worker = PredictionWorker(retain_blocks=True)
+            self.worker = PredictionWorker(retain_blocks=True, activity=self.activity)
         job = self.worker.submit(snapshot, request)
         job.request = request
         job.wire_count = job.wire_sequence = 0
@@ -368,6 +369,11 @@ class ManeuverService:
         packet = self._packet(command, ok=False, code=code, error=error)
         self._remember(command, packet)
         return packet
+
+    def wait_paused(self):
+        if self.delivery or self.outbox or (self.worker and self.worker.mailbox.messages):
+            return
+        self.activity.wait(.25)
 
     def poll(self) -> list[dict]:
         result, self.outbox = self.outbox, []

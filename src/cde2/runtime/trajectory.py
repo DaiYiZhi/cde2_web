@@ -21,7 +21,7 @@ class TrajectorySchedule:
         if self.window_scale != timing.time_scale:
             self.window_scale = timing.time_scale
             self.window_end = float(current)
-        span = min(30.0, .05*timing.time_scale) if realtime else 300.0
+        span = .05 * timing.time_scale if realtime else 300.0
         if self.window_end <= current:
             self.window_end = max(math.nextafter(current, math.inf), self.window_end+span)
         return min(end, self.window_end)
@@ -55,7 +55,8 @@ class TrajectorySchedule:
         return True
 
 
-def publish_trajectory(flight, target, schedule, sampler, emit, *, event_body_ids=(), on_window=None):
+def publish_trajectory(flight, target, schedule, sampler, emit, *, event_body_ids=(), on_window=None,
+                       single_window=False):
     """Consume each bounded sealed window before allowing its cache replacement."""
     while float(flight.sim.t) < target:
         event = flight.advance_to_boundary(target, event_body_ids=(*sampler.body_ids, *event_body_ids))
@@ -72,6 +73,9 @@ def publish_trajectory(flight, target, schedule, sampler, emit, *, event_body_id
         if event is not None:
             rows = sampler.sample_trajectory([reached])[0]
             emit(reached, rows, reached, sample_kind=2, step_hash=identity, event=event)
+        if single_window:
+            break
+    return float(flight.sim.t)
 
 
 def display_metadata(service, sample_kind, step_hash, event, factor):
@@ -83,3 +87,31 @@ def display_metadata(service, sample_kind, step_hash, event, factor):
             body: [[value*factor for value in vector] for vector in state]
             for body, state in event[side].items()} for side in ("left", "right")}}]
     return result
+
+
+def endpoint_thrust(flight, t, position_scale):
+    if flight is None:
+        return {"thrust_acceleration": {}}
+    if t != float(flight.sim.t):
+        return {}
+    return {"thrust_acceleration": flight.thrust_accelerations(
+        t, lambda body: flight.state(body, t), position_scale / flight.units.meters_per_unit)}
+
+
+def sample_header(service, sampler, rows, t, reached, sample_kind, step_hash, event, position_scale):
+    flight = sampler.flight
+    meters = flight.units.meters_per_unit
+    factor = position_scale / meters
+
+    def state_at(body):
+        if event is not None:
+            return flight.state(body, t)
+        index = flight.body_indices.get(body)
+        if index is None:
+            return flight.state(body, t)
+        row = rows[index] * meters
+        return row[:3], row[3:]
+
+    return {"type": "state", "t": t, "authoritative_time_s": reached,
+            "thrust_acceleration": flight.thrust_accelerations(t, state_at, factor),
+            **display_metadata(service, sample_kind, step_hash, event, factor)}

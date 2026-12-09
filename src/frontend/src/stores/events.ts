@@ -48,7 +48,6 @@ export const useEventsStore = defineStore("events", () => {
       id: nextId++,
       type: packet.type,
       ok: packet.ok,
-      raw: packet,
       ...description,
     };
     events.value.push(event);

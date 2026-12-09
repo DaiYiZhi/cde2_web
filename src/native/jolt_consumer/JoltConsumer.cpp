@@ -66,6 +66,7 @@ using socklen_t = int;
 #include <thread>
 #include <utility>
 #include <vector>
+#include "rail_contact_sweep.h"
 #include "rail_metadata.h"
 
 JPH_SUPPRESS_WARNINGS
@@ -99,13 +100,8 @@ struct ParticleStateF64
 static_assert(sizeof(ParticleStateF64) == 52);
 static_assert(sizeof(Real) == sizeof(double), "Orbital positions require a double-precision Jolt build");
 
-struct RailState
-{
-    double x, y, z;
-    double vx, vy, vz;
-};
-static_assert(sizeof(RailState) == 48, "RailState must be 48 bytes");
 #pragma pack(pop)
+using cde2_rail::RailState;
 
 namespace Layers
 {
@@ -187,18 +183,6 @@ using SourceIndexPair = pair<uint64_t, uint64_t>;
 class CollisionEventListener final : public ContactListener
 {
 public:
-    explicit CollisionEventListener(const vector<double> *rail_radii) : mRailRadii(rail_radii) {}
-
-    ValidateResult OnContactValidate(const Body &a, const Body &b, RVec3Arg,
-                                     const CollideShapeResult &) override
-    {
-        // Rail sphere shapes are rounded outwards for Jolt's float narrow phase.
-        // At a planetary surface even a centimetre of clearance can round to zero.
-        if (mRailRadii && RailPenetration(a, b) < 0)
-            return ValidateResult::RejectAllContactsForThisBodyPair;
-        return ValidateResult::AcceptAllContactsForThisBodyPair;
-    }
-
     void OnContactAdded(
         const Body &inBody1,
         const Body &inBody2,
@@ -206,7 +190,7 @@ public:
         ContactSettings &) override
     {
         const uint64_t a = inBody1.GetUserData(), b = inBody2.GetUserData();
-        const double depth = mRailRadii ? RailPenetration(inBody1, inBody2) : manifold.mPenetrationDepth;
+        const double depth = manifold.mPenetrationDepth;
         // Update joins the Jolt workers before the main thread drains the events.
         lock_guard<mutex> lock(mMutex);
         mPendingBegins.try_emplace(minmax(a, b), depth);
@@ -221,13 +205,6 @@ public:
     }
 
 private:
-    double RailPenetration(const Body &a, const Body &b) const
-    {
-        const double radii = (*mRailRadii)[a.GetUserData()] + (*mRailRadii)[b.GetUserData()];
-        return radii - (a.GetCenterOfMassPosition() - b.GetCenterOfMassPosition()).Length();
-    }
-
-    const vector<double> *mRailRadii;
     mutex mMutex;
     map<SourceIndexPair, double> mPendingBegins;
 };
@@ -311,6 +288,8 @@ struct BodyDesc
     double radius = 1.0;
     double mass = 1.0;
     int planet_target = 0;
+    bool spacecraft = false;
+    bool hermite = true;
 };
 
 static string ToLower(string value)
@@ -334,6 +313,29 @@ static int RailPlanetTarget(string name, double code)
         if (code == center || name == to_string(center) || name == planet) return center;
     }
     return 0;
+}
+
+static bool IsFlightObject(string group)
+{
+    group = ToLower(std::move(group));
+    return group == "ship" || group == "spacecraft" || group == "probe";
+}
+
+static BodyDesc RailBody(const cde2_rail::Json &obj, bool hermite)
+{
+    BodyDesc body;
+    body.id = obj.at("body_id").string();
+    body.display_name = obj.object.count("display_name") ? obj.at("display_name").string() : body.id;
+    body.radius = obj.object.count("radius") ? obj.at("radius").numeric() : 0;
+    if (obj.object.count("mass_kg")) body.mass = obj.at("mass_kg").numeric();
+    if (auto target = obj.object.find("spice_target"); target != obj.object.end())
+        body.planet_target = RailPlanetTarget(target->second.text, target->second.number);
+    const auto tags = obj.object.find("tags");
+    if (obj.object.count("group")) body.spacecraft = IsFlightObject(obj.at("group").string());
+    else if (tags != obj.object.end() && tags->second.object.count("group"))
+        body.spacecraft = IsFlightObject(tags->second.at("group").string());
+    body.hermite = hermite;
+    return body;
 }
 
 static bool ReadAll(SOCKET sock, char *buf, size_t n)
@@ -636,6 +638,12 @@ static vector<string> JsonBodyObjects(const string &json)
 class RailEphemerisProvider
 {
 public:
+    struct KnotSpan
+    {
+        double start, end;
+        const vector<RailState> &left, &right;
+    };
+
     explicit RailEphemerisProvider(const string &path)
     {
         mFile.open(path, ios::binary);
@@ -670,15 +678,8 @@ public:
             cde2_rail::Metadata meta(mHeader);
             mFrameCount=uint32_t(meta.frames);mBodyCount=uint32_t(meta.bodies);
             mSampleDt=meta.dt;mStart=meta.start;mEnd=meta.end;mDuration=mEnd-mStart;
-            for(const auto& obj:meta.json.at("bodies").array) {
-                BodyDesc body;body.id=obj.at("body_id").string();
-                body.display_name=obj.object.count("display_name")?obj.at("display_name").string():body.id;
-                if (obj.object.count("radius")) body.radius = obj.at("radius").numeric();
-                if (obj.object.count("mass_kg")) body.mass = obj.at("mass_kg").numeric();
-                if (auto target = obj.object.find("spice_target"); target != obj.object.end())
-                    body.planet_target = RailPlanetTarget(target->second.text, target->second.number);
-                mBodies.push_back(body);
-            }
+            for (const auto &obj : meta.json.at("bodies").array)
+                mBodies.push_back(RailBody(obj, true));
         } else if (!policy.empty() && policy!="linear-v1" && policy!="linear_or_hermite_runtime") {
             throw runtime_error("Unsupported legacy Rail policy");
         }
@@ -690,9 +691,11 @@ public:
             BodyDesc body;
             body.id = JsonString(obj, "body_id", "rail_body");
             body.display_name = JsonString(obj, "display_name", body.id);
-            body.radius = JsonNumber(obj, "radius", 1.0);
+            body.radius = JsonNumber(obj, "radius", 0.0);
             body.mass = JsonNumber(obj, "mass_kg", 1.0);
             body.planet_target = RailPlanetTarget(JsonString(obj, "spice_target"), JsonNumber(obj, "spice_target"));
+            body.spacecraft = IsFlightObject(JsonString(obj, "group"));
+            body.hermite = false;
             mBodies.push_back(body);
         }
         if (mBodies.size() != mBodyCount)
@@ -729,6 +732,19 @@ public:
 
     const vector<BodyDesc> &Bodies() const { return mBodies; }
     double Duration() const { return mDuration; }
+    optional<KnotSpan> SpanAt(double time)
+    {
+        const double last = mHermite ? mEnd : (mFrameCount - 1)*mSampleDt;
+        if (mFrameCount < 2 || time >= last) return nullopt; // A legacy Rail holds its last pose.
+        cde2_rail::Interval q;
+        // Use the same right-hand knot ownership as the Hermite sampler,
+        // including a shortened final interval. V1 always has uniform knots.
+        if (!cde2_rail::interval(time, mFrameCount, mSampleDt, true, mStart, last, q))
+            throw runtime_error("Rail sweep outside coverage");
+        const uint32_t left = uint32_t(q.left);
+        const double end = left + 1 == mFrameCount - 1 ? last : mStart + (left + 1)*mSampleDt;
+        return KnotSpan{mStart + left*mSampleDt, end, ReadFrame(left), ReadFrame(left+1)};
+    }
     void RequireCoverage(double start,double end) const {
         if(mHermite && (!isfinite(start) || !isfinite(end) || start>end || start<mStart || end>mEnd))
             throw runtime_error("Requested runtime exceeds Rail coverage");
@@ -832,15 +848,13 @@ public:
 
 struct PhysicsRuntime
 {
-    explicit PhysicsRuntime(uint threads, const vector<double> *rail_radii = nullptr)
+    explicit PhysicsRuntime(uint threads)
         : temp_allocator(32 * 1024 * 1024),
-          job_system(cMaxPhysicsJobs, cMaxPhysicsBarriers, max(1u, threads)),
-          contact_listener(rail_radii)
+          job_system(cMaxPhysicsJobs, cMaxPhysicsBarriers, max(1u, threads))
     {
         physics.Init(65536, 0, 65536, 10240, bp_layer, obj_vs_bp, obj_vs_obj);
         auto settings = physics.GetPhysicsSettings();
         settings.mSpeculativeContactDistance = 0;
-        if (rail_radii) settings.mUseBodyPairContactCache = false;
         physics.SetPhysicsSettings(settings);
         physics.SetContactListener(&contact_listener);
     }
@@ -963,35 +977,6 @@ struct RailCollisionGeometry
     }
 };
 
-static vector<BodyID> CreateKinematicBodies(PhysicsRuntime &runtime, const vector<BodyDesc> &bodies,
-                                            const RailCollisionGeometry &geometry)
-{
-    vector<BodyID> ids(bodies.size());
-    BodyInterface &body_interface = runtime.physics.GetBodyInterface();
-
-    for (size_t i = 0; i < bodies.size(); ++i)
-    {
-        if (geometry.radii[i] == 0) continue; // Reference point with no collision surface.
-        // Jolt shapes use float radii. Cover the exact surface even at a tangent;
-        // OnContactValidate checks every candidate against the original sphere.
-        const float proxy_radius = nextafterf(float(geometry.radii[i]), numeric_limits<float>::infinity());
-        if (!isfinite(proxy_radius)) throw runtime_error("Rail sphere exceeds Jolt range: " + bodies[i].id);
-        BodyCreationSettings settings(new SphereShape(proxy_radius), RVec3::sZero(), Quat::sIdentity(), EMotionType::Kinematic, Layers::MOVING);
-        settings.mUserData = (uint64_t)i;
-        settings.mCollideKinematicVsNonDynamic = true;
-        settings.mAllowSleeping = false;
-        // Rail poses are prescribed. Computing inertia from an astronomical
-        // volume can overflow even when the contact geometry fits in Jolt.
-        settings.mOverrideMassProperties = EOverrideMassProperties::MassAndInertiaProvided;
-        settings.mMassPropertiesOverride.mMass = 1.0f;
-        settings.mMassPropertiesOverride.mInertia = Mat44::sIdentity();
-        ids[i] = body_interface.CreateAndAddBody(settings, EActivation::Activate);
-        if (ids[i].IsInvalid()) throw runtime_error("Could not create Rail body " + bodies[i].id);
-        cout << "[JoltConsumer] body " << i << ": " << bodies[i].display_name << " source_radius=" << bodies[i].radius << " source_mass=" << bodies[i].mass << endl;
-    }
-    return ids;
-}
-
 static void RemoveAndDestroyBody(BodyInterface &physics, BodyID id)
 {
     physics.RemoveBody(id);
@@ -1021,6 +1006,275 @@ static RVec3 ToJoltPosition(const RailState &state, const RailState *origin, dou
                  (state.z - oz) / rail_units_per_jolt_unit);
 }
 
+struct SweptBounds { DVec3 low, high; size_t slot; };
+
+struct RailBegin
+{
+    long double time;
+    SourceIndexPair pair;
+    double depth = 0;
+    bool operator<(const RailBegin &other) const
+    {
+        return time == other.time ? pair < other.pair : time < other.time;
+    }
+};
+
+// A sorted sweep keeps separate active lists. A surface visits only flight
+// objects. Even overlapping planetary bounds never generate a surface pair.
+class RailContactQuery
+{
+public:
+    RailContactQuery(const vector<BodyDesc> &bodies, double radius_factor)
+        : mBodies(bodies), mGeometry(bodies, radius_factor)
+    {
+        for (size_t i = 0; i < bodies.size(); ++i)
+            if (bodies[i].spacecraft && mGeometry.radii[i] > 0) enabled = true;
+        if (!enabled) return;
+        mShapes.resize(bodies.size());
+        for (size_t i = 0; i < bodies.size(); ++i) {
+            if (mGeometry.radii[i] <= 0) continue;
+            const float radius = nextafterf(float(mGeometry.radii[i]), numeric_limits<float>::infinity());
+            if (!isfinite(radius)) throw runtime_error("Rail sphere exceeds Jolt range: " + bodies[i].id);
+            mShapes[i] = new SphereShape(radius);
+        }
+    }
+
+    // (start, end] for motion, or a point query when start == end. For an
+    // appended catalog only pairs involving a newly introduced slot can begin.
+    void Collect(double start, double end, const vector<RailState> &left, const vector<RailState> &right,
+                 size_t known_slots, int origin, vector<RailBegin> &events)
+    {
+        if (!enabled) return;
+        const double h = end - start;
+        const RailState *base = origin >= 0 ? &left[size_t(origin)] : nullptr;
+        mBounds.clear();
+        DVec3 min_center = DVec3::sReplicate(numeric_limits<double>::max()), max_center = -min_center;
+        for (size_t i = 0; i < left.size(); ++i) {
+            if (!mShapes[i]) continue;
+            const auto &a = left[i], &b = right[i];
+            const DVec3 p0 = ToJoltPosition(a, base, 1), p1 = ToJoltPosition(b, base, 1);
+            DVec3 low = DVec3::sMin(p0,p1), high = DVec3::sMax(p0,p1);
+            if (mBodies[i].hermite && h > 0) {
+                // A cubic Bezier stays inside the hull of its four controls.
+                const DVec3 c1 = p0 + DVec3(a.vx,a.vy,a.vz)*(h/3);
+                const DVec3 c2 = p1 - DVec3(b.vx,b.vy,b.vz)*(h/3);
+                low = DVec3::sMin(low, DVec3::sMin(c1,c2));
+                high = DVec3::sMax(high, DVec3::sMax(c1,c2));
+            }
+            const DVec3 pad = DVec3::sReplicate(Radius(i)) +
+                DVec3::sMax(low.Abs(), high.Abs())*(8*numeric_limits<double>::epsilon());
+            mBounds.push_back({low - pad, high + pad, i});
+            min_center = DVec3::sMin(min_center, p0);
+            max_center = DVec3::sMax(max_center, p0);
+        }
+        const DVec3 spread = max_center - min_center;
+        uint axis = spread[1] > spread[0] ? 1 : 0;
+        if (spread[2] > spread[axis]) axis = 2;
+        sort(mBounds.begin(), mBounds.end(), [axis](const auto &a, const auto &b) {return a.low[axis] < b.low[axis];});
+        mShips.clear();
+        mSurfaces.clear();
+        for (const auto &box : mBounds) {
+            auto visit = [&](vector<const SweptBounds *> &active) {
+                size_t live = 0;
+                for (const auto *other : active) {
+                    if (other->high[axis] < box.low[axis]) continue;
+                    active[live++] = other;
+                    if ((box.slot < known_slots && other->slot < known_slots) ||
+                        DVec3::sGreater(box.low, other->high).TestAnyTrue() ||
+                        DVec3::sGreater(other->low, box.high).TestAnyTrue()) continue;
+                    CollectPair(box.slot, other->slot, start, end, left, right, events);
+                }
+                active.resize(live);
+            };
+            visit(mShips);
+            if (mBodies[box.slot].spacecraft) {
+                visit(mSurfaces);
+                mShips.push_back(&box);
+            } else mSurfaces.push_back(&box);
+        }
+        sort(events.begin(), events.end());
+    }
+
+    void CaptureDepths(vector<RailBegin> &events, const vector<RailState> &states) const
+    {
+        // Only the last passage of a pair can still be in progress at capture.
+        set<SourceIndexPair> seen;
+        for (auto it = events.rbegin(); it != events.rend(); ++it) {
+            if (!seen.insert(it->pair).second) continue;
+            const auto [a,b] = it->pair;
+            const auto &p = states[a], &q = states[b];
+            const long double d = hypot(static_cast<long double>(p.x)-q.x,
+                                        static_cast<long double>(p.y)-q.y, static_cast<long double>(p.z)-q.z);
+            it->depth = double(max(0.L, static_cast<long double>(Radius(a)) + Radius(b) - d));
+        }
+    }
+
+    bool enabled = false;
+
+private:
+    double Radius(size_t i) const { return mGeometry.radii[i] * mGeometry.rail_units_per_jolt_unit; }
+
+    void CollectPair(size_t a, size_t b, double start, double end, const vector<RailState> &left,
+                     const vector<RailState> &right, vector<RailBegin> &events) const
+    {
+        const double h = end - start;
+        const long double radius = static_cast<long double>(Radius(a)) + Radius(b);
+        auto confirm = [&](long double u, const cde2_rail::contact::Point &p) {
+            const double units = mGeometry.rail_units_per_jolt_unit;
+            const Vec3 offset(float(p[0]/units), float(p[1]/units), float(p[2]/units));
+            AnyHitCollisionCollector<CollideShapeCollector> hit;
+            CollisionDispatch::sCollideShapeVsShape(mShapes[a], mShapes[b], Vec3::sOne(), Vec3::sOne(),
+                Mat44::sTranslation(offset), Mat44::sIdentity(), {}, {}, {}, hit);
+            if (hit.HadHit()) events.push_back({u == 1 ? end : start + u*h, minmax(a,b)});
+        };
+        if (h == 0) {
+            const auto &p = left[a], &q = left[b];
+            const cde2_rail::contact::Point delta = {static_cast<long double>(p.x)-q.x,
+                static_cast<long double>(p.y)-q.y, static_cast<long double>(p.z)-q.z};
+            if (cde2_rail::contact::dot(delta, delta) <= radius*radius) confirm(0, delta);
+            return;
+        }
+        const cde2_rail::contact::RelativeCurve curve(left[a], left[b], right[a], right[b],
+                                                       h, mBodies[a].hermite, mBodies[b].hermite);
+        cde2_rail::contact::visit_entries(curve, radius, confirm);
+    }
+    const vector<BodyDesc> &mBodies;
+    RailCollisionGeometry mGeometry;
+    vector<RefConst<Shape>> mShapes;
+    vector<SweptBounds> mBounds;
+    vector<const SweptBounds *> mShips, mSurfaces;
+};
+
+class RailContactSweep
+{
+public:
+    RailContactSweep(RailEphemerisProvider &rails, RailContactQuery &query, int origin)
+        : mRails(rails), mQuery(query), mOrigin(origin) {}
+
+    void Collect(double from, double to, vector<RailBegin> &out)
+    {
+        if (!mQuery.enabled) return;
+        if (!mStarted) {
+            mStarted = true;
+            const auto pose = mRails.Sample(to);
+            mQuery.Collect(to, to, pose, pose, 0, mOrigin, out);
+        }
+        while (from < to) {
+            if (from >= mEnd) {
+                const auto span = mRails.SpanAt(from);
+                if (!span) break;
+                mEnd = span->end;
+                mEvents.clear();
+                mQuery.Collect(span->start, span->end, span->left, span->right, 0, mOrigin, mEvents);
+                mNext = 0;
+                while (mNext < mEvents.size() && mEvents[mNext].time <= from) ++mNext;
+            }
+            while (mNext < mEvents.size() && mEvents[mNext].time <= to)
+                out.push_back(mEvents[mNext++]);
+            from = mEnd;
+        }
+        if (!out.empty()) mQuery.CaptureDepths(out, mRails.Sample(to));
+    }
+
+private:
+    RailEphemerisProvider &mRails;
+    RailContactQuery &mQuery;
+    int mOrigin;
+    bool mStarted = false;
+    double mEnd = -numeric_limits<double>::infinity();
+    size_t mNext = 0;
+    vector<RailBegin> mEvents;
+};
+
+// Local pipe from the Rail streamer. Catalogs are infrequent. Each following
+// pose is one contiguous (N,6) little-endian float64 block in Rail units.
+static int RunRailFlightContacts()
+{
+    ios::sync_with_stdio(false);
+    cin.tie(nullptr);
+    JoltFoundation foundation;
+    vector<BodyDesc> bodies;
+    vector<StreamBody> names;
+    unique_ptr<RailContactQuery> query;
+    vector<RailState> previous, current;
+    vector<RailBegin> events;
+    double previous_time = 0;
+    bool catalog_pending = false;
+    uint64_t step = 0;
+    auto read = [](void *data, size_t bytes) {
+        if (!cin.read(static_cast<char *>(data), streamsize(bytes)))
+            throw runtime_error("Truncated Rail flight contact record");
+    };
+    for (int kind; (kind = cin.get()) != EOF;) {
+        if (kind == 'C') {
+            uint32_t size;
+            read(&size, sizeof(size));
+            if (!size || size > 16*1024*1024 || catalog_pending)
+                throw runtime_error("Invalid Rail flight catalog");
+            string raw(size, '\0');
+            read(raw.data(), size);
+            const auto catalog = cde2_rail::JsonParser(raw).parse();
+            if (catalog.kind != 'a' || catalog.array.empty() || catalog.array.size() > 65536 ||
+                catalog.array.size() < bodies.size()) throw runtime_error("Invalid Rail flight catalog size");
+            vector<BodyDesc> next;
+            set<string> ids;
+            for (const auto &obj : catalog.array) {
+                const auto &policy = obj.at("interpolation").string();
+                if (policy != "linear-v1" && policy != "hermite-v1")
+                    throw runtime_error("Unknown Rail flight interpolation");
+                auto body = RailBody(obj, policy == "hermite-v1");
+                if (body.id.empty() || any_of(body.id.begin(), body.id.end(), [](unsigned char c){return c < 32;}) ||
+                    !ids.insert(body.id).second) throw runtime_error("Invalid Rail flight body ID");
+                if (next.size() < bodies.size()) {
+                    const auto &old = bodies[next.size()];
+                    if (body.id != old.id || body.radius != old.radius || body.spacecraft != old.spacecraft ||
+                        body.planet_target != old.planet_target || body.hermite != old.hermite)
+                        throw runtime_error("Rail flight catalog must preserve existing slots");
+                } else {
+                    StreamBody identity{};
+                    identity.name = body.id;
+                    names.push_back(std::move(identity));
+                }
+                next.push_back(std::move(body));
+            }
+            bodies.swap(next);
+            query = make_unique<RailContactQuery>(bodies, 1.0);
+            current.resize(bodies.size());
+            catalog_pending = true;
+            continue;
+        }
+        if ((kind != 'S' && kind != 'R') || !query) throw runtime_error("Invalid Rail flight record");
+        double time;
+        read(&time, sizeof(time));
+        read(current.data(), current.size()*sizeof(RailState));
+        if (!isfinite(time)) throw runtime_error("Invalid Rail flight time");
+        for (const auto &p : current)
+            if (!isfinite(p.x) || !isfinite(p.y) || !isfinite(p.z) ||
+                !isfinite(p.vx) || !isfinite(p.vy) || !isfinite(p.vz))
+                throw runtime_error("Invalid Rail flight state");
+        events.clear();
+        if (kind == 'R' || previous.empty())
+            query->Collect(time, time, current, current, 0, 0, events);
+        else if (catalog_pending || time == previous_time) {
+            if (time != previous_time) throw runtime_error("Rail catalog needs a same-time baseline");
+            if (catalog_pending) query->Collect(time, time, current, current, previous.size(), 0, events);
+        } else {
+            if (time < previous_time) throw runtime_error("Backward Rail flight sample without reset");
+            query->Collect(previous_time, time, previous, current, 0, 0, events);
+        }
+        ++step;
+        if (!events.empty()) query->CaptureDepths(events, current);
+        for (const auto &event : events)
+            EmitCollisionBegin(event.pair, time, step, &names, double(event.time), event.depth);
+        previous.swap(current);
+        current.resize(bodies.size());
+        previous_time = time;
+        catalog_pending = false;
+    }
+    if (catalog_pending || !cin.eof()) throw runtime_error("Incomplete Rail flight stream");
+    return 0;
+}
+
 static int RunRailMode(const Options &options)
 {
     // Explicit diagnostic only. Keep pacing and physics identical with logging off.
@@ -1035,16 +1289,18 @@ static int RunRailMode(const Options &options)
         timing_log << "step,sim_time,begin_monotonic_s,end_monotonic_s,physics_ms,work_ms\n";
         timing_log << setprecision(17);
     }
-    JoltFoundation foundation;
     RailEphemerisProvider rails(options.rails_path);
     rails.RequireCoverage(0,options.duration_seconds>=0?options.duration_seconds:rails.Duration());
+    optional<JoltFoundation> foundation;
+    if (any_of(rails.Bodies().begin(), rails.Bodies().end(),
+               [](const BodyDesc &body) { return body.spacecraft && body.radius > 0; }))
+        foundation.emplace();
 
     const double radius_factor = options.radius_scale.value_or(options.position_scale) / options.position_scale;
     if (!isfinite(radius_factor) || radius_factor <= 0)
         throw runtime_error("Invalid Rail radius to position scale ratio");
-    const RailCollisionGeometry geometry(rails.Bodies(), radius_factor);
-    PhysicsRuntime runtime(options.threads, &geometry.radii);
-    vector<BodyID> ids = CreateKinematicBodies(runtime, rails.Bodies(), geometry);
+    RailContactQuery query(rails.Bodies(), radius_factor);
+
     int origin_index = FindBodyIndex(rails.Bodies(), options.origin_body);
     double duration = options.duration_seconds >= 0.0 ? min(options.duration_seconds, rails.Duration()) : rails.Duration();
 
@@ -1058,12 +1314,13 @@ static int RunRailMode(const Options &options)
          << " origin=" << (origin_index >= 0 ? rails.Bodies()[(size_t)origin_index].display_name : string("none"))
          << endl;
 
-    BodyInterface &body_interface = runtime.physics.GetBodyInterface();
+    RailContactSweep sweep(rails, query, origin_index);
+
+    vector<RailBegin> begins;
     RuntimeTiming timing(options.time_scale, options.physics_dt);
     StartControlThread(options.control_port, timing);
     auto wall_start = chrono::steady_clock::now();
     double sim_time = 0.0, previous_time = 0.0;
-    vector<RVec3> positions(ids.size(), RVec3::sZero());
     uint64_t step_count = 0;
     uint64_t pacing_step_count = 0;
     uint64_t seen_timing_version = timing.version.load();
@@ -1088,32 +1345,22 @@ static int RunRailMode(const Options &options)
         auto step_begin = timing_log.is_open() ? chrono::steady_clock::now() : chrono::steady_clock::time_point{};
         double scale = timing.time_scale.load();
         const uint substeps = step_count == 0 ? 1 : options.collision_steps;
-        const float substep_dt = float(options.physics_dt / substeps);
         chrono::duration<double, milli> physics_time{};
         ++step_count;
-        for (uint substep = 1; substep <= substeps; ++substep)
+        double substep_start = previous_time;
+        for (uint substep = 1; query.enabled && substep <= substeps; ++substep)
         {
-            // Jolt tests contacts before integrating velocities. Install the
-            // prescribed pose first so the last sample is checked at its own time.
             const double fraction = double(substep) / substeps;
             const double sample_time = substep == substeps ? sim_time : fma(fraction, sim_time - previous_time, previous_time);
-            const auto states = rails.Sample(sample_time);
-            const RailState *origin = origin_index >= 0 ? &states[size_t(origin_index)] : nullptr;
-            for (size_t i = 0; i < ids.size(); ++i)
-            {
-                if (ids[i].IsInvalid()) continue;
-                const RVec3 position = ToJoltPosition(states[i], origin, geometry.rail_units_per_jolt_unit);
-                if (positions[i] == position) continue;
-                body_interface.SetPosition(ids[i], position, EActivation::Activate);
-                positions[i] = position;
-            }
+            begins.clear();
             auto physics_begin = timing_log.is_open() ? chrono::steady_clock::now() : chrono::steady_clock::time_point{};
-            runtime.physics.Update(substep_dt, 1, &runtime.temp_allocator, &runtime.job_system);
+            sweep.Collect(substep_start, sample_time, begins);
             if (timing_log.is_open()) physics_time += chrono::steady_clock::now() - physics_begin;
-            for (const auto &[pair, depth] : runtime.contact_listener.DrainBegins())
-                EmitCollisionBegin(pair, sample_time, step_count, nullptr, nullopt,
-                                   depth * geometry.rail_units_per_jolt_unit);
+            substep_start = sample_time;
+            for (const auto &begin : begins)
+                EmitCollisionBegin(begin.pair, sample_time, step_count, nullptr, double(begin.time), begin.depth);
         }
+
         previous_time = sim_time;
         if (timing_log.is_open())
         {
@@ -1129,7 +1376,10 @@ static int RunRailMode(const Options &options)
         if (step_count % 600 == 0)
             cout << "[JoltConsumer] sim_time=" << sim_time << " steps=" << step_count << endl;
 
-        sim_time += options.physics_dt * scale;
+        if (sim_time >= duration) break;
+        const double next_time = min(duration, sim_time + options.physics_dt * scale);
+        if (next_time <= sim_time) throw runtime_error("Rail physics step cannot advance simulation time");
+        sim_time = next_time;
         if (options.realtime)
         {
             ++pacing_step_count;
@@ -1140,8 +1390,6 @@ static int RunRailMode(const Options &options)
         }
     }
 
-    for (BodyID id : ids)
-        if (!id.IsInvalid()) RemoveAndDestroyBody(runtime.physics.GetBodyInterface(), id);
     cout << "[JoltConsumer] Rail mode done. steps=" << step_count << endl;
     return 0;
 }
@@ -1590,6 +1838,8 @@ int main(int argc, char **argv)
     {
         if (argc == 2 && string(argv[1]) == "--encounter-casts")
             return RunEncounterQueries();
+        if (argc == 2 && string(argv[1]) == "--rail-flight-contacts")
+            return RunRailFlightContacts();
         // Read-only numerical diagnostic before Jolt's display scaling/contact.
         if (argc>=4 && string(argv[1])=="--rail-query") {
             RailEphemerisProvider rails(argv[2]);

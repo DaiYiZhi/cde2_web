@@ -453,23 +453,22 @@ def write_rails(path: Path, args: argparse.Namespace, spice: Any, bodies: list[B
         f.write(b"CDE2TRK2" if hermite else RAILS_MAGIC)
         f.write(struct.pack("<I", len(header_bytes)))
         f.write(header_bytes)
-        for frame in range(frame_count):
-            offset = min(frame * sample_dt, duration)
-            if hermite and (et_start + offset) - et_start != offset:
+        import numpy as np
+        frames_per_block = max(1, min(1024, (4 * 1024 ** 2) // (48 * max(1, len(bodies)))))
+        for first in range(0, frame_count, frames_per_block):
+            stop = min(frame_count, first + frames_per_block)
+            offsets = np.minimum(np.arange(first, stop, dtype=np.float64) * sample_dt, duration)
+            epochs = et_start + offsets
+            if hermite and np.any(epochs - et_start != offsets):
                 raise SystemExit("Hermite Rail knot interval loses representability over the requested coverage")
-            states = sample_states(spice, bodies, et_start + offset, args.frame, args.observer, args.abcorr)
-            for state in states:
-                values = (
-                    state.position_km[0] * scale,
-                    state.position_km[1] * scale,
-                    state.position_km[2] * scale,
-                    state.velocity_km_s[0] * scale,
-                    state.velocity_km_s[1] * scale,
-                    state.velocity_km_s[2] * scale,
-                )
-                f.write(struct.pack("<6d", *values))
-            if args.progress and (frame == 0 or frame == frame_count - 1 or frame % args.progress == 0):
-                print(f"[spice-convert] rail frame {frame + 1}/{frame_count}", flush=True)
+            block = np.empty((stop-first, len(bodies), 6), dtype="<f8")
+            for i, body in enumerate(bodies):
+                states, _ = spice.spkezr(body.spice_target, epochs, args.frame, args.abcorr, args.observer)
+                block[:, i] = states
+            block *= scale
+            f.write(memoryview(block).cast("B"))
+            if args.progress and (first == 0 or stop == frame_count or first // args.progress != stop // args.progress):
+                print(f"[spice-convert] rail frame {stop}/{frame_count}", flush=True)
 
     mib = path.stat().st_size / (1024 * 1024)
     from cde2.streams.rail_table import RailTable

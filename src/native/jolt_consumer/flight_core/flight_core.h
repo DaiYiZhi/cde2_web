@@ -60,6 +60,8 @@ struct FCSegment;
 struct FCThrustKey;
 struct FCDirectionKey;
 struct FCBurnInput { void* plan; int32_t particle, segment; double start, meters; };
+// The original five REBOUND symbols may be followed by save_to_stream,
+// output_free_stream, free_pointers, init and input_fields for byte checkpoints.
 CDE2_API int cde2_fc_rebound_api(void* const* symbols, size_t count);
 CDE2_API int cde2_fc_plan_create(const struct FCSegment*, size_t, const struct FCThrustKey*, size_t,
                                const struct FCDirectionKey*, size_t, double fuel, double dry, void** output);

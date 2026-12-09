@@ -141,10 +141,16 @@ def library():
         raise RuntimeError("Flight core / loaded REBOUND structure ABI mismatch; rebuild the runtime")
     if (ct.sizeof(SegmentInput), ct.sizeof(ThrustKey), ct.sizeof(DirectionKey), ct.sizeof(BurnInput)) != (112, 16, 32, 32):
         raise RuntimeError("Flight core plan buffer ABI mismatch")
-    symbols = (ct.c_void_p*5)(*(ct.cast(getattr(rebound.clibrebound, name), ct.c_void_p).value for name in (
-        "reb_simulation_create", "reb_simulation_copy_with_messages", "reb_simulation_free",
-        "reb_simulation_integrate", "reb_orbit_from_particle_err")))
-    if lib.cde2_fc_rebound_api(symbols, len(symbols)):
+    required = ("reb_simulation_create", "reb_simulation_copy_with_messages", "reb_simulation_free",
+                "reb_simulation_integrate", "reb_orbit_from_particle_err")
+    checkpoint = ("reb_simulation_save_to_stream", "reb_simulation_output_free_stream",
+                  "reb_simulation_free_pointers", "reb_simulation_init", "reb_input_fields")
+    names = required + checkpoint if all(hasattr(rebound.clibrebound, n) for n in checkpoint) else required
+    symbols = (ct.c_void_p*len(names))(*(ct.cast(getattr(rebound.clibrebound, n), ct.c_void_p).value for n in names))
+    registration = lib.cde2_fc_rebound_api(symbols, len(names))
+    if registration == 1 and len(names) > len(required):
+        registration = lib.cde2_fc_rebound_api(symbols, len(required))
+    if registration:
         raise RuntimeError("Flight core refused a second REBOUND library")
     try:
         diagnostic_symbols = (ct.c_void_p*2)(*(ct.cast(getattr(rebound.clibrebound, name), ct.c_void_p).value

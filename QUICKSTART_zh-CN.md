@@ -247,7 +247,7 @@ Conda prefix 或 secret 写入 Git。
 | 机动预览不可用或确认过期 | 使用有物理单位的输入和 IAS15；检查目标是否为动态飞船，并在暂停或未来时刻重新预览，见[原生机动](docs/native-maneuvers.md) |
 | `start` 报告 `7777`–`8788` 端口冲突 | 先运行 `stop`，再运行 `doctor` 查看具体 PID；无法证明归属时不要强制结束进程 |
 | `start` 在 ready 前失败 | 新建组件会自动回滚；查看终端输出和 `%LOCALAPPDATA%\CDE2\logs\runtime`，修复后重新启动 |
-| 浏览器没有自动打开，但 `start` 已 ready | 手工打开 `http://127.0.0.1:8788`；Operator 使用启动输出中的完整 token fragment URL |
+| 浏览器没有自动打开，但 `start` 已 ready | 启动器使用 Windows 默认浏览器。打开失败时服务会继续运行，可把 `http://127.0.0.1:8788` 粘贴到浏览器地址栏。Windows 错误保存在 `%LOCALAPPDATA%\CDE2\logs\runtime\*.browser.log`。 |
 | Dashboard 没有显示 Jolt collision event | 这是当前已知边界；在 Operator/Jolt 日志确认事件，不要用 Dashboard 距离阈值代替 Jolt 权威 |
 
 如需查看更底层的运行参数、协议或测试合同，分别查阅 [运行时与协议](docs/runtime-protocol.md) 和 [构建与测试](docs/build-test.md)。历史进度文档不作为启动说明。

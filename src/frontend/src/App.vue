@@ -341,7 +341,9 @@ watch(() => stream.viewerFrame, (frame) => runtime.updateSeekPreviewFromFrame(fr
 watch(() => stream.eventSerial, () => {
   const packet = stream.lastEvent;
   if (!packet) return;
-  events.append(packet);
+  if (packet.type !== "maneuver_state" && packet.type !== "maneuver_state_delta" && !packet.progress) {
+    events.append(packet);
+  }
   runtime.handleEvent(packet);
 });
 watch(() => stream.connectionEpoch, () => workspace.sendFutureSettings());

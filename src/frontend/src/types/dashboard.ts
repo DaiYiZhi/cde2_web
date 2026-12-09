@@ -253,7 +253,6 @@ export interface UiEvent {
   label: string;
   detail: string;
   ok?: boolean;
-  raw: InboundPacket;
 }
 
 export interface CameraState {

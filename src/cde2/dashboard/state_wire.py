@@ -21,6 +21,24 @@ _orbit_values = itemgetter(*ORBIT_KEYS)
 ROW = struct.Struct("<" + "d" * (len(FIELDS) + len(ORBIT_KEYS)))
 
 
+def legacy_kinematics(frame, metadata, gravity_constant):
+    """Materialize diagnostics for JSON clients from the same owned samples."""
+    from .__main__ import _compute_gravity_acceleration
+    from .orbital import compute_orbital_elements
+    bodies = [{**meta, **dict(zip(FIELDS[:6], row))}
+              for meta, row in zip(metadata, frame.rows.tolist(), strict=True)]
+    ordered = sorted(bodies, key=lambda b: b["idx"])
+    gravity = _compute_gravity_acceleration(ordered, gravity_constant)
+    orbits = compute_orbital_elements(gravity_constant, ordered)
+    thrust = frame.header.get("thrust_acceleration", {})
+    for body, orbit in zip(ordered, orbits, strict=True):
+        g = gravity[body["idx"]]
+        a = thrust.get(body["body_id"], (0., 0., 0.))
+        body.update(zip(FIELDS[6:], (*[x+y for x, y in zip(g, a)], *g, *a)))
+        body["orbit"] = orbit
+    return json.dumps({**frame.header, "bodies": bodies}, ensure_ascii=False, allow_nan=False)
+
+
 @dataclass(frozen=True, slots=True)
 class StateLayout:
     revision: int
@@ -49,7 +67,7 @@ class PackedState:
 def pack_state(packet: dict, previous: StateLayout | None, next_revision: int) -> PackedState | None:
     """Use JSON for partial, nonnumeric, event-bearing or extended orbital samples."""
     bodies = packet.get("bodies")
-    if not bodies or packet.get("trajectory_events") or packet.get("sample_kind") == 2:
+    if not bodies or packet.get("trajectory_break") or packet.get("trajectory_events") or packet.get("sample_kind") == 2:
         return None
     try:
         header = json.dumps({k: v for k, v in packet.items() if k != "bodies"},

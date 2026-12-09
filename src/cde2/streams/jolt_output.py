@@ -7,7 +7,7 @@ import numpy as np
 
 from cde2.maneuvers.model import Units
 from cde2.streams.binary import (
-    BinaryTCPSink, DISCONTINUITY_FRAME, FMT_SNAPSHOT_HDR, MAGIC_SNAPSHOT_F64, build_end_frame,
+    BinaryTCPSink, DISCONTINUITY_FRAME, MAGIC_SNAPSHOT_F64, build_end_frame,
     metadata_radius, particle_name, particle_radius, particle_snapshot,
 )
 
@@ -67,18 +67,21 @@ class JoltOutput(BinaryTCPSink):
     def accepted_window(self, sim, sampler, event):
         """Sample the sealed IAS15 window before the next advance replaces it."""
         reached = float(sim.t)
-        limit = max(1, min(8192, 262144 // max(1, sim.N)))
+        frame_type = np.dtype([("magic", "<u4"), ("time", "<f8"), ("count", "<u4"), ("rows", SAMPLE_ROW, (sim.N,))])
+        limit = max(1, min(8192, (1024 * 1024) // frame_type.itemsize))
         while self.next_time < reached:
             times = []
             while self.next_time < reached and len(times) < limit:
                 times.append(self._consume_time())
             samples = sampler.sample_trajectory(times)
-            rows = np.empty(sim.N, dtype=SAMPLE_ROW)
-            rows["index"] = np.arange(sim.N, dtype=np.uint32)
-            for t, state in zip(times, samples, strict=True):
-                np.multiply(state, self.scale, out=rows["state"])
-                self.write_bytes(struct.pack(FMT_SNAPSHOT_HDR, MAGIC_SNAPSHOT_F64, t, sim.N) + rows.tobytes())
-                self.last_sample = t
+            frames = np.empty(len(times), dtype=frame_type)
+            frames["magic"] = MAGIC_SNAPSHOT_F64
+            frames["time"] = times
+            frames["count"] = sim.N
+            frames["rows"]["index"] = np.arange(sim.N, dtype=np.uint32)
+            np.multiply(samples, self.scale, out=frames["rows"]["state"])
+            self.write_bytes(frames.tobytes())
+            self.last_sample = times[-1]
         self.endpoint(sim, event is not None)
 
     def endpoint(self, sim, event=False):

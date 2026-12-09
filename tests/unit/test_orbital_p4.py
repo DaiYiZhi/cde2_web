@@ -256,7 +256,8 @@ def test_generator_records_actual_cspice_short_final_time(tmp_path,monkeypatch):
         def spkezr(self,target,et,*args):
             # Exact constant velocity; inconsistent endpoint timing would
             # manufacture a nonzero velocity interpolation error.
-            return [30*(et-epoch),0,0,30,0,0],0
+            import numpy as np
+            return np.column_stack((30*(et-epoch), 0*et, 0*et, 0*et+30, 0*et, 0*et)), 0
     path=tmp_path/'hermite.trk'
     converter.write_rails(path,args,Spice(),[body],epoch)
     table=RailTable(path)

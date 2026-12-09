@@ -330,8 +330,30 @@ async function workerProbeX(page: Page): Promise<number> {
   return Number(bodyState?.["1"]?.x);
 }
 
+test("six-column display rows use their baseline and sampled thrust", async ({ page }) => {
+  const mock = await seedDashboard(page);
+  mock.send({ type: "init", metadata_revision: 42, G: 2, bodies: [
+    { idx: 0, id: "Primary", body_id: "primary", m: 8, r: 1 },
+    { idx: 1, id: "Probe", body_id: "probe", m: 0, r: 1 },
+  ] });
+  const header = Buffer.from(JSON.stringify({type: "state", t: 100, thrust_acceleration: {probe: [0, .5, 0]}}));
+  const offset = Math.ceil((24 + header.length) / 8) * 8;
+  const bytes = Buffer.alloc(offset + 2 * 48);
+  bytes.write("CDE2KIN1"); bytes.writeUInt32LE(42, 8); bytes.writeUInt32LE(2, 12);
+  bytes.writeUInt32LE(header.length, 16); bytes.writeUInt32LE(offset, 20); header.copy(bytes, 24);
+  bytes.writeDoubleLE(1e13 + .125, offset);
+  bytes.writeDoubleLE(1e13 + 2.125, offset + 48);
+  mock.sendBinary(bytes);
+  await expect.poll(() => workerProbeX(page)).toBe(1e13 + 2.125);
+  const snapshot = await exportWorkerSnapshot(page);
+  expect((snapshot.bodyState as Record<string, JsonPacket>)["1"]).toMatchObject({
+    id: "probe", gax: -4, ax: -4, ngax: 0, ngay: .5, ay: .5,
+  });
+});
+
 test("binary live states preserve double precision, catalog changes and ordered JSON fallback", async ({ page }) => {
   const mock = await seedDashboard(page);
+  expect(mock.commands.some(p => p.kinematic_format === "cde2.kinematics.v1")).toBe(true);
   expect(mock.commands.some(p => p.type === "display_subscribe" && p.state_format === "cde2.live-state.v1")).toBe(true);
   const meta = { ...SAMPLE_BODIES[1], body_id: "probe-id", display_name: "探测器" };
   const catalog = { type: "state_layout", format: "cde2.live-state.v1", revision: 7, bodies: [meta] };

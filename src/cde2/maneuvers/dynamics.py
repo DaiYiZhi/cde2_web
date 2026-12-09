@@ -330,6 +330,22 @@ class FlightDynamics:
                 # accepted state is published until advance() checks this flag.
                 self._force_errors[body_id] = str(exc)
 
+    def thrust_accelerations(self, t, state_at, factor):
+        """Sparse applied thrust in display units, using the sampled reference state."""
+        if t == self.sim.t:
+            burns = ((k, self.executions[k], s) for k, s in self._forces.items())
+        else:
+            burns = self._window_burns
+        result = {}
+        for body, execution, segment in burns:
+            elapsed = segment.elapsed_at(t, execution.start_time_s)
+            craft = self.crafts[body]
+            mass = craft.dry_mass_kg + execution.fuel_at(t, craft.dry_mass_kg)
+            reference = segment.direction.reference_body_id
+            direction = segment.direction.at(elapsed, *state_at(body), state_at(reference) if reference else None)
+            result[body] = scale(direction, segment.thrust(elapsed) * factor / mass)
+        return result
+
     def _next_boundary(self, target: float) -> float:
         now = float(self.sim.t)
         result = target
@@ -426,6 +442,7 @@ class FlightDynamics:
             return None
         event_time = self._next_boundary(math.inf)
         boundary = min(target, event_time)
+        self._window_burns = tuple((k, self.executions[k], s) for k, s in self._forces.items())
         code = self.native.advance_to_boundary(boundary)
         if code:
             from .native import error_message

@@ -115,6 +115,7 @@ class RuntimeTimingState:
         if fps <= 0.0:
             raise ValueError("output_fps must be positive")
         self._lock = threading.Lock()
+        self.activity = threading.Event()
         self.output_role = output_role
         self._time_scale = scale
         self._output_fps = max(MIN_OUTPUT_FPS, fps)
@@ -324,9 +325,11 @@ class RuntimeControlServer:
                     if command_name == "runtime_timing":
                         response = self.timing.apply_command(packet)
                         self._statuses.put(response)
+                        self.timing.activity.set()
                     elif command_name == "runtime_seek":
                         request = RuntimeCommandRequest(packet)
                         self._commands.put(request)
+                        self.timing.activity.set()
                         self.timing.touch()
                         response = request.wait(0.75)
                         if response is None:

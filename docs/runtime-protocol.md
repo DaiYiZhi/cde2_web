@@ -45,6 +45,13 @@ start time and its actual WSL state/configuration paths when the build path has
 changed. A different state directory, mismatched instance or unverified port
 owner is rejected; deleting the ownership record is not an upgrade procedure.
 
+The Linux Operator journals each child launch under `child-runs/` in its state
+directory before spawning it. The record binds the run ID to the boot ID,
+Operator PID and birth time, and the child's PID, birth time and process group
+once available. Startup and stop reconcile launches of a dead Operator.
+Recovery verifies each process's inherited launch marker and signals it through
+a PID file descriptor, including descendants left in the recorded group.
+
 ## Installed runtime model
 
 A build produces three deliberately separate locations:
@@ -84,8 +91,11 @@ starting anything, then starts and verifies components in this order:
 
 Readiness requires the control listener's bind confirmation, a fresh body catalog
 received by the Dashboard, and Jolt's first successful physics update on a full live snapshot.
-The Windows launcher then prints both URLs and opens the Dashboard unless
-`-NoBrowser` was requested. The Operator response fields `runId` and
+The Windows launcher then prints both URLs and asks the Windows default browser
+to open the Dashboard unless `-NoBrowser` was requested. If Windows rejects
+the URL, the foreground runtime stays ready. The launcher prints the address
+and saves the Windows error under `%LOCALAPPDATA%\CDE2\logs\runtime\*.browser.log`.
+The Operator response fields `runId` and
 `joltStreamerRunId` identify the same producer run.
 
 If any step fails, only processes created by that workflow are rolled back, in
@@ -194,6 +204,23 @@ contains the format, a positive revision and each row's static metadata in wire
 order, including its public index, identity, mass, radius and display fields.
 A membership, ordering or metadata change publishes a new layout. A late
 subscriber can bootstrap from a complete JSON snapshot before opting in.
+
+A display producer can advertise `kinematic_format: cde2.kinematics.v1` in
+`create_bodies`. The Dashboard opts in for that TCP session with a
+`display_subscribe` reply naming the same format. A WebSocket subscriber can
+also include this field. Ordinary kinematic frames pass through unchanged.
+Each `CDE2KIN1` frame has a 24-byte prefix with four little-endian uint32s
+(metadata revision, body count, JSON header length, aligned data offset).
+The header contains the state time, authority and sampling metadata, including
+a sparse `thrust_acceleration` map keyed by body ID in scaled stream units.
+The payload has six little-endian FP64 values per body in the current topology's
+wire order (position followed by velocity). TCP uses the existing `CDE2BIN1`
+length envelope. A new session needs its own baseline and subscription. Exact
+two-sided events remain ordered JSON. A successful time jump carries
+`trajectory_break: true` on its destination snapshot. The snapshot is an
+ordering barrier even when its seek acknowledgement follows it. Streams without
+thrust telemetry report unknown non-gravitational acceleration. REBOUND supplies its system
+energy in source units at `energy_time_s`, at most once per wall-clock second.
 
 Each binary frame starts with the eight ASCII bytes `CDE2POS1`, then four
 little-endian uint32 values for layout revision, row count, UTF-8 JSON header
@@ -373,6 +400,12 @@ to Python, another interpolator, or another grouping policy. Numerical context
 changes invalidate old previews and require fresh confirmation. Existing JSON,
 `CDE2BIN1/CDE2FT1`, legacy Rail reads and C ABI v1 remain supported.
 
+Editing or cancelling a prediction invalidates its worker generation. The
+resident worker checks the generation at integration and delivery boundaries.
+Its mailbox drops stale results. A timeout or crash retires the worker. Dragging
+a node can reuse a checkpoint strictly before its new boundary when the base
+snapshot, preceding plan segments, backend and sampling policy match.
+
 ## JSONL stream protocol
 
 The visualization protocol contains one JSON object per line.
@@ -509,9 +542,13 @@ explicitly adopted as durable Rail inputs, and sampled as kinematic bodies or
 trigger volumes. Dynamically created spacecraft, probes, debris, and player
 entities remain runtime-propagated.
 
-In standalone `JoltConsumer --rails` mode, a positive Rail radius defines
-a kinematic sphere. A zero-radius entry remains available as an origin or a
-trajectory reference. When a Rail contains both a planetary system
+Rail gameplay detects contact between two spacecraft and between a spacecraft
+and the surface of a celestial body. The flight-object groups are `ship`,
+`spacecraft` and `probe`. Other Rail entries with
+a positive physical radius provide prescribed surfaces. A zero-radius entry
+remains available as an origin or trajectory reference. A pure celestial
+catalog skips contact queries. All celestial trajectories follow the original
+ephemeris through an encounter. When a Rail contains both a planetary system
 barycenter and a positive-radius track for the planet itself, only the planet
 supplies that surface. A barycenter with a radius can stand in for a planet
 whose track is absent. This uses the `spice_target` codes or standard planet
@@ -523,12 +560,42 @@ and finite. The radius scale defaults to the position scale, so applying a
 common scale preserves physical contact. Jolt checks candidate contacts
 against double-precision sphere centres and radii with zero speculative
 distance. A Rail `collision_begin` includes `penetration_depth` in the
-file's position units, with zero at tangency.
-The first pose and each subsequent collision substep use the Rail state at
-that simulation time, including the endpoint of the final physics step.
-The reader reuses the two neighboring knots and applies the file's linear
-or Hermite interpolation policy at each substep. Each begin records the
-simulation time of the substep that detected it.
+file's position units. It is the penetration at the reporting substep for a
+contact still in progress, and zero for a completed passage or tangency.
+
+Standalone Rail also checks continuous motion between collision substeps,
+including the final partial physics step. Each traversed pair of Rail knots
+is checked once. Swept sphere bounds filter candidate pairs. Linear tracks
+use their relative line segment, and cubic Hermite tracks use the extrema
+of the squared relative distance to find every entry, including grazing
+contact. Jolt confirms contact at a point on that same trajectory. The
+consumer releases cached entries as simulation time advances.
+
+The live Rail streamer starts one local `JoltConsumer --rail-flight-contacts`
+child when the first flight object with a physical radius is present. The
+streamer supplies the same spacecraft states used for the Dashboard, together
+with the contemporaneous ephemeris. The sampler splits at accepted IAS15 step
+ends, Rail knots and maneuver boundaries. A spacecraft follows the cubic
+Hermite reconstruction of its endpoint positions and velocities in each
+interval. The Rail retains its stored linear or Hermite policy. The
+compatibility integrators supply output endpoint states. Display size, FPS
+and trajectory decimation do not scale physical geometry.
+
+The local stdin protocol uses little-endian fields. `C` carries a uint32
+UTF-8 JSON byte count and a catalog array in stable source-index order.
+Each entry contains `body_id`, `radius`, `group`, `interpolation`, and
+optionally `spice_target`. `S` and `R` carry a float64 simulation time
+and one contiguous `(body_count, 6)` float64 position/velocity array in
+Rail units. A catalog append takes effect with a complete same-time pose.
+A same-time velocity update starts the outgoing arc of an impulse. `R`
+establishes the destination pose of a seek. Native collision records with
+both source IDs go to the streamer's diagnostic log. EOF closes the child.
+
+`simulation_time_s` and `step` identify the reporting substep time and its
+enclosing physics step. `contact_time_s` gives the first touch for that
+contact episode. Multiple entries within one substep are emitted in contact
+time order, with source indices breaking ties. An initial overlap is reported
+at the initial pose.
 
 Upstream BSP/TLS inputs are not caches: their local authority is the ignored,
 read-only `third_party/ephemeris/kernels/` directory and every accepted file
@@ -576,7 +643,8 @@ result.
 
 Native IAS15 JSONL display streams advance to deterministic simulation-time
 control windows, truncated at physical events. Real-time windows span
-`min(30, 0.05 * time_scale)` seconds; non-real-time and formal prediction windows
+`0.05 * time_scale` simulation seconds. A sealed trajectory can end earlier at
+its storage limit or a maneuver boundary. Non-real-time and formal prediction windows
 span at most 300 seconds. Interactive prediction retains 30-second advancement
 checks and its cooperative work budget. Output counts, display FPS and camera
 changes do not select integration endpoints. Exact isolated reference queries

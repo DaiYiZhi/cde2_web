@@ -11,6 +11,16 @@ VISUAL_FORWARD_AXES = {"+x", "-x", "+y", "-y", "+z", "-z"}
 VISUAL_DIMENSION_KEYS = ("radius", "width", "height", "depth", "thickness")
 
 
+def stream_visual(args, index, raw, radius):
+    cache = getattr(args, "_stream_visuals", None)
+    if cache is None:
+        cache = args._stream_visuals = {}
+    saved = cache.get(index)
+    if saved is None or saved[0] is not raw or saved[1] != radius:
+        saved = cache[index] = (raw, radius, normalize_visual(raw, radius))
+    return saved[2]
+
+
 def _positive_float(value: Any, fallback: float) -> float:
     try:
         parsed = float(value)

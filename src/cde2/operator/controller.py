@@ -126,7 +126,7 @@ class OperatorController:
         self.revision = loaded.revision
         self.updated_at = loaded.updated_at
         self.load_diagnostic = loaded.diagnostic
-        self.supervisor = ProcessSupervisor(self.events)
+        self.supervisor = ProcessSupervisor(self.events, state_dir=self.store.path.parent)
         self.shutdown_callback = shutdown_callback
         self.workflow_timeout = max(0.25, workflow_timeout)
         self._config_lock = asyncio.Lock()
@@ -136,6 +136,8 @@ class OperatorController:
         self._workflow_cancel = asyncio.Event()
         self._last_positive_scale = max(1e-12, self.config.runtime.time_scale)
     async def initialize(self) -> None:
+        if self.supervisor.child_runs:
+            await asyncio.to_thread(self.supervisor.child_runs.recover)
         if self.load_diagnostic:
             await self.supervisor.log("operator", None, f"config recovery: {self.load_diagnostic}")
     def current_preview(self) -> CommandPreview:
@@ -280,7 +282,7 @@ class OperatorController:
         return payload
 
     def logs(
-        self, *, after: int = 0, limit: int = 500, run_id: str | None = None, slot: str | None = None
+        self, *, after: int | None = None, limit: int = 500, run_id: str | None = None, slot: str | None = None
     ) -> dict[str, Any]:
         entries, next_seq, dropped = self.supervisor.logs.query(
             after=after, limit=limit, run_id=run_id, slot=slot
@@ -497,6 +499,7 @@ class OperatorController:
                     raise OperatorError(409, "dashboard_stopped", "dashboard was stopped during startup")
                 if self._workflow_cancel.is_set():
                     raise asyncio.CancelledError
+                connection_after = self.events.sequence
                 streamer, streamer_created = await self._start(
                     "streamer", streamer_spec, config, params
                 )
@@ -504,7 +507,13 @@ class OperatorController:
                     created.append(("streamer", streamer.run_id))
                 if self._workflow_cancel.is_set():
                     raise asyncio.CancelledError
-                await asyncio.sleep(0.15)
+                if config.streamer.control_port and (streamer_created or streamer.state != "ready"):
+                    await self._wait_control_ready(streamer, config.streamer.control_host,
+                        config.streamer.control_port, "streamer control listener", self._workflow_cancel)
+                if dashboard_created or streamer_created or streamer.state != "ready":
+                    await self._wait_for_process_log(dashboard, "[dashboard] CDE2 producer baseline received",
+                        "first live Dashboard body catalog", self._workflow_cancel,
+                        after=connection_after if streamer_created else 0)
                 if streamer.state not in ("running", "ready"):
                     raise OperatorError(409, "streamer_failed", streamer.error or "streamer exited during startup")
                 if not await self.supervisor.mark_ready("streamer", streamer.run_id):
@@ -972,15 +981,18 @@ class OperatorController:
             targets = list(dict.fromkeys(targets))
             if not targets:
                 raise OperatorError(422, "control_target", "no valid runtime control targets are configured")
-            responses: list[dict[str, Any]] = []
-            for host, port in targets:
+            async def apply(host, port):
                 try:
                     response = await asyncio.to_thread(send_control_command, host, port, packet, timeout=1.0)
-                    responses.append({"host": host, "port": port, "response": response})
                     await self.supervisor.log("operator", None, f"runtime timing {host}:{port}: {response}")
+                    return {"host": host, "port": port, "response": response}
                 except Exception as exc:
-                    responses.append({"host": host, "port": port, "error": str(exc)})
                     await self.supervisor.log("operator", None, f"runtime timing {host}:{port} failed: {exc}")
+                    return {"host": host, "port": port, "error": str(exc)}
+            responses = await asyncio.gather(*(apply(host, port) for host, port in targets))
+            if any(not item.get("response", {}).get("ok") for item in responses):
+                raise OperatorError(502, "control_failed", "A runtime target rejected the timing change",
+                                    details={"responses": responses})
             return {"responses": responses}
 
     async def _select_jolt_build_output(self) -> OperatorConfig:

@@ -66,7 +66,7 @@ class ManeuverFuture:
         snapshot["render_indices"] = self.indices
         samples = requested
         if self.worker is None or self.worker.closed:
-            self.worker = PredictionWorker(name="cde2-future")
+            self.worker = PredictionWorker(name="cde2-future", activity=getattr(service, "activity", None))
         self.job = self.worker.submit(snapshot, {"horizon_s": float(args.future_horizon), "samples": samples,
             "required_body_ids": required,
             "_max_points": budget,
@@ -97,10 +97,24 @@ class ManeuverFuture:
             return None
         return completed["future"]
 
-    def close(self) -> None:
+    def invalidate(self) -> None:
         if self.job is not None:
             self.job.close()
             self.job = None
+
+    def close(self) -> None:
+        self.invalidate()
         if self.worker is not None:
             self.worker.close(wait=True)
             self.worker = None
+
+
+def refresh_future_worker(worker, horizon, factory, *args):
+    if horizon <= 0:
+        if worker is not None:
+            worker.close()
+        return None
+    if worker is None:
+        return factory(*args)
+    worker.invalidate()
+    return worker

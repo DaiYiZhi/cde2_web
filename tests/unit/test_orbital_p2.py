@@ -108,6 +108,10 @@ def test_real_worker_output_and_repeated_generations_match_direct_calculation():
     expected = calculate(runtime.snapshot(), request, array_output=True)
     worker = PredictionWorker()
     try:
+        original_pid = worker.process.pid
+        superseded = worker.submit(runtime.snapshot(), {**request, "samples": 8192})
+        superseded.close()
+        assert worker.process.pid == original_pid and worker.process.is_alive() and not worker.closed
         for _ in range(100):
             job = worker.submit(runtime.snapshot(), request)
             deadline = time.monotonic()+15

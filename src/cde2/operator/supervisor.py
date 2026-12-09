@@ -8,7 +8,7 @@ import signal
 import subprocess
 import time
 import uuid
-from collections import Counter, deque
+from collections import OrderedDict, deque
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any
@@ -16,6 +16,7 @@ from typing import Any
 from cde2.operator.commands import CommandSpec
 from cde2.operator.events import EventHub
 from cde2.operator.models import OperatorConfig
+from cde2.operator.ownership import ChildRuns
 
 
 ACTIVE_STATES = frozenset(("starting", "ready", "running", "stopping"))
@@ -82,6 +83,7 @@ class RunRecord:
     waiter_task: asyncio.Task[None] | None = None
     stop_task: asyncio.Task[RunRecord] | None = None
     start_claims: set[str] = field(default_factory=set, repr=False)
+    ownership: dict | None = field(default=None, repr=False)
 
     def snapshot(self) -> dict[str, Any]:
         return {
@@ -131,9 +133,8 @@ class LogBuffer:
         self.per_run_lines = max(10, per_run_lines)
         self.max_bytes = max(1024, max_bytes)
         self.max_line_bytes = max(256, max_line_bytes)
-        self._entries: deque[LogEntry] = deque()
-        self._sizes: deque[int] = deque()
-        self._counts: Counter[str | None] = Counter()
+        self._entries: OrderedDict[int, tuple[LogEntry, int]] = OrderedDict()
+        self._runs: dict[str | None, deque[int]] = {}
         self._bytes = 0
 
     def normalize(self, line: str) -> tuple[str, bool]:
@@ -151,24 +152,31 @@ class LogBuffer:
         truncated = truncated or extra_truncated
         raw = line.encode("utf-8")
         entry = LogEntry(seq, _utc_now(), slot, run_id, line, truncated)
-        self._entries.append(entry)
         size = len(raw) + 128
-        self._sizes.append(size)
+        self._entries[seq] = (entry, size)
+        indices = self._runs.setdefault(run_id, deque())
+        indices.append(seq)
         self._bytes += size
-        self._counts[run_id] += 1
-        while self._counts[run_id] > self.per_run_lines:
-            self._remove_oldest_for(run_id)
+        if len(indices) > self.per_run_lines:
+            _, removed = self._entries.pop(indices.popleft())
+            self._bytes -= removed
         while self._entries and self._bytes > self.max_bytes:
-            self._popleft()
+            _, (old, removed) = self._entries.popitem(last=False)
+            self._bytes -= removed
+            run = self._runs[old.run_id]
+            run.popleft()
+            if not run:
+                del self._runs[old.run_id]
         return entry
 
     def query(
-        self, *, after: int = 0, limit: int = 500, run_id: str | None = None, slot: str | None = None
+        self, *, after: int | None = None, limit: int = 500, run_id: str | None = None, slot: str | None = None
     ) -> tuple[list[dict[str, Any]], int, int]:
         limit = max(1, min(5000, limit))
         selected: list[dict[str, Any]] = []
-        for entry in self._entries:
-            if entry.seq <= after:
+        values = self._entries.values()
+        for entry, _ in (reversed(values) if after is None else values):
+            if after is not None and entry.seq <= after:
                 continue
             if run_id is not None and entry.run_id != run_id:
                 continue
@@ -177,32 +185,16 @@ class LogBuffer:
             selected.append(entry.to_dict())
             if len(selected) >= limit:
                 break
-        next_seq = selected[-1]["seq"] if selected else after
-        earliest = self._entries[0].seq if self._entries else next_seq
+        if after is None:
+            selected.reverse()
+        next_seq = selected[-1]["seq"] if selected else (after or 0)
+        earliest = next(iter(self._entries), next_seq)
         dropped = max(0, earliest - after - 1) if after else 0
         return selected, next_seq, dropped
 
-    def _remove_oldest_for(self, run_id: str | None) -> None:
-        for index, entry in enumerate(self._entries):
-            if entry.run_id == run_id:
-                entries = list(self._entries)
-                sizes = list(self._sizes)
-                removed = entries.pop(index)
-                removed_size = sizes.pop(index)
-                self._entries = deque(entries)
-                self._sizes = deque(sizes)
-                self._bytes -= removed_size
-                self._counts[removed.run_id] -= 1
-                return
-
-    def _popleft(self) -> None:
-        entry = self._entries.popleft()
-        self._bytes -= self._sizes.popleft()
-        self._counts[entry.run_id] -= 1
-
-
 class ProcessSupervisor:
-    def __init__(self, events: EventHub, logs: LogBuffer | None = None, *, stop_timeout: float = 5.0) -> None:
+    def __init__(self, events: EventHub, logs: LogBuffer | None = None, *, stop_timeout: float = 5.0, state_dir=None) -> None:
+        self.child_runs = ChildRuns.for_state(state_dir)
         self.events = events
         self.logs = logs or LogBuffer()
         self.stop_timeout = stop_timeout
@@ -392,9 +384,14 @@ class ProcessSupervisor:
                         kwargs["startupinfo"] = startupinfo
                 else:
                     kwargs["start_new_session"] = True
+                if self.child_runs:
+                    record.ownership = self.child_runs.prepare(record.run_id, slot)
+                    kwargs["env"] = self.child_runs.environment(record.run_id)
                 process = await asyncio.create_subprocess_exec(*command.argv, **kwargs)
                 record.process = process
                 record.pid = process.pid
+                if record.ownership:
+                    self.child_runs.started(record.ownership, process.pid)
                 record.state = "running"
                 await self.log(slot, record.run_id, f"{command.kind} started, pid={process.pid}")
                 await self._emit_process(record)
@@ -406,6 +403,8 @@ class ProcessSupervisor:
                 )
                 return record, True
             except Exception as exc:
+                if record.ownership:
+                    await asyncio.to_thread(self.child_runs.finish, record.ownership)
                 record.state = "failed"
                 record.error = str(exc)
                 record.ended_at = _utc_now()
@@ -554,6 +553,8 @@ class ProcessSupervisor:
                 record.error = f"process exited with code {code}"
             record.start_claims.clear()
             self._cancelled_start_slots.discard(record.slot)
+            if record.ownership:
+                await asyncio.to_thread(self.child_runs.finish, record.ownership)
             await self.log(record.slot, record.run_id, f"{record.kind} exited with code {code}")
             # Only the exact record is announced as the slot's current state.
             if self._records.get(record.slot) is record:

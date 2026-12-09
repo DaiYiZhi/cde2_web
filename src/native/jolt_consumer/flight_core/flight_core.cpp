@@ -11,6 +11,7 @@
 #include <mutex>
 #include <chrono>
 #include <ctime>
+#include <cstdio>
 #include "rail.h"
 #include "plan.h"
 #include "display.h"
@@ -42,6 +43,11 @@ struct ReboundAPI {
     decltype(&reb_simulation_create) create = nullptr;
     decltype(&reb_simulation_copy_with_messages) copy = nullptr;
     decltype(&reb_simulation_free) free = nullptr;
+    decltype(&reb_simulation_save_to_stream) save = nullptr;
+    decltype(&reb_simulation_output_free_stream) release = nullptr;
+    decltype(&reb_simulation_free_pointers) clear = nullptr;
+    decltype(&reb_simulation_init) init = nullptr;
+    void (*read)(reb_simulation*, FILE*, reb_simulation_binary_error_codes*) = nullptr;
     decltype(&reb_simulation_integrate) integrate = nullptr;
     decltype(&reb_simulation_integrate_independent) independent = nullptr;
     decltype(&reb_orbit_from_particle_err) orbit = nullptr;
@@ -51,7 +57,7 @@ struct ReboundAPI {
     decltype(&reb_simulation_trajectory_end) trajectory_end = nullptr;
 } api;
 std::mutex api_mutex;
-void* api_symbols[5] = {};
+void* api_symbols[10] = {};
 void* diagnostics_symbols[2] = {};
 void* trajectory_symbols[2] = {};
 struct Context {
@@ -440,7 +446,7 @@ int cde2_fc_error(reb_simulation* sim, int clear) {
 }
 
 int cde2_fc_rebound_api(void* const* symbols,size_t count) {
-    if (!symbols || count!=5) return 1;
+    if (!symbols || (count!=5 && count!=10)) return 1;
     try {
     std::lock_guard<std::mutex> lock(api_mutex);
     for (size_t i=0;i<count;++i)
@@ -452,6 +458,13 @@ int cde2_fc_rebound_api(void* const* symbols,size_t count) {
     api.free=reinterpret_cast<decltype(api.free)>(symbols[2]);
     api.integrate=reinterpret_cast<decltype(api.integrate)>(symbols[3]);
     api.orbit=reinterpret_cast<decltype(api.orbit)>(symbols[4]);
+    if (count==10) {
+        api.save=reinterpret_cast<decltype(api.save)>(symbols[5]);
+        api.release=reinterpret_cast<decltype(api.release)>(symbols[6]);
+        api.clear=reinterpret_cast<decltype(api.clear)>(symbols[7]);
+        api.init=reinterpret_cast<decltype(api.init)>(symbols[8]);
+        api.read=reinterpret_cast<decltype(api.read)>(symbols[9]);
+    }
     return 0;
     } catch (...) { return 3; }
 }
@@ -568,21 +581,40 @@ struct Observer {
 struct Transaction {
     reb_simulation* sim;
     Context* ctx;
-    std::unique_ptr<reb_simulation,decltype(api.free)> checkpoint{nullptr,api.free};
+    std::unique_ptr<char,decltype(api.release)> checkpoint{nullptr,api.release};
+    std::unique_ptr<reb_simulation,decltype(api.free)> legacy{nullptr,api.free};
+    size_t bytes=0;
     Transaction(reb_simulation* s,Context* c):sim(s),ctx(c) {}
     int save() {
         Timer timer(ctx->diagnostics ? &ctx->metrics[12] : nullptr);
-        checkpoint.reset(api.create());
-        if (!checkpoint) return 3;
-        auto warnings=REB_SIMULATION_BINARY_WARNING_NONE;
-        api.copy(checkpoint.get(),sim,&warnings);
-        return (int(warnings)&~int(REB_SIMULATION_BINARY_WARNING_POINTERS)) ? 10 : 0;
+        if (!api.save) {
+            legacy.reset(api.create());
+            if (!legacy) return 3;
+            auto warnings=REB_SIMULATION_BINARY_WARNING_NONE;
+            api.copy(legacy.get(),sim,&warnings);
+            return (int(warnings)&~int(REB_SIMULATION_BINARY_WARNING_POINTERS)) ? 10 : 0;
+        }
+        char* data=nullptr;
+        api.save(sim,&data,&bytes);
+        checkpoint.reset(data);
+        if (!checkpoint || !bytes) return 3;
+        if (ctx->diagnostics) { ++ctx->metrics[2]; ctx->metrics[3]+=bytes; }
+        return 0;
     }
     int rollback(int error) {
         if (ctx->diagnostics) ++ctx->metrics[11];
+        FILE* stream=checkpoint ? fmemopen(checkpoint.get(),bytes,"rb") : nullptr;
+        if (checkpoint && !stream) return 10;
         sim->extras=nullptr; sim->extras_cleanup=nullptr;
         auto warnings=REB_SIMULATION_BINARY_WARNING_NONE;
-        api.copy(sim,checkpoint.get(),&warnings);
+        if (stream) {
+            api.clear(sim);
+            api.init(sim);
+            api.read(sim,stream,&warnings);
+            fclose(stream);
+        } else {
+            api.copy(sim,legacy.get(),&warnings);
+        }
         sim->extras=ctx; sim->extras_cleanup=cleanup;
         select_forces(sim,*ctx);
         if (ctx->rail) ctx->rail->invalidate();
@@ -627,7 +659,7 @@ int cde2_fc_advance(reb_simulation* sim,double target) {
     if (sim->N && target!=sim->t && (ctx->rail || !ctx->burns.empty()))
         if (int code=transaction.save()) return code;
     int error=advance_unchecked(sim,ctx,target);
-    return error && transaction.checkpoint ? transaction.rollback(error) : error;
+    return error && (transaction.checkpoint || transaction.legacy) ? transaction.rollback(error) : error;
 }
 int32_t cde2_fc_error_particle(const reb_simulation* sim) {
     const auto* ctx=context(sim);

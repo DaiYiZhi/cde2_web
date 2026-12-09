@@ -16,6 +16,7 @@ import threading
 import time
 
 from .future_wire import binary_envelope, maybe_encode_future_packet
+from . import state_frame
 
 MAX_BYTES = 64 * 1024 * 1024
 MAX_FRAME = 16 * 1024 * 1024
@@ -76,6 +77,8 @@ class TCPSink(AbstractContextManager):
         self.baseline = None
         self.needs_baseline = False
         self.epoch = 0
+        self.kinematics = False
+        self.activity = None
         self._socket = socket.create_connection(self.address, timeout=self.timeout)
         self._socket.setblocking(False)
         self.thread = threading.Thread(target=self._run, name="cde2-tcp-delivery", daemon=True)
@@ -103,6 +106,7 @@ class TCPSink(AbstractContextManager):
             self.commands.clear()
             self.command_bytes = 0
             self.needs_baseline = self.display
+            self.kinematics = False
             self.broken = True
         print(f"[delivery] consumer disconnected: {reason}; command delivery may be unknown", file=sys.stderr)
         self._signal()
@@ -119,7 +123,7 @@ class TCPSink(AbstractContextManager):
                 pass
             sock.close()
 
-    def _enqueue(self, packet, options=None):
+    def _enqueue(self, packet, options=None, *, binary_kind="future_trails"):
         if self.closed or self.closing:
             return
         with self.lock:
@@ -132,9 +136,9 @@ class TCPSink(AbstractContextManager):
         except (ValueError, TypeError) as exc:
             self._failure(exc)
             return
-        kind = "future_trails" if isinstance(owned, bytes) else owned.get("type")
+        kind = binary_kind if isinstance(owned, bytes) else owned.get("type")
         key = kind if self.display and kind in REPLACEABLE else None
-        if isinstance(owned, dict) and owned.get("trajectory_events"):
+        if isinstance(owned, dict) and (owned.get("trajectory_break") or owned.get("trajectory_events") or owned.get("sample_kind") == 2):
             key = None  # Exact sides are reliable ordering barriers, even in display mode.
         overflow = False
         with self.lock:
@@ -164,8 +168,11 @@ class TCPSink(AbstractContextManager):
 
     def write(self, packet):
         if self.display and isinstance(packet, dict) and packet.get("type") == "create_bodies":
-            packet = {**packet, "tcp_delivery": "display"}
+            packet = {**packet, "tcp_delivery": "display", "kinematic_format": state_frame.FORMAT}
         self._enqueue(packet)
+
+    def write_kinematics(self, rows, scale, revision, header):
+        self._enqueue(state_frame.encode(rows, scale, revision, header), binary_kind="snapshot")
 
     def write_future(self, packet, args):
         self._enqueue(packet, {"mode": getattr(args, "mode", "tcp"),
@@ -202,10 +209,15 @@ class TCPSink(AbstractContextManager):
             if not isinstance(value, dict):
                 continue
             with self.lock:
+                if value.get("type") == "display_subscribe" and value.get("kinematic_format") == state_frame.FORMAT:
+                    self.kinematics = self.display
+                    continue
                 if len(self.commands) >= 256 or self.command_bytes+len(line) > MAX_COMMAND_BYTES:
                     raise ValueError("TCP command queue exceeds budget")
                 self.commands.append(value)
                 self.command_bytes += len(line)
+                if self.activity is not None:
+                    self.activity.set()
 
     def _run(self):
         buffer = bytearray()
@@ -232,6 +244,8 @@ class TCPSink(AbstractContextManager):
                         self._socket = connected
                         self.epoch += 1
                         self.needs_baseline = True
+                        if self.activity is not None:
+                            self.activity.set()
                         # Nothing queued for a previous consumer crosses the cut.
                         self.queue.clear()
                         self.pending_bytes = 0

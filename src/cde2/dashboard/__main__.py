@@ -27,6 +27,7 @@ import time
 from cde2.dashboard.feed import StreamCommandChannel, replay_jsonl, tcp_client, tcp_server
 from cde2.dashboard.grouping import classify_body
 from cde2.dashboard.server import DashboardServer
+from cde2.runtime.state_frame import KinematicFrame
 from cde2.runtime.timing import parse_control_targets, send_control_command
 
 
@@ -88,7 +89,7 @@ def _broadcast_with_grouping(server: DashboardServer, gravity_constant: float):
     def _handle(data: dict | bytes):
         nonlocal prev_t, prev_velocities, current_gravity
 
-        if isinstance(data, bytes):
+        if isinstance(data, (bytes, KinematicFrame)):
             server.broadcast(data)
             return
 
@@ -161,9 +162,13 @@ def _broadcast_with_grouping(server: DashboardServer, gravity_constant: float):
                 b["gax"] = gx
                 b["gay"] = gy
                 b["gaz"] = gz
-                b["ngax"] = _as_float(b.get("ax")) - gx
-                b["ngay"] = _as_float(b.get("ay")) - gy
-                b["ngaz"] = _as_float(b.get("az")) - gz
+                thrust = data.get("thrust_acceleration")
+                if thrust is not None:
+                    nx, ny, nz = thrust.get(b.get("body_id", b.get("id")), (0., 0., 0.))
+                    b["ax"], b["ay"], b["az"] = gx + nx, gy + ny, gz + nz
+                else:
+                    nx = ny = nz = None
+                b["ngax"], b["ngay"], b["ngaz"] = nx, ny, nz
 
             # try to compute orbital elements
             try:

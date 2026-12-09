@@ -266,8 +266,8 @@ test("future transforms refresh with time, live fallback, settings, reconnect an
   expect(xs(clipped)).toEqual([0, 2.5, 7.5]);
   const fitted = await sample(page, [configure({ viewExtentOverride: null })]);
   expect(fitted.frame.fitExtent).toBe(31.5);
-  expect(fitted.frame.scale).toBe(8 / 31.5);
-  expect(xs(fitted)).toEqual(f32([0, 40 / 31.5, 120 / 31.5]));
+  expect(fitted.frame.scale).toBe(8 / 32);
+  expect(xs(fitted)).toEqual(f32([0, 40 / 32, 120 / 32]));
   const reconnected = await sample(page, [ingest({ type: "init", stream_instance_id: "replacement", bodies })]);
   expect(reconnected.frame.futureSegments).toEqual([]);
   expect(reconnected.snapshot.futureTrails).toEqual({});

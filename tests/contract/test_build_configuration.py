@@ -976,6 +976,45 @@ def test_start_requires_live_wsl_build_verification() -> None:
           "live verification binds both WSL digests to the selected Windows installation")
 
 
+def test_dashboard_browser_failure_is_nonfatal_after_readiness() -> None:
+    launcher = _read(ROOT / "tools/runtime/run.ps1")
+    browser, start = launcher.split("function Open-Cde2Dashboard", 1)[1].split("function Invoke-Cde2InstalledStart", 1)
+    check(
+        start.index("$ready = $true") < start.index("if (-not $NoBrowser)") < start.index("Open-Cde2Dashboard -Url $dashboardUrl"),
+        "only a ready interactive start requests the Dashboard URL",
+    )
+    check("Start-Process -FilePath $Url -Verb Open" in browser and "Write-Warning" in browser,
+          "the launcher delegates the URL to the Windows shell and reports browser failures")
+    if _powershell_executable() is None:
+        return
+    with tempfile.TemporaryDirectory(prefix="cde2-browser-") as temporary:
+        probe = Path(temporary) / "browser-probe.ps1"
+        probe.write_text("function Open-Cde2Dashboard" + browser + r'''
+$ErrorActionPreference = "Stop"
+$url = "http://127.0.0.1:8788"
+$log = Join-Path $PSScriptRoot "$PID.browser.log"
+function Start-Process {
+    [CmdletBinding()]
+    param([string]$FilePath, [string]$Verb)
+    if ($FilePath -ne $url -or $Verb -ne "Open") { throw "Unexpected browser launch" }
+    if ($script:rejectUrl) { throw "No HTTP association" }
+}
+$script:rejectUrl = $false
+Open-Cde2Dashboard -Url $url -DiagnosticPath $log
+if (Test-Path -LiteralPath $log) { throw "Successful launch produced an error log" }
+$script:rejectUrl = $true
+Open-Cde2Dashboard -Url $url -DiagnosticPath $log
+$message = [IO.File]::ReadAllText($log)
+if (-not ($message.Contains($url) -and $message.Contains("No HTTP association"))) { throw $message }
+Open-Cde2Dashboard -Url $url -DiagnosticPath (Join-Path $PSScriptRoot "missing/browser.log")
+Write-Output "BROWSER_FAILURE_RETURNED"
+''', encoding="utf-8")
+        for executable in _powershell_executables():
+            result = _run_powershell(probe, executable=executable)
+            check(result.returncode == 0 and "BROWSER_FAILURE_RETURNED" in result.stdout,
+                  "the launcher stays alive when opening the browser or writing its diagnostic fails: " + result.stderr)
+
+
 def test_state_root_reaches_installed_runtime_and_rejects_mounted_windows_state() -> None:
     root_runner = _read(ROOT / "cde2.ps1")
     dispatcher = _read(ROOT / "tools" / "runtime" / "cde2-runtime.ps1")
@@ -1235,6 +1274,7 @@ def main() -> None:
         test_atomic_windows_replacement_updates_existing_targets_without_null_backups,
         test_windows_installation_is_double_addressed_and_integrity_checked,
         test_start_requires_live_wsl_build_verification,
+        test_dashboard_browser_failure_is_nonfatal_after_readiness,
         test_state_root_reaches_installed_runtime_and_rejects_mounted_windows_state,
         test_temp_and_ephemeris_roots_reach_the_installed_runtime,
         test_jolt_build_uses_first_party_consumer_and_third_party_engine,

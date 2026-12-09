@@ -14,7 +14,8 @@ from typing import Any, Callable
 
 from aiohttp import web, WSMsgType
 
-from cde2.dashboard.state_wire import PackedState, StateLayout, STATE_FORMAT, pack_state
+from cde2.dashboard.state_wire import PackedState, StateLayout, STATE_FORMAT, pack_state, legacy_kinematics
+from cde2.runtime.state_frame import FORMAT as KINEMATIC_FORMAT, KinematicFrame
 from cde2.maneuvers.state_stream import ManeuverStateCache, STATE_PROTOCOL
 from cde2.runtime.paths import runtime_paths
 
@@ -89,6 +90,7 @@ class _Client:
     inflight_bytes: int = 0
     maneuver_deltas: bool = False
     compact_states: bool = False
+    kinematics: bool = False
     layout_revision: int = 0
 
 
@@ -139,7 +141,9 @@ class DashboardServer:
         self._lock = threading.Lock()
         self._last_init: str | None = None
         self._visual_edits: dict[int, dict] = {}
-        self._last_state: str | PackedState | None = None
+        self._last_state: str | PackedState | KinematicFrame | None = None
+        self._kinematic_bodies = []
+        self._gravity = 0.
         self._last_state_kind = "state"
         self._state_layout: StateLayout | None = None
         self._layout_revision = 0
@@ -160,6 +164,16 @@ class DashboardServer:
         self._thread.start()
 
     def broadcast(self, data: dict[str, Any] | bytes) -> None:
+        if isinstance(data, KinematicFrame):
+            with self._lock:
+                self._last_state, self._last_state_kind = data, "state"
+                frame = _Message.create(data.payload, "state")
+                legacy = None
+                for client in self._client_state.values():
+                    if not client.kinematics and legacy is None:
+                        legacy = _Message.create(legacy_kinematics(data, self._kinematic_bodies, self._gravity), "state")
+                    self._enqueue(client, frame if client.kinematics else legacy)
+            return
         binary = isinstance(data, bytes)
         kind = "future_trails" if binary else data.get("type", "")
         if kind == "state":
@@ -171,6 +185,9 @@ class DashboardServer:
         message = _Message.create(payload, "trajectory_event" if not binary and data.get("trajectory_events") else kind)
         with self._lock:
             if kind == "init":
+                self._kinematic_bodies = [{**b, "display_name": b.get("id"), "id": b.get("body_id", b.get("id"))}
+                                          for b in data.get("bodies", [])]
+                self._gravity = data.get("G", 0.)
                 self._last_init = payload
                 self._visual_edits.clear()
                 self._last_state = self._last_maneuver_state = None
@@ -181,6 +198,10 @@ class DashboardServer:
                 for row in data.get("bodies", []):
                     if isinstance(row, dict) and isinstance(row.get("idx"), int) and isinstance(row.get("visual"), dict):
                         self._visual_edits[row["idx"]] = row
+                        for meta in self._kinematic_bodies:
+                            if meta["idx"] == row["idx"] and meta.get("body_id") == row.get("body_id"):
+                                meta["visual"] = row["visual"]
+                                break
             elif kind == "future_trails":
                 self._last_future_binary = payload if binary else None
                 self._last_future = None if binary else payload
@@ -215,9 +236,9 @@ class DashboardServer:
         with self._lock:
             clients = self._client_state.values()
             packed = None
-            if any(client.compact_states for client in clients):
+            if not clients or any(client.compact_states for client in clients):
                 packed = pack_state(data, self._state_layout, self._layout_revision % 0xffffffff + 1)
-            kind = "trajectory_event" if data.get("trajectory_events") or data.get("sample_kind") == 2 else "state"
+            kind = "trajectory_event" if data.get("trajectory_break") or data.get("trajectory_events") or data.get("sample_kind") == 2 else "state"
             self._last_state_kind = kind
             legacy = None
             if packed is None or any(not client.compact_states for client in clients):
@@ -304,7 +325,9 @@ class DashboardServer:
             self.clients.add(ws)
             self._client_state[ws] = client
             latest_state = self._last_state
-            if isinstance(latest_state, PackedState):
+            if isinstance(latest_state, KinematicFrame):
+                latest_state = legacy_kinematics(latest_state, self._kinematic_bodies, self._gravity)
+            elif isinstance(latest_state, PackedState):
                 latest_state = latest_state.legacy_json()
             visuals = (json.dumps({"type": "body_visuals", "ok": True, "bodies": list(self._visual_edits.values())})
                        if self._visual_edits else None)
@@ -343,6 +366,7 @@ class DashboardServer:
                 client = self._client_state.get(ws)
                 if client is not None:
                     client.compact_states = True
+                    client.kinematics = packet.get("kinematic_format") == KINEMATIC_FORMAT
                     client.layout_revision = 0
             return
         if packet.get("type") != "command":
@@ -360,7 +384,7 @@ class DashboardServer:
             error = "no command channel"
         else:
             try:
-                ok = bool(self.command_handler(packet))
+                ok = bool(await asyncio.to_thread(self.command_handler, packet))
             except Exception as exc:
                 error = str(exc)
         response: dict[str, Any] = {

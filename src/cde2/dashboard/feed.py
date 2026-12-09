@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from cde2.runtime.future_wire import binary_payload_length
+from cde2.runtime import state_frame
 
 
 _DISPLAY_DRAIN_SECONDS = 0.008
@@ -90,6 +91,12 @@ class StreamCommandChannel:
         for key in allowed_fields:
             if key in command:
                 packet[key] = command[key]
+        return self._send(packet)
+
+    def subscribe_kinematics(self) -> bool:
+        return self._send({"type": "display_subscribe", "kinematic_format": state_frame.FORMAT})
+
+    def _send(self, packet) -> bool:
         payload = (json.dumps(packet, separators=(",", ":")) + "\n").encode("utf-8")
         with self._lock:
             if self._sock is None:
@@ -191,7 +198,7 @@ def convert_snapshot(packet: dict) -> dict:
         "type": "state",
         "t": packet.get("time", 0.0),
         "bodies": bodies,
-        **{key: packet[key] for key in ("authoritative_time_s", "sampling_kind", "sample_kind", "trajectory_id", "trajectory_events") if key in packet},
+        **{key: packet[key] for key in ("authoritative_time_s", "sampling_kind", "sample_kind", "trajectory_id", "trajectory_events", "trajectory_break", "thrust_acceleration", "energy", "energy_time_s") if key in packet},
     }
 
 
@@ -280,10 +287,11 @@ def _read_exact(sock: socket.socket, size: int, initial: bytes = b"") -> tuple[b
     return payload[:size], payload[size:]
 
 
-def _read_jsonl_socket(sock: socket.socket, broadcast: Callable[[dict | bytes], None]) -> None:
+def _read_jsonl_socket(sock: socket.socket, broadcast: Callable[[dict | bytes], None], command_channel=None) -> None:
     """Read newline-delimited CDE2 JSON packets from a connected socket."""
     buf = bytearray()
     metadata_revision = None
+    body_count = 0
     announced = False
     display = False
     pending: dict[str, dict] = {}
@@ -291,7 +299,10 @@ def _read_jsonl_socket(sock: socket.socket, broadcast: Callable[[dict | bytes], 
 
     def flush():
         for packet in pending.values():
-            dispatch_packet(packet, broadcast)
+            if isinstance(packet, state_frame.KinematicFrame):
+                broadcast(packet)
+            else:
+                dispatch_packet(packet, broadcast)
         pending.clear()
 
     while True:
@@ -317,9 +328,10 @@ def _read_jsonl_socket(sock: socket.socket, broadcast: Callable[[dict | bytes], 
             del buf[:newline + 1]
             payload_size = binary_payload_length(line)
             if payload_size is not None:
-                flush()
                 if not 0 <= payload_size <= 16*1024*1024:
                     raise ValueError("Binary frame exceeds delivery budget")
+                if len(buf) < payload_size:
+                    flush()
                 initial = bytes(buf[:payload_size])
                 del buf[:min(len(buf), payload_size)]
                 result = _read_exact(sock, payload_size, initial)
@@ -328,7 +340,19 @@ def _read_jsonl_socket(sock: socket.socket, broadcast: Callable[[dict | bytes], 
                 payload, extra = result
                 if extra:
                     buf[:0] = extra
-                broadcast(payload)
+                if payload.startswith(state_frame.MAGIC):
+                    if not display:
+                        raise ValueError("Kinematic frame needs a display baseline")
+                    frame = state_frame.KinematicFrame.read(payload, metadata_revision, body_count)
+                    if not pending:
+                        deadline = time.monotonic() + _DISPLAY_DRAIN_SECONDS
+                    pending.pop("snapshot", None)
+                    pending["snapshot"] = frame
+                    if time.monotonic() >= deadline:
+                        flush()
+                else:
+                    flush()
+                    broadcast(payload)
                 continue
             text = line.decode("utf-8", errors="replace").strip()
             if not text:
@@ -341,7 +365,7 @@ def _read_jsonl_socket(sock: socket.socket, broadcast: Callable[[dict | bytes], 
                 flush()
                 raise ValueError("Telemetry metadata baseline is missing")
             if (display and kind in ("snapshot", "maneuver_state")
-                    and not packet.get("trajectory_events") and packet.get("sample_kind") != 2):
+                    and not packet.get("trajectory_break") and not packet.get("trajectory_events") and packet.get("sample_kind") != 2):
                 if not pending:
                     deadline = time.monotonic() + _DISPLAY_DRAIN_SECONDS
                 # Reinsertion keeps the relative wire order of the surviving packets.
@@ -353,7 +377,10 @@ def _read_jsonl_socket(sock: socket.socket, broadcast: Callable[[dict | bytes], 
             flush()
             if kind == "create_bodies":
                 metadata_revision = packet.get("metadata_revision")
+                body_count = len(packet.get("bodies", []))
                 display = metadata_revision is not None and packet.get("tcp_delivery") == "display"
+                if display and command_channel and packet.get("kinematic_format") == state_frame.FORMAT:
+                    command_channel.subscribe_kinematics()
             dispatch_packet(packet, broadcast)
             if packet.get("type") == "create_bodies" and not announced:
                 # The first baseline of a connection is the reconnect cut;
@@ -378,7 +405,7 @@ def tcp_client(
         print(f"[dashboard] connected to {host}:{port}")
         if command_channel is not None:
             command_channel.attach(sock)
-        _read_jsonl_socket(sock, broadcast)
+        _read_jsonl_socket(sock, broadcast, command_channel)
     except ConnectionRefusedError:
         print(f"[dashboard] connection refused: {host}:{port}")
     except KeyboardInterrupt:
@@ -412,7 +439,7 @@ def tcp_server(
                 with client:
                     if command_channel is not None:
                         command_channel.attach(client)
-                    _read_jsonl_socket(client, broadcast)
+                    _read_jsonl_socket(client, broadcast, command_channel)
             except KeyboardInterrupt:
                 raise
             except Exception as exc:

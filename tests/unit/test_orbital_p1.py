@@ -59,6 +59,13 @@ def test_prefix_hit_restores_one_workspace_and_revalidates_suffix(monkeypatch):
         assert all(isinstance(value, bytes) for value in cache.prefixes.values())
         result["nodes"].clear()
         assert preview.calculate(snapshot, request, cache=cache)["nodes"]
+        edited = request["plan"]["segments"][1]
+        edited["start_s"] = 350
+        later = preview.calculate(snapshot, request, cache=cache)
+        assert later["prefix_cache_hit"] and later["complete"]
+        edited["start_s"] = 200
+        earlier = preview.calculate(snapshot, request, cache=cache)
+        assert not earlier["prefix_cache_hit"] and earlier["complete"]
         request["plan"]["segments"][1]["delta_v_m_s"] = 100000
         with pytest.raises(preview.ManeuverError):
             preview.calculate(snapshot, request, cache=cache)

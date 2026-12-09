@@ -11,6 +11,7 @@ from __future__ import annotations
 import argparse
 from array import array
 import json
+import math
 import queue
 import socket
 import sys
@@ -39,10 +40,11 @@ from cde2.runtime.timing import (
 )
 from cde2.runtime.time_basis import time_basis_from_metadata, utcgregorian_at
 from cde2.runtime.delivery import TCPSink
-from cde2.runtime.trajectory import TrajectorySchedule, publish_trajectory, display_metadata
+from cde2.runtime.trajectory import TrajectorySchedule, publish_trajectory, sample_header, endpoint_thrust
 from cde2.runtime.paths import runtime_paths
-from cde2.streams.visual import normalize_visual, visual_result
-from cde2.maneuvers.future import ManeuverFuture
+from cde2.streams.visual import normalize_visual, visual_result, stream_visual
+from cde2.streams.identity import normalize_id as _normalize_id, sanitize_body_id as _sanitize_body_id
+from cde2.maneuvers.future import ManeuverFuture, refresh_future_worker
 from cde2.streams.native_maneuvers import attach_rebound, refresh_rebound
 from cde2.streams.jolt_output import JoltOutput
 from cde2.streams.rebound_gravity import configure_stream_simulation, use_massless_test_particles
@@ -259,7 +261,7 @@ def metadata_radius(args: argparse.Namespace, index: int) -> float | None:
 # ---------------- 仿真构建 ----------------
 
 def body_visual(args: argparse.Namespace, index: int, radius: float) -> dict[str, Any]:
-    return normalize_visual(body_metadata(args, index).get("visual"), radius)
+    return stream_visual(args, index, body_metadata(args, index).get("visual"), radius)
 
 
 def ensure_metadata_slot(args: argparse.Namespace, index: int) -> dict[str, Any]:
@@ -413,6 +415,36 @@ def body_state(index: int, particle: Any, args: argparse.Namespace) -> dict[str,
     }
 
 
+def energy_sample(sim, args):
+    cached = getattr(args, "_energy_sample", None)
+    now = time.monotonic()
+    if cached is None or now >= cached[0] or float(sim.t) < cached[1]:
+        if not hasattr(sim, "energy"):
+            return {}
+        cached = args._energy_sample = (now + 1.0, float(sim.t), float(sim.energy()))
+    return {"energy": cached[2], "energy_time_s": cached[1]} if math.isfinite(cached[2]) else {}
+
+
+def exact_metadata(sim, args):
+    t = float(sim.t)
+    return {"authoritative_time_s": t, "sampling_kind": "exact-output-stops", **energy_sample(sim, args),
+            **endpoint_thrust(getattr(args, "_maneuver_flight", None), t, args.position_scale)}
+
+
+def write_current_snapshot(sim, args, sink):
+    if not getattr(sink, "kinematics", False):
+        sink.write(snapshot_packet(sim, args))
+        return
+    import numpy as np
+    rows = getattr(args, "_kinematic_rows", None)
+    if rows is None or len(rows) != sim.N:
+        rows = args._kinematic_rows = np.empty((sim.N, 6), dtype=np.float64)
+    sim.serialize_particle_data(xyzvxvyvz=rows)
+    visible = rows if args.include_static_source else rows[1:]
+    sink.write_kinematics(visible, args.position_scale, args._metadata_revision,
+                          {"type": "state", "t": float(sim.t), **exact_metadata(sim, args)})
+
+
 def snapshot_packet(sim: Any, args: argparse.Namespace) -> dict[str, Any]:
     """
     构建 'snapshot' 包——包含当前时间步所有粒子的运动状态。
@@ -428,8 +460,7 @@ def snapshot_packet(sim: Any, args: argparse.Namespace) -> dict[str, Any]:
         "metadata_revision": getattr(args, "_metadata_revision", 0),
         "schema": SCHEMA,
         "time": float(sim.t),                        # 当前仿真时间
-        "authoritative_time_s": float(sim.t),
-        "sampling_kind": "exact-output-stops",  # Dense publishers replace this policy label.
+        **exact_metadata(sim, args),
         "bodies": bodies,
     }
 
@@ -628,10 +659,6 @@ def native_future_trails_binary_packet(sim: Any, args: argparse.Namespace, copy_
     )
 
 
-def _normalize_id(value: Any) -> str:
-    return str(value or "").strip().lower().replace(" ", "_")
-
-
 def future_trails_packet(sim: Any, args: argparse.Namespace, copy_sim: bool = True) -> dict[str, Any] | None:
     return native_future_trails_packet(sim, args, copy_sim=copy_sim)
 
@@ -669,6 +696,12 @@ class FutureTrailWorker:
         try:
             return self._pending.result()
         finally:
+            self._pending = None
+
+    def invalidate(self):
+        self._native.invalidate()
+        if self._pending is not None:
+            self._pending.cancel()
             self._pending = None
 
     def close(self) -> None:
@@ -757,18 +790,6 @@ def _command_int(command: dict[str, Any], key: str, fallback: int = -1) -> int:
         return int(float(command.get(key, fallback)))
     except (TypeError, ValueError):
         return fallback
-
-
-def _sanitize_body_id(value: Any, fallback: str) -> str:
-    raw = str(value or "").strip() or fallback
-    cleaned = []
-    for char in raw:
-        if char.isalnum() or char in ("_", "-", "."):
-            cleaned.append(char)
-        elif char.isspace():
-            cleaned.append("_")
-    body_id = "".join(cleaned).strip("._-")
-    return body_id or fallback
 
 
 def _unique_body_id(sim: Any, args: argparse.Namespace, requested: str) -> str:
@@ -976,7 +997,9 @@ def run(args: argparse.Namespace) -> None:
         if getattr(args, "jolt_port", 0):
             jolt = resources.enter_context(JoltOutput(args, float(sim.t)))
         status_stream = ManeuverStateStream(maneuver_service, sink)
+        maneuver_service.activity = timing.activity
         if isinstance(sink, TCPSink):
+            sink.activity = timing.activity
             sink.set_baseline(lambda: [
                 {**create_packet(sim, args), **maneuver_service.capabilities()},
                 snapshot_packet(sim, args), status_stream.reconnect_state(), timing.snapshot().packet(ok=True)])
@@ -1025,7 +1048,7 @@ def run(args: argparse.Namespace) -> None:
                 delta_seconds=float(sim.t) - seek.previous_time,
                 paused=timing_snapshot.paused,
             )
-            sink.write(snapshot_packet(sim, args))
+            sink.write({**snapshot_packet(sim, args), "trajectory_break": seek.previous_time != float(sim.t)})
             sink.write(packet)
             status_stream.baseline_after_cut()
             pacer.reset(float(sim.t), timing_snapshot)
@@ -1104,17 +1127,18 @@ def run(args: argparse.Namespace) -> None:
 
         def refresh_future_after_seek() -> None:
             nonlocal future_worker, future_every, next_future_t
-            if future_worker is not None:
-                future_worker.close()
-            future_worker = FutureTrailWorker() if args.future_horizon > 0.0 else None
+            future_worker = refresh_future_worker(future_worker, args.future_horizon, FutureTrailWorker)
             future_every = effective_future_every(args, args.dt_out)
             next_future_t = float(sim.t)
             if future_worker is not None and future_worker.request(sim, args):
                 next_future_t = float(sim.t) + future_every
 
+        sampler = None
+        sampler_revision = None
         try:
             # 以固定 cadence 推进仿真
             while float(sim.t) + 1.0e-12 < args.t_end:
+                timing.activity.clear()
                 timing_changed = drain_control_statuses()
                 settings_changed, topology_changed, command_timing_changed, seek_changed = process_commands()
                 timing_changed = timing_changed or command_timing_changed
@@ -1124,9 +1148,7 @@ def run(args: argparse.Namespace) -> None:
                 if seek_changed:
                     refresh_future_after_seek()
                 if settings_changed or topology_changed:
-                    if future_worker is not None:
-                        future_worker.close()
-                    future_worker = FutureTrailWorker() if args.future_horizon > 0.0 else None
+                    future_worker = refresh_future_worker(future_worker, args.future_horizon, FutureTrailWorker)
                     future_every = effective_future_every(args, args.dt_out)
                     next_future_t = float(sim.t)
                     if topology_changed:
@@ -1137,8 +1159,10 @@ def run(args: argparse.Namespace) -> None:
 
                 timing_snapshot = timing.snapshot()
                 if timing_snapshot.paused:
+                    if future_worker is not None and (ready := future_worker.pop_ready()) is not None:
+                        sink.write_future(ready, args)
                     pacer.reset(float(sim.t), timing_snapshot)
-                    time.sleep(0.05)
+                    maneuver_service.wait_paused()
                     continue
 
                 flight = args._maneuver_flight
@@ -1148,23 +1172,31 @@ def run(args: argparse.Namespace) -> None:
                     from cde2.maneuvers.native import NativeSampler
                     trajectory_schedule.configure_output(float(sim.t), timing_snapshot)
                     target_t = trajectory_schedule.boundary(float(sim.t), timing_snapshot, args.t_end, realtime=args.realtime)
-                    sampler = NativeSampler(flight, [particle_name(i, p, args) for i, p in enumerate(sim.particles)])
-                    sampler.meters = 1.0  # Stream coordinates remain in source units.
+                    if sampler is None or sampler.flight is not flight or sampler_revision != args._metadata_revision:
+                        sampler = NativeSampler(flight, [particle_name(i, p, args) for i, p in enumerate(sim.particles)])
+                        sampler.meters = 1.0  # Stream coordinates remain in source units.
+                        sampler_revision = args._metadata_revision
 
                     def emit(t, rows, authority, *, sample_kind, step_hash, event=None):
+                        header = sample_header(maneuver_service, sampler, rows, t, authority,
+                                               sample_kind, step_hash, event, args.position_scale)
+                        header.update(energy_sample(sim, args))
+                        if args.realtime:
+                            pacer.wait(t, timing)
+                        if getattr(sink, "kinematics", False) and event is None:
+                            visible = rows if args.include_static_source else rows[1:]
+                            sink.write_kinematics(visible, args.position_scale, args._metadata_revision, header)
+                            return
                         packet = snapshot_packet(sim, args)
-                        packet.update(time=t, authoritative_time_s=authority)
-                        packet.update(display_metadata(maneuver_service, sample_kind, step_hash, event,
-                            args.position_scale/flight.units.meters_per_unit))
+                        packet.update(header, type="snapshot", time=t)
                         for body in packet["bodies"]:
                             row = rows[body["source_index"]]
                             body["position"] = (row[:3]*args.position_scale).tolist()
                             body["linear_velocity"] = (row[3:]*args.position_scale).tolist()
-                        if args.realtime:
-                            pacer.wait(t, timing)
                         sink.write(packet)
 
                     publish_trajectory(flight, target_t, trajectory_schedule, sampler, emit,
+                                       single_window=args.realtime,
                                        on_window=jolt.accepted_window if jolt is not None else None)
                 else:
                     if jolt is not None:
@@ -1181,7 +1213,7 @@ def run(args: argparse.Namespace) -> None:
                         emit_snapshot = trajectory_schedule.display_due(float(sim.t)) or target_t == args.t_end
                 status_stream.publish()
                 if emit_snapshot:
-                    sink.write(snapshot_packet(sim, args))
+                    write_current_snapshot(sim, args, sink)
                 timing_changed = drain_control_statuses()
                 settings_changed, topology_changed, command_timing_changed, seek_changed = process_commands()
                 timing_changed = timing_changed or command_timing_changed
@@ -1191,9 +1223,7 @@ def run(args: argparse.Namespace) -> None:
                 if seek_changed:
                     refresh_future_after_seek()
                 if settings_changed or topology_changed:
-                    if future_worker is not None:
-                        future_worker.close()
-                    future_worker = FutureTrailWorker() if args.future_horizon > 0.0 else None
+                    future_worker = refresh_future_worker(future_worker, args.future_horizon, FutureTrailWorker)
                     future_every = effective_future_every(args, args.dt_out)
                     next_future_t = float(sim.t)
                     if topology_changed:

@@ -16,6 +16,20 @@ from cde2.maneuvers.service import ManeuverService
 from cde2.maneuvers.storage import PlanStore
 
 
+@pytest.mark.parametrize("backend", ["python", "native"])
+def test_exact_thrust_telemetry_tracks_applied_force_and_cutoff(monkeypatch, backend):
+    from cde2.runtime.trajectory import endpoint_thrust
+    monkeypatch.setenv("CDE2_FLIGHT_BACKEND", backend)
+    runtime = flight()
+    runtime.schedule(parse_plan(definition(duration=10, thrust=90)), 0.)
+    runtime.advance(5.)
+    craft = runtime.crafts["ship"]
+    expected = 90 / (craft.dry_mass_kg + craft.fuel_mass_kg)
+    assert endpoint_thrust(runtime, 5., 1.)["thrust_acceleration"]["ship"] == pytest.approx((expected, 0., 0.))
+    runtime.advance(10.)
+    assert endpoint_thrust(runtime, 10., 1.) == {"thrust_acceleration": {}}
+
+
 def definition(*, kind="burn", duration=10, thrust=100, revision=1, direction=None):
     return {"schema": "cde2.maneuver-plan.v1", "id": "plan1", "name": "Transfer", "revision": revision,
             "body_id": "ship", "scene_frame": "simulation_inertial", "segments": [

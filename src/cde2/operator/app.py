@@ -242,7 +242,7 @@ async def _pick_files(request: web.Request) -> web.Response:
 
 
 async def _logs(request: web.Request) -> web.Response:
-    after = _query_int(request, "after", 0, minimum=0)
+    after = _query_int(request, "after", 0, minimum=0) if "after" in request.query else None
     limit = _query_int(request, "limit", 5000, minimum=1)
     run_id = request.query.get("runId") or None
     slot = request.query.get("slot") or request.query.get("process") or None
@@ -630,6 +630,8 @@ def stop_operator(
     store = ConfigStore(root, config_path)
     state_path = _instance_state_path(store)
     state_identity_validated = False
+    from .ownership import ChildRuns
+    children = ChildRuns.for_state(store.path.parent)
     try:
         state = _read_instance_state(state_path)
         port = state.get("port")
@@ -695,12 +697,16 @@ def stop_operator(
         # proves that there is no project-owned instance we are authorized to
         # address and makes repeated ``stop`` calls a safe no-op.  In contrast,
         # an existing but stale/unverifiable sidecar remains a hard failure.
+        if children and not expected_run_id and not expected_instance_id:
+            children.recover()
         print("[operator] no persisted Operator instance; already stopped")
         return 0
     except urllib.error.URLError as exc:
         if "state" in locals() and _state_process_definitely_dead(state):
             stale_id = state.get("instanceId")
             if isinstance(stale_id, str) and stale_id:
+                if children and state_identity_validated:
+                    children.recover()
                 _remove_instance_state(state_path, stale_id)
                 print("[operator] removed stale instance state; already stopped")
                 return 0
