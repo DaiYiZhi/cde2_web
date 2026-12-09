@@ -1,0 +1,74 @@
+[gd_scene load_steps=12 format=3]
+
+[ext_resource type="Script" path="res://flight_view.gd" id="1"]
+[ext_resource type="Script" path="res://ship_fleet.gd" id="2"]
+[ext_resource type="Mesh" path="res://art/ships/utility.tres" id="3"]
+[ext_resource type="Script" path="res://art/starfield.gd" id="4"]
+[ext_resource type="Shader" path="res://lunar_surface.gdshader" id="5"]
+
+[sub_resource type="Environment" id="Environment"]
+background_mode = 1
+background_color = Color(0.031373, 0.074510, 0.137255, 1)
+ambient_light_source = 2
+ambient_light_color = Color(0.572549, 0.666667, 0.776471, 1)
+ambient_light_energy = 0.5
+
+[sub_resource type="StandardMaterial3D" id="Starlight"]
+shading_mode = 0
+vertex_color_use_as_albedo = true
+billboard_mode = 1
+
+[sub_resource type="QuadMesh" id="Star"]
+material = SubResource("Starlight")
+size = Vector2(5, 5)
+
+[sub_resource type="MultiMesh" id="Stars"]
+resource_local_to_scene = true
+transform_format = 1
+use_colors = true
+mesh = SubResource("Star")
+
+[sub_resource type="ShaderMaterial" id="LunarSurface"]
+shader = ExtResource("5")
+
+[sub_resource type="SphereMesh" id="MoonMesh"]
+material = SubResource("LunarSurface")
+radius = 1.0
+height = 2.0
+
+[node name="FlightView" type="Node3D"]
+script = ExtResource("1")
+flight_range_m = 850.0
+moon_backdrop_distance = 2100.0
+
+[node name="Fleet" type="Node3D" parent="."]
+script = ExtResource("2")
+fallback_mesh = ExtResource("3")
+fallback_map_color = Color(0.862745, 0.901961, 0.933333, 1)
+
+[node name="World" type="WorldEnvironment" parent="."]
+environment = SubResource("Environment")
+
+[node name="Sun" type="DirectionalLight3D" parent="."]
+rotation = Vector3(-0.453786, -0.942478, -0.209440)
+light_energy = 1.35
+
+[node name="Stars" type="MultiMeshInstance3D" parent="."]
+multimesh = SubResource("Stars")
+script = ExtResource("4")
+star_count = 4000
+star_seed = 735
+radius = 5400.0
+scale_range = Vector2(0.5, 1.7)
+brightness_range = Vector2(0.30, 0.91)
+star_color = Color(0.690196, 0.788235, 0.917647, 1)
+
+[node name="Moon" type="MeshInstance3D" parent="."]
+visible = false
+mesh = SubResource("MoonMesh")
+
+[node name="Camera" type="Camera3D" parent="."]
+current = true
+fov = 51.0
+near = 0.3
+far = 6500.0

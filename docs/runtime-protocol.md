@@ -136,6 +136,10 @@ massive body and keep their original stream indices. An explicit archive
 partition, a mixed mass ordering, or custom test-particle, variational, collision
 or boundary settings retain their original behavior.
 
+### Godot encounter snapshots
+
+The game launcher sends JSONL over its authenticated loopback game connection. The first full snapshot of each `session`, including after reset, carries `ship_visuals`. Its `bindings` map stable body IDs to type keys. The `types` map supplies a Godot mesh path and a chart color per type, and `default` names the type for an unbound spacecraft. Following snapshots use the cached bindings and the current body roster. `remaining_delta_v_m_s` is the player ship's remaining ideal impulse budget for its configured specific impulse, or null after removal. An actual maneuver uses the existing preview and confirmation flow. [Ship type catalog](../resources/ships/catalog.json)
+
 ### Dashboard delivery under load
 
 Each browser has one WebSocket sender and a bounded outbox, including the

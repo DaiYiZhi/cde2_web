@@ -13,14 +13,16 @@ from cde2.runtime.paths import runtime_paths
 from cde2.streams.rebound import load_simulation
 
 from .contacts import JoltContacts
+from .ships import ShipCatalog
 
 
 TICK = 0.125  # seconds of simulation time, independent of display/clock rate
 
 
 class Encounter:
-    def __init__(self, scene: Path | None = None):
+    def __init__(self, scene: Path | None = None, *, catalog: ShipCatalog | None = None):
         self.scene = scene or runtime_paths().examples_root / "inputs/earth_moon_encounter.json"
+        self.catalog = catalog or ShipCatalog()
         self.jolt = JoltContacts()
         self.service = None
         try:
@@ -30,9 +32,11 @@ class Encounter:
             raise
 
     def reset(self):
+        source = json.loads(self.scene.read_text(encoding="utf-8"))
+        bindings = self.catalog.bind(source["bodies"])
         if self.service:
             self.service.close(wait=True)
-        source = json.loads(self.scene.read_text(encoding="utf-8"))
+        self.ship_types = bindings
         self.player, self.traffic = (source["encounter"][key] for key in ("player", "traffic"))
         self.bodies = {body["body_id"]: body for body in source["bodies"]}
         self.sim = load_simulation(self.scene, -1)
@@ -117,11 +121,12 @@ class Encounter:
             raise ValueError("Select a normal direction")
         self.cancel()
         self.paused = True
-        delta = 2.0
+        ship = self.catalog.types[self.ship_types[self.player]]
+        delta = ship.impulse_m_s
         plan = {"schema": "cde2.maneuver-plan.v1", "id": f"trim-{self.serial + 1}", "revision": 1,
                 "name": "Cross-track impulse", "body_id": self.player, "scene_frame": self.flight.units.frame,
                 "segments": [{"id": "trim", "kind": "impulse", "start_s": 0, "duration_s": 0,
-                              "delta_v_m_s": delta, "isp_s": 290,
+                              "delta_v_m_s": delta, "isp_s": ship.isp_s,
                               "direction": {"mode": "vector", "vector": [0, 0, side]}}]}
         result = self._maneuver("preview", plan=plan, effective_time_s=float(self.sim.t), horizon_s=40,
                                 reference_body_id=self.traffic, samples=161, purpose="confirm")
@@ -159,11 +164,16 @@ class Encounter:
                    "primary": body["tags"].get("primary", ""), "position": self.positions[key]}
                   for key, body in self.bodies.items()]
         player = self.flight.crafts.get(self.player)
+        remaining_dv = None
+        if player:
+            ship = self.catalog.types[self.ship_types[self.player]]
+            remaining_dv = ship.remaining_delta_v(player.dry_mass_kg, player.fuel_mass_kg)
         distance = (math.dist(self.positions[self.player], self.positions[self.traffic])
                     if player and self.traffic in self.positions else None)
         return dict(session=self.service.instance_id, time_s=float(self.sim.t), paused=self.paused,
                     speed=self.speed, bodies=bodies, player=self.player, traffic=self.traffic,
                     fuel=player.fuel_mass_kg if player else None, fleet_count=len(self.flight.crafts),
+                    remaining_delta_v_m_s=remaining_dv,
                     distance=distance,
                     closest=self.closest, outcome=self.outcome, contact_count=self.contact_count,
                     events=self.events, preview=self.preview, last_burn=self.last_burn)

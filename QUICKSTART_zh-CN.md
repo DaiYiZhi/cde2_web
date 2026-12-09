@@ -166,15 +166,39 @@ Dashboard 机动面板中选择飞船，暂停并规划，导入
 保存的方案位于 `<DataRoot>/maneuvers/`，重启或装载只恢复草稿。
 完整操作和 KSP 可视化节点扩展合同见[原生机动](docs/native-maneuvers.md)。
 
-### 试玩 Godot 地月交会（原型分支）
+### 试玩 Godot 地月交会
 
 在 Windows 运行 `.\cde2.ps1 start`，打开启动输出中的 Operator，在「运行」页点击「启动 Godot 游戏」。WSLg 会打开独立的 3D 窗口。在该页点击「关闭游戏」或关闭窗口即可结束本局。
 
 游戏需要 WSLg 和标准版 Godot 4.6 Linux 可执行文件。本机验证版本为 4.6.1。将二进制放到所选 WSL 用户的 `~/.local/bin/godot` 并赋予执行权限，或在运行环境中用 `CDE2_GODOT` 指向它。界面使用系统中文字体，例如 Noto Sans CJK。可从 [Godot 官方归档](https://godotengine.org/download/archive/4.6.1-stable/)取得对应发行包。
 
+Godot 启动日志的 `Using Device` 显示实际渲染设备。如果显示 `llvmpipe`，它使用 CPU 渲染。装有 Mesa D3D12 驱动的 WSLg 可以从启动 Operator 的 PowerShell 终端选择 GPU。下面以 NVIDIA 为例，其他适配器可将名称改为目标设备名的一部分。设置仅对当前终端及其子进程生效。[Mesa 适配器选择](https://docs.mesa3d.org/drivers/d3d12.html#envvar-MESA_D3D12_DEFAULT_ADAPTER_NAME)
+
+```powershell
+$env:GALLIUM_DRIVER = 'd3d12'
+$env:MESA_D3D12_DEFAULT_ADAPTER_NAME = 'NVIDIA'
+$env:WSLENV = (@($env:WSLENV, 'GALLIUM_DRIVER/u', 'MESA_D3D12_DEFAULT_ADAPTER_NAME/u') | Where-Object { $_ }) -join ':'
+.\cde2.ps1 start
+```
+
 初始时钟暂停。驾驶「隼」与「雨燕」在月球附近交会。按空格沿初始航迹飞行，发生碰撞后可在舰队图观察其余 8 艘船。按 `R` 重开，提前按 `A` 或 `D` 选择法向，查看未来 40 秒的预计净空，按 `Enter` 确认点火。`Esc` 取消预览。`4` 切换 1× / 4×，`M` 轮换近距飞行、地月总览、月球舰队和地球舰队。近距视图支持拖动和滚轮。
 
+近距视图显示距观察原点 850 米以内的飞船，舰队图保留视窗内的全部标记。超过 32 艘时，舰队图按屏幕网格选取普通船名，优先标出「隼」和「雨燕」。[客户端性能回放](docs/build-test.md#godot-客户端性能回放)
+
 场景使用理想化的地月初始轨道、6 艘月轨船和 4 艘地轨船，数据在 [地月交会场景](examples/inputs/earth_moon_encounter.json)。REBOUND IAS15 推进整个场景，原生机动模块执行已确认的点火并扣减推进剂。每 0.125 仿真秒在相对坐标下向 Jolt 查询船与船的球形包络扫掠。接触事件携带仿真时间和两个稳定的飞船 ID。这个场景消费事件，在本步结束时移除碰撞双方，余船继续沿原轨道飞行。Godot 依据剩余名单更新画面和舰队计数。
+
+#### 配置船型、模型和动力
+
+在场景中给飞船的 `tags.ship_type` 填写[船型表](resources/ships/catalog.json)中的键。「隼」使用 `courier` 三棱柱，「雨燕」使用 `scout` 三棱锥。省略该字段的飞船使用 `default_type`，当前是 `utility` 长方体。把「隼」的 `ship_type` 改为 `scout`，它就会采用该船型的模型、地图颜色和点火参数。驾驶对象由 `encounter.player` 指定。
+
+| 船型字段 | 含义 |
+|---|---|
+| `model` | Godot `res://` 网格资源路径。将新模型保存为带材质的独立 `Mesh`（如 `.tres` 或 `.res`），中心对准原点、外形放进半径为 1 的球。客户端按场景里每艘船的米制 `radius` 缩放。[现有模型](src/frontend/godot/art/ships/) |
+| `map_color` | 舰队图标记和近距标注的 `#RRGGBB` 颜色。三维船身颜色由模型材质控制。 |
+| `impulse_m_s` | 当前交会操作的一次法向点火 Δv，单位 m/s。预览和确认执行使用同一数值。 |
+| `isp_s` | 发动机比冲，单位秒，用于燃料核算。仪表上的剩余 Δv 按此比冲、实际剩余燃料和干质量计算。 |
+
+不同船型可以引用同一模型，各自设置动力参数。每艘船的半径、干质量和初始燃料保存在[场景文件](examples/inputs/earth_moon_encounter.json)。编辑配置或资源后运行 `.\cde2.ps1 build -Config Release`，从新的安装启动即可试玩。
 
 ## 4. 公共命令合同
 

@@ -18,12 +18,12 @@
     {
       "body_id": "ship01", "display_name": "隼", "mass_kg": 0, "radius": 5.5,
       "position": [381681695.1138582,0,0], "velocity": [0,2597.332834181,0],
-      "tags": {"group":"ship","primary":"moon","dynamic":true,"maneuver_dry_mass_kg":850,"maneuver_fuel_mass_kg":100}
+      "tags": {"group":"ship","primary":"moon","ship_type":"courier","dynamic":true,"maneuver_dry_mass_kg":850,"maneuver_fuel_mass_kg":100}
     },
     {
       "body_id": "ship02", "display_name": "雨燕", "mass_kg": 0, "radius": 5.5,
       "position": [381681695.1138582,220,5], "velocity": [0,2589.332834181,0],
-      "tags": {"group":"ship","primary":"moon","dynamic":true,"maneuver_dry_mass_kg":850,"maneuver_fuel_mass_kg":100}
+      "tags": {"group":"ship","primary":"moon","ship_type":"scout","dynamic":true,"maneuver_dry_mass_kg":850,"maneuver_fuel_mass_kg":100}
     },
     {
       "body_id": "ship03", "display_name": "白鹭", "mass_kg": 0, "radius": 5.5,

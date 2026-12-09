@@ -252,6 +252,21 @@ Quick 仍要求当前 matching build，但只执行 Python compile、协议、�
 portable tests 和 frontend typecheck。它不替代
 Jolt TCP e2e、完整 Playwright 或 release gate。
 
+### Godot 客户端性能回放
+
+从 Windows 源根运行受管诊断。默认在 WSLg 的 OpenGL Compatibility 窗口中分别回放 10 艘船和 1,024 艘船，后一组包含 64 艘近距船。每组依次测近距飞行、月球舰队图、暂停近距画面。
+
+```powershell
+$benchArgs = @('exec', '--', 'env', 'PYTHONPATH=src', 'python', 'tools/benchmarks/godot_client.py')
+.\tools\wsl\run.ps1 -DevArguments $benchArgs
+```
+
+默认测同步后的客户端。比较两次 Release 时，在参数数组末尾追加 `--project` 和对应安装的 WSL 原生 `godot/` 路径。回放在临时副本中运行。相同的 JSONL 输入经本机 TCP 送入真实场景，每帧送一份快照，每段最多 48 KiB。预热 8 帧后采样 48 帧，输出接收和应用快照的 CPU 耗时、包含渲染的帧间隔、绘制调用和近距场景节点数。`--headless` 仅用于 CPU 诊断。实际轨道推进、Jolt 接触与点火由集成测试覆盖。
+
+比较结果时核对两边的 `adapter` 和 `display`。同一台 WSLg 主机可能使用 `llvmpipe` 软件渲染或 D3D12 硬件渲染。回放与试玩均可使用相同的 [PowerShell 选卡设置](../QUICKSTART_zh-CN.md#试玩-godot-地月交会)。
+
+近距视图在模型首次进入显示范围时创建 `MultiMesh` 批次，相同资源路径共用该批次。基准回放通过每局第一个快照提供船型绑定，与安装版的交会连接一致。[船型与资源配置](../QUICKSTART_zh-CN.md#配置船型模型和动力)
+
 ## Build manifest freshness
 
 `test` 与 `start` 通过 Windows `current.json` 选择当前配置/runtime digest，

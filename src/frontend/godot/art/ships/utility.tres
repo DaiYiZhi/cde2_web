@@ -1,0 +1,10 @@
+[gd_resource type="BoxMesh" load_steps=2 format=3]
+
+[sub_resource type="StandardMaterial3D" id="Hull"]
+albedo_color = Color(0.862745, 0.901961, 0.933333, 1)
+roughness = 0.75
+
+[resource]
+resource_name = "Utility · cuboid"
+material = SubResource("Hull")
+size = Vector3(1.55, 0.75, 0.90)

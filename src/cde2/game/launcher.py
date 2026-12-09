@@ -45,7 +45,7 @@ def command(world, message):
 def play(sock, world, child):
     buffer = b""
     previous, accumulator = time.monotonic(), 0.0
-    session, last_event = world.service.instance_id, 0
+    session, last_event = None, 0
     while child.poll() is None:
         stamp = time.monotonic()
         if not world.paused:
@@ -57,13 +57,15 @@ def play(sock, world, child):
             accumulator = 0.0
         previous = stamp
         world.poll()
+        snapshot = world.state()
         if session != world.service.instance_id:
             session, last_event = world.service.instance_id, 0
+            snapshot["ship_visuals"] = world.catalog.visuals(world.ship_types)
         for event in world.events:
             if event["sequence"] > last_event:
                 print("encounter", json.dumps(event), flush=True)
                 last_event = event["sequence"]
-        send(sock, world.state())
+        send(sock, snapshot)
         if not select.select([sock], [], [], 0.05)[0]:
             continue
         chunk = sock.recv(8192)

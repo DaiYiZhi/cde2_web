@@ -1,0 +1,24 @@
+{
+  "schema": "cde2.ship-types.v1",
+  "default_type": "utility",
+  "types": {
+    "courier": {
+      "model": "res://art/ships/courier.tres",
+      "map_color": "#70efd5",
+      "impulse_m_s": 2.0,
+      "isp_s": 290.0
+    },
+    "scout": {
+      "model": "res://art/ships/scout.tres",
+      "map_color": "#ffbb73",
+      "impulse_m_s": 2.0,
+      "isp_s": 290.0
+    },
+    "utility": {
+      "model": "res://art/ships/utility.tres",
+      "map_color": "#dce6ee",
+      "impulse_m_s": 2.0,
+      "isp_s": 290.0
+    }
+  }
+}
