@@ -7,23 +7,28 @@
 </template>
 
 <script setup lang="ts">
-import { computed, markRaw, onBeforeUnmount, onMounted, ref, watch } from "vue";
-import Chart from "chart.js/auto";
+import { computed, markRaw, onBeforeUnmount, ref, watch } from "vue";
+import { Chart, LineController, LineElement, LinearScale, PointElement, Tooltip } from "chart.js";
 import { scenePalette } from "../appearance";
 import { formatNumber } from "../domain/dashboard";
 import { useStreamStore } from "../stores/stream";
+import type { EnergyPoint } from "../types/dashboard";
+import { usePanelVisibility } from "./usePanelVisibility";
 
+Chart.register(LineController, LineElement, LinearScale, PointElement, Tooltip);
 const stream = useStreamStore();
 const canvas = ref<HTMLCanvasElement | null>(null);
-const points = computed(() => stream.tableFrame.energyHistory);
+const inView = usePanelVisibility(canvas);
+const points = computed<EnergyPoint[]>(previous => {
+  if (!inView.value && previous) return previous;
+  const history = stream.tableFrame.energyHistory;
+  // Worker table frames have fresh array identities even between energy samples.
+  if (previous && previous.length === history.length
+      && history.every((point, i) => point.t === previous[i]!.t && point.energy === previous[i]!.energy)) return previous;
+  return history;
+});
 const latestEnergy = computed(() => points.value.length ? formatNumber(points.value.at(-1)!.energy, 5) : "--");
 let chart: Chart<"line"> | null = null;
-
-function update(): void {
-  if (!chart) return;
-  chart.data.datasets[0]!.data = points.value.map((entry) => ({ x: entry.t, y: entry.energy }));
-  chart.update("none");
-}
 
 function applyChartColors(): void {
   if (!chart) return;
@@ -38,10 +43,9 @@ function applyChartColors(): void {
   chart.update("none");
 }
 
-onMounted(() => {
-  if (!canvas.value) return;
+function createChart(element: HTMLCanvasElement): Chart<"line"> {
   const colors = scenePalette.value.chart;
-  chart = markRaw(new Chart(canvas.value, {
+  return markRaw(new Chart(element, {
     type: "line",
     data: { datasets: [{ data: [], borderColor: colors.line, pointRadius: 0, borderWidth: 1.5 }] },
     options: {
@@ -55,9 +59,13 @@ onMounted(() => {
       },
     },
   }));
-  update();
+}
+watch([inView, points], ([visible, history]) => {
+  if (!visible || !canvas.value) return;
+  chart ??= createChart(canvas.value);
+  chart.data.datasets[0]!.data = history.map(entry => ({ x: entry.t, y: entry.energy }));
+  chart.update("none");
 });
-watch(points, update);
 watch(scenePalette, applyChartColors);
 onBeforeUnmount(() => chart?.destroy());
 </script>

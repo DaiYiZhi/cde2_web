@@ -38,7 +38,7 @@ class _Message:
     @classmethod
     def create(cls, payload: str | bytes, kind: str = "") -> _Message:
         return cls(payload, kind if kind in _TELEMETRY else None,
-                   len(payload.encode("utf-8")) if isinstance(payload, str) else len(payload))
+                   len(payload.encode("utf-8")) if isinstance(payload, str) and not payload.isascii() else len(payload))
 
 
 class _Outbox:
@@ -127,6 +127,13 @@ def _json_safe(value: Any) -> Any:
     return value
 
 
+def _json_text(value: Any) -> str:
+    try:
+        return json.dumps(value, ensure_ascii=False, allow_nan=False)
+    except ValueError:
+        return json.dumps(_json_safe(value), ensure_ascii=False, allow_nan=False)
+
+
 class DashboardServer:
     def __init__(
         self,
@@ -179,9 +186,10 @@ class DashboardServer:
         if kind == "state":
             self._broadcast_state(data)
             return
-        if not binary:
+        if kind in {"init", "body_visuals", "maneuver_state", "maneuver_state_delta"}:
+            # These packets retain nested values beyond the broadcast call.
             data = _json_safe(data)
-        payload = data if binary else json.dumps(data, ensure_ascii=False, allow_nan=False)
+        payload = data if binary else _json_text(data)
         message = _Message.create(payload, "trajectory_event" if not binary and data.get("trajectory_events") else kind)
         with self._lock:
             if kind == "init":
@@ -242,7 +250,7 @@ class DashboardServer:
             self._last_state_kind = kind
             legacy = None
             if packed is None or any(not client.compact_states for client in clients):
-                legacy = _Message.create(json.dumps(_json_safe(data), ensure_ascii=False, allow_nan=False), kind)
+                legacy = _Message.create(_json_text(data), kind)
             if packed is None:
                 self._last_state = legacy.payload
                 for client in clients:
@@ -317,7 +325,7 @@ class DashboardServer:
             await ws.close(code=close_code, message=reason)
 
     async def _ws_handler(self, request: web.Request) -> web.WebSocketResponse:
-        ws = web.WebSocketResponse(timeout=2.0)
+        ws = web.WebSocketResponse(timeout=2.0, compress=False)
         await ws.prepare(request)
         client = _Client()
         with self._lock:
@@ -395,7 +403,7 @@ class DashboardServer:
         }
         if error:
             response["error"] = error
-        message = _Message.create(json.dumps(_json_safe(response), ensure_ascii=False, allow_nan=False))
+        message = _Message.create(_json_text(response))
         with self._lock:
             client = self._client_state.get(ws)
             if client is not None:

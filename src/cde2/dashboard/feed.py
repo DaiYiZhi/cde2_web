@@ -274,8 +274,10 @@ def replay_jsonl(
                 break
 
 
-def _read_exact(sock: socket.socket, size: int, initial: bytes = b"") -> tuple[bytes, bytes] | None:
-    chunks = [initial] if initial else []
+def _read_exact(sock: socket.socket, size: int, initial: bytes) -> bytes | None:
+    if len(initial) == size:
+        return initial
+    chunks = [initial]
     remaining = size - len(initial)
     while remaining > 0:
         data = sock.recv(min(65536, remaining))
@@ -283,13 +285,14 @@ def _read_exact(sock: socket.socket, size: int, initial: bytes = b"") -> tuple[b
             return None
         chunks.append(data)
         remaining -= len(data)
-    payload = b"".join(chunks)
-    return payload[:size], payload[size:]
+    return b"".join(chunks)
 
 
 def _read_jsonl_socket(sock: socket.socket, broadcast: Callable[[dict | bytes], None], command_channel=None) -> None:
     """Read newline-delimited CDE2 JSON packets from a connected socket."""
     buf = bytearray()
+    scanned = 0
+    limit = 16 * 1024 * 1024
     metadata_revision = None
     body_count = 0
     announced = False
@@ -317,29 +320,32 @@ def _read_jsonl_socket(sock: socket.socket, broadcast: Callable[[dict | bytes], 
             flush()
             break
         buf.extend(data)
-        if len(buf) > 16*1024*1024:
-            flush()
-            raise ValueError("Stream frame exceeds delivery budget")
+        start = 0
         while True:
-            newline = buf.find(b"\n")
+            newline = buf.find(b"\n", scanned)
             if newline < 0:
+                if len(buf) - start > limit:
+                    flush()
+                    raise ValueError("Stream frame exceeds delivery budget")
+                del buf[:start]
+                scanned = len(buf)
                 break
-            line = bytes(buf[:newline])
-            del buf[:newline + 1]
+            if newline - start > limit:
+                flush()
+                raise ValueError("Stream frame exceeds delivery budget")
+            line = bytes(memoryview(buf)[start:newline])
+            scanned = start = newline + 1
             payload_size = binary_payload_length(line)
             if payload_size is not None:
-                if not 0 <= payload_size <= 16*1024*1024:
+                if not 0 <= payload_size <= limit:
                     raise ValueError("Binary frame exceeds delivery budget")
-                if len(buf) < payload_size:
+                if len(buf) - start < payload_size:
                     flush()
-                initial = bytes(buf[:payload_size])
-                del buf[:min(len(buf), payload_size)]
-                result = _read_exact(sock, payload_size, initial)
-                if result is None:
+                end = min(len(buf), start + payload_size)
+                payload = _read_exact(sock, payload_size, bytes(memoryview(buf)[start:end]))
+                scanned = start = end
+                if payload is None:
                     return
-                payload, extra = result
-                if extra:
-                    buf[:0] = extra
                 if payload.startswith(state_frame.MAGIC):
                     if not display:
                         raise ValueError("Kinematic frame needs a display baseline")

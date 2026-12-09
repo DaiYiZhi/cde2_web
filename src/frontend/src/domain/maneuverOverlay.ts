@@ -63,7 +63,9 @@ export function createManeuverOverlay(root:HTMLElement, canvas:HTMLCanvasElement
   const renderPort = port.readonlyState || port, projectionCache = createManeuverProjectionCache();
   let state = renderPort.snapshot(), drag:Drag|null = null, down:{pointer:number;x:number;y:number;hits:Hit[]}|null = null;
   let handles = new Map<string,Handle>(), anchors = new Map<string,Anchor>(), disposed = false, finishing = false;
-  let transformKey = "", originKey = "", width = 1, height = 1;
+  const projection = new THREE.Matrix4(), world = new THREE.Matrix4(), origin = new THREE.Vector3();
+  let lastFocus: string | undefined, lastReference = "", lastScale = NaN;
+  let width = 1, height = 1;
   let dirty = true, output: SVGElement = svg, gizmosVisible = false;
   let renderedInputAt: number | null = null, inputMeasurements = 0;
   let predictedInputAt: number | null = null, predictionMeasurements = 0;
@@ -106,19 +108,22 @@ export function createManeuverOverlay(root:HTMLElement, canvas:HTMLCanvasElement
   /** Returns true when the scene needs a new WebGL frame (gizmos rebuilt or hidden). */
   function draw(): boolean {
     if (disposed) return false;
-    const frame=getFrame(); width=root.clientWidth; height=root.clientHeight;
+    const frame=getFrame(), nextWidth=root.clientWidth, nextHeight=root.clientHeight;
     svg.style.display=state.visual?"block":"none";
     if (!state.visual || !frame) {
       hint.style.display="none"; gizmos.begin(width,height,false);
       const changed=gizmosVisible; gizmosVisible=false; return changed;
     }
     camera.updateMatrixWorld();
-    const nextTransform=JSON.stringify([frame.focusName,state.viewReferenceBodyId,camera.projectionMatrix.elements,camera.matrixWorld.elements,width,height]);
-    if (drag && transformKey && transformKey!==nextTransform) cancel();
-    const nextOrigin=JSON.stringify([frame.focusOrigin,frame.scale]);
-    if (!dirty && transformKey===nextTransform && originKey===nextOrigin) return false;
+    const changed = frame.focusName !== lastFocus || state.viewReferenceBodyId !== lastReference
+      || nextWidth !== width || nextHeight !== height
+      || !projection.equals(camera.projectionMatrix) || !world.equals(camera.matrixWorld);
+    if (drag && Number.isFinite(lastScale) && changed) cancel();
+    const [x,y,z] = frame.focusOrigin || [0,0,0];
+    if (!dirty && !changed && origin.x===x && origin.y===y && origin.z===z && lastScale===frame.scale) return false;
     dirty=false;
-    transformKey=nextTransform; originKey=nextOrigin;
+    width=nextWidth; height=nextHeight; lastFocus=frame.focusName; lastReference=state.viewReferenceBodyId;
+    projection.copy(camera.projectionMatrix); world.copy(camera.matrixWorld); origin.set(x,y,z); lastScale=frame.scale;
     const palette=view.palette(), colors=axisColors(palette);
     svg.setAttribute("viewBox","0 0 "+width+" "+height);
     output=element("g"); handles=new Map(); anchors=new Map(); gizmos.begin(width,height,true,palette.gizmo); gizmosVisible=true;

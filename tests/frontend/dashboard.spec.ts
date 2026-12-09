@@ -166,6 +166,45 @@ function observeRenderedMap(): void {
   });
 }
 
+test("a fleet shares its opaque draw and returns to individual meshes after a catalog replacement", async ({ page }) => {
+  await page.addInitScript(() => {
+    const hook = new EventTarget();
+    (window as any).__THREE_DEVTOOLS__ = hook;
+    hook.addEventListener("observe", event => {
+      const scene = (event as CustomEvent).detail;
+      if (!scene.isScene) return;
+      scene.onAfterRender = () => {
+        const instances: number[] = [];
+        let individuals = 0;
+        scene.traverse((object: any) => {
+          if (!object.isMesh || !object.visible || object.geometry.type !== "BoxGeometry") return;
+          if (object.isInstancedMesh) instances.push(object.count);
+          else individuals++;
+        });
+        (window as any).__fleetDraw = { instances, individuals };
+      };
+    });
+  });
+  const mock = await openMockDashboard(page);
+  const sendFleet = (count: number, t: number) => {
+    const bodies = Array.from({ length: count }, (_, idx) => ({
+      idx, id: `Ship-${idx}`, body_id: `ship-${idx}`, m: 0, r: .01, tags: { group: "ship" },
+      visual: { geometry: "box", dimensions: { width: .01, height: .01, depth: .01 } },
+    }));
+    mock.send({ ...initPacket(false), bodies });
+    mock.send({ type: "state", t, bodies: bodies.map(body => ({ ...body, x: (body.idx % 8) * .01, y: 0, z: 0,
+      vx: 0, vy: 0, vz: 0 })) });
+  };
+  const observed = () => page.evaluate(() => (window as any).__fleetDraw);
+  sendFleet(40, 1);
+  await expect.poll(observed).toEqual({ instances: [40], individuals: 0 });
+  mock.send({ type: "body_visuals", ok: true, bodies: [{ idx: 1, body_id: "ship-1",
+    visual: { geometry: "box", dimensions: { width: .02, height: .01, depth: .01 }, geometry_color: "#00ff33" } }] });
+  await expect.poll(observed).toEqual({ instances: [39], individuals: 1 });
+  sendFleet(3, 2);
+  await expect.poll(observed).toEqual({ instances: [], individuals: 3 });
+});
+
 test("paused appearance edits preview, cancel and save fixed-pixel icons and orbit colors", async ({ page }) => {
   await page.setViewportSize({ width: 1440, height: 900 });
   await page.addInitScript(observeRenderedMap);

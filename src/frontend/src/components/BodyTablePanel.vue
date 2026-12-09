@@ -37,7 +37,7 @@
             <td class="body-group-filler" :colspan="columns.length" aria-hidden="true"></td>
           </tr>
           <tr
-            v-for="(meta, index) in members"
+            v-for="({ meta, cells }, index) in members"
             :key="meta.idx"
             class="body-row"
             :aria-rowindex="firstMember + index + 3"
@@ -55,7 +55,7 @@
                 <span v-if="sameBodyIndex(meta.idx, workspace.focusBodyIdx)" class="row-badge">FOCUS</span>
               </div>
             </td>
-            <td v-for="column in columns" :key="column.key" :title="cellText(column, meta)">{{ cellText(column, meta) }}</td>
+            <td v-for="(text, col) in cells" :key="columns[col]!.key" :title="text">{{ text }}</td>
           </tr>
         </tbody>
         <tbody v-if="rowWindow.end < rowCount" class="body-table-spacer" aria-hidden="true">
@@ -106,9 +106,10 @@
 </template>
 
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from "vue";
+import { computed, onBeforeUnmount, onMounted, reactive, ref, watch, type ComputedRef } from "vue";
 import NumericInput from "./NumericInput.vue";
 import MapVisualFields from "./MapVisualFields.vue";
+import { usePanelVisibility } from "./usePanelVisibility";
 import {
   GROUP_LABELS,
   GROUP_ORDER,
@@ -127,13 +128,13 @@ import { groupColor } from "../domain/visualTheme";
 import { useRuntimeStore } from "../stores/runtime";
 import { useStreamStore } from "../stores/stream";
 import { useWorkspaceStore } from "../stores/workspace";
-import type { BodyIndex, BodyMetadata, BodyState, OrbitState, VisualMetadata, VisualOrientation } from "../types/dashboard";
+import type { BodyIndex, BodyMetadata, BodyState, OrbitState, TableFrame, VisualMetadata, VisualOrientation } from "../types/dashboard";
 import { isRecord, sameBodyIndex } from "../types/dashboard";
 
 type UnitKind = "distance" | "velocity" | "acceleration" | "time" | "angle" | "angularMomentum";
 type EulerKey = "yaw" | "pitch" | "roll";
 interface ColumnDefinition { key: string; label: string; group: string; unit?: UnitKind; width: "standard" | "wide"; }
-interface BodyGroup { key: string; label: string; color: string; members: BodyMetadata[]; }
+interface BodyGroup { key: string; label: string; color: string; members: BodyMetadata[]; sorted: ComputedRef<BodyMetadata[]>; }
 
 const emit = defineEmits<{ (event: "overlay-change", active: boolean): void }>();
 const stream = useStreamStore();
@@ -145,6 +146,9 @@ const overscanRows = 5;
 const scrollRow = ref(0);
 const viewportRows = ref(0);
 let viewportObserver: ResizeObserver | undefined;
+const inView = usePanelVisibility(scroller);
+// Preserve the last painted rows while the panel is outside the viewport or in a closed drawer.
+const displayedFrame = computed<TableFrame>(previous => inView.value || !previous ? stream.tableFrame : previous);
 const visualDialog = ref<HTMLDialogElement | null>(null);
 const visualDraft = computed({
   get: () => workspace.visualPreview?.visual ?? null,
@@ -209,12 +213,11 @@ const visibleGroups = computed<BodyGroup[]>(() => {
   }
   const known = new Set<string>(GROUP_ORDER);
   const orderedKeys = [...GROUP_ORDER, ...[...grouped.keys()].filter((key) => !known.has(key)).sort()];
-  return orderedKeys.map((key) => ({
-    key,
-    label: GROUP_LABELS[key] || key,
-    color: groupColor(scenePalette.value, key),
-    members: sortMembers(grouped.get(key) || []),
-  })).filter((group) => group.members.length > 0);
+  return orderedKeys.filter(key => grouped.has(key)).map(key => {
+    const members = grouped.get(key)!.sort(compareIdx);
+    return { key, label: GROUP_LABELS[key] || key, color: groupColor(scenePalette.value, key),
+      members, sorted: computed(() => sortMembers(members)) };
+  });
 });
 const filteredBodyCount = computed(() => visibleGroups.value.reduce((sum, group) => sum + group.members.length, 0));
 // The two sticky column headers precede these logical rows. Group headers occupy one row each.
@@ -240,12 +243,17 @@ const windowGroups = computed(() => {
     if (range.end <= start) continue;
     const membersStart = range.header + 1;
     const firstMember = Math.max(start, membersStart);
-    const members = range.group.members.slice(firstMember - membersStart, Math.min(end, range.end) - membersStart);
+    const lastMember = Math.min(end, range.end);
+    const members = firstMember < lastMember
+      ? range.group.sorted.value.slice(firstMember - membersStart, lastMember - membersStart)
+        .map(meta => ({ meta, cells: cellTexts(meta) }))
+      : [];
     groups.push({ group: range.group, header: range.header, firstMember, members });
   }
   return groups;
 });
-const contextBody = computed(() => stream.catalog.find((body) => sameBodyIndex(body.idx, contextMenu.idx)) || null);
+const contextBody = computed(() => contextMenu.idx == null ? null
+  : stream.catalog.find((body) => sameBodyIndex(body.idx, contextMenu.idx)) || null);
 const contextReferenceOptions = computed(() => stream.catalog.filter((body) => !sameBodyIndex(body.idx, contextMenu.idx)));
 const contextDisplayFrame = computed(() => {
   if (contextMenu.idx == null) return "auto";
@@ -262,16 +270,14 @@ function bodyGroup(meta: BodyMetadata): string {
 }
 
 function displayState(idx: BodyIndex): BodyState {
-  return stream.tableFrame.displayBodyState[String(idx)] || stream.tableFrame.bodyState[String(idx)] || {};
+  return displayedFrame.value.displayBodyState[String(idx)] || displayedFrame.value.bodyState[String(idx)] || {};
 }
 
 function displayOrbit(idx: BodyIndex): OrbitState {
-  return stream.tableFrame.displayBodyOrbit[String(idx)] || stream.tableFrame.bodyOrbit[String(idx)] || {};
+  return displayedFrame.value.displayBodyOrbit[String(idx)] || displayedFrame.value.bodyOrbit[String(idx)] || {};
 }
 
-function rawCellValue(column: ColumnDefinition, meta: BodyMetadata): unknown {
-  const orbit = displayOrbit(meta.idx);
-  const state = displayState(meta.idx);
+function rawCellValue(column: ColumnDefinition, meta: BodyMetadata, state: BodyState, orbit: OrbitState): unknown {
   if (column.key === "h_orb") return orbit.h;
   if (column.key in orbit) return orbit[column.key];
   if (column.key in state) return state[column.key];
@@ -288,10 +294,13 @@ function convertedValue(column: ColumnDefinition, raw: unknown): number {
   return Number(raw);
 }
 
-function cellText(column: ColumnDefinition, meta: BodyMetadata): string {
-  const raw = rawCellValue(column, meta);
-  if (raw == null) return "--";
-  return formatNumber(convertedValue(column, raw), column.key === "m" ? 3 : 4);
+function cellTexts(meta: BodyMetadata): string[] {
+  const state = displayState(meta.idx);
+  const orbit = displayOrbit(meta.idx);
+  return columns.map(column => {
+    const raw = rawCellValue(column, meta, state, orbit);
+    return raw == null ? "--" : formatNumber(convertedValue(column, raw), column.key === "m" ? 3 : 4);
+  });
 }
 
 function unitSuffix(unit: UnitKind | undefined): string {
@@ -311,20 +320,17 @@ function columnLabel(column: ColumnDefinition): string {
 
 function sortMembers(members: BodyMetadata[]): BodyMetadata[] {
   const key = workspace.sortColumn;
-  if (!key) return [...members].sort(compareIdx);
+  if (!key) return members;
   const column = columns.find((item) => item.key === key);
-  return [...members].sort((left, right) => {
-    const leftValue = column ? convertedValue(column, rawCellValue(column, left)) : left.id;
-    const rightValue = column ? convertedValue(column, rawCellValue(column, right)) : right.id;
-    let comparison: number;
-    if (typeof leftValue === "number" && typeof rightValue === "number") {
-      const normalizedLeft = Number.isFinite(leftValue) ? leftValue : Number.POSITIVE_INFINITY;
-      const normalizedRight = Number.isFinite(rightValue) ? rightValue : Number.POSITIVE_INFINITY;
-      comparison = normalizedLeft === normalizedRight ? 0 : (normalizedLeft < normalizedRight ? -1 : 1);
-    } else comparison = String(leftValue).localeCompare(String(rightValue));
-    if (comparison !== 0) return workspace.sortAscending ? comparison : -comparison;
-    return compareIdx(left, right);
+  const direction = workspace.sortAscending ? 1 : -1;
+  // Members start in index order. Stable sort preserves that order for ties.
+  if (!column) return [...members].sort((a, b) => direction * a.id.localeCompare(b.id));
+  const keyed = members.map(meta => {
+    const raw = rawCellValue(column, meta, displayState(meta.idx), displayOrbit(meta.idx));
+    const value = convertedValue(column, raw);
+    return { meta, value: Number.isFinite(value) ? value : Infinity };
   });
+  return keyed.sort((a, b) => direction * (a.value - b.value)).map(row => row.meta);
 }
 
 function compareIdx(left: BodyMetadata, right: BodyMetadata): number {
@@ -368,14 +374,14 @@ function visualLabel(meta: BodyMetadata): string {
 }
 
 function displayFrameBadge(idx: BodyIndex): string {
-  const frame = workspace.displayFrameOverrides[String(idx)] || stream.tableFrame.displayFrames[String(idx)];
+  const frame = workspace.displayFrameOverrides[String(idx)] || displayedFrame.value.displayFrames[String(idx)];
   if (!frame || frame.mode === "auto") return "";
   if (frame.mode === "inertial") return "I";
   return frame.mode === "body" ? `R:${String(frame.refName || frame.refIdx || "?")}` : String(frame.mode || "").toUpperCase();
 }
 
 function displayFrameTitle(idx: BodyIndex): string {
-  const frame = workspace.displayFrameOverrides[String(idx)] || stream.tableFrame.displayFrames[String(idx)];
+  const frame = workspace.displayFrameOverrides[String(idx)] || displayedFrame.value.displayFrames[String(idx)];
   return frame ? `Display frame: ${String(frame.refName || frame.mode || "auto")}` : "";
 }
 

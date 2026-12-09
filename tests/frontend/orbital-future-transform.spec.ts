@@ -16,13 +16,19 @@ type Sample = {
   };
   snapshot: Packet;
   displayBodyOrbit: Packet;
+  futureBytes: number;
 };
 
-async function openWorker(page: Page) {
+async function openWorker(page: Page, patches = false) {
   await page.goto("/static/");
-  await page.evaluate(() => {
+  await page.evaluate(async patches => {
+    const path = "/static/src/domain/viewerTrailDelivery.ts";
+    const { TrailPatchReader } = await import(path);
+    const reader = new TrailPatchReader();
     const worker = new Worker("/static/src/workers/streamStore.worker.ts", { type: "module" });
+    if (patches) worker.postMessage({ type: "enable_trail_patches" });
     let latestFrame: any;
+    let futureBytes = 0;
     let displayBodyOrbit: any;
     let serial = 0;
     let failure: Error | undefined;
@@ -38,7 +44,11 @@ async function openWorker(page: Page) {
     worker.onerror = (event) => fail(Error(event.message));
     worker.onmessage = ({ data }) => {
       if (data.type === "parse_error") fail(Error(data.error));
-      if (data.type === "viewer_frame") latestFrame = data.frame;
+      if (data.type === "viewer_frame") {
+        latestFrame = data.frame;
+        futureBytes = latestFrame.futureSegments.reduce((n: number, s: any) => n + s.points.byteLength, 0);
+        if (patches) latestFrame.futureSegments = reader.decode(latestFrame.futureSegments);
+      }
       if (data.type === "table_frame") displayBodyOrbit = data.displayBodyOrbit;
       if (data.type !== "export_state") return;
       const entry = pending.get(data.requestId);
@@ -62,6 +72,7 @@ async function openWorker(page: Page) {
         },
         snapshot: data.snapshot,
         displayBodyOrbit,
+        futureBytes,
       });
     };
     const send = (message: any) => {
@@ -112,7 +123,7 @@ async function openWorker(page: Page) {
       },
       close() { worker.terminate(); },
     };
-  });
+  }, patches);
 }
 
 function ingest(packet: Packet) { return { type: "ingest", text: JSON.stringify(packet) }; }
@@ -138,6 +149,96 @@ const defaultConfig = {
 
 test.afterEach(async ({ page }) => {
   await page.evaluate(() => (window as any).__futureTransformProbe?.close());
+});
+
+test("display clock coalesces a slow viewer through its next animation frame", async ({page}) => {
+  await page.goto("/static/");
+  const reports = await page.evaluate(async () => {
+    const worker = new Worker("/static/src/workers/streamStore.worker.ts", { type: "module" });
+    const frames: Array<{ sequence: number; time: number }> = [];
+    const post = (message: Record<string, unknown>) => worker.postMessage(message);
+    const barrier = () => new Promise<void>(resolve => {
+      const requestId = crypto.randomUUID();
+      const receive = ({ data }: MessageEvent) => {
+        if (data.type === "export_state" && data.requestId === requestId) {
+          worker.removeEventListener("message", receive);
+          resolve();
+        }
+      };
+      worker.addEventListener("message", receive);
+      post({ type: "export_state", requestId });
+    });
+    const settled = async () => {
+      await barrier();
+      await new Promise(resolve => setTimeout(resolve, 60)); // beyond configured 16 ms timer
+      await barrier();
+      return frames.slice();
+    };
+    worker.onmessage = ({ data }) => {
+      if (data.type === "viewer_frame") frames.push({ sequence: data.sequence, time: data.frame.simTime });
+    };
+    const state = (t: number) => post({ type: "ingest", text: JSON.stringify({
+      type: "state", t, bodies: [{ idx: 0, body_id: "ship", x: t, y: 0, z: 0 }],
+    }) });
+    try {
+      post({ type: "enable_trail_patches", displayClock: true });
+      post({ type: "configure", config: { viewerIntervalMs: 16, tableIntervalMs: 60_000 } });
+      post({ type: "ingest", text: JSON.stringify({ type: "init", bodies: [{ idx: 0, id: "ship" }] }) });
+      await barrier();
+      const baseline = frames.at(-1)!;
+      frames.length = 0;
+      for (let t = 1; t <= 30; t++) state(t);
+      post({ type: "viewer_frame_ack", sequence: baseline.sequence - 1 });
+      const blocked = await settled();
+      post({ type: "viewer_frame_ack", sequence: baseline.sequence });
+      const afterAck = await settled();
+      state(31);
+      post({ type: "request_viewer" });
+      await barrier();
+      const forced = frames.at(-1)!;
+      state(32);
+      post({ type: "viewer_frame_ack", sequence: afterAck[0]!.sequence });
+      const afterStaleAck = await settled();
+      post({ type: "viewer_frame_ack", sequence: forced.sequence });
+      const last = await settled();
+      post({ type: "viewer_frame_ack", sequence: last.at(-1)!.sequence });
+      return { blocked, afterAck, forced, afterStaleAck, last, idle: await settled() };
+    } finally { worker.terminate(); }
+  });
+  expect(reports.blocked).toEqual([]);
+  expect(reports.afterAck.map(x => x.time)).toEqual([30]);
+  expect(reports.forced.time).toBe(31);
+  expect(reports.afterStaleAck.map(x => x.time)).toEqual([30, 31]);
+  expect(reports.last.map(x => x.time)).toEqual([30, 31, 32]);
+  expect(reports.idle).toEqual(reports.last);
+});
+
+test("long forecasts retain their vertices across live anchors and refresh reference fallback", async ({page}) => {
+  await openWorker(page, true);
+  const bodies = [{ idx: 0, id: "earth" }, { idx: 1, id: "ship" }];
+  const live = (t: number, earthX: number, shipX: number) => ingest({ type: "state", t, bodies:
+    bodies.map((b,i) => ({ ...b, x: i ? shipX : earthX, y: 0, z: 0, vx: 0, vy: 0, vz: 0 })) });
+  const grid = (n: number, x: number) => Array.from({ length: n }, (_, t) => [t, x+t, 0, 0]);
+  const forecast = (n: number) => ingest({ type: "future_trails", t: 0, horizon: 64, trails: [
+    {idx: 0, id: "earth", points: grid(n, 20)}, {idx: 1, id: "ship", points: grid(65, 120)},
+  ] });
+  await sample(page, [configure({ ...defaultConfig, referenceBodyIdx: 0, defaultTrajectory: {futureSamples: 100, futureHorizon: 100} }),
+    ingest({ type: "init", G: 1, bodies }), live(.125, 20.125, 230.125), forecast(65)]);
+  const moving = await sample(page, [live(.25, 20.25, 235.25)]);
+  expect(xs(moving, 1)).toEqual([215, ...Array(64).fill(100)]);
+  expect(moving.frame.previewBodyIdx).toEqual([]);
+  expect(moving.futureBytes).toBeLessThanOrEqual(24);
+  const stable = await sample(page);
+  expect(stable.futureBytes).toBe(0);
+  const fallback = await sample(page, [forecast(8), live(.5, 30, 235.5)]);
+  expect(xs(fallback, 1).at(-1)).toBe(154);
+  const changed = await sample(page, [live(.75, 40, 235.75), {type:"set_seek_preview", targetTime:0}]);
+  expect(xs(changed, 1)[0]).toBe(215);
+  expect(xs(changed, 1).at(-1)).toBe(144);
+  expect(changed.frame.previewBodyIdx).toEqual([0,1]);
+  const cleared = await sample(page, [{type:"set_seek_preview", targetTime:null}, ingest({type:"init", G:1, bodies})]);
+  expect(cleared.frame.previewBodyIdx).toEqual([]);
+  expect(cleared.frame.futureSegments).toEqual([]);
 });
 
 test("unfocused view preserves metre offsets at one AU while panning", async ({ page }) => {

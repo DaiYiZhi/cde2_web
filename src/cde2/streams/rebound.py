@@ -9,10 +9,8 @@
 from __future__ import annotations
 
 import argparse
-from array import array
 import json
 import math
-import queue
 import socket
 import sys
 import threading
@@ -223,14 +221,10 @@ def body_metadata(args: argparse.Namespace | None, index: int) -> dict[str, Any]
 
 
 def particle_name(index: int, particle: Any, args: argparse.Namespace | None = None) -> str:
+    """Return the declared ID or the stable REBOUND index/hash fallback."""
     meta = body_metadata(args, index)
     if meta.get("body_id"):
         return str(meta["body_id"])
-    """
-    为粒子生成唯一 ID 字符串。
-    格式: rebound_<索引>_<hash值>
-    REBOUND 的 hash 是 uint32，索引用于保证跨快照的稳定排序。
-    """
     try:
         hash_value = int(particle.hash.value)   # REBOUND 版本 < 4.0 的 hash 为 struct
     except AttributeError:
@@ -386,26 +380,30 @@ def create_packet(sim: Any, args: argparse.Namespace) -> dict[str, Any]:
     return packet
 
 
-def body_state(index: int, particle: Any, args: argparse.Namespace) -> dict[str, Any]:
+def body_state(index: int, particle: Any, args: argparse.Namespace, scaled_row=None) -> dict[str, Any]:
     """
     构建单个粒子的运动状态 dict。
     位置和速度乘以 position_scale，将 REBOUND 无量纲坐标转换为 Jolt 米制坐标。
     rotation 固定为单位四元数（无旋转），angular_velocity 固定为零。
     """
     scale = args.position_scale
+    if scaled_row is None:
+        position = [float(particle.x)*scale, float(particle.y)*scale, float(particle.z)*scale]
+        velocity = [float(particle.vx)*scale, float(particle.vy)*scale, float(particle.vz)*scale]
+    else:
+        position, velocity = scaled_row[:3], scaled_row[3:]
     if getattr(args, "tcp_delivery", "reliable") == "display":
         return {"body_id": particle_name(index, particle, args), "source_index": index,
-                "position": [float(particle.x)*scale, float(particle.y)*scale, float(particle.z)*scale],
-                "linear_velocity": [float(particle.vx)*scale, float(particle.vy)*scale, float(particle.vz)*scale],
+                "position": position, "linear_velocity": velocity,
                 "mass": float(particle.m)}
     meta = body_metadata(args, index)
     radius = (metadata_radius(args, index) or particle_radius(particle, args.default_radius)) * args.radius_scale
     return {
         "body_id": particle_name(index, particle, args),
         "source_index": index,
-        "position": [float(particle.x) * scale, float(particle.y) * scale, float(particle.z) * scale],
+        "position": position,
         "rotation_xyzw": [0.0, 0.0, 0.0, 1.0],    # 单位四元数：无旋转
-        "linear_velocity": [float(particle.vx) * scale, float(particle.vy) * scale, float(particle.vz) * scale],
+        "linear_velocity": velocity,
         "angular_velocity": [0.0, 0.0, 0.0],       # 无角速度（粒子是点质量）
         "mass": float(particle.m),
         "radius": radius,
@@ -445,22 +443,23 @@ def write_current_snapshot(sim, args, sink):
                           {"type": "state", "t": float(sim.t), **exact_metadata(sim, args)})
 
 
-def snapshot_packet(sim: Any, args: argparse.Namespace) -> dict[str, Any]:
+def snapshot_packet(sim: Any, args: argparse.Namespace, *, rows=None, header=None) -> dict[str, Any]:
     """
     构建 'snapshot' 包——包含当前时间步所有粒子的运动状态。
     这是流中的高频数据包，每个 dt_out 间隔产生一个。
     """
+    scaled = (rows * args.position_scale).tolist() if rows is not None else None
     bodies = []
     for i, p in enumerate(sim.particles):
         if not args.include_static_source and i == 0:
             continue
-        bodies.append(body_state(i, p, args))
+        bodies.append(body_state(i, p, args, None if scaled is None else scaled[i]))
     return {
+        **(exact_metadata(sim, args) if header is None else header),
         "type": "snapshot",
         "metadata_revision": getattr(args, "_metadata_revision", 0),
         "schema": SCHEMA,
-        "time": float(sim.t),                        # 当前仿真时间
-        **exact_metadata(sim, args),
+        "time": float(sim.t) if header is None else header["t"],
         "bodies": bodies,
     }
 
@@ -524,157 +523,105 @@ def future_sample_steps(samples: int, max_samples: int) -> set[int]:
     return {round(i * (max_samples - 1) / (samples - 1)) for i in range(samples)}
 
 
-def native_future_trails_packet(sim: Any, args: argparse.Namespace, copy_sim: bool = True) -> dict[str, Any] | None:
+def _future_trails(sim, args, copy_sim, *, binary, cancelled=None):
+    import numpy as np
     horizon = max(0.0, float(args.future_horizon or 0.0))
-    if horizon <= 0.0:
+    if not horizon:
+        return None
+    count = len(sim.particles)
+    included = list(range(0 if args.include_static_source else 1, count))
+    priority = priority_future_indices(args, included)
+    background_samples, priority_samples = prioritized_future_sample_counts(
+        args.future_samples, len(included), len(priority), getattr(args, "future_max_points", 6000))
+    by_count = {}
+    for index in included:
+        samples = priority_samples if index in priority else background_samples
+        if samples >= 2:
+            by_count.setdefault(samples, []).append(index)
+    if not by_count:
         return None
 
-    t0 = float(sim.t)
-    included_indices = [
-        i for i, _p in enumerate(sim.particles)
-        if args.include_static_source or i != 0
-    ]
-    priority_indices = priority_future_indices(args, included_indices)
-    background_samples, priority_samples = prioritized_future_sample_counts(
-        args.future_samples,
-        len(included_indices),
-        len(priority_indices),
-        getattr(args, "future_max_points", 6000),
-    )
-    samples_by_index = {
-        i: priority_samples if i in priority_indices else background_samples
-        for i in included_indices
-    }
-    max_samples = max((samples for samples in samples_by_index.values() if samples >= 2), default=0)
-    if max_samples < 2:
-        return None
+    future = sim.copy() if copy_sim else sim
+    t0 = float(future.t)
+    max_samples = max(by_count)
     dt = horizon / (max_samples - 1)
     scale = args.position_scale
-    future_sim = sim.copy() if copy_sim else sim
-    trails = []
-    trail_by_index: dict[int, dict[str, Any]] = {}
-    sample_steps_by_index = {
-        i: future_sample_steps(samples, max_samples)
-        for i, samples in samples_by_index.items()
-        if samples >= 2
-    }
-    for i, p in enumerate(future_sim.particles):
-        if i not in sample_steps_by_index:
-            continue
-        trail = {
-            "body_id": particle_name(i, p, args),
-            "idx": i,
-            "source_index": i,
-            "kind": "rebound",
-            "points": [],
-        }
-        trails.append(trail)
-        trail_by_index[i] = trail
+    groups = []
+    tracks = {}
+    positions = None
+    for samples, indices in by_count.items():
+        steps = sorted(future_sample_steps(samples, max_samples))
+        data = np.empty((len(indices), samples, 4), dtype="<f8")
+        data[:, :, 0] = [t0 + step*dt for step in steps]
+        groups.append((indices, dict(zip(steps, range(samples))), data))
+        tracks.update(zip(indices, data))
+        if len(indices) * 2 >= count and hasattr(future, "serialize_particle_data"):
+            positions = np.empty((count, 3), dtype=np.float64)
 
     for step in range(max_samples):
-        target_t = t0 + step * dt
-        if step > 0:
-            future_sim.integrate(target_t)
-        for i, p in enumerate(future_sim.particles):
-            trail = trail_by_index.get(i)
-            if trail is None or step not in sample_steps_by_index.get(i, set()):
+        if cancelled is not None and cancelled.is_set():
+            return None
+        if step:
+            future.integrate(t0 + step*dt)
+        serialized = False
+        for indices, slots, data in groups:
+            slot = slots.get(step)
+            if slot is None:
                 continue
-            trail["points"].append([target_t, float(p.x) * scale, float(p.y) * scale, float(p.z) * scale])
+            if positions is not None and len(indices) * 2 >= count:
+                if not serialized:
+                    future.serialize_particle_data(xyz=positions)
+                    serialized = True
+                np.multiply(positions[indices], scale, out=data[:, slot, 1:])
+            else:
+                particles = future.particles
+                for row, index in enumerate(indices):
+                    p = particles[index]
+                    data[row, slot, 1:] = (p.x*scale, p.y*scale, p.z*scale)
 
-    return {
-        "type": "future_trails",
-        "schema": SCHEMA,
-        "source": "rebound",
-        "time": t0,
-        "t0": t0,
-        "horizon": horizon,
-        "dt": dt,
-        "samples": max_samples,
-        "priority_samples": priority_samples if priority_indices else 0,
-        "background_samples": background_samples if priority_indices else max_samples,
-        "priority_indices": sorted(priority_indices),
-        "trails": trails,
-    }
+    trails = []
+    for index in included:
+        if index not in tracks:
+            continue
+        name = particle_name(index, future.particles[index], args)
+        if binary:
+            trails.append({"idx": index, "id": name, "kind": "rebound", "values": tracks[index]})
+        else:
+            trails.append({"idx": index, "source_index": index, "body_id": name, "kind": "rebound",
+                           "points": tracks[index].tolist()})
+    if binary:
+        return encode_future_trails_arrays(schema=SCHEMA, source="rebound", time_value=t0, t0=t0,
+                                          horizon=horizon, dt=dt, trail_arrays=trails)
+    return {"type": "future_trails", "schema": SCHEMA, "source": "rebound", "time": t0, "t0": t0,
+            "horizon": horizon, "dt": dt, "samples": max_samples,
+            "priority_samples": priority_samples if priority else 0,
+            "background_samples": background_samples if priority else max_samples,
+            "priority_indices": sorted(priority), "trails": trails}
+
+
+def native_future_trails_packet(sim: Any, args: argparse.Namespace, copy_sim: bool = True) -> dict[str, Any] | None:
+    return _future_trails(sim, args, copy_sim, binary=False)
 
 
 def native_future_trails_binary_packet(sim: Any, args: argparse.Namespace, copy_sim: bool = True) -> bytes | None:
-    horizon = max(0.0, float(args.future_horizon or 0.0))
-    if horizon <= 0.0:
-        return None
-
-    t0 = float(sim.t)
-    included_indices = [
-        i for i, _p in enumerate(sim.particles)
-        if args.include_static_source or i != 0
-    ]
-    priority_indices = priority_future_indices(args, included_indices)
-    background_samples, priority_samples = prioritized_future_sample_counts(
-        args.future_samples,
-        len(included_indices),
-        len(priority_indices),
-        getattr(args, "future_max_points", 6000),
-    )
-    samples_by_index = {
-        i: priority_samples if i in priority_indices else background_samples
-        for i in included_indices
-    }
-    max_samples = max((samples for samples in samples_by_index.values() if samples >= 2), default=0)
-    if max_samples < 2:
-        return None
-    dt = horizon / (max_samples - 1)
-    scale = args.position_scale
-    future_sim = sim.copy() if copy_sim else sim
-    trails = []
-    values_by_index: dict[int, array] = {}
-    sample_steps_by_index = {
-        i: future_sample_steps(samples, max_samples)
-        for i, samples in samples_by_index.items()
-        if samples >= 2
-    }
-    for i, p in enumerate(future_sim.particles):
-        if i not in sample_steps_by_index:
-            continue
-        values = array("d")
-        values_by_index[i] = values
-        trails.append({"idx": i, "id": particle_name(i, p, args), "kind": "rebound", "values": values})
-
-    for step in range(max_samples):
-        target_t = t0 + step * dt
-        if step > 0:
-            future_sim.integrate(target_t)
-        for i, p in enumerate(future_sim.particles):
-            values = values_by_index.get(i)
-            if values is None or step not in sample_steps_by_index.get(i, set()):
-                continue
-            values.extend((target_t, float(p.x) * scale, float(p.y) * scale, float(p.z) * scale))
-
-    return encode_future_trails_arrays(
-        schema=SCHEMA,
-        source="rebound",
-        time_value=t0,
-        t0=t0,
-        horizon=horizon,
-        dt=dt,
-        trail_arrays=trails,
-    )
+    return _future_trails(sim, args, copy_sim, binary=True)
 
 
 def future_trails_packet(sim: Any, args: argparse.Namespace, copy_sim: bool = True) -> dict[str, Any] | None:
     return native_future_trails_packet(sim, args, copy_sim=copy_sim)
 
 
-def future_trails_payload(sim: Any, args: argparse.Namespace, copy_sim: bool = True) -> dict[str, Any] | bytes | None:
-    if should_write_binary_future(getattr(args, "mode", "stdout"), getattr(args, "future_wire_format", "auto")):
-        backend = str(getattr(args, "future_backend", "native") or "native").lower()
-        if backend == "native":
-            return native_future_trails_binary_packet(sim, args, copy_sim=copy_sim)
-    return future_trails_packet(sim, args, copy_sim=copy_sim)
+def future_trails_payload(sim: Any, args: argparse.Namespace, copy_sim: bool = True, *, cancelled=None) -> dict[str, Any] | bytes | None:
+    binary = (should_write_binary_future(getattr(args, "mode", "stdout"), getattr(args, "future_wire_format", "auto"))
+              and str(getattr(args, "future_backend", "native") or "native").lower() == "native")
+    return _future_trails(sim, args, copy_sim, binary=binary, cancelled=cancelled)
 
 
 class FutureTrailWorker:
     def __init__(self) -> None:
         self._native = ManeuverFuture()
-        self._executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="future-trails")
+        self._executor: ThreadPoolExecutor | None = None
+        self._cancel = threading.Event()
         self._pending: Future[dict[str, Any] | bytes | None] | None = None
 
     def request(self, sim: Any, args: argparse.Namespace) -> bool:
@@ -682,8 +629,11 @@ class FutureTrailWorker:
             return self._native.request(args._maneuver_service, args)
         if self._pending is not None and not self._pending.done():
             return False
-        sim_copy = sim.copy()
-        self._pending = self._executor.submit(future_trails_payload, sim_copy, args, False)
+        if self._executor is None:
+            self._executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="future-trails")
+        self._cancel = threading.Event()
+        settings = argparse.Namespace(**vars(args))
+        self._pending = self._executor.submit(future_trails_payload, sim.copy(), settings, False, cancelled=self._cancel)
         return True
 
     def pop_ready(self, wait: bool = False) -> dict[str, Any] | bytes | None:
@@ -700,13 +650,16 @@ class FutureTrailWorker:
 
     def invalidate(self):
         self._native.invalidate()
+        self._cancel.set()
         if self._pending is not None:
             self._pending.cancel()
             self._pending = None
 
     def close(self) -> None:
         self._native.close()
-        self._executor.shutdown(wait=False, cancel_futures=True)
+        self._cancel.set()
+        if self._executor is not None:
+            self._executor.shutdown(wait=False, cancel_futures=True)
 
 
 def _float_setting(value: Any, fallback: float) -> float:
@@ -1118,12 +1071,7 @@ def run(args: argparse.Namespace) -> None:
         future_every = effective_future_every(args, args.dt_out)
         next_future_t = float(sim.t) + future_every
         if future_worker is not None:
-            if args._maneuver_flight is not None:
-                future_worker.request(sim, args)
-            else:
-                packet = future_trails_payload(sim, args)
-                if packet is not None:
-                    sink.write_future(packet, args)
+            future_worker.request(sim, args)
 
         def refresh_future_after_seek() -> None:
             nonlocal future_worker, future_every, next_future_t
@@ -1187,13 +1135,7 @@ def run(args: argparse.Namespace) -> None:
                             visible = rows if args.include_static_source else rows[1:]
                             sink.write_kinematics(visible, args.position_scale, args._metadata_revision, header)
                             return
-                        packet = snapshot_packet(sim, args)
-                        packet.update(header, type="snapshot", time=t)
-                        for body in packet["bodies"]:
-                            row = rows[body["source_index"]]
-                            body["position"] = (row[:3]*args.position_scale).tolist()
-                            body["linear_velocity"] = (row[3:]*args.position_scale).tolist()
-                        sink.write(packet)
+                        sink.write(snapshot_packet(sim, args, rows=rows, header=header))
 
                     publish_trajectory(flight, target_t, trajectory_schedule, sampler, emit,
                                        single_window=args.realtime,

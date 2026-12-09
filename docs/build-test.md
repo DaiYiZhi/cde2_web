@@ -42,6 +42,9 @@ native shadow 同步；随后在同一个已准备的 shadow 中完成：
    安装的 vendored REBOUND/REBOUNDx 及 flight core 组装为只读 WSL payload；
 7. 安装 Windows launcher/selection records，并写 WSL 与 Windows manifests。
 
+组装 Python 层时，两次本地 pip 构建均使用 Linux 锁文件中的 setuptools 和 wheel。
+REBOUNDx 从本次暂存的 REBOUND 读取头文件，两步都可以离线运行。
+
 `build` 不执行测试、不 bootstrap 缺失依赖、不修改 tracked source，也不生成
 或读取 tracked `static/`。仓库没有 `build -UpdateStatic`；production frontend
 是 immutable runtime 的组成部分。

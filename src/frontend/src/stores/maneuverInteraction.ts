@@ -1,4 +1,4 @@
-import { shallowRef, watch } from "vue";
+import { computed, shallowRef, watch } from "vue";
 import { defineStore } from "pinia";
 import { useManeuversStore } from "./maneuvers";
 import { clonePlan, newPlan } from "../domain/maneuvers";
@@ -19,33 +19,38 @@ function emptySnapshot(): ManeuverInteractionSnapshot {
 export const useManeuverInteractionStore = defineStore("maneuver-interaction", () => {
   const owner = maneuverWindowId === maneuverOwnerId;
   const core = owner ? useManeuversStore() : null;
-  const state = shallowRef<ManeuverInteractionSnapshot>(core?.interactionRenderSnapshot() || emptySnapshot());
+  const renderSnapshot = core ? computed(() => core.interactionRenderSnapshot()) : null;
+  const state = shallowRef<ManeuverInteractionSnapshot>(renderSnapshot?.value || emptySnapshot());
   const localError = shallowRef("");
   const channel = typeof BroadcastChannel !== "undefined" ? new BroadcastChannel(`cde2.maneuver.${maneuverSessionId}`) : null;
   const pending = new Map<string,{resolve:(value:unknown)=>void; reject:(cause:Error)=>void; timer:number}>();
   const replies = new Map<string,Record<string,unknown>>();
   const peers = new Map<string,number>();
   const publisher = createPredictionPublisher(), receiver = createPredictionReceiver();
-  let editSnapshot: ManeuverEditSnapshot;
+  let editSnapshot: ManeuverEditSnapshot | undefined;
   let version = 0, sequence = 0, lastSequence = -1, lastOwner = Date.now(), gestureOwner = "", closed = false;
   let chain: Promise<unknown> = Promise.resolve();
   function post(value: Record<string,unknown>): void {
     channel?.postMessage({session:maneuverSessionId,owner:maneuverOwnerId,source:maneuverWindowId,...value});
   }
   function refresh(target?: string): void {
-    if (!core) return;
-    const next = {...core.interactionRenderSnapshot(),version,gestureOwner};
+    if (!renderSnapshot) return;
+    const next = {...renderSnapshot.value,version,gestureOwner};
     next.canConfirm &&= !gestureOwner;
     state.value = freezeManeuverSnapshot(next);
+    if (!peers.size && !target) { editSnapshot = undefined; return; }
     const encoded = publisher.encode(state.value);
     editSnapshot = encoded.state;
     // Prediction messages precede references on this ordered channel. A new
     // window receives the active payloads once even if no edit is pending.
-    if (peers.size || target) for (const payload of encoded.payloads) post({kind:"prediction",payload});
-    if (target) for (const payload of publisher.current()) post({kind:"prediction",payload,target});
+    for (const payload of encoded.payloads) post({kind:"prediction",payload});
+    if (target) {
+      const sent = new Set(encoded.payloads.map(payload => payload.id));
+      for (const payload of publisher.current()) if (!sent.has(payload.id)) post({kind:"prediction",payload,target});
+    }
     post({kind:"snapshot",sequence:++sequence,state:editSnapshot,...target ? {target} : {}});
   }
-  const unsubscribe = core ? watch(() => core.interactionRenderSnapshot(), (next) => {
+  const unsubscribe = core && renderSnapshot ? watch(renderSnapshot, (next) => {
     if (!next.online && gestureOwner) { core.applyEdit({op:"cancel"}); gestureOwner = ""; version++; }
     refresh();
   }) : () => {};
@@ -91,6 +96,7 @@ export const useManeuverInteractionStore = defineStore("maneuver-interaction", (
         if (gestureOwner === message.source) { core!.applyEdit({op:"cancel"}); gestureOwner = ""; version++; refresh(); }
       }
       if (message.kind !== "command" || typeof message.id !== "string") return;
+      if (!editSnapshot) refresh(message.source);
       const previous = replies.get(message.id);
       if (previous) { post({...previous,state:editSnapshot,sequence:++sequence}); return; }
       let reply: Record<string,unknown>;
@@ -150,6 +156,7 @@ export const useManeuverInteractionStore = defineStore("maneuver-interaction", (
   };
   const heartbeat = window.setInterval(() => {
     if (owner) {
+      for (const [peer, lastSeen] of peers) if (Date.now()-lastSeen > 10000) peers.delete(peer);
       if (gestureOwner && gestureOwner !== maneuverWindowId && Date.now()-(peers.get(gestureOwner) || 0)>10000) {
         core!.applyEdit({op:"cancel"}); gestureOwner = ""; version++; refresh();
       }

@@ -80,7 +80,7 @@ class JoltOutput(BinaryTCPSink):
             frames["count"] = sim.N
             frames["rows"]["index"] = np.arange(sim.N, dtype=np.uint32)
             np.multiply(samples, self.scale, out=frames["rows"]["state"])
-            self.write_bytes(frames.tobytes())
+            self.write_bytes(memoryview(frames).cast("B"))
             self.last_sample = times[-1]
         self.endpoint(sim, event is not None)
 

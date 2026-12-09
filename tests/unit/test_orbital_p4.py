@@ -5,6 +5,7 @@ import json
 import math
 import os
 from pathlib import Path
+from concurrent.futures import ThreadPoolExecutor
 import struct
 import threading
 import shutil
@@ -14,8 +15,31 @@ import numpy as np
 import pytest
 
 from cde2.streams.rail_table import RailTable
+from cde2.streams.rails import apply_add_body_command
 from cde2.maneuvers.preview import FrozenSnapshot, PredictionCache
 from cde2.operator.rail_adoption import RailAdoption
+
+
+def test_parallel_selected_queries_preserve_order_and_own_their_results(tmp_path):
+    count = 80
+    header = json.dumps({"frame_count": 24, "body_count": count, "sample_dt_seconds": 1,
+                         "bodies": [{"body_id": str(i)} for i in range(count)]}).encode()
+    grid = np.arange(24*count*6, dtype="<f8").reshape(24, count, 6)
+    path = tmp_path / "fleet.trk"
+    path.write_bytes(b"CDE2TRK1" + struct.pack("<I", len(header)) + header + grid.tobytes())
+    table = RailTable(path)
+    def check(i):
+        indices = [78, 1, 78] if i % 2 else [79, 0, 65, 2, 41, 79]
+        step = (i*7) % 23
+        expected = grid[step, indices] + .25*(grid[step+1, indices] - grid[step, indices])
+        np.testing.assert_array_equal(table.sample_selected(step+.25, indices), expected)
+    try:
+        table.sample_array(0)[0] = -1
+        np.testing.assert_array_equal(table.sample_array(0), grid[0])
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            list(pool.map(check, range(120)))
+    finally:
+        table.close()
 
 
 def fixture(path, *, start=0., dt=10., scale=1., changes=None, nonfinite=False, legacy=False):
@@ -38,6 +62,20 @@ def fixture(path, *, start=0., dt=10., scale=1., changes=None, nonfinite=False, 
     path.write_bytes((b'CDE2TRK1' if legacy else b'CDE2TRK2')+struct.pack('<I',len(encoded))+encoded+
                      b''.join(struct.pack('<6d',*row) for row in states))
     return path
+
+
+def test_relative_spawn_accepts_live_array_frame(tmp_path):
+    table = RailTable(fixture(tmp_path / 'earth.trk'))
+    try:
+        rows = table.sample_array(1.)
+        bodies = []
+        command = {"type": "command", "command": "add_body", "body_id": "ship", "frame_mode": "relative",
+                   "frame_body_id": "earth", "x": 10., "vy": 4.}
+        args = SimpleNamespace(position_scale=2., radius_scale=1., default_radius=1.)
+        assert apply_add_body_command(table, args, command, 1., rows, bodies)
+        np.testing.assert_array_equal(bodies[0]["state"], rows[0] + [5., 0., 0., 0., 2., 0.])
+    finally:
+        table.close()
 
 
 @pytest.mark.parametrize('start', [0., 1e8])

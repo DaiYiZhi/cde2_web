@@ -89,6 +89,8 @@ def install_python_source(source: Path, target: Path, label: str) -> None:
         "pip",
         "install",
         "--disable-pip-version-check",
+        "--no-index",
+        "--no-build-isolation",
         "--no-deps",
         "--no-compile",
         "--target",
@@ -96,7 +98,10 @@ def install_python_source(source: Path, target: Path, label: str) -> None:
         str(source),
     ]
     print(f"[runtime] installing {label} into immutable Python layer", flush=True)
-    subprocess.run(command, cwd=source, check=True)
+    # REBOUNDx's build backend imports the REBOUND staged by the preceding install.
+    environment = os.environ.copy()
+    environment["PYTHONPATH"] = str(target)
+    subprocess.run(command, cwd=source, env=environment, check=True)
 
 
 def copy_licenses(root: Path, destination: Path) -> None:

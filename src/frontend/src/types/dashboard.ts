@@ -145,6 +145,11 @@ export interface TrailSegment {
   points: Float32Array;
 }
 
+/** On the ordered Worker port, points may replace a range of the preceding segment. */
+export interface WireTrailSegment extends TrailSegment {
+  patch?: { offset: number; length: number };
+}
+
 export interface ViewerFrame {
   focusOrigin?: [number, number, number];
   /** Scene-axis translation of the local Float32 positions and line vertices. */
@@ -207,6 +212,8 @@ export interface WorkerConfig {
 }
 
 export type WorkerRequest =
+  | { type: "enable_trail_patches"; displayClock?: boolean }
+  | { type: "viewer_frame_ack"; sequence: number }
   | { type: "set_maneuver_preview"; packet: UnknownRecord | null }
   | { type: "set_render_origin"; origin: [number, number, number] }
   | { type: "configure"; config: WorkerConfig }
@@ -221,7 +228,7 @@ export type WorkerRequest =
   | { type: "request_viewer" };
 
 export type WorkerResponse =
-  | { type: "viewer_frame"; frame: ViewerFrame }
+  | { type: "viewer_frame"; frame: ViewerFrame; sequence?: number }
   | ({ type: "table_frame" } & TableFrame)
   | { type: "event"; event: InboundPacket }
   | { type: "parse_error"; error: string }

@@ -119,21 +119,24 @@ class FlightDynamics:
             self.sim.additional_forces = self._additional_forces
         self.sim.force_is_velocity_dependent = 1
 
+    def _reference_index(self, body_id):
+        if body_id in self.body_indices:
+            return self.body_indices[body_id]
+        return -2-self.native.rail_indices[body_id] if body_id in self.native.rail_indices else -1
+
     def _native_plan(self, execution):
         if self.native is None:
             return None
         from .native import NativePlan
-        refs = {}
-        for s in execution.plan.segments:
-            body_id = s.direction.reference_body_id
-            if body_id:
-                refs[body_id] = self.body_indices.get(body_id,
-                    -2-self.native.rail_indices[body_id] if body_id in self.native.rail_indices else -1)
         craft = self.crafts[execution.plan.body_id]
         current = execution._compiled
-        if (current is None or current.plan is not execution.plan or current.fuel != execution.initial_fuel_kg
-                or current.dry != craft.dry_mass_kg or current.references != refs):
-            execution._compiled = NativePlan(execution.plan, execution.initial_fuel_kg, craft.dry_mass_kg, refs)
+        if (current is not None and current.plan is execution.plan and current.fuel == execution.initial_fuel_kg
+                and current.dry == craft.dry_mass_kg and
+                all(self._reference_index(body) == index for body, index in current.references.items())):
+            return current
+        refs = {s.direction.reference_body_id for s in execution.plan.segments if s.direction.reference_body_id}
+        execution._compiled = NativePlan(execution.plan, execution.initial_fuel_kg, craft.dry_mass_kg,
+                                         {body: self._reference_index(body) for body in sorted(refs)})
         return execution._compiled
 
     def register(self, body_id: str, index: int, dry: float = 850, fuel: float = 100) -> None:
@@ -292,7 +295,9 @@ class FlightDynamics:
         self.history = self.history[-256:]
         self.nodes = self.nodes[-2048:]
         if previous_forces != {key: segment.id for key, segment in self._forces.items()}:
+            gravity = self.sim.gravity
             self.sim.reset_integrator()
+            self.sim.gravity = gravity
             self.sim.dt = min(abs(self.sim.dt), 1.0)
         if self.native is not None:
             self.native.set_burns([(self._native_plan(self.executions[body_id]), self.crafts[body_id].index,

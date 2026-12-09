@@ -1128,7 +1128,10 @@ dialog::backdrop {
 }
 
 .objects-panel { grid-template-rows: auto minmax(0, 1fr) auto; }
-.object-list { padding: 4px; }
+.object-list { padding: 4px; contain: size; }
+.object-rows { position: relative; }
+.object-list-item { position: absolute; left: 0; right: 0; }
+.object-list-item > .object-row { height: 100%; }
 .object-row { display: flex; align-items: center; gap: 7px; width: 100%; min-height: 35px; padding: 5px 6px; border: 0; border-radius: 8px; background: transparent; text-align: left; box-shadow: none; }
 .object-row[aria-pressed="true"] { background: var(--cde-row-selected); color: var(--accent-strong); }
 .object-dot { flex: 0 0 7px; height: 7px; border-radius: 50%; background: currentColor; box-shadow: 0 0 6px currentColor; }

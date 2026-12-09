@@ -1161,22 +1161,15 @@ def bootstrap_python(root: Path) -> None:
     conda_name = os.environ.get("CONDA_DEFAULT_ENV", "")
     if conda_name != WSL_ENV_NAME:
         raise DevError(f"activate the {WSL_ENV_NAME!r} Conda environment before bootstrapping native Python packages")
+    install = [sys.executable, "-m", "pip", "install", "--no-index", "--no-build-isolation",
+               "--no-deps", "--force-reinstall"]
     run_checked(
-        [sys.executable, "-m", "pip", "install", "--no-deps", "--force-reinstall", str(root / "third_party" / "rebound")],
+        [*install, str(root / "third_party" / "rebound")],
         root=root,
         label="install vendored REBOUND",
     )
     run_checked(
-        [
-            sys.executable,
-            "-m",
-            "pip",
-            "install",
-            "--no-deps",
-            "--no-build-isolation",
-            "--force-reinstall",
-            str(root / "third_party" / "reboundx"),
-        ],
+        [*install, str(root / "third_party" / "reboundx")],
         root=root,
         label="install vendored REBOUNDx",
     )

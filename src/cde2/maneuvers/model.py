@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import math
 import re
-from dataclasses import asdict, dataclass
+from dataclasses import dataclass
 from typing import Any
 
 SCHEMA = "cde2.maneuver-plan.v1"
@@ -138,9 +138,9 @@ class Direction:
         return unit(result)
 
     def to_dict(self) -> dict[str, Any]:
-        data = asdict(self)
-        data["keys"] = [{"t_s": t, "vector": list(v)} for t, v in self.keys]
-        return data
+        return {"mode": self.mode, "frame": self.frame, "reference_body_id": self.reference_body_id,
+                "vector": self.vector, "point_m": self.point_m,
+                "keys": [{"t_s": t, "vector": list(v)} for t, v in self.keys]}
 
 
 @dataclass(frozen=True)
@@ -196,6 +196,10 @@ class Plan:
     body_id: str
     segments: tuple[Segment, ...]
     scene_frame: str = "simulation_inertial"
+
+    def __deepcopy__(self, memo):
+        # Segments, directions and their tuple-valued curves are immutable.
+        return self
 
     @property
     def duration_s(self) -> float:

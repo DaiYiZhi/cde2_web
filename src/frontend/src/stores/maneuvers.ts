@@ -143,10 +143,12 @@ export const useManeuversStore = defineStore("maneuvers", () => {
       stream_instance_id: instanceId.value, body_id: draft.value.body_id, progress_protocol: predictionProtocol,
       ...(command === "maneuver.status" ? { state_protocol: stateProtocol } : {}), ...fields });
     if (!result.ok) { error.value = result.error || "发送失败"; return; }
+    const sentAt = performance.now();
+    if (command === "maneuver.preview") lastPreviewSentAt = sentAt;
     const request = { command, assembly: new PredictionAssembly(requestId), signature: command === "maneuver.reference" ? referenceKey.value : signature.value,
       bodyId: draft.value.body_id, instance: instanceId.value, context: contextRevision.value, timer: 0,
       purpose: command === "maneuver.preview" ? fields.purpose as ManeuverPredictionPurpose || "confirm" : null,
-      revision: editRevision, generation, selectedId: selectedSegmentId.value, sentAt: performance.now(), inputAt: lastInputAt, onTimeout: () => {}, cancelRequested: false };
+      revision: editRevision, generation, selectedId: selectedSegmentId.value, sentAt, inputAt: lastInputAt, onTimeout: () => {}, cancelRequested: false };
     request.onTimeout = () => {
       if (!pending.delete(requestId)) return;
       if (command === "maneuver.cancel_preview") return;
@@ -379,7 +381,6 @@ export const useManeuversStore = defineStore("maneuvers", () => {
     desiredPurpose = null;
     if (previewTimer != null) window.clearTimeout(previewTimer);
     previewTimer = null;
-    lastPreviewSentAt = performance.now();
     feedback({ purpose, phase: "running" });
     send("maneuver.preview", { plan: clonePlan(draft.value), effective_time_s: effectiveTime.value,
       reference_body_id: referenceBodyId.value, view_reference_body_id: viewReferenceBodyId.value,

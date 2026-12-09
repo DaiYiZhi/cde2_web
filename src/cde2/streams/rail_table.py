@@ -13,10 +13,14 @@ import math
 import os
 from pathlib import Path
 import struct
+from threading import Lock
+
+import numpy as np
 
 MAGIC = b"CDE2TRK1"
 MAGIC_V2 = b"CDE2TRK2"
 HEADER_MAX = 4 * 1024 * 1024
+_ROW = struct.Struct('<6d')
 
 # Generation defaults, never an override for an existing file's physics policy.
 # P4 budgets cover the 28-body, 365-day fixture; other inputs need validation.
@@ -62,6 +66,7 @@ class RailTable:
         self.path = Path(path)
         self._file = self.path.open('rb')
         self._frame_cache = OrderedDict()
+        self._read_lock = Lock()
         try:
             before = os.fstat(self._file.fileno())
             self.magic = self._file.read(8)
@@ -108,7 +113,6 @@ class RailTable:
             if self.hermite:
                 self._validate_v2()
             digest = hashlib.sha256(self.magic+encoded_length+raw)
-            import numpy as np
             while chunk := self._file.read(1024*1024):
                 digest.update(chunk)
                 if (self.hermite or verify_all) and not np.isfinite(np.frombuffer(chunk, dtype='<f8')).all():
@@ -178,20 +182,27 @@ class RailTable:
             raise ValueError(f'Rail coverage [{self.start}, {self.end}] does not include [{start}, {end}]')
 
     def close(self):
-        self._file.close()
+        with self._read_lock:
+            self._frame_cache.clear()
+            self._file.close()
 
-    def _read_frame(self, frame_index):
-        frame_index = max(0, min(frame_index, self.frame_count-1))
-        if frame_index not in self._frame_cache:
-            self._file.seek(self.data_offset+frame_index*self.body_count*48)
-            raw = self._file.read(self.body_count*48)
-            values = struct.unpack('<'+'6d'*self.body_count, raw)
-            self._frame_cache[frame_index] = tuple(tuple(values[i*6:i*6+6]) for i in range(self.body_count))
-            if len(self._frame_cache) > 8:
-                self._frame_cache.popitem(last=False)
-        return self._frame_cache[frame_index]
+    def _block(self, frame, first, count):
+        # Immutable bytes can be shared by simultaneous predictions. Only the
+        # descriptor cursor and the bounded read cache need synchronization.
+        key = (frame, first, count)
+        with self._read_lock:
+            raw = self._frame_cache.get(key)
+            if raw is None:
+                self._file.seek(self.data_offset + (frame*self.body_count + first)*_ROW.size)
+                raw = self._file.read(count*_ROW.size)
+                if len(raw) != count*_ROW.size:
+                    raise ValueError('Truncated Rail state')
+                self._frame_cache[key] = raw
+                if len(self._frame_cache) > 8:
+                    self._frame_cache.popitem(last=False)
+            return raw
 
-    def sample_selected(self, t_seconds, indices):
+    def _interval(self, t_seconds):
         t = float(t_seconds)
         if not math.isfinite(t):
             raise ValueError('Non-finite Rail query time')
@@ -209,29 +220,73 @@ class RailTable:
             position = 0 if self.frame_count <= 1 or self.sample_dt <= 0 else max(0., min(t/self.sample_dt, self.frame_count-1))
             left = int(position)
             u, h = position-left, self.sample_dt
+        right = left+1 if left+1 < self.frame_count and (self.hermite or self.sample_dt>0) else left
+        return left, right, u, h
+
+    def sample_selected(self, t_seconds, indices):
+        left, right, u, h = self._interval(t_seconds)
         indices = tuple(indices)
         if any(isinstance(i, bool) or not isinstance(i, int) or not 0 <= i < self.body_count for i in indices):
             raise ValueError('Invalid Rail body index')
+        if not indices:
+            return []
+        if len(indices) > 4 and self.body_count <= 64*len(indices):
+            rows = self._interpolate(left, right, u, h, list(indices))
+            return list(map(tuple, rows.tolist()))
+
         def read(frame):
-            if len(indices) == self.body_count or frame in self._frame_cache:
-                rows = self._read_frame(frame)
-                return tuple(rows[i] for i in indices)
-            # Selected display/reference queries do not populate the full-frame
-            # force cache, and decode only the requested bodies.
+            if self.body_count <= 64:
+                block = self._block(frame, 0, self.body_count)
+                return [_ROW.unpack_from(block, i*_ROW.size) for i in indices]
             rows = []
             for i in indices:
-                self._file.seek(self.data_offset+(frame*self.body_count+i)*48)
-                rows.append(struct.unpack('<6d', self._file.read(48)))
-            return tuple(rows)
-        a = read(left)
-        b = read(left+1) if left+1 < self.frame_count and (self.hermite or self.sample_dt>0) else a
-        result = []
-        for i in range(len(indices)):
-            row = hermite(a[i], b[i], u, h) if self.hermite else tuple(a[i][j]+(b[i][j]-a[i][j])*u for j in range(6)) if b is not a else a[i]
-            if not all(math.isfinite(v) for v in row):
-                raise ValueError('Non-finite Rail state')
-            result.append(row)
+                first = (i // 64) * 64
+                block = self._block(frame, first, min(64, self.body_count-first))
+                rows.append(_ROW.unpack_from(block, (i-first)*_ROW.size))
+            return rows
+
+        if self.hermite and u == 1:
+            result = read(right)
+        else:
+            result = read(left)
+            if self.hermite and u != 0:
+                result = [hermite(a, b, u, h) for a, b in zip(result, read(right))]
+            elif not self.hermite and left != right:
+                result = [tuple(x+(y-x)*u for x, y in zip(a, b)) for a, b in zip(result, read(right))]
+        if not all(all(map(math.isfinite, row)) for row in result):
+            raise ValueError('Non-finite Rail state')
         return result
 
+    def _interpolate(self, left, right, u, h, selection):
+        def read(frame):
+            data = self._block(frame, 0, self.body_count)
+            rows = np.frombuffer(data, dtype='<f8').reshape(-1, 6)
+            return rows if selection is None else rows[selection]
+
+        if left == right or (self.hermite and u in (0, 1)):
+            result = read(right if u == 1 else left).copy()
+        else:
+            a, b = read(left), read(right)
+            if self.hermite:
+                d = b[:, :3] - a[:, :3]
+                c1 = h*a[:, 3:]
+                end = h*b[:, 3:]
+                c2 = 3*d - 2*c1 - end
+                c3 = -2*d + c1 + end
+                result = np.empty_like(a)
+                result[:, :3] = a[:, :3] + u*(c1 + u*(c2 + u*c3))
+                result[:, 3:] = (c1 + u*(2*c2 + 3*u*c3))/h
+            else:
+                result = a + (b-a)*u
+        if not np.isfinite(result).all():
+            raise ValueError('Non-finite Rail state')
+        return result
+
+    def sample_array(self, t_seconds):
+        """Return an owned (body, position/velocity) array in file order."""
+        return self._interpolate(*self._interval(t_seconds), None)
+
     def sample(self, t_seconds):
-        return self.sample_selected(t_seconds, range(self.body_count))
+        if self.body_count <= 4:
+            return self.sample_selected(t_seconds, range(self.body_count))
+        return list(map(tuple, self.sample_array(t_seconds).tolist()))

@@ -8,7 +8,7 @@ import pytest
 
 from cde2.maneuvers import preview
 from cde2.maneuvers.model import ManeuverError, parse_plan
-from cde2.runtime.future_wire import HEADER_PREFIX, packet_from_prediction
+from cde2.runtime.future_wire import HEADER_PREFIX, encode_future_trails_arrays, packet_from_prediction
 from cde2.streams.rail_gravity import RailForces
 from tests.unit.test_native_maneuvers import definition, flight, reference_flight
 
@@ -98,6 +98,18 @@ def test_shared_python_force_recomputes_particles_at_repeated_and_reverse_times(
         assert particle.ay == particle.az == 0
     assert table.calls == [0., 1., 0.]
     assert force.external_state("missing", 0) is None
+
+
+def test_future_encoder_owns_each_yield_before_producer_reuses_storage():
+    row = np.zeros(4, dtype=np.float64)
+    def tracks():
+        for index in range(3):
+            row[:] = index
+            yield {"idx": index, "id": str(index), "values": row}
+    wire = encode_future_trails_arrays(schema="test", source="test", time_value=0., t0=0.,
+                                      horizon=1., dt=1., trail_arrays=tracks())
+    _, _, offset = HEADER_PREFIX.unpack_from(wire)
+    np.testing.assert_array_equal(np.frombuffer(wire, dtype="<f8", offset=offset), np.repeat([0., 1., 2.], 4))
 
 
 def test_future_shared_encoder_preserves_subset_order_events_and_float64():

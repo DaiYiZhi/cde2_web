@@ -6,11 +6,9 @@ from __future__ import annotations
 import argparse
 from array import array
 import json
-import queue
+import os
 import socket
-import struct
 import sys
-import threading
 import time
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import AbstractContextManager
@@ -326,6 +324,7 @@ class RailDrivenReboundRuntime:
         if self.native is not None:
             self.native.configure_rail(table, self.G, self.sources, self.softening)
         else:
+            self.sim.gravity = "none"
             self._additional_forces = RailForces(table, self.G, self.sources, self.softening)
             self.sim.additional_forces = self._additional_forces
         self.flight = None
@@ -671,9 +670,8 @@ def rail_future_trails_for_indices(
     ]
     for step in range(samples):
         sample_t = t + step * dt
-        states = table.sample(sample_t)
-        for trail, i in zip(trails, indices):
-            state = states[i]
+        states = table.sample_selected(sample_t, indices)
+        for trail, state in zip(trails, states):
             trail["points"].append(
                 [sample_t, state[0] * scale, state[1] * scale, state[2] * scale]
             )
@@ -694,9 +692,8 @@ def rail_future_arrays_for_indices(
     values_by_index = {i: array("d") for i in indices}
     for step in range(samples):
         sample_t = t + step * dt
-        states = table.sample(sample_t)
-        for i, values in values_by_index.items():
-            state = states[i]
+        states = table.sample_selected(sample_t, indices)
+        for values, state in zip(values_by_index.values(), states):
             values.extend((sample_t, state[0] * scale, state[1] * scale, state[2] * scale))
     return [
         {
@@ -726,7 +723,8 @@ def future_worker_count(args: argparse.Namespace, task_count: int) -> int:
         requested = int(float(getattr(args, "future_workers", 1) or 1))
     except (TypeError, ValueError):
         requested = 1
-    requested = max(1, min(MAX_FUTURE_WORKERS, requested))
+    cpus = len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else os.cpu_count() or 1
+    requested = max(1, min(MAX_FUTURE_WORKERS, cpus, requested))
     if task_count <= 0:
         return 1
     return min(requested, task_count)
@@ -793,21 +791,6 @@ def dynamic_future_trails_for_bodies(
     return trails
 
 
-def dynamic_future_trails_from_path(
-    path: str,
-    t: float,
-    dt: float,
-    samples: int,
-    args: argparse.Namespace,
-    dynamic_bodies: list[dict[str, Any]],
-) -> list[dict[str, Any]]:
-    table = RailTable(Path(path))
-    try:
-        return dynamic_future_trails_for_bodies(table, t, dt, samples, args, dynamic_bodies)
-    finally:
-        table.close()
-
-
 def dynamic_future_trails_parallel(
     table: RailTable,
     t: float,
@@ -820,11 +803,11 @@ def dynamic_future_trails_parallel(
     if workers <= 1:
         return dynamic_future_trails_for_bodies(table, t, dt, samples, args, dynamic_bodies)
 
-    chunks = split_evenly(clone_dynamic_bodies(dynamic_bodies), workers)
+    chunks = split_evenly(dynamic_bodies, workers)
     trails: list[dict[str, Any]] = []
     with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="future-body") as executor:
         futures = [
-            (chunk, executor.submit(dynamic_future_trails_from_path, str(table.path), t, dt, samples, args, chunk))
+            (chunk, executor.submit(dynamic_future_trails_for_bodies, table, t, dt, samples, args, chunk))
             for chunk in chunks
         ]
         for chunk, future in futures:
@@ -1111,7 +1094,7 @@ def _frame_state(
     t: float,
 ) -> tuple[float, float, float, float, float, float] | None:
     if 0 <= frame_idx < table.body_count:
-        return states[frame_idx]
+        return tuple(map(float, states[frame_idx]))
     for body in dynamic_bodies:
         if int(body.get("source_index", -1)) == frame_idx:
             return dynamic_state_at(body, t)
@@ -1482,7 +1465,7 @@ def run(args: argparse.Namespace) -> None:
             try:
                 t = 0.0
                 while t <= t_end + 1.0e-12:
-                    states = table.sample(t)
+                    states = table.sample_array(t)
                     flight = args._maneuver_flight
                     dense_display = (flight is not None
                                      and flight.native is not None and dynamic_runtime is not None)
@@ -1497,11 +1480,11 @@ def run(args: argparse.Namespace) -> None:
                             import numpy as np
                             header = sample_header(maneuver_service, sampler, rows, sample_t, authority,
                                                    sample_kind, step_hash, event, args.position_scale)
-                            rail_rows = table.sample(sample_t)
+                            rail_rows = table.sample_array(sample_t)
                             if args.realtime:
                                 pacer.wait(sample_t, timing)
                             if getattr(sink, "kinematics", False) and event is None:
-                                visible = np.concatenate((np.asarray(rail_rows).reshape(-1, 6), rows))
+                                visible = np.concatenate((rail_rows, rows))
                                 sink.write_kinematics(visible, args.position_scale, args._metadata_revision, header)
                                 return
                             sampled = [{**body, "state": tuple(row), "t0": sample_t}
@@ -1515,7 +1498,7 @@ def run(args: argparse.Namespace) -> None:
                             event_body_ids=[body.get("body_id", f"rail_{i}") for i, body in enumerate(table.bodies)])
                         if reached != t:
                             t = reached
-                            states = table.sample(t)
+                            states = table.sample_array(t)
                         dynamic_runtime.write_back(dynamic_bodies, t)
                     else:
                         dynamic_runtime = advance_dynamic_bodies(table, args, dynamic_bodies, last_dynamic_t, t, dynamic_runtime)

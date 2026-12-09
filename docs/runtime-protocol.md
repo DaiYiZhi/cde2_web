@@ -517,6 +517,11 @@ streamed contacts, `contact_time_s` gives the first contact along the sampled
 segment. An endpoint-only contact uses the sample time. Begins within a sample
 are emitted in contact-time order, with slot indices breaking ties.
 
+In stream mode the default worker pool starts with one background worker.
+At catalog boundaries Jolt sizes the pool to one worker per 512 bodies,
+rounded up and limited by available hardware threads. An explicit
+`--threads` value fixes the worker count for the run.
+
 Native IAS15 supplies physical samples from each accepted trajectory window.
 Without native dense output, REBOUND advances to each physical sampling time.
 Between consecutive samples Jolt sweeps the two spheres using their relative

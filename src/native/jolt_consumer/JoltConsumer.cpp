@@ -276,7 +276,7 @@ struct Options
     double position_scale = 1.0e-11;
     optional<double> radius_scale;
     string origin_body;
-    uint threads = max(1u, thread::hardware_concurrency() > 1 ? thread::hardware_concurrency() - 1 : 1u);
+    uint threads = 0;
     uint collision_steps = 1;
     bool realtime = true;
 };
@@ -849,7 +849,7 @@ public:
 struct PhysicsRuntime
 {
     explicit PhysicsRuntime(uint threads)
-        : temp_allocator(32 * 1024 * 1024),
+        : automatic_threads(threads == 0), temp_allocator(32 * 1024 * 1024),
           job_system(cMaxPhysicsJobs, cMaxPhysicsBarriers, max(1u, threads))
     {
         physics.Init(65536, 0, 65536, 10240, bp_layer, obj_vs_bp, obj_vs_obj);
@@ -859,6 +859,16 @@ struct PhysicsRuntime
         physics.SetContactListener(&contact_listener);
     }
 
+    void ConfigureCatalog(size_t count)
+    {
+        if (!automatic_threads) return;
+        const uint cores = max(1u, thread::hardware_concurrency());
+        const uint workers = clamp(uint((count + 511) / 512), 1u, max(1u, cores - 1));
+        if (uint(job_system.GetMaxConcurrency() - 1) != workers)
+            job_system.SetNumThreads(int(workers));
+    }
+
+    bool automatic_threads;
     TempAllocatorImpl temp_allocator;
     JobSystemThreadPool job_system;
     BPLayerInterfaceImpl bp_layer;
@@ -1309,7 +1319,7 @@ static int RunRailMode(const Options &options)
          << " duration=" << duration
          << " physics_dt=" << options.physics_dt
          << " time_scale=" << options.time_scale
-         << " threads=" << options.threads
+         << " threads=" << max(1u, options.threads)
          << " collision_steps=" << options.collision_steps
          << " origin=" << (origin_index >= 0 ? rails.Bodies()[(size_t)origin_index].display_name : string("none"))
          << endl;
@@ -1565,6 +1575,8 @@ static int RunStreamMode(const Options &options)
     bool running = true;
     bool received_end = false;
     vector<ParticleStateF64> snapshot;
+    vector<ParticleState> legacy_snapshot;
+    bool legacy_catalog = false;
     RuntimeTiming timing(options.time_scale, options.physics_dt);
     StartControlThread(options.control_port, timing);
 
@@ -1583,11 +1595,14 @@ static int RunStreamMode(const Options &options)
         case MAGIC_CREATE_BODIES:
         {
             uint32_t n_bodies = 0;
-            if (live || !ReadAll(client_sock, (char *)&n_bodies, sizeof(n_bodies)))
+            if (live || legacy_catalog || !first_snapshot ||
+                !ReadAll(client_sock, (char *)&n_bodies, sizeof(n_bodies)) || n_bodies > 65536)
             {
                 running = false;
                 break;
             }
+            legacy_catalog = true;
+            runtime.ConfigureCatalog(n_bodies);
             cout << "[JoltConsumer] Creating " << n_bodies << " streamed kinematic bodies..." << endl;
             bodies.reserve(n_bodies);
 
@@ -1624,7 +1639,7 @@ static int RunStreamMode(const Options &options)
         }
 
         case MAGIC_CATALOG:
-            if (catalog_pending || (!live && (!bodies.empty() || !first_snapshot)) ||
+            if (catalog_pending || legacy_catalog || (!live && !first_snapshot) ||
                 !ReadLiveCatalog(client_sock, pending_catalog))
                 running = false;
             else
@@ -1647,19 +1662,24 @@ static int RunStreamMode(const Options &options)
             }
 
             snapshot.resize(n_bodies);
-            for (auto &ps : snapshot)
+            if (magic == MAGIC_SNAPSHOT_F64)
             {
-                if (magic == MAGIC_SNAPSHOT_F64)
-                {
-                    running = ReadAll(client_sock, (char *)&ps, sizeof(ps));
-                }
-                else
-                {
-                    ParticleState old;
-                    running = ReadAll(client_sock, (char *)&old, sizeof(old));
-                    if (running) ps = {old.body_index, old.x, old.y, old.z, old.vx, old.vy, old.vz};
-                }
-                if (!running || ps.body_index >= count || (live && ps.body_index != size_t(&ps - snapshot.data())) ||
+                running = ReadAll(client_sock, reinterpret_cast<char *>(snapshot.data()), n_bodies * sizeof(ParticleStateF64));
+            }
+            else
+            {
+                legacy_snapshot.resize(n_bodies);
+                running = ReadAll(client_sock, reinterpret_cast<char *>(legacy_snapshot.data()), n_bodies * sizeof(ParticleState));
+                if (running)
+                    transform(legacy_snapshot.begin(), legacy_snapshot.end(), snapshot.begin(), [](const ParticleState &p) {
+                        return ParticleStateF64{p.body_index, p.x, p.y, p.z, p.vx, p.vy, p.vz};
+                    });
+            }
+            if (!running) break;
+            for (size_t i = 0; i < snapshot.size(); ++i)
+            {
+                const auto &ps = snapshot[i];
+                if (ps.body_index >= count || (live && ps.body_index != i) ||
                     !isfinite(ps.x) || !isfinite(ps.y) || !isfinite(ps.z) ||
                     !isfinite(ps.vx) || !isfinite(ps.vy) || !isfinite(ps.vz))
                 {
@@ -1670,6 +1690,7 @@ static int RunStreamMode(const Options &options)
             if (!running) break;
             if (catalog_pending)
             {
+                runtime.ConfigureCatalog(pending_catalog.size());
                 ApplyLiveCatalog(body_interface, bodies, pending_catalog, snapshot);
                 catalog_pending = false;
             }
@@ -1691,7 +1712,13 @@ static int RunStreamMode(const Options &options)
                 FindSweptBegins(bodies, fractions);
             for (const auto &ps : snapshot)
                 bodies[ps.body_index].sampled = true;
-            runtime.physics.Update((float)dt, options.collision_steps, &runtime.temp_allocator, &runtime.job_system);
+            if (runtime.physics.Update((float)dt, options.collision_steps, &runtime.temp_allocator,
+                                       &runtime.job_system) != EPhysicsUpdateError::None)
+            {
+                cerr << "[JoltConsumer] Physics update failed at t=" << snap_time << endl;
+                running = false;
+                break;
+            }
             ++snapshot_count;
             for (const auto &begin : runtime.contact_listener.DrainBegins())
                 fractions.emplace(begin.first, 1.0); // A cast entering an overlapping endpoint already has an earlier fraction.

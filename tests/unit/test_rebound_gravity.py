@@ -2,11 +2,30 @@
 
 import json
 from pathlib import Path
+import threading
 
 import pytest
 
 from cde2.streams import binary
 from cde2.streams import rebound as stream
+from cde2.runtime.future_wire import encode_future_trails_packet
+
+
+@pytest.mark.parametrize("budget", [6, 16, 200])
+def test_compatibility_prediction_formats_share_priority_samples(budget):
+    sim = stream.build_default_simulation()
+    args = stream.parse_args([])
+    args.include_static_source = True
+    args.future_horizon, args.future_samples, args.future_max_points = 1., 6, budget
+    args.future_priority_indices = [1]
+    packet = stream.native_future_trails_packet(sim, args)
+    encoded = stream.native_future_trails_binary_packet(sim, args)
+    assert encoded == encode_future_trails_packet(packet)
+    assert len(packet["trails"][0 if budget == 6 else 1]["points"]) == 6
+    assert sim.t == 0
+    cancelled = threading.Event()
+    cancelled.set()
+    assert stream.future_trails_payload(sim, args, cancelled=cancelled) is None
 
 
 @pytest.mark.parametrize("producer", [stream, binary], ids=["jsonl", "binary"])

@@ -65,7 +65,8 @@ async function schedulerFixture(page: Page, latency = 0, formalEnd = 1800) {
   await expect.poll(async () => (await state(page)).canPreview).toBe(true);
   await page.evaluate(async () => { const path = "/static/src/stores/maneuvers.ts"; (await import(path)).useManeuversStore().requestPreview(); });
   await expect.poll(async () => (await state(page)).canConfirm).toBe(true);
-  return { commands, requests, deliver, emit, hold() { manual = true; }, maximumInFlight: () => maximumInFlight };
+  return { commands, requests, deliver, emit, hold() { manual = true; }, resume() { manual = false; },
+    maximumInFlight: () => maximumInFlight };
 }
 
 async function state(page: Page): Promise<Packet> {
@@ -187,12 +188,18 @@ test("formal idle preview cannot confirm until end and context/time changes inva
 
 test("a complete formal preview confirms when its horizon ends before the interactive local window", async ({ page }) => {
   const mock = await schedulerFixture(page, 0, 200);
+  mock.hold();
   await page.evaluate(async () => {
     const path = "/static/src/stores/maneuvers.ts", core = (await import(path)).useManeuversStore();
     core.editor.beginGesture(); core.editor.setNodeDeltaV(core.selectedSegmentId, { radial: 2, prograde: 0, normal: 0 }, "earth");
   });
+  await expect.poll(() => mock.requests.at(-1)?.purpose).toBe("interactive");
+  mock.deliver(mock.requests.at(-1)!);
   await expect.poll(async () => (await state(page)).displayPreview?.coverage_end_s).toBe(320);
   const revision = (await state(page)).predictionFeedback.displayedRevision;
+  await expect.poll(() => mock.requests.at(-1)?.purpose).toBe("confirm");
+  mock.resume();
+  mock.deliver(mock.requests.at(-1)!);
   await expect.poll(async () => (await state(page)).displayPreview?.purpose).toBe("confirm");
   expect((await state(page)).displayPreview.coverage_end_s).toBe(200);
   expect((await state(page)).predictionFeedback.displayedRevision).toBe(revision);

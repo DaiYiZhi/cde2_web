@@ -10,6 +10,7 @@
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import * as THREE from "three";
 import { OrbitControls } from "three/addons/controls/OrbitControls.js";
+import { BodyInstances } from "../domain/bodyInstances";
 import { createManeuverOverlay } from "../domain/maneuverOverlay";
 import { noteSceneFrame, setSoftwareRenderer, vLiquidGlass } from "../domain/liquidGlass";
 import type { SceneRect } from "../domain/sceneSafeArea";
@@ -100,6 +101,8 @@ let secondAxisMaterial: THREE.LineBasicMaterial | null = null;
 let gridAxes: readonly ["x" | "y" | "z", "x" | "y" | "z"] = ["x", "y"];
 
 const bodyMeshes = new Map<string, THREE.Mesh>();
+const bodyInstances = new BodyInstances();
+let regroupBodies = false;
 const previewMeshes = new Map<string, THREE.Mesh>();
 const iconMeshes = new Map<THREE.Mesh, number>();
 const orbitColors = new Map<string, string>();
@@ -235,6 +238,7 @@ function ensureBodyMesh(key: string, group: string, geometryKey: string, preview
   const material = getMaterial(kind, group, preview ? 0.46 : 1) as THREE.MeshBasicMaterial;
   const geometry = getGeometry(geometryKey);
   let mesh = map.get(key);
+  const priorGeometry = mesh?.geometry, priorMaterial = mesh?.material;
   if (!mesh) {
     mesh = new THREE.Mesh(geometry, material);
     if (preview) mesh.renderOrder = 4;
@@ -242,6 +246,7 @@ function ensureBodyMesh(key: string, group: string, geometryKey: string, preview
     contentGroup?.add(mesh);
   } else if (mesh.geometry !== geometry) mesh.geometry = geometry;
   applyObjectColor(mesh, material, color);
+  if (!preview && (priorGeometry !== geometry || priorMaterial !== mesh.material)) regroupBodies = true;
   return mesh;
 }
 
@@ -323,6 +328,7 @@ function updateLine(line: THREE.Line, points: Float32Array): void {
   const count = points.length / 3;
   let geometry = line.geometry;
   let position = geometry.getAttribute("position") as THREE.BufferAttribute | undefined;
+  let previousCount = geometry.drawRange.count;
   if (!position || position.count < count) {
     // Three disposes attributes attached to a geometry, not attributes that
     // were replaced earlier. Dispose before growing so the old GPU buffer and
@@ -334,11 +340,24 @@ function updateLine(line: THREE.Line, points: Float32Array): void {
     position.setUsage(THREE.DynamicDrawUsage);
     geometry.setAttribute("position", position);
     line.geometry = geometry;
+    previousCount = 0;
   }
-  position.set(points);
-  position.clearUpdateRanges();
-  if (points.length) position.addUpdateRange(0, points.length);
-  position.needsUpdate = true;
+  const stored = position.array;
+  let first = 0, end = points.length;
+  const overlap = Math.min(previousCount * 3, end);
+  while (first < overlap && stored[first] === points[first]) first++;
+  while (end > first && end <= overlap && stored[end-1] === points[end-1]) end--;
+  if (end > first) {
+    stored.set(points.subarray(first, end), first);
+    // Several viewer frames may arrive before Three uploads the attribute.
+    const pending = position.updateRanges[0];
+    if (pending) {
+      const low = Math.min(pending.start, first);
+      pending.count = Math.max(pending.start + pending.count, end) - low;
+      pending.start = low;
+    } else position.addUpdateRange(first, end - first);
+    position.needsUpdate = true;
+  } else if (geometry.drawRange.count === count) return;
   geometry.setDrawRange(0, count);
   // Bounding only the live prefix excludes unused/stale capacity after a trim.
   geometry.boundingBox ??= new THREE.Box3();
@@ -379,7 +398,14 @@ function updateMeshes(frame: ViewerFrame, preview: boolean, only?: Set<string>):
     applyVisualOrientation(mesh, visual, vecFromArray(velocities, index * 3), vecFromArray(relativePositions, index * 3));
     mesh.visible = mesh.scale.x > 0 && mesh.scale.y > 0 && mesh.scale.z > 0;
   }
-  if (!only) removeMissing(preview ? previewMeshes : bodyMeshes, live, false);
+  if (!only) {
+    if (!preview && live.size !== bodyMeshes.size) regroupBodies = true;
+    removeMissing(preview ? previewMeshes : bodyMeshes, live, false);
+  }
+  if (!preview && regroupBodies && contentGroup) {
+    bodyInstances.regroup(bodyMeshes.values(), contentGroup);
+    regroupBodies = false;
+  }
 }
 
 function updateLineMap(map: Map<string, THREE.Line>, segments: TrailSegment[], opacity: number, maneuver = false): void {
@@ -388,7 +414,10 @@ function updateLineMap(map: Map<string, THREE.Line>, segments: TrailSegment[], o
     const key = String(segment.idx) + (segment.part === undefined ? "" : ":" + segment.part);
     live.add(key);
     const line = ensureLine(map, key, maneuver ? "maneuver" : segment.group, String(segment.idx), opacity, maneuver);
-    updateLine(line, segment.points);
+    if (line.userData.points !== segment.points) {
+      updateLine(line, segment.points);
+      line.userData.points = segment.points;
+    }
     line.visible = segment.points.length >= 6;
   }
   removeMissing(map, live);
@@ -618,6 +647,7 @@ function animate(): void {
     mesh.quaternion.copy(camera.quaternion);
     mesh.scale.setScalar(size * unitsPerPixel / camera.zoom);
   }
+  if (contentGroup) bodyInstances.prepare(camera, contentGroup);
   renderer.render(scene, camera);
   renderCount += 1;
   noteSceneFrame();
@@ -757,6 +787,7 @@ onBeforeUnmount(() => {
     object.geometry.dispose();
     object.userData.customMaterial?.dispose();
   }
+  bodyInstances.dispose();
   iconMeshes.clear();
   bodyMeshes.clear();
   previewMeshes.clear();

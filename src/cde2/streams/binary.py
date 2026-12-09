@@ -29,6 +29,8 @@ from contextlib import AbstractContextManager
 from pathlib import Path
 from typing import Any, Iterable, Sequence
 
+import numpy as np
+
 from cde2.runtime.timing import (
     RealtimePacer,
     RuntimeControlServer,
@@ -103,6 +105,7 @@ class BinarySink(AbstractContextManager):
 class BinaryTCPSink(BinarySink):
     def __init__(self, host: str, port: int):
         self._socket = socket.create_connection((host, port))
+        self._socket.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
 
     def write_bytes(self, data: bytes) -> None:
         self._socket.sendall(data)
@@ -202,10 +205,22 @@ def build_snapshot_frame(sim: Any, args: argparse.Namespace) -> bytes:
 
 
 def particle_snapshot(sim: Any, scale: float, *, legacy: bool = False) -> bytes:
-    particles = list(sim.particles)
+    particles = sim.particles
     n = len(particles)
     row = PARTICLE_F32 if legacy else PARTICLE_F64
     header = struct.pack(FMT_SNAPSHOT_HDR, MAGIC_SNAPSHOT if legacy else MAGIC_SNAPSHOT_F64, float(sim.t), n)
+    if n and hasattr(sim, "serialize_particle_data"):
+        states = np.empty((n, 6), dtype=np.float64)
+        sim.serialize_particle_data(xyzvxvyvz=states)
+        states *= scale
+        records = np.empty(n, dtype=[("index", "<u4"), ("state", "<f4" if legacy else "<f8", (6,))])
+        records["index"] = np.arange(n, dtype=np.uint32)
+        try:
+            with np.errstate(over="raise"):
+                records["state"] = states
+        except FloatingPointError as exc:
+            raise OverflowError("Particle state exceeds the snapshot format") from exc
+        return b"".join((header, memoryview(records).cast("B")))
     buf = bytearray(n * row.size)
     offset = 0
     for i, p in enumerate(particles):
@@ -215,7 +230,7 @@ def particle_snapshot(sim: Any, scale: float, *, legacy: bool = False) -> bytes:
             float(p.vx) * scale, float(p.vy) * scale, float(p.vz) * scale,
         )
         offset += row.size
-    return header + bytes(buf)
+    return b"".join((header, buf))
 
 
 def build_end_frame(sim: Any) -> bytes:

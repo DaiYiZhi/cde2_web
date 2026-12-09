@@ -6,6 +6,7 @@ const fields = ["x", "y", "z", "vx", "vy", "vz", "ax", "ay", "az", "gax", "gay",
 const prefixSize = 24;
 const rowBytes = 8 * (fields.length + ORBIT_KEYS.length);
 const decoder = new TextDecoder("utf-8", { fatal: true });
+const littleEndian = new Uint8Array(new Uint16Array([1]).buffer)[0] === 1;
 
 type Body = Record<string, any>;
 export interface LiveStateLayout {
@@ -43,15 +44,16 @@ export function decodeLiveState(buffer: ArrayBuffer, layout: LiveStateLayout | n
   const packet = JSON.parse(decoder.decode(new Uint8Array(buffer, prefixSize, length)));
   if (packet?.type !== "state" || packet.trajectory_events?.length || packet.sample_kind === 2)
     throw new Error("Invalid live state header");
-  let at = offset;
+  const values = littleEndian ? new Float64Array(buffer, offset) : null;
+  let at = 0;
   // The Worker owns the latest rows. Published messages are structured-cloned and
   // history points own their coordinates. Reuse the row objects on this layout.
   for (const body of layout.bodies) {
     const n = layout.kinematic ? 6 : fields.length;
     for (let i = 0; i < n; i++) {
-      const value = view.getFloat64(at, true);
+      const value = values ? values[at]! : view.getFloat64(offset + at*8, true);
       body[fields[i]!] = Number.isFinite(value) ? value : null;
-      at += 8;
+      at++;
     }
     if (layout.kinematic) {
       const a = packet.thrust_acceleration?.[body.body_id];
@@ -59,9 +61,9 @@ export function decodeLiveState(buffer: ArrayBuffer, layout: LiveStateLayout | n
       continue;
     }
     for (const field of ORBIT_KEYS) {
-      const value = view.getFloat64(at, true);
+      const value = values ? values[at]! : view.getFloat64(offset + at*8, true);
       body.orbit[field] = Number.isFinite(value) ? value : null;
-      at += 8;
+      at++;
     }
   }
   return { ...packet, bodies: layout.bodies };

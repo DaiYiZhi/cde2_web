@@ -1,4 +1,6 @@
 import { toSceneAxes } from "../domain/viewCoordinates";
+import { TrailPatchWriter } from "../domain/viewerTrailDelivery";
+import type { TrailSegment } from "../types/dashboard";
 import { sealTrajectoryEvents } from "../domain/trajectoryChunks";
 import { decodeLiveState, isLiveState, isKinematicState, ORBIT_KEYS, readStateLayout, type LiveStateLayout } from "../domain/liveStateWire";
 
@@ -143,8 +145,13 @@ const zeroOrigin: [number, number, number] = [0, 0, 0];
 let renderOrigin = zeroOrigin;
 let tableTimer: ReturnType<typeof setTimeout> | null = null;
 let lastViewerPostAt = 0;
+let displayClock = false;
+let frameSequence = 0;
+let waitingForFrame = 0;
+let viewerDirty = false;
 let lastTablePostAt = 0;
 let lastTableCatalogVersion = -1;
+let trailWriters: TrailPatchWriter[] | null = null;
 const FUTURE_MAGIC = "CDE2FT1\u0000";
 const FUTURE_PREFIX_BYTES = 16;
 const decoder = new TextDecoder();
@@ -241,15 +248,6 @@ function bodyIdCandidates(meta: any) {
   ].map(normalizeBodyId).filter(Boolean);
 }
 
-function bodyIdxById(value: any) {
-  const wanted = normalizeBodyId(value);
-  if (!wanted) return null;
-  for (const meta of state.bodies) {
-    if (bodyIdCandidates(meta).includes(wanted)) return Number(meta.idx);
-  }
-  return null;
-}
-
 function bodyMass(meta: any) {
   const current = bodyStateByIdx(meta?.idx) || {};
   const mass = current.m != null ? num(current.m) : num(meta?.m);
@@ -279,8 +277,8 @@ function futurePointAt(trail: any, index: any) {
 }
 
 function futurePointTime(trail: any, index: any) {
-  const point = futurePointAt(trail, index);
-  return point ? point.t : null;
+  if (trail.data instanceof Float64Array) return trail.data[(trail.offset + index) * 4] ?? null;
+  return trail.points?.[index]?.t ?? null;
 }
 
 function classifyBody(mass: any, tags: any) {
@@ -478,7 +476,7 @@ function vectorLengthSq(vec: any) {
 function validDisplayReferenceIdx(targetIdx: any, refIdx: any) {
   if (refIdx == null) return false;
   if (sameBodyIndex(targetIdx, refIdx)) return false;
-  return state.bodies.some((body) => sameBodyIndex(body.idx, refIdx));
+  return state.bodyMeta.has(String(refIdx)) || state.bodies.some((body) => sameBodyIndex(body.idx, refIdx));
 }
 
 function finiteBodyIndex(value: any) {
@@ -497,16 +495,16 @@ function displayFrameForRef(targetIdx: any, refIdx: any, mode: any, source: any)
   return { mode, refIdx: numericRef, refName: bodyName(numericRef), source };
 }
 
-function referenceFromIds(targetIdx: any, ids: any, mode: any, source: any) {
+function referenceFromIds(targetIdx: any, ids: any, source: string, byId: Map<string, number>) {
   for (const id of ids || []) {
-    const refIdx = bodyIdxById(id);
-    const frame = displayFrameForRef(targetIdx, refIdx, mode, source);
+    const refIdx = byId.get(normalizeBodyId(id));
+    const frame = displayFrameForRef(targetIdx, refIdx, "auto", source);
     if (frame) return frame;
   }
   return null;
 }
 
-function referenceFromMetadata(meta: any) {
+function referenceFromMetadata(meta: any, byId: Map<string, number>) {
   const targetIdx = Number(meta.idx);
   const tags = meta.tags && typeof meta.tags === "object" ? meta.tags : {};
   const current = bodyStateByIdx(targetIdx) || {};
@@ -519,43 +517,41 @@ function referenceFromMetadata(meta: any) {
     if (frame) return frame;
   }
   for (const key of idKeys) {
-    const frame = referenceFromIds(targetIdx, [tags[key]], "auto", "metadata");
+    const frame = referenceFromIds(targetIdx, [tags[key]], "metadata", byId);
     if (frame) return frame;
   }
   for (const key of parentKeys) {
-    const frame = referenceFromIds(targetIdx, [tags[key]], "auto", "metadata");
+    const frame = referenceFromIds(targetIdx, [tags[key]], "metadata", byId);
     if (frame) return frame;
   }
   for (const key of parentKeys) {
-    const frame = referenceFromIds(targetIdx, [meta[key], current[key]], "auto", "metadata");
+    const frame = referenceFromIds(targetIdx, [meta[key], current[key]], "metadata", byId);
     if (frame) return frame;
   }
   return null;
 }
 
-function referenceFromParentMap(meta: any) {
+function referenceFromParentMap(meta: any, byId: Map<string, number>) {
   const targetIdx = Number(meta.idx);
   for (const id of bodyIdCandidates(meta)) {
-    const frame = referenceFromIds(targetIdx, DISPLAY_PARENT_IDS[id], "auto", "parent_map");
+    const frame = referenceFromIds(targetIdx, DISPLAY_PARENT_IDS[id], "parent_map", byId);
     if (frame) return frame;
   }
   return null;
 }
 
-function nearestMassiveReference(meta: any) {
+type MassiveReference = { idx: number; mass: number; point: NonNullable<ReturnType<typeof currentBodyPoint>> };
+
+function nearestMassiveReference(meta: any, sources: MassiveReference[]) {
   const targetIdx = Number(meta.idx);
   const targetPoint = currentBodyPoint(targetIdx);
   if (!targetPoint) return null;
   const targetMass = bodyMass(meta);
   let best = null;
-  for (const candidate of state.bodies) {
+  for (const candidate of sources) {
     if (sameBodyIndex(candidate.idx, targetIdx)) continue;
-    const mass = bodyMass(candidate);
-    if (mass <= 0) continue;
-    if (targetMass > 0 && mass <= targetMass) continue;
-    const candidatePoint = currentBodyPoint(candidate.idx);
-    if (!candidatePoint) continue;
-    const distanceSq = vectorLengthSq(subtractPoint(targetPoint, candidatePoint));
+    if (targetMass > 0 && candidate.mass <= targetMass) continue;
+    const distanceSq = vectorLengthSq(subtractPoint(targetPoint, candidate.point));
     if (!Number.isFinite(distanceSq) || distanceSq <= 0) continue;
     if (!best || distanceSq < best.distanceSq) best = { idx: candidate.idx, distanceSq };
   }
@@ -567,15 +563,7 @@ function primaryReference(meta: any) {
   return displayFrameForRef(Number(meta.idx), state.bodies[0].idx, "auto", "primary");
 }
 
-function autoDisplayFrame(meta: any) {
-  return referenceFromMetadata(meta)
-    || referenceFromParentMap(meta)
-    || nearestMassiveReference(meta)
-    || primaryReference(meta)
-    || displayFrameInertial("primary");
-}
-
-function resolveDisplayFrame(meta: any) {
+function resolveDisplayFrame(meta: any, byId: Map<string, number>, sources: MassiveReference[]) {
   const targetIdx = Number(meta.idx);
   const override = config.displayFrameOverrides[String(targetIdx)];
   if (override?.mode === "inertial") return displayFrameInertial("manual");
@@ -583,7 +571,11 @@ function resolveDisplayFrame(meta: any) {
     const frame = displayFrameForRef(targetIdx, override.refIdx, "body", "manual");
     if (frame) return frame;
   }
-  return autoDisplayFrame(meta);
+  return referenceFromMetadata(meta, byId)
+    || referenceFromParentMap(meta, byId)
+    || nearestMassiveReference(meta, sources)
+    || primaryReference(meta)
+    || displayFrameInertial("primary");
 }
 
 function tableBaseState(raw: any, meta: any) {
@@ -641,10 +633,21 @@ function buildDisplayTableMaps() {
   const displayBodyState: AnyRecord = {};
   const displayBodyOrbit: AnyRecord = {};
   const displayFrames: AnyRecord = {};
+  const byId = new Map<string, number>();
+  const sources: MassiveReference[] = [];
+  for (const meta of state.bodies) {
+    const idx = Number(meta.idx);
+    for (const id of bodyIdCandidates(meta)) if (!byId.has(id)) byId.set(id, idx);
+    const mass = bodyMass(meta);
+    if (mass > 0) {
+      const point = currentBodyPoint(idx);
+      if (point) sources.push({ idx, mass, point });
+    }
+  }
   for (const meta of state.bodies) {
     const key = String(meta.idx);
     const raw = bodyStateByIdx(meta.idx);
-    const frame = resolveDisplayFrame(meta);
+    const frame = resolveDisplayFrame(meta, byId, sources);
     const reference = frame.refIdx == null ? null : bodyStateByIdx(frame.refIdx);
     displayBodyState[key] = displayStateForBody(raw, meta, frame);
     displayBodyOrbit[key] = reference ? computeDisplayOrbit(tableBaseState(raw, meta), reference) : nullOrbit();
@@ -740,28 +743,29 @@ function motionVectorFromTrail(point: any, trail: any) {
   return vectorLengthSq(motion) > 1.0e-30 ? motion : null;
 }
 
-function futureTrailForBody(idx: any) {
-  const direct = state.futureTrails.get(String(idx));
+const trailAliases = new Map<Map<string, AnyRecord>, Map<string, AnyRecord>>();
+function trailForBody(trails: Map<string, AnyRecord>, idx: any) {
+  if (!trails.size) return null;
+  const direct = trails.get(String(idx));
   const meta = bodyMetaByIdx(idx);
   if (direct && futureTrailLength(direct) > 0 && (!meta || !direct.id || normalizeBodyId(direct.id) === normalizeBodyId(meta.id))) return direct;
   if (!meta) return direct || null;
   const targetId = normalizeBodyId(meta.id);
-  for (const trail of state.futureTrails.values()) {
-    if (futureTrailLength(trail) > 0 && normalizeBodyId(trail.id) === targetId) return trail;
+  let byId = trailAliases.get(trails);
+  if (!byId) {
+    byId = new Map();
+    for (const trail of trails.values()) {
+      const id = normalizeBodyId(trail.id);
+      if (futureTrailLength(trail) > 0 && !byId.has(id)) byId.set(id, trail);
+    }
+    trailAliases.set(trails, byId);
   }
-  return direct || null;
+  return byId.get(targetId) || direct || null;
 }
 
+function futureTrailForBody(idx: any) { return trailForBody(state.futureTrails, idx); }
 function maneuverTrailForBody(idx: any) {
-  const direct = state.maneuverTrails.get(String(idx));
-  const meta = bodyMetaByIdx(idx);
-  if (direct && futureTrailLength(direct) > 0 && (!meta || !direct.id || normalizeBodyId(direct.id) === normalizeBodyId(meta.id))) return direct;
-  if (!meta) return direct || null;
-  const targetId = normalizeBodyId(meta.id);
-  for (const trail of state.maneuverTrails.values()) {
-    if (futureTrailLength(trail) > 0 && normalizeBodyId(trail.id) === targetId) return trail;
-  }
-  return direct || null;
+  return trailForBody(state.maneuverTrails, idx);
 }
 
 function sameFutureTime(a: any, b: any) {
@@ -813,13 +817,12 @@ function futurePointForTrailAt(trail: any, time: any): AnyRecord | null {
 }
 
 function createFutureFrameTransform() {
-  // This context belongs to one synchronous frame build. Live positions, new
-  // predictions and view settings must all be read again for the next frame.
   const focus = focusCenterPoint();
   const currentReference = currentReferencePoint();
   const hasReference = config.referenceBodyIdx != null;
   const referenceTrail = hasReference ? futureTrailForBody(config.referenceBodyIdx) : null;
   const references = new Map<any, AnyRecord | null>();
+  let fallbackCount = 0;
   // Independent body grids may have no shared times. Retain at most one
   // reference-sized grid plus a live anchor, rather than all bodies' queries.
   const referenceCacheLimit = futureTrailLength(referenceTrail) + 1;
@@ -835,12 +838,14 @@ function createFutureFrameTransform() {
         if (references.size < referenceCacheLimit) references.set(point.t, predicted);
       }
       reference = predicted || currentReference;
+      if (!predicted) fallbackCount++;
     }
     return subtractPoint(point, reference);
   }
 
   return {
-    focus,
+    focus, referenceTrail, currentReference,
+    get fallbackCount() { return fallbackCount; },
     toReference,
     // Keep both FP64 subtractions in this order, before Float32 output storage.
     toView: (point: any) => subtractPoint(toReference(point), focus),
@@ -889,14 +894,7 @@ function sampleWindow(source: any, first: any, last: any, maxPoints: any) {
   return out;
 }
 
-function visibleFuturePoints(idx: any) {
-  const trail = futureTrailForBody(idx);
-  const settings = trajectorySettingsForBody(idx);
-  const length = futureTrailLength(trail);
-  if (!trail || length <= 0 || settings.futureHorizon <= 0) return [];
-  if (futurePointTime(trail, 0) == null) return sampleWindow(trail, 0, length - 1, settings.futureSamples);
-  const start = num(state.simTime);
-  const end = start + num(settings.futureHorizon);
+function futureWindow(trail: any, length: number, start: number, end: number) {
   let first = futureLowerBound(trail, start - 1.0e-9);
   let last = futureUpperBound(trail, end + 1.0e-9) - 1;
   if (last - first + 1 < 2 && length >= 2) {
@@ -904,9 +902,52 @@ function visibleFuturePoints(idx: any) {
     first = anchor - 1;
     last = anchor;
   }
-  const current = currentBodyPoint(idx);
+  return { first, last };
+}
+
+type FutureTransform = ReturnType<typeof createFutureFrameTransform>;
+type ForecastLine = { lines: Float32Array[]; extent: number };
+interface CachedForecast {
+  idx: number | string; first: number; last: number; clip: number; samples: number;
+  scale: number; origin: typeof renderOrigin; focus: AnyRecord;
+  referenceTrail: AnyRecord | null; referenceIdx: number | string | null;
+  fallback: boolean; reference: AnyRecord | null;
+  tailExtent: number; line: Float32Array;
+}
+const forecastLines = new WeakMap<object, CachedForecast>();
+function samePosition(a: AnyRecord | null, b: AnyRecord | null) {
+  return a?.x === b?.x && a?.y === b?.y && a?.z === b?.z;
+}
+
+function projectedForecast(idx: number | string, current: AnyRecord | null, view: FutureTransform, scale: number): ForecastLine {
+  const trail = futureTrailForBody(idx);
+  const settings = trajectorySettingsForBody(idx);
+  const length = futureTrailLength(trail);
+  if (!trail || !length || settings.futureHorizon <= 0) return { lines: [], extent: 0 };
+  const timed = futurePointTime(trail, 0) != null;
+  const start = num(state.simTime), end = start + settings.futureHorizon;
+  const { first, last } = timed ? futureWindow(trail, length, start, end) : { first: 0, last: length - 1 };
+  const anchor = timed && current ? { ...current, t: start } : null;
+  const cutoff = start + Math.max(1, Math.abs(start)) * 1.0e-9;
+  const retain = timed && last-first >= 15 && !trail.events?.length;
+  const clip = retain && anchor ? futureUpperBound(trail, cutoff) : -1;
+  const previous = retain ? forecastLines.get(trail) : undefined;
+  if (previous && previous.idx === idx && previous.first === first && previous.last === last &&
+      previous.clip === clip && previous.samples === settings.futureSamples && previous.scale === scale &&
+      previous.origin === renderOrigin && previous.referenceTrail === view.referenceTrail &&
+      previous.referenceIdx === config.referenceBodyIdx && samePosition(previous.focus, view.focus) &&
+      (!previous.fallback || samePosition(previous.reference, view.currentReference))) {
+    let extent = previous.tailExtent;
+    if (anchor) {
+      const projected = view.toView(anchor);
+      writeVec(previous.line, 0, projected, scale, renderOrigin);
+      extent = extentOfPoint(extent, projected);
+    }
+    return { lines: [previous.line], extent };
+  }
+
   let windowPoints = sampleWindow(trail, first, last, settings.futureSamples);
-  const events = (trail.events || []).filter((event: any) => event.time_s >= start && event.time_s <= end);
+  const events = timed ? (trail.events || []).filter((event: any) => event.time_s >= start && event.time_s <= end) : [];
   if (events.length) {
     const eventTimes = new Set(events.map((event: any) => event.time_s));
     windowPoints = windowPoints.filter((point: any) => !eventTimes.has(point.t));
@@ -916,12 +957,31 @@ function visibleFuturePoints(idx: any) {
     }
     windowPoints.sort((a: any, b: any) => a.t-b.t);
   }
-  if (!current) return windowPoints;
-  const currentTime = num(state.simTime);
-  const tolerance = Math.max(1, Math.abs(currentTime)) * 1.0e-9;
-  return [{ t: currentTime, x: current.x, y: current.y, z: current.z }].concat(
-    windowPoints.filter((point) => point.t == null || point.t > currentTime + tolerance),
-  );
+  if (anchor) windowPoints = [anchor, ...windowPoints.filter(point => point.t == null || point.t > cutoff)];
+  const lines: Float32Array[] = [];
+  let tailExtent = 0, headExtent = 0, firstPoint = 0;
+  let fallbackStart = view.fallbackCount;
+  for (let stop = 1; stop <= windowPoints.length; stop++) {
+    if (stop < windowPoints.length && windowPoints[stop].t > windowPoints[stop-1].t) continue;
+    const line = stop-firstPoint >= 2 ? new Float32Array((stop-firstPoint)*3) : null;
+    for (let i=firstPoint; i<stop; i++) {
+      const p = view.toView(windowPoints[i]);
+      if (anchor && i === 0) {
+        headExtent = extentOfPoint(0, p);
+        fallbackStart = view.fallbackCount;
+      } else tailExtent = extentOfPoint(tailExtent, p);
+      if (line) writeVec(line, 3*(i-firstPoint), p, scale, renderOrigin);
+    }
+    if (line) lines.push(line);
+    firstPoint = stop;
+  }
+  // Only a contiguous, event-free grid has a single independently replaceable live anchor.
+  if (retain && lines.length === 1 && lines[0]!.length === windowPoints.length*3) {
+    forecastLines.set(trail, { idx, first, last, clip, samples: settings.futureSamples, scale, origin: renderOrigin,
+      focus: view.focus, referenceTrail: view.referenceTrail, referenceIdx: config.referenceBodyIdx,
+      fallback: fallbackStart !== view.fallbackCount, reference: view.currentReference, tailExtent, line: lines[0]! });
+  }
+  return { lines, extent: Math.max(headExtent, tailExtent) };
 }
 
 function visibleManeuverPoints(idx: any) {
@@ -960,10 +1020,7 @@ function futureMotionVectorForBodyAt(idx: any, time: any, toFutureViewPoint: (po
   return subtractPoint(toFutureViewPoint(right), toFutureViewPoint(left));
 }
 
-function seekPreviewTargetTime() {
-  const target = Number(config.seekPreviewTargetTime);
-  return Number.isFinite(target) ? target : null;
-}
+function seekPreviewTargetTime() { return config.seekPreviewTargetTime; }
 
 function buildSeekPreviewEntries() {
   const targetTime = seekPreviewTargetTime();
@@ -1000,7 +1057,7 @@ function applyFutureMetadata(packet: any) {
   state.futureDt = num(packet.dt);
   state.futureSourceTime = num(packet.t0 != null ? packet.t0 : packet.t, state.simTime);
   state.version += 1;
-  scheduleViewer(true);
+  scheduleViewer(!displayClock);
   scheduleTable(true);
 }
 
@@ -1175,7 +1232,7 @@ function compactHistory(force: any) {
     trimTrail(idx, trail);
   }
   if (changed) {
-    scheduleViewer(true);
+    scheduleViewer(force || !displayClock);
     scheduleTable(true);
   }
 }
@@ -1488,8 +1545,7 @@ function inertialHistorySegments(trail: Trail, scale: number) {
   cache.stable = count - 1;
   const tail = trail[count - 1]!;
   writeVec(cache.points, (count - 1) * 3, tail, scale, renderOrigin);
-  // Transfer a tight copy. The Worker retains its own growing prefix.
-  const points = cache.points.slice(0, count * 3);
+  const points = cache.points.subarray(0, count * 3);
   const ends = cache.breaks.slice();
   if (startsHistorySegment(trail, count - 1)) ends.push(count - 1);
   ends.push(count);
@@ -1499,10 +1555,11 @@ function inertialHistorySegments(trail: Trail, scale: number) {
     if (end - start >= 2) segments.push(points.subarray(start * 3, end * 3));
     start = end;
   }
-  return {segments, buffer: points.buffer, extent: extentOfPoint(cache.extent, tail)};
+  return {segments, extent: extentOfPoint(cache.extent, tail)};
 }
 
 function buildViewerFrame(): {frame: AnyRecord; transfers: ArrayBuffer[]} {
+  trailAliases.clear();
   const futureTransform = createFutureFrameTransform();
   const fixedExtent = config.viewExtentOverride && config.viewExtentOverride > 0 ? config.viewExtentOverride : null;
   let fitExtent = fixedExtent ?? 1;
@@ -1535,9 +1592,9 @@ function buildViewerFrame(): {frame: AnyRecord; transfers: ArrayBuffer[]} {
   const bodyIds = new Array(count);
   const bodyGroups = new Array(count);
   const bodyVisuals = new Array(count);
-  const historySegments = [];
-  const futureSegments = [];
-  const maneuverSegments = [];
+  const historySegments: TrailSegment[] = [];
+  const futureSegments: TrailSegment[] = [];
+  const maneuverSegments: TrailSegment[] = [];
   const previewEntries = buildSeekPreviewEntries();
   const previewCount = previewEntries.length;
   const previewBodyPositions = new Float32Array(previewCount * 3);
@@ -1575,7 +1632,6 @@ function buildViewerFrame(): {frame: AnyRecord; transfers: ArrayBuffer[]} {
     if (trail.length >= 2 && config.referenceBodyIdx == null && config.focusBodyIdx == null) {
       const history = inertialHistorySegments(trail, scale);
       if (!fixedExtent) fitExtent = Math.max(fitExtent, history.extent);
-      if (history.segments.length) transfers.push(history.buffer);
       history.segments.forEach((points, part) => historySegments.push({ idx: meta.idx, group, part, points }));
     } else if (trail.length >= 2) {
       let first = 0, part = 0;
@@ -1584,33 +1640,19 @@ function buildViewerFrame(): {frame: AnyRecord; transfers: ArrayBuffer[]} {
         if (end-first >= 2) {
           const points = buildLineArray(trail,
             (point: any) => toHistoryViewPoint(point, true), scale, first, end);
-          transfers.push(points.buffer);
           historySegments.push({ idx: meta.idx, group, part: part++, points });
         } else toHistoryViewPoint(trail[first], true);
         first = end;
       }
     }
 
-    const futurePoints = visibleFuturePoints(meta.idx);
-    if (futurePoints.length === 1) toFutureViewPoint(futurePoints[0]);
-    if (futurePoints.length >= 2) {
-      // The two exact sides have equal time. Each begins a distinct line.
-      let first = 0, part = 0;
-      for (let end = 1; end <= futurePoints.length; end++) {
-        if (end < futurePoints.length && futurePoints[end].t > futurePoints[end-1].t) continue;
-        if (end-first >= 2) {
-          const points = buildLineArray(futurePoints, toFutureViewPoint, scale, first, end);
-          transfers.push(points.buffer);
-          futureSegments.push({ idx: meta.idx, group, part: part++, points });
-        } else toFutureViewPoint(futurePoints[first]);
-        first = end;
-      }
-    }
+    const future = projectedForecast(meta.idx, current, futureTransform, scale);
+    if (fixedExtent == null) fitExtent = Math.max(fitExtent, future.extent);
+    future.lines.forEach((points, part) => futureSegments.push({ idx: meta.idx, group, part, points }));
 
     const maneuverPoints = visibleManeuverPoints(meta.idx);
     if (maneuverPoints.length >= 2) {
       const points = buildLineArray(maneuverPoints, futureTransform.toView, scale);
-      transfers.push(points.buffer);
       const maneuverTrail = maneuverTrailForBody(meta.idx);
       maneuverSegments.push({ idx: meta.idx, group, kind: maneuverTrail?.kind || "finite_burn_preview", points });
     }
@@ -1851,14 +1893,31 @@ function postViewer(force: any = false) {
     clearTimeout(viewerTimer);
     viewerTimer = null;
   }
-  const now = Date.now();
+  const now = performance.now();
   if (!force && now - lastViewerPostAt < config.viewerIntervalMs) {
     scheduleViewer(false);
     return;
   }
   lastViewerPostAt = now;
+  viewerDirty = false;
   const { frame, transfers } = buildViewerFrame();
-  self.postMessage({ type: "viewer_frame", frame }, transfers);
+  const families = ["historySegments", "futureSegments", "maneuverSegments"] as const;
+  families.forEach((family, index) => {
+    const segments: TrailSegment[] = frame[family];
+    if (trailWriters) frame[family] = trailWriters[index]!.encode(segments, transfers);
+    else {
+      // Direct readers get standalone complete frames, including retained Worker geometry.
+      frame[family] = segments.map(segment => {
+        const points = segment.points.slice();
+        transfers.push(points.buffer);
+        return { ...segment, points };
+      });
+    }
+  });
+  if (displayClock) {
+    waitingForFrame = ++frameSequence;
+    self.postMessage({ type: "viewer_frame", frame, sequence: waitingForFrame }, transfers);
+  } else self.postMessage({ type: "viewer_frame", frame }, transfers);
 }
 
 function postTable(force: any = false) {
@@ -1905,9 +1964,14 @@ function scheduleViewer(force: any = false) {
     postViewer(true);
     return;
   }
+  if (displayClock) {
+    viewerDirty = true;
+    if (waitingForFrame) return;
+  }
   if (viewerTimer != null) return;
-  const wait = Math.max(1, config.viewerIntervalMs - (Date.now() - lastViewerPostAt));
-  viewerTimer = setTimeout(() => postViewer(false), wait);
+  const wait = config.viewerIntervalMs - (performance.now() - lastViewerPostAt);
+  if (displayClock && wait <= 0) postViewer(false);
+  else viewerTimer = setTimeout(() => postViewer(false), Math.max(1, wait));
 }
 
 function scheduleTable(force: any = false) {
@@ -1943,8 +2007,8 @@ function configure(next: any) {
   if ("displayFrameOverrides" in (next || {})) config.displayFrameOverrides = sanitizeDisplayFrameOverrides(next.displayFrameOverrides);
   if ("viewExtentOverride" in (next || {})) config.viewExtentOverride = next.viewExtentOverride;
   if ("seekPreviewTargetTime" in (next || {})) {
-    const target = Number(next.seekPreviewTargetTime);
-    config.seekPreviewTargetTime = Number.isFinite(target) ? target : null;
+    const target = next.seekPreviewTargetTime;
+    config.seekPreviewTargetTime = target != null && Number.isFinite(Number(target)) ? Number(target) : null;
   }
   if ("tableIntervalMs" in (next || {})) config.tableIntervalMs = next.tableIntervalMs;
   if ("viewerIntervalMs" in (next || {})) config.viewerIntervalMs = next.viewerIntervalMs;
@@ -1960,7 +2024,15 @@ function configure(next: any) {
 
 self.onmessage = (event) => {
   const message = event.data || {};
-  if (message.type === "configure") configure(message.config || {});
+  if (message.type === "enable_trail_patches") {
+    trailWriters = [new TrailPatchWriter(), new TrailPatchWriter(), new TrailPatchWriter()];
+    displayClock = message.displayClock === true;
+  }
+  else if (message.type === "viewer_frame_ack" && waitingForFrame && message.sequence === waitingForFrame) {
+    waitingForFrame = 0;
+    if (viewerDirty) scheduleViewer(false);
+  }
+  else if (message.type === "configure") configure(message.config || {});
   else if (message.type === "set_maneuver_preview") {
     state.maneuverTrails.clear();
     if (message.packet) applyManeuverPacket(message.packet);
@@ -1974,8 +2046,8 @@ self.onmessage = (event) => {
   else if (message.type === "clear_history") clearHistory();
   else if (message.type === "compact_history") compactHistory(true);
   else if (message.type === "set_seek_preview") {
-    const target = Number(message.targetTime);
-    config.seekPreviewTargetTime = Number.isFinite(target) ? target : null;
+    const target = message.targetTime;
+    config.seekPreviewTargetTime = target != null && Number.isFinite(Number(target)) ? Number(target) : null;
     postViewer(true);
   }
   else if (message.type === "request_table") postTable(true);

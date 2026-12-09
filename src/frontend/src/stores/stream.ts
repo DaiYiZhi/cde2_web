@@ -1,6 +1,7 @@
 import { computed, markRaw, ref, shallowRef } from "vue";
 import { defineStore } from "pinia";
 import { LIVE_STATE_FORMAT, KINEMATIC_FORMAT } from "../domain/liveStateWire";
+import { TrailPatchReader } from "../domain/viewerTrailDelivery";
 import StreamStoreWorker from "../workers/streamStore.worker.ts?worker";
 import type {
   BodyMetadata,
@@ -47,6 +48,9 @@ export const useStreamStore = defineStore("stream", () => {
   const connectionEpoch = ref(0);
 
   let worker: Worker | null = null;
+  let ackFrame: number | null = null;
+  let ackSequence = 0;
+  const history = new TrailPatchReader(), future = new TrailPatchReader(), maneuvers = new TrailPatchReader();
   let socket: WebSocket | null = null;
   let reconnectTimer: number | null = null;
   let reconnectEnabled = false;
@@ -65,7 +69,25 @@ export const useStreamStore = defineStore("stream", () => {
       return;
     }
     if (value.type === "viewer_frame") {
-      viewerFrame.value = markRaw(value.frame);
+      const frame = value.frame;
+      try {
+        frame.historySegments = history.decode(frame.historySegments);
+        frame.futureSegments = future.decode(frame.futureSegments);
+        frame.maneuverSegments = maneuvers.decode(frame.maneuverSegments);
+      } catch (error) {
+        lastError.value = String(error);
+        postWorker({ type: "enable_trail_patches", displayClock: true });
+        postWorker({ type: "request_viewer" });
+        return;
+      }
+      viewerFrame.value = markRaw(frame);
+      if (value.sequence !== undefined) {
+        ackSequence = value.sequence;
+        if (ackFrame == null) ackFrame = requestAnimationFrame(() => {
+          ackFrame = null;
+          postWorker({ type: "viewer_frame_ack", sequence: ackSequence });
+        });
+      }
       return;
     }
     if (value.type === "table_frame") {
@@ -100,6 +122,7 @@ export const useStreamStore = defineStore("stream", () => {
   function initializeWorker(): void {
     if (worker) return;
     worker = markRaw(new StreamStoreWorker());
+    postWorker({ type: "enable_trail_patches", displayClock: true });
     worker.onmessage = (event: MessageEvent<unknown>) => handleWorkerMessage(event.data);
     worker.onerror = (event: ErrorEvent) => {
       lastError.value = event.message || "Stream worker failed";
@@ -254,6 +277,8 @@ export const useStreamStore = defineStore("stream", () => {
       current.onclose = null;
       current.close();
     }
+    if (ackFrame != null) cancelAnimationFrame(ackFrame);
+    ackFrame = null;
     worker?.terminate();
     worker = null;
     for (const pending of exportRequests.values()) {

@@ -61,18 +61,13 @@ def encode_future_trails_packet(packet: dict[str, Any]) -> bytes:
             }
         )
 
-    header = {
-        "type": "future_trails",
-        "schema": packet.get("schema", ""),
-        "t": packet.get("time", packet.get("t0", 0.0)),
-        "t0": packet.get("t0", packet.get("time", 0.0)),
-        "horizon": packet.get("horizon", 0.0),
-        "dt": packet.get("dt", 0.0),
-        "source": packet.get("source", "unknown"),
-        "trails": trails,
-        **{key: packet[key] for key in ("sampling_kind", "trajectory_id", "trajectory_events", "sample_kinds") if key in packet},
-    }
-    return _encode_future_header_and_data(header, data)
+    if sys.byteorder != "little":
+        data.byteswap()
+    return _pack_tracks(trails, data, schema=packet.get("schema", ""), source=packet.get("source", "unknown"),
+                        time_value=packet.get("time", packet.get("t0", 0.0)),
+                        t0=packet.get("t0", packet.get("time", 0.0)), horizon=packet.get("horizon", 0.0),
+                        dt=packet.get("dt", 0.0), metadata={key: packet[key] for key in
+                        ("sampling_kind", "trajectory_id", "trajectory_events", "sample_kinds") if key in packet})
 
 
 def packet_from_prediction(preview: dict[str, Any], indices: dict[str, int], factor: float,
@@ -94,16 +89,19 @@ def packet_from_prediction(preview: dict[str, Any], indices: dict[str, int], fac
         import numpy as np
         ids, _required, states = preview["_trajectory"]
         if binary:
-            def arrays():
-                for body_id, index in indices.items():
-                    points = np.empty((len(times), 4), dtype=np.float64)
-                    points[:, 0] = times
-                    points[:, 1:] = states[:, ids.index(body_id), :3]*factor
-                    values = array("d")
-                    values.frombytes(points.tobytes())
-                    yield {"idx": index, "id": body_id, "kind": "native", "values": values}
-            return encode_future_trails_arrays(schema="rebound.jolt.kinematic.v1", source="native",
-                time_value=times[0], t0=times[0], horizon=horizon, dt=dt, trail_arrays=arrays(), metadata=metadata)
+            # The simulation is time-major. Write the wire's body-major layout once.
+            points = np.empty((len(indices), len(times), 4), dtype="<f8")
+            points[:, :, 0] = times
+            if list(indices) == list(ids):
+                np.multiply(states[:, :, :3].transpose(1, 0, 2), factor, out=points[:, :, 1:])
+            else:
+                slots = {body_id: slot for slot, body_id in enumerate(ids)}
+                for body_id, track in zip(indices, points):
+                    np.multiply(states[:, slots[body_id], :3], factor, out=track[:, 1:])
+            trails = [{"idx": index, "id": body_id, "kind": "native", "offset": slot*len(times), "count": len(times)}
+                      for slot, (body_id, index) in enumerate(indices.items())]
+            return _pack_tracks(trails, points.reshape(-1), schema="rebound.jolt.kinematic.v1", source="native",
+                                time_value=times[0], t0=times[0], horizon=horizon, dt=dt, metadata=metadata)
         preview = {**preview, "tracks_m": {body: states[:, i, :3] for i, body in enumerate(ids)}}
     if binary:
         def arrays():
@@ -132,50 +130,41 @@ def encode_future_trails_arrays(
     trail_arrays: Iterable[dict[str, Any]],
     metadata: dict[str, Any] | None = None,
 ) -> bytes:
-    data = array("d")
+    import numpy as np
+    data = bytearray()
     trails = []
     for trail in trail_arrays:
         values = trail.get("values")
-        if not isinstance(values, array):
-            values = array("d", values or [])
-        offset = len(data) // 4
-        data.extend(values)
+        if values is None:
+            values = ()
+        if not isinstance(values, (np.ndarray, array, list, tuple, memoryview)):
+            values = np.fromiter(values, dtype="<f8")
+        values = np.ascontiguousarray(values, dtype="<f8").reshape(-1)
+        offset = len(data) // 32
+        # A producer may reuse the same writable array for its next trail.
+        data.extend(memoryview(values).cast("B"))
         trails.append(
             {
                 "idx": trail.get("idx", 0),
                 "id": trail.get("id", ""),
                 "kind": trail.get("kind", "prediction"),
                 "offset": offset,
-                "count": len(values) // 4,
+                "count": values.size // 4,
             }
         )
-    return _encode_future_header_and_data(
-        {
-            "type": "future_trails",
-            "schema": schema,
-            "t": time_value,
-            "t0": t0,
-            "horizon": horizon,
-            "dt": dt,
-            "source": source,
-            "trails": trails,
-            **(metadata or {}),
-        },
-        data,
-    )
+    return _pack_tracks(trails, data, schema=schema, source=source, time_value=time_value,
+                        t0=t0, horizon=horizon, dt=dt, metadata=metadata)
 
 
-def _encode_future_header_and_data(header: dict[str, Any], data: array) -> bytes:
+def _pack_tracks(trails, data, *, schema, source, time_value, t0, horizon, dt, metadata):
+    header = {"type": "future_trails", "schema": schema, "t": time_value, "t0": t0, "horizon": horizon,
+              "dt": dt, "source": source, "trails": trails, **(metadata or {})}
     header_bytes = json.dumps(header, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
     data_offset = HEADER_PREFIX.size + len(header_bytes)
     padding = (-data_offset) % 8
     data_offset += padding
-    if data.itemsize != 8 or data.typecode != "d":
-        data = array("d", data)
-    if sys.byteorder != "little":
-        data.byteswap()
-    data_bytes = data.tobytes()
-    return HEADER_PREFIX.pack(FUTURE_MAGIC, len(header_bytes), data_offset) + header_bytes + (b"\x00" * padding) + data_bytes
+    return b"".join((HEADER_PREFIX.pack(FUTURE_MAGIC, len(header_bytes), data_offset),
+                     header_bytes, bytes(padding), memoryview(data).cast("B")))
 
 
 def binary_envelope(payload: bytes) -> bytes:

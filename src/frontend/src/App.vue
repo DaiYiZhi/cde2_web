@@ -331,12 +331,12 @@ function setOverlayActive(active: boolean): void {
 
 watch(() => stream.tableFrame, (frame) => {
   workspace.applyStreamInfo(frame.streamInfo);
-  workspace.pruneCatalogState();
   runtime.applyTimingStatus(frame.runtimeTiming, false);
 
   if (runtime.seekInput) runtime.refreshSeekPreview();
 });
 
+watch(() => stream.catalog, () => workspace.pruneCatalogState());
 watch(() => stream.viewerFrame, (frame) => runtime.updateSeekPreviewFromFrame(frame));
 watch(() => stream.eventSerial, () => {
   const packet = stream.lastEvent;

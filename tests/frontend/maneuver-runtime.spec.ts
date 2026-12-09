@@ -91,17 +91,21 @@ for (const backend of ["rebound", "rails"]) {
         const distance = 20 * step / 60;
         await page.mouse.move(x + dx / length * distance, y + dy / length * distance);
         await page.waitForTimeout(84);
-        const during = await snapshot(page);
-        expect(during.gestureOwner).toBeTruthy();
-        expect(during.canConfirm).toBe(false);
         // Sampling must not wait for the first prediction: input must keep
         // arriving while the worker is preparing its initial result.
-        const frame = await page.evaluate(() => ({
-          path: document.querySelector('[data-testid="maneuver-candidate-track"]')?.getAttribute("d"),
-          title: document.querySelector('[data-testid="maneuver-node-card"] .node-card-title')?.textContent,
-          coverage: document.querySelector('[data-testid="maneuver-prediction-coverage"]')?.textContent,
-        }));
-        if (frame.path && during.displayPreview?.purpose === "interactive") visiblePaths.add(frame.path);
+        const frame = await page.evaluate(async () => {
+          const modulePath = "/static/src/stores/maneuverInteraction.ts";
+          const { state } = (await import(modulePath)).useManeuverInteractionStore();
+          return {
+            gestureOwner: state.gestureOwner, canConfirm: state.canConfirm, purpose: state.displayPreview?.purpose,
+            path: document.querySelector('[data-testid="maneuver-candidate-track"]')?.getAttribute("d"),
+            title: document.querySelector('[data-testid="maneuver-node-card"] .node-card-title')?.textContent,
+            coverage: document.querySelector('[data-testid="maneuver-prediction-coverage"]')?.textContent,
+          };
+        });
+        expect(frame.gestureOwner).toBeTruthy();
+        expect(frame.canConfirm).toBe(false);
+        if (frame.path && frame.purpose === "interactive") visiblePaths.add(frame.path);
         if (frame.title?.includes("局部预览") && frame.coverage?.includes("已预测至 t=")) localPreviewFrames++;
       }
       expect(performance.now() - dragStarted).toBeGreaterThanOrEqual(5000);
