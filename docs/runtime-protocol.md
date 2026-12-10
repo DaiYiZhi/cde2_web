@@ -138,9 +138,22 @@ or boundary settings retain their original behavior.
 
 ### Godot encounter snapshots
 
-The game launcher sends JSONL over its authenticated loopback game connection. The first full snapshot of each `session`, including after reset, carries `ship_visuals`. Its `bindings` map stable body IDs to type keys. The `types` map supplies a Godot mesh path and a chart color per type, and `default` names the type for an unbound spacecraft. Following snapshots use the cached bindings and the current body roster. `remaining_delta_v_m_s` is the player ship's remaining ideal impulse budget for its configured specific impulse, or null after removal. An actual maneuver uses the existing preview and confirmation flow. [Ship type catalog](../resources/ships/catalog.json)
+The authenticated loopback game connection carries JSON control lines and binary position frames in TCP order. Client commands still use UTF-8 JSON followed by LF.
+
+| Server record | Contents and ordering |
+|---|---|
+| `op=catalog` (JSONL) | Starts a session, follows a reset, or replaces the roster after removal. `session` identifies the encounter. The ordered `bodies` array gives each row's `id`, `name`, `radius` and `primary`. The first catalog of each session also gives `ship_visuals` (stable ID bindings, type definitions and the default ship type). |
+| `G3P1` (binary) | Four ASCII magic bytes, a little-endian uint32 body count, then that many catalog-ordered XYZ triples of little-endian IEEE 754 binary64 metres. Payload length is exactly `24 * count`; the count includes planets. The C++ sender writes directly from the accepted position buffer. |
+| `op=state` (JSONL) | Commits the preceding position frame together with time, controls, fuel, encounter outcome, preview and events. After a catalog, its first position frame and state arrive before the client presents the new roster. HUD-only changes such as speed or preview readiness send just this line. |
+| Error (JSONL) | A command error is delivered at its place in stream order. |
+
+Read records at their boundaries: a binary XYZ component may contain the LF byte. Position updates follow accepted simulation time; between updates the receiver retains the last committed positions. A paused simulation with unchanged controls and preview produces no new state messages. The client also accepts the earlier full JSONL snapshots for replay. `remaining_delta_v_m_s` remains the player's ideal impulse budget, or null after removal. Maneuver execution requires a fresh preview and explicit confirmation. [Ship type catalog](../resources/ships/catalog.json) · [C++ position sender](../src/native/jolt_consumer/flight_core/godot_stream.cpp)
+
+For each accepted step the game bulk-reads REBOUND positions and sends the Jolt process one binary frame with one little-endian FP64 row per spacecraft (radius, start XYZ, end XYZ). The native consumer chooses the sweep axis with the fewest overlapping intervals and also considers a frame translating with the fleet's median displacement when the best axis retains more than half the pairs. It checks touching bounds inclusively and performs the final relative sphere casts in the same process. Hits carry roster indices, a contact fraction and an end-overlap flag. A frame terminator and candidate count complete the reply. The game maps indices back to stable IDs and applies hits in simulation-time and ID order before advancing. [Frame bridge](../src/cde2/game/contacts.py) · [Native broad phase](../src/native/jolt_consumer/encounter_sweep.h) · [Performance review](parallel-performance.md)
 
 ### Dashboard delivery under load
+
+A legacy JSON subscriber to the compact kinematics stream uses a catalog prepared on first use and rebuilt after catalog or appearance changes. In the native backend the display library consumes the FP64 rows, computes orbit and gravity together, and writes the dynamic JSON fields. Modern subscribers receive the existing binary payload.
 
 Each browser has one WebSocket sender and a bounded outbox, including the
 feed-thread handoff. Unsent `state`, `maneuver_state`, and text/binary

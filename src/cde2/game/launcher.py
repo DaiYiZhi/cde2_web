@@ -14,11 +14,46 @@ import time
 
 from cde2.runtime.paths import runtime_paths
 from . import godot_binary
+from .native_stream import send_positions
 from .world import Encounter, TICK
 
 
-def send(sock, data):
-    sock.sendall((json.dumps(data, ensure_ascii=False, separators=(",", ":"), allow_nan=False) + "\n").encode())
+def _json_line(data):
+    return (json.dumps(data, ensure_ascii=False, separators=(",", ":"), allow_nan=False) + "\n").encode()
+
+
+class EncounterPublisher:
+    """One ordered stream and its last successfully delivered state."""
+
+    def __init__(self, sock):
+        self.sock = sock
+        self.session = None
+        self.catalog = None
+        self.time_s = None
+        self.hud_line = None
+
+    def publish(self, world, *, hud_changed=False):
+        session = world.service.instance_id
+        catalog = world.body_catalog
+        time_s = float(world.sim.t)
+        new_session = session != self.session
+        new_catalog = new_session or catalog is not self.catalog
+        new_positions = new_catalog or time_s != self.time_s
+        if not new_positions and not hud_changed:
+            return
+
+        if new_catalog:
+            message = {"op": "catalog", "session": session, "bodies": catalog}
+            if new_session:
+                message["ship_visuals"] = world.catalog.visuals(world.ship_types)
+            self.sock.sendall(_json_line(message))
+        hud_line = _json_line({"op": "state", **world.hud_state()})
+        if new_positions:
+            # The native sender borrows the live array until XYZ and its HUD commit are written.
+            send_positions(self.sock, world.position_rows, hud_line)
+        elif hud_line != self.hud_line:
+            self.sock.sendall(hud_line)
+        self.session, self.catalog, self.time_s, self.hud_line = session, catalog, time_s, hud_line
 
 
 def command(world, message):
@@ -44,6 +79,7 @@ def command(world, message):
 
 def play(sock, world, child):
     buffer = b""
+    publisher = EncounterPublisher(sock)
     previous, accumulator = time.monotonic(), 0.0
     session, last_event = None, 0
     while child.poll() is None:
@@ -51,21 +87,23 @@ def play(sock, world, child):
         if not world.paused:
             accumulator += min(stamp - previous, 0.25) * world.speed
             while accumulator >= TICK:
+                roster = world.body_catalog
+                outcome = world.outcome
                 world.step()
                 accumulator -= TICK
+                if roster is not world.body_catalog or outcome != world.outcome:
+                    publisher.publish(world)
         else:
             accumulator = 0.0
         previous = stamp
-        world.poll()
-        snapshot = world.state()
+        hud_changed = world.poll()
         if session != world.service.instance_id:
             session, last_event = world.service.instance_id, 0
-            snapshot["ship_visuals"] = world.catalog.visuals(world.ship_types)
         for event in world.events:
             if event["sequence"] > last_event:
                 print("encounter", json.dumps(event), flush=True)
                 last_event = event["sequence"]
-        send(sock, snapshot)
+        publisher.publish(world, hud_changed=hud_changed)
         if not select.select([sock], [], [], 0.05)[0]:
             continue
         chunk = sock.recv(8192)
@@ -82,7 +120,9 @@ def play(sock, world, child):
                     raise ValueError("Expected a command object")
                 command(world, message)
             except (UnicodeError, ValueError) as error:
-                send(sock, {"error": str(error)})
+                sock.sendall(_json_line({"error": str(error)}))
+            # Commit each command in stream order before reading the next one.
+            publisher.publish(world, hud_changed=True)
 
 
 def authenticate(listener, child, token):
@@ -91,6 +131,7 @@ def authenticate(listener, child, token):
         if not select.select([listener], [], [], 0.25)[0]:
             continue
         sock, _ = listener.accept()
+        sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
         sock.settimeout(2)
         try:
             # No commands are accepted before the client receives its first state.

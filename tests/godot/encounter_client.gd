@@ -48,8 +48,6 @@ func run() -> void:
 		check(fleet.batches[path].multimesh.mesh.resource_path == path, "visible ship uses its configured resource")
 	check(fleet.batches.size() == expected.size(), "distant models allocated a batch")
 	check(opening.remaining_delta_v_m_s > 0 and game.fuel_label.text.contains("Δv"), "live remaining delta-v")
-	if not await until(func(): return not game.state.has("ship_visuals"), "catalog repeated on ordinary snapshots"):
-		return
 	check(game.flight.markers[opening.traffic].is_equal_approx(Vector3(220,5,0)), "inertial to local axes")
 	for count in [10, 6, 4]:
 		press(KEY_M)
@@ -81,6 +79,7 @@ func run() -> void:
 	game.set_process(false)
 	verify_framing(opening)
 	verify_configurable_models(opening)
+	verify_binary_framing(opening)
 	if not failed:
 		print("CDE2_GODOT_CLIENT_OK")
 	quit(1 if failed else 0)
@@ -167,3 +166,64 @@ func verify_configurable_models(opening: Dictionary) -> void:
 	opening.time_s += 0.125
 	game.receive_bytes(packet(opening))
 	check(fleet.batches[path] == original_batch and visible_ships() == 2, "ordinary snapshots keep the binding")
+
+
+func verify_binary_framing(opening: Dictionary) -> void:
+	# Force an LF byte inside a binary64 coordinate; it cannot delimit a record.
+	var numeric := PackedByteArray()
+	numeric.resize(8)
+	numeric.encode_double(0, 3.8e8)
+	numeric[0] = 10
+	var x := numeric.decode_double(0)
+	var bodies: Array = opening.bodies
+	var catalog_bodies := []
+	var positions := PackedByteArray()
+	positions.resize(8 + bodies.size() * 24)
+	positions.encode_u32(0, 0x31503347)  # G3P1 in little-endian order
+	positions.encode_u32(4, bodies.size())
+	for i in bodies.size():
+		var body: Dictionary = bodies[i]
+		var meta := body.duplicate()
+		meta.erase("position")
+		catalog_bodies.append(meta)
+		var point: Array = body.position
+		if body.id == opening.player or body.id == opening.traffic:
+			point = [x + (0.25 if body.id == opening.traffic else 0.0), 0.0, 0.0]
+		for axis in 3:
+			positions.encode_double(8 + i * 24 + axis * 8, point[axis])
+	var new_session := "split-位置"
+	var directory := packet({"op": "catalog", "session": new_session, "bodies": catalog_bodies})
+	var hud := opening.duplicate()
+	hud.erase("bodies")
+	hud.erase("ship_visuals")
+	hud.op = "state"
+	hud.session = new_session
+	var state_line := packet(hud)
+	var original_session: String = game.state.session
+	var original_updates := camera_updates
+	var utf8_split := directory.find("位".to_utf8_buffer()[0]) + 1
+	var lf := positions.find(10, 8)
+	check(utf8_split > 0 and lf >= 8, "test frame split points exist")
+	game.receive_bytes(directory.slice(0, utf8_split))
+	game.receive_bytes(directory.slice(utf8_split) + positions.slice(0, 2))
+	game.receive_bytes(positions.slice(2, 7))
+	game.receive_bytes(positions.slice(7, lf + 1))
+	game.receive_bytes(positions.slice(lf + 1) + state_line.slice(0, -1))
+	check(game.state.session == original_session and camera_updates == original_updates,
+			"partial mixed update changed the displayed session")
+	game.receive_bytes(state_line.slice(-1) + packet({"error": "紧随位置的错误"}))
+	check(game.state.session == new_session and camera_updates == original_updates + 1,
+			"complete catalog, positions and HUD should present once")
+	check(game.flight.markers[hud.traffic] == Vector3(0,0,0.25), "binary position lost sub-metre precision")
+	check(game.event_label.text == "紧随位置的错误", "error following binary frame was lost")
+
+	hud.speed = 4
+	game.receive_bytes(packet(hud))
+	check(game.state.speed == 4 and game.speed_button.text.contains("4"), "HUD-only update not shown")
+	check(camera_updates == original_updates + 1, "HUD-only update redrew the 3D world")
+
+	# The next position batch must match the accepted roster.
+	positions.encode_u32(4, bodies.size() - 1)
+	game.receive_bytes(positions + packet(hud))
+	check(game.tcp.get_status() != StreamPeerTCP.STATUS_CONNECTED, "invalid position count was accepted")
+	check(camera_updates == original_updates + 1, "invalid frame changed the displayed geometry")

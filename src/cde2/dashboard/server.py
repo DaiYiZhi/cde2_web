@@ -14,7 +14,7 @@ from typing import Any, Callable
 
 from aiohttp import web, WSMsgType
 
-from cde2.dashboard.state_wire import PackedState, StateLayout, STATE_FORMAT, pack_state, legacy_kinematics
+from cde2.dashboard.state_wire import PackedState, StateLayout, STATE_FORMAT, pack_state, legacy_encoder
 from cde2.runtime.state_frame import FORMAT as KINEMATIC_FORMAT, KinematicFrame
 from cde2.maneuvers.state_stream import ManeuverStateCache, STATE_PROTOCOL
 from cde2.runtime.paths import runtime_paths
@@ -150,6 +150,7 @@ class DashboardServer:
         self._visual_edits: dict[int, dict] = {}
         self._last_state: str | PackedState | KinematicFrame | None = None
         self._kinematic_bodies = []
+        self._legacy_encoder = None
         self._gravity = 0.
         self._last_state_kind = "state"
         self._state_layout: StateLayout | None = None
@@ -170,6 +171,11 @@ class DashboardServer:
         self._thread = threading.Thread(target=self._run, daemon=True)
         self._thread.start()
 
+    def _legacy_state(self, frame: KinematicFrame) -> str:
+        if self._legacy_encoder is None:
+            self._legacy_encoder = legacy_encoder(self._kinematic_bodies)
+        return self._legacy_encoder(frame, self._gravity)
+
     def broadcast(self, data: dict[str, Any] | bytes) -> None:
         if isinstance(data, KinematicFrame):
             with self._lock:
@@ -178,7 +184,7 @@ class DashboardServer:
                 legacy = None
                 for client in self._client_state.values():
                     if not client.kinematics and legacy is None:
-                        legacy = _Message.create(legacy_kinematics(data, self._kinematic_bodies, self._gravity), "state")
+                        legacy = _Message.create(self._legacy_state(data), "state")
                     self._enqueue(client, frame if client.kinematics else legacy)
             return
         binary = isinstance(data, bytes)
@@ -195,6 +201,7 @@ class DashboardServer:
             if kind == "init":
                 self._kinematic_bodies = [{**b, "display_name": b.get("id"), "id": b.get("body_id", b.get("id"))}
                                           for b in data.get("bodies", [])]
+                self._legacy_encoder = None
                 self._gravity = data.get("G", 0.)
                 self._last_init = payload
                 self._visual_edits.clear()
@@ -209,6 +216,7 @@ class DashboardServer:
                         for meta in self._kinematic_bodies:
                             if meta["idx"] == row["idx"] and meta.get("body_id") == row.get("body_id"):
                                 meta["visual"] = row["visual"]
+                                self._legacy_encoder = None
                                 break
             elif kind == "future_trails":
                 self._last_future_binary = payload if binary else None
@@ -226,6 +234,8 @@ class DashboardServer:
             elif kind == "runtime_seek" and data.get("ok"):
                 self._last_future = self._last_future_binary = None
             elif kind == "stream_delivery" and not data.get("connected"):
+                self._legacy_encoder = None
+                self._kinematic_bodies = []
                 self._visual_edits.clear()
                 self._last_init = self._last_state = self._last_maneuver_state = None
                 self._state_layout = None
@@ -334,7 +344,7 @@ class DashboardServer:
             self._client_state[ws] = client
             latest_state = self._last_state
             if isinstance(latest_state, KinematicFrame):
-                latest_state = legacy_kinematics(latest_state, self._kinematic_bodies, self._gravity)
+                latest_state = self._legacy_state(latest_state)
             elif isinstance(latest_state, PackedState):
                 latest_state = latest_state.legacy_json()
             visuals = (json.dumps({"type": "body_visuals", "ok": True, "bodies": list(self._visual_edits.values())})

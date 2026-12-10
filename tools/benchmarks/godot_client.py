@@ -48,6 +48,8 @@ def main():
                         help="Godot project directory, e.g. the godot/ directory of a Release installation")
     parser.add_argument("--ships", type=int, nargs="+", default=[10, 1024])
     parser.add_argument("--headless", action="store_true", help="CPU-only diagnostic")
+    parser.add_argument("--wire", choices=("binary", "legacy-json"), default="binary",
+                        help="Use legacy-json when replaying a client from before the G3P1 protocol")
     args = parser.parse_args()
     binary = godot_binary()
     if not binary or any(n < 10 for n in args.ships):
@@ -62,7 +64,8 @@ def main():
             if args.headless:
                 command.append("--headless")
             result = subprocess.run(command, capture_output=True, text=True, timeout=120,
-                                    env={**os.environ, "XDG_DATA_HOME": str(Path(tmp) / "data")})
+                                    env={**os.environ, "XDG_DATA_HOME": str(Path(tmp) / "data"),
+                                         "CDE2_BENCH_WIRE": args.wire})
             print(result.stdout, end="", flush=True)
             if result.stderr:
                 print(result.stderr, end="", flush=True)

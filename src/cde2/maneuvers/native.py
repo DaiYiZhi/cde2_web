@@ -35,6 +35,19 @@ class BurnInput(ct.Structure):
                 ("start", ct.c_double), ("meters", ct.c_double)]
 
 
+class DisplayBody(ct.Structure):
+    _fields_ = [("sorted_row", ct.c_size_t), ("gravity_row", ct.c_size_t),
+                ("id_group", ct.c_int32), ("mass", ct.c_double), ("prefix", ct.c_char_p)]
+
+
+class DisplayThrust(ct.Structure):
+    _fields_ = [("acceleration", ct.c_double * 3), ("json_fields", ct.c_char_p)]
+
+
+class DisplayJson(ct.Structure):
+    _fields_ = [("data", ct.c_void_p), ("size", ct.c_size_t), ("owner", ct.c_void_p)]
+
+
 def error_message(code):
     return {5: "Non-finite Rail state or thrust acceleration", 6: "Direction or orbital reference axes are undefined",
             7: "Opposite direction keys require an intermediate key", 8: "Reference body is unavailable",
@@ -123,6 +136,12 @@ def library():
         "display": (ct.c_int, [ct.POINTER(ct.c_double), ct.POINTER(ct.c_int32), ct.c_size_t,
                                ct.c_double, ct.c_double, ct.c_int32, ct.c_uint,
                                ct.POINTER(ct.c_double), ct.c_size_t]),
+        "display_json": (ct.c_int, [ct.POINTER(DisplayBody), ct.POINTER(ct.c_double), ct.c_size_t,
+                                    ct.c_double, ct.POINTER(DisplayThrust), ct.c_char_p,
+                                    ct.POINTER(DisplayJson)]),
+        "display_json_free": (None, [ct.c_void_p]),
+        "send_godot_positions": (ct.c_int, [ct.c_int, ct.POINTER(ct.c_double), ct.c_size_t,
+                                            ct.c_char_p, ct.c_size_t, ct.c_int64]),
     }
     for name, (result, arguments) in signatures.items():
         function = getattr(lib, "cde2_fc_"+name)

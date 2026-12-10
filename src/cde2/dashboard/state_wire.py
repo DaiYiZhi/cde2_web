@@ -21,8 +21,21 @@ _orbit_values = itemgetter(*ORBIT_KEYS)
 ROW = struct.Struct("<" + "d" * (len(FIELDS) + len(ORBIT_KEYS)))
 
 
+def legacy_encoder(metadata):
+    """Prepare lazy per-catalog conversion when a JSON client subscribes."""
+    from cde2.maneuvers.native import enabled
+    if enabled():
+        from .native import LegacyKinematicCatalog
+        return LegacyKinematicCatalog(metadata, _DYNAMIC).encode
+    return lambda frame, g: _python_legacy_kinematics(frame, metadata, g)
+
+
 def legacy_kinematics(frame, metadata, gravity_constant):
-    """Materialize diagnostics for JSON clients from the same owned samples."""
+    """One-shot conversion for callers without a persistent catalog."""
+    return legacy_encoder(metadata)(frame, gravity_constant)
+
+
+def _python_legacy_kinematics(frame, metadata, gravity_constant):
     from .__main__ import _compute_gravity_acceleration
     from .orbital import compute_orbital_elements
     bodies = [{**meta, **dict(zip(FIELDS[:6], row))}

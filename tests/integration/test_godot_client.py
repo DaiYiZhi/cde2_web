@@ -1,18 +1,78 @@
 """Drive the playable Godot scene against the authenticated IAS15/Jolt encounter."""
 
 from contextlib import closing
+import json
 import os
 from pathlib import Path
 import secrets
+import select
 import shutil
 import socket
+import struct
 import subprocess
 
 import pytest
 
 from cde2.game import godot_binary
-from cde2.game.launcher import authenticate, play
+from cde2.game.launcher import EncounterPublisher, authenticate, command, play
 from cde2.game.world import Encounter
+
+
+def test_godot_publisher_frame_order_and_quiet_pause():
+    def read_available(peer):
+        chunks = []
+        while select.select([peer], [], [], 0)[0]:
+            chunk = peer.recv(65536)
+            assert chunk, "publisher closed the connection"
+            chunks.append(chunk)
+        return b"".join(chunks)
+
+    def check_frame(data, snapshot, *, catalog=False, visuals=False):
+        bodies = snapshot["bodies"]
+        if catalog:
+            line, data = data.split(b"\n", 1)
+            directory = json.loads(line)
+            assert (directory["op"], directory["session"]) == ("catalog", snapshot["session"])
+            assert directory["bodies"] == [{k: v for k, v in b.items() if k != "position"} for b in bodies]
+            assert ("ship_visuals" in directory) == visuals
+        magic, count = struct.unpack_from("<4sI", data)
+        assert (magic, count) == (b"G3P1", len(bodies))
+        stop = 8 + count * 24
+        assert data[8:stop] == b"".join(struct.pack("<3d", *b["position"]) for b in bodies)
+        hud = json.loads(data[stop:])
+        assert hud == {"op": "state", **{k: v for k, v in snapshot.items() if k != "bodies"}}
+
+    sender, peer = socket.socketpair()
+    with sender, peer, closing(Encounter()) as world:
+        sender.settimeout(2.0)
+        publisher = EncounterPublisher(sender)
+        publisher.publish(world)
+        check_frame(read_available(peer), world.state(), catalog=True, visuals=True)
+
+        for _ in range(3):
+            publisher.publish(world)
+        assert read_available(peer) == b""
+        session = world.service.instance_id
+        command(world, {"op": "speed", "session": session})
+        publisher.publish(world, hud_changed=True)
+        hud = json.loads(read_available(peer))
+        assert (hud["op"], hud["session"], hud["time_s"], hud["speed"]) == ("state", session, 0, 4)
+        assert "bodies" not in hud and "ship_visuals" not in hud
+        publisher.publish(world)
+        assert read_available(peer) == b""
+
+        world.reset()
+        assert world.service.instance_id != session and world.sim.t == 0
+        publisher.publish(world)
+        check_frame(read_available(peer), world.state(), catalog=True, visuals=True)
+        world.step()
+        publisher.publish(world)
+        check_frame(read_available(peer), world.state())
+        while world.outcome == "approach" and world.sim.t < 30:
+            world.step()
+        assert world.outcome == "contact"
+        publisher.publish(world)
+        check_frame(read_available(peer), world.state(), catalog=True)
 
 
 def test_godot_client(tmp_path):

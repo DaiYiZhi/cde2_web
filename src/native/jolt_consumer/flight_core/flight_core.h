@@ -126,6 +126,40 @@ CDE2_API int cde2_fc_display(const double* states,const int32_t* ids,size_t coun
                            double g,double softening,int32_t primary,unsigned flags,
                            double* output,size_t capacity);
 
+/* Entries follow the original kinematic catalog. sorted_row is the numeric
+ * kernel's row; gravity_row handles duplicate public IDs with last-row wins.
+ * prefix is an already escaped JSON object prefix ready for the first field. */
+typedef struct {
+    size_t sorted_row, gravity_row;
+    int32_t id_group;
+    double mass;
+    const char* prefix;
+} Cde2DisplayBody;
+typedef struct {
+    double acceleration[3];
+    const char* json_fields;
+} Cde2DisplayThrust;
+typedef struct {
+    const char* data;
+    size_t size;
+    void* owner;
+} Cde2DisplayJson;
+/* rows is catalog-ordered FP64 [count][6]. thrust is optional. header_prefix
+ * includes the opening bodies array. Release the result after consuming data. */
+CDE2_API int cde2_fc_display_json(const Cde2DisplayBody* catalog, const double* rows, size_t count,
+                                 double g, const Cde2DisplayThrust* thrust, const char* header_prefix,
+                                 Cde2DisplayJson* result);
+CDE2_API void cde2_fc_display_json_free(void* owner);
+
+/* Send one Godot position frame followed by its JSONL state on the caller's
+ * connected stream socket. xyz points to count contiguous native FP64 triples
+ * in catalog order; state_line is state_size UTF-8 bytes including its LF.
+ * timeout_ms is a whole-frame deadline (-1 blocking, 0 nonblocking).
+ * Returns 0 or a positive errno; a transport failure may leave a partial
+ * frame on the stream. The caller retains ownership of the fd and array. */
+CDE2_API int cde2_fc_send_godot_positions(int fd, const double* xyz, size_t count,
+                                         const char* state_line, size_t state_size, int64_t timeout_ms);
+
 #ifdef __cplusplus
 }
 #endif

@@ -16,28 +16,29 @@ var target_point := Vector3.ZERO
 
 
 # Difference large inertial coordinates as doubles before converting to Vector3.
-func local_position(point: Array, origin: Array) -> Vector3:
-	return Vector3(float(point[1])-float(origin[1]), float(point[2])-float(origin[2]),
-			float(point[0])-float(origin[0]))
+func local_position(xyz: PackedFloat64Array, point: int, origin: int) -> Vector3:
+	return Vector3(xyz[point + 1] - xyz[origin + 1], xyz[point + 2] - xyz[origin + 2],
+			xyz[point] - xyz[origin])
 
 
-func update_world(state: Dictionary) -> void:
-	var origin: Array = []
+func update_world(state: Dictionary, xyz: PackedFloat64Array) -> void:
+	var origin := -1
 	var has_player := false
-	for body in state.bodies:
+	for i in state.bodies.size():
+		var body: Dictionary = state.bodies[i]
 		if body.id == state.player:
-			origin = body.position
+			origin = i * 3
 			has_player = true
 			break
-		if origin.is_empty() and body.primary != "":
-			origin = body.position
-	if origin.is_empty() and not state.bodies.is_empty():
-		origin = state.bodies[0].position
+		if origin < 0 and body.primary != "":
+			origin = i * 3
+	origin = maxi(origin, 0)
 	markers.clear()
 	target_point = Vector3.ZERO
 	moon.visible = false
-	for body in state.bodies:
-		var offset := local_position(body.position, origin)
+	for i in state.bodies.size():
+		var body: Dictionary = state.bodies[i]
+		var offset := local_position(xyz, i * 3, origin)
 		if body.id == "moon" and not offset.is_zero_approx():
 			var angular_scale := moon_backdrop_distance / offset.length()
 			moon.position = offset * angular_scale

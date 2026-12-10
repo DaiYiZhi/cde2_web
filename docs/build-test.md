@@ -261,7 +261,7 @@ $benchArgs = @('exec', '--', 'env', 'PYTHONPATH=src', 'python', 'tools/benchmark
 .\tools\wsl\run.ps1 -DevArguments $benchArgs
 ```
 
-默认测同步后的客户端。比较两次 Release 时，在参数数组末尾追加 `--project` 和对应安装的 WSL 原生 `godot/` 路径。回放在临时副本中运行。相同的 JSONL 输入经本机 TCP 送入真实场景，每帧送一份快照，每段最多 48 KiB。预热 8 帧后采样 48 帧，输出接收和应用快照的 CPU 耗时、包含渲染的帧间隔、绘制调用和近距场景节点数。`--headless` 仅用于 CPU 诊断。实际轨道推进、Jolt 接触与点火由集成测试覆盖。
+默认测同步后的客户端。比较两次 Release 时，在参数数组末尾追加 `--project` 和对应安装的 WSL 原生 `godot/` 路径。回放在临时副本中运行，使用本机 TCP。默认先发目录，运动期间每次发送一份 G3P1 二进制位姿和一行 HUD 状态，暂停后测静默连接。回放旧客户端可显式传 `--wire legacy-json`。预热 8 帧后采样 48 帧，输出接收和应用状态的 CPU 耗时、包含渲染的帧间隔、绘制调用和近距场景节点数。`--headless` 仅用于 CPU 诊断。实际轨道推进、Jolt 接触与点火由集成测试覆盖。
 
 比较结果时核对两边的 `adapter` 和 `display`。同一台 WSLg 主机可能使用 `llvmpipe` 软件渲染或 D3D12 硬件渲染。回放与试玩均可使用相同的 [PowerShell 选卡设置](../QUICKSTART_zh-CN.md#试玩-godot-地月交会)。
 

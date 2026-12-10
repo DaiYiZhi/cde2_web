@@ -6,6 +6,7 @@ const GRID = Color("#243749")
 const LABEL_CELL := Vector2(90, 28)
 var flight
 var state: Dictionary = {}
+var positions := PackedFloat64Array()
 var mode := 0
 var dragging := false
 var dots := MultiMesh.new()
@@ -71,16 +72,17 @@ func _draw() -> void:
 	for j in range(0, int(size.y), 48):
 		draw_line(Vector2(0,j), Vector2(size.x,j), GRID)
 	var planets := {}
-	for body in state.bodies:
+	for i in state.bodies.size():
+		var body: Dictionary = state.bodies[i]
 		if body.id == "earth" or body.id == "moon":
-			planets[body.id] = body
+			planets[body.id] = i
 			if planets.size() == 2:
 				break
 	if planets.size() < 2:
 		return
 	if mode == 1:
-		var earth: Array = planets.earth.position
-		var moon: Array = planets.moon.position
+		var earth: int = planets.earth * 3
+		var moon: int = planets.moon * 3
 		var separation := project(moon, earth, Vector2.ZERO, 1.0)
 		var scale_m := minf(size.x * 0.72 / maxf(absf(separation.x), 1),
 				size.y * 0.70 / maxf(absf(separation.y), 1))
@@ -90,26 +92,27 @@ func _draw() -> void:
 		var counts := draw_fleet(planets.earth, origin, scale_m, true)
 		planet(origin, 10, "地球  /  %d 艘" % counts.earth, Color("#77afe4"))
 		planet(lunar, 6, "月球  /  %d 艘" % counts.moon, SILVER)
-		var distance_m := Vector3(separation.x, separation.y, float(moon[2])-float(earth[2])).length()
+		var distance_m := Vector3(separation.x, separation.y, positions[moon + 2] - positions[earth + 2]).length()
 		caption((lunar + origin) * 0.5 + Vector2(-48,-12),
 				"%.0f km" % (distance_m / 1000), FAINT)
 	else:
 		var key := "moon" if mode == 2 else "earth"
-		var focus: Dictionary = planets[key]
+		var focus: Dictionary = state.bodies[planets[key]]
 		var center := size * Vector2(0.5, 0.52)
 		var scale_m := minf(size.x, size.y) * 0.37 / (2300000.0 if mode == 2 else 10500000.0)
 		var radius := float(focus.radius) * scale_m
 		draw_circle(center, radius, Color("#23384a") if mode == 2 else Color("#193c55"), true, -1, true)
 		draw_arc(center, radius, 0, TAU, 144, FAINT, 1, true)
 		caption(center + Vector2(-14,6), focus.name, SILVER)
-		draw_fleet(focus, center, scale_m, false)
+		draw_fleet(planets[key], center, scale_m, false)
 		var bar_km := 500 if mode == 2 else 2000
 		var at := Vector2(22, size.y - 32)
 		draw_line(at, at + Vector2(bar_km*1000.0*scale_m, 0), FAINT, 2)
 		caption(at + Vector2(0, -7), "%d km" % bar_km, FAINT, 12)
 
 
-func draw_fleet(focus: Dictionary, center: Vector2, scale_m: float, overview: bool) -> Dictionary:
+func draw_fleet(focus_index: int, center: Vector2, scale_m: float, overview: bool) -> Dictionary:
+	var focus: Dictionary = state.bodies[focus_index]
 	var counts := {"earth": 0, "moon": 0}
 	var cells := {}
 	var named: Array = []
@@ -121,11 +124,12 @@ func draw_fleet(focus: Dictionary, center: Vector2, scale_m: float, overview: bo
 	var bounds := Rect2(Vector2.ZERO, size).grow(diameter / 2)
 	if dots.instance_count < int(state.fleet_count):
 		dots.instance_count = nearest_po2(int(state.fleet_count))
-	for body in state.bodies:
+	for i in state.bodies.size():
+		var body: Dictionary = state.bodies[i]
 		if body.primary == "" or (not overview and body.primary != focus.id):
 			continue
 		counts[body.primary] = counts.get(body.primary, 0) + 1
-		var mark := project(body.position, focus.position, center, scale_m)
+		var mark := project(i * 3, focus_index * 3, center, scale_m)
 		if not bounds.has_point(mark):
 			continue
 		var player: bool = body.id == state.player
@@ -184,9 +188,9 @@ func reserve_label(at: Vector2, value: String, occupied: Dictionary, required: b
 	return true
 
 
-func project(point: Array, origin: Array, center: Vector2, scale_m: float) -> Vector2:
-	return center + Vector2((float(point[0])-float(origin[0]))*scale_m,
-			-(float(point[1])-float(origin[1]))*scale_m)
+func project(point: int, origin: int, center: Vector2, scale_m: float) -> Vector2:
+	return center + Vector2((positions[point] - positions[origin]) * scale_m,
+			-(positions[point + 1] - positions[origin + 1]) * scale_m)
 
 
 func planet(at: Vector2, radius: float, value: String, color: Color) -> void:

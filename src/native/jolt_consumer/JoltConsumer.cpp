@@ -27,6 +27,8 @@
 #define WIN32_LEAN_AND_MEAN
 #include <winsock2.h>
 #include <ws2tcpip.h>
+#include <fcntl.h>
+#include <io.h>
 #pragma comment(lib, "ws2_32.lib")
 using socklen_t = int;
 #define SHUT_RDWR SD_BOTH
@@ -49,6 +51,7 @@ using socklen_t = int;
 #include <cmath>
 #include <cstdarg>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <fstream>
 #include <filesystem>
@@ -66,6 +69,7 @@ using socklen_t = int;
 #include <thread>
 #include <utility>
 #include <vector>
+#include "encounter_sweep.h"
 #include "rail_contact_sweep.h"
 #include "rail_metadata.h"
 
@@ -246,6 +250,7 @@ static void EmitCollisionBegin(SourceIndexPair pair, double simulation_time_s, u
     cout << event.str() << endl;
 }
 
+template<bool ToStderr>
 static void TraceImpl(const char *inFMT, ...)
 {
     va_list list;
@@ -253,13 +258,14 @@ static void TraceImpl(const char *inFMT, ...)
     char buf[1024];
     vsnprintf(buf, sizeof(buf), inFMT, list);
     va_end(list);
-    cout << buf << endl;
+    (ToStderr ? cerr : cout) << buf << endl;
 }
 
 #ifdef JPH_ENABLE_ASSERTS
+template<bool ToStderr>
 static bool AssertFailedImpl(const char *inExpr, const char *inMsg, const char *inFile, uint inLine)
 {
-    cout << inFile << ":" << inLine << ": (" << inExpr << ") " << (inMsg ? inMsg : "") << endl;
+    (ToStderr ? cerr : cout) << inFile << ":" << inLine << ": (" << inExpr << ") " << (inMsg ? inMsg : "") << endl;
     return true;
 }
 #endif
@@ -829,11 +835,11 @@ private:
 class JoltFoundation
 {
 public:
-    JoltFoundation()
+    explicit JoltFoundation(bool binary_stdout = false)
     {
         RegisterDefaultAllocator();
-        Trace = TraceImpl;
-        JPH_IF_ENABLE_ASSERTS(AssertFailed = AssertFailedImpl;)
+        Trace = binary_stdout ? TraceImpl<true> : TraceImpl<false>;
+        JPH_IF_ENABLE_ASSERTS(AssertFailed = binary_stdout ? AssertFailedImpl<true> : AssertFailedImpl<false>;)
         Factory::sInstance = new Factory();
         RegisterTypes();
     }
@@ -956,6 +962,125 @@ static int RunEncounterQueries()
         cout << setprecision(17) << hit.fraction << ' ' << hit.ends_in_contact << endl;
     }
     return cin.eof() ? 0 : 1;
+}
+
+// The binary pipe uses little-endian IEEE doubles, independently of the host.
+template<class T>
+static T EncounterLittleEndian(T value)
+{
+    const uint16_t one = 1;
+    if (*reinterpret_cast<const unsigned char *>(&one) != 1) {
+        auto *bytes = reinterpret_cast<unsigned char *>(&value);
+        reverse(bytes, bytes + sizeof(value));
+    }
+    return value;
+}
+
+static void WriteEncounterRecord(uint32_t a, uint32_t b, double fraction, uint32_t ends)
+{
+    char bytes[20];
+    a = EncounterLittleEndian(a);
+    b = EncounterLittleEndian(b);
+    fraction = EncounterLittleEndian(fraction);
+    ends = EncounterLittleEndian(ends);
+    memcpy(bytes, &a, 4);
+    memcpy(bytes + 4, &b, 4);
+    memcpy(bytes + 8, &fraction, 8);
+    memcpy(bytes + 16, &ends, 4);
+    if (!cout.write(bytes, sizeof(bytes)))
+        throw runtime_error("Cannot write encounter result");
+}
+
+static void QueryEncounterPair(uint32_t a, uint32_t b, double radius_a, double radius_b,
+                               DVec3Arg from, DVec3Arg to)
+{
+    // Keep the FP64 relative-box rejection before narrowing radii to Jolt floats.
+    const double extent = radius_a + radius_b;
+    for (unsigned axis = 0; axis < 3; ++axis) {
+        if (min(from[axis], to[axis]) > extent || max(from[axis], to[axis]) < -extent) return;
+        if (!isfinite(from[axis]) || !isfinite(to[axis]))
+            throw runtime_error("Non-finite relative encounter geometry");
+    }
+    if (!(radius_a > 0 && radius_b > 0) ||
+        radius_a > numeric_limits<float>::max() || radius_b > numeric_limits<float>::max() ||
+        float(radius_a) == 0 || float(radius_b) == 0)
+        throw runtime_error("Invalid encounter sphere radius");
+    const auto hit = CastRelativeSpheres(float(radius_a), float(radius_b), from, to);
+    if (hit.fraction >= 0) WriteEncounterRecord(a, b, hit.fraction, hit.ends_in_contact);
+}
+
+static int RunEncounterFrames()
+{
+    using cde2_encounter::SpherePath;
+    static_assert(sizeof(double) == 8 && numeric_limits<double>::is_iec559);
+    static_assert(sizeof(SpherePath) == 7 * sizeof(double));
+    constexpr uint32_t marker = numeric_limits<uint32_t>::max();
+    constexpr uint32_t max_bodies = 65536; // Same roster limit as the live Jolt stream.
+#ifdef _WIN32
+    if (_setmode(_fileno(stdin), _O_BINARY) == -1 || _setmode(_fileno(stdout), _O_BINARY) == -1)
+        throw runtime_error("Cannot open binary encounter pipes");
+#endif
+    ios::sync_with_stdio(false);
+    cin.tie(nullptr);
+    JoltFoundation foundation(true);
+    cout.write("CDE2ENC1", 8).flush();
+    cde2_encounter::BroadPhase broad_phase;
+    vector<SpherePath> bodies;
+    for (;;) {
+        uint32_t count;
+        if (!cin.read(reinterpret_cast<char *>(&count), sizeof(count))) {
+            if (cin.eof() && cin.gcount() == 0) return 0;
+            throw runtime_error("Truncated encounter frame header");
+        }
+        count = EncounterLittleEndian(count);
+        uint64_t candidates = 1;
+        if (count == marker) {
+            array<double, 8> pair;
+            if (!cin.read(reinterpret_cast<char *>(pair.data()), sizeof(pair)))
+                throw runtime_error("Truncated encounter pair");
+            for (auto &x : pair) {
+                x = EncounterLittleEndian(x);
+                if (!isfinite(x)) throw runtime_error("Non-finite encounter pair");
+            }
+            QueryEncounterPair(0, 1, pair[0], pair[1], DVec3(pair[2], pair[3], pair[4]),
+                               DVec3(pair[5], pair[6], pair[7]));
+        } else {
+            if (count > max_bodies) throw runtime_error("Encounter roster exceeds 65536 bodies");
+            bodies.resize(count);
+            if (count && !cin.read(reinterpret_cast<char *>(bodies.data()), count * sizeof(SpherePath)))
+                throw runtime_error("Truncated encounter frame");
+            for (auto &body : bodies) {
+                body.radius = EncounterLittleEndian(body.radius);
+                if (!isfinite(body.radius) || body.radius < 0) throw runtime_error("Invalid encounter radius");
+                for (unsigned axis = 0; axis < 3; ++axis) {
+                    body.start[axis] = EncounterLittleEndian(body.start[axis]);
+                    body.end[axis] = EncounterLittleEndian(body.end[axis]);
+                    if (!isfinite(body.start[axis]) || !isfinite(body.end[axis]))
+                        throw runtime_error("Non-finite encounter position");
+                }
+            }
+            auto heartbeat = chrono::steady_clock::now();
+            candidates = broad_phase.visit_candidates(bodies, [&](uint32_t a, uint32_t b) {
+                const auto &first = bodies[a], &second = bodies[b];
+                auto relative = [](const auto &p, const auto &q) {
+                    return DVec3(p[0] - q[0], p[1] - q[1], p[2] - q[2]);
+                };
+                QueryEncounterPair(a, b, first.radius, second.radius,
+                                   relative(first.start, second.start), relative(first.end, second.end));
+            }, [&] {
+                const auto now = chrono::steady_clock::now();
+                if (now - heartbeat >= chrono::seconds(1)) {
+                    heartbeat = now;
+                    WriteEncounterRecord(marker, 0, 0, 0);
+                    cout.flush();
+                }
+            });
+        }
+        WriteEncounterRecord(marker, marker, 0, 0);
+        const auto wire_count = EncounterLittleEndian(candidates);
+        if (!cout.write(reinterpret_cast<const char *>(&wire_count), sizeof(wire_count)).flush())
+            throw runtime_error("Cannot finish encounter frame");
+    }
 }
 
 struct RailCollisionGeometry
@@ -1865,6 +1990,8 @@ int main(int argc, char **argv)
     {
         if (argc == 2 && string(argv[1]) == "--encounter-casts")
             return RunEncounterQueries();
+        if (argc == 2 && string(argv[1]) == "--encounter-frames")
+            return RunEncounterFrames();
         if (argc == 2 && string(argv[1]) == "--rail-flight-contacts")
             return RunRailFlightContacts();
         // Read-only numerical diagnostic before Jolt's display scaling/contact.

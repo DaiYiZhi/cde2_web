@@ -2,6 +2,7 @@ extends Control
 
 const FlightView = preload("res://flight_view.tscn")
 const Navigation = preload("res://navigation.gd")
+const EncounterStream = preload("res://encounter_stream.gd")
 const MINT = Color("#70efd5")
 const AMBER = Color("#ffbb73")
 const TEXT = Color("#e5eef5")
@@ -11,9 +12,14 @@ const MODES = ["近距飞行", "地月总览", "月球舰队", "地球舰队"]
 
 var tcp := StreamPeerTCP.new()
 var handshake := false
-var buffer := PackedByteArray()
-var last_snapshot := PackedByteArray()
-var state: Dictionary = {}
+var stream := EncounterStream.new()
+var state: Dictionary:
+	get:
+		return stream.snapshot()
+var _session := ""
+var _outcome := ""
+var _geometry_dirty := false
+var _hud_dirty := false
 var flight = FlightView.instantiate()
 var nav := Navigation.new()
 var scene_view := SubViewportContainer.new()
@@ -93,6 +99,8 @@ func line(parent: Control) -> void:
 
 
 func _ready() -> void:
+	stream.published.connect(_published)
+	stream.server_error.connect(_server_error)
 	var family := SystemFont.new()
 	family.font_names = PackedStringArray(["Noto Sans CJK SC", "Microsoft YaHei", "DejaVu Sans"])
 	theme = Theme.new()
@@ -189,22 +197,23 @@ func ui() -> void:
 
 
 func transmit(op: String, fields: Dictionary = {}) -> void:
-	if state.is_empty() or tcp.get_status() != StreamPeerTCP.STATUS_CONNECTED:
+	if stream.hud.is_empty() or tcp.get_status() != StreamPeerTCP.STATUS_CONNECTED:
 		return
-	if op == "preview" and state.distance == null:
+	if op == "preview" and stream.hud.distance == null:
 		return
 	if error_text != "":
 		error_text = ""
 		refresh()
 	var message := fields.duplicate()
 	message["op"] = op
-	message["session"] = state.session
+	message["session"] = stream.hud.session
 	tcp.put_data((JSON.stringify(message) + "\n").to_utf8_buffer())
 
 
 func confirm() -> void:
-	if not state.is_empty() and state.preview is Dictionary and state.preview.get("status") == "ready":
-		transmit("confirm", {"token": state.preview.token})
+	var plan = stream.hud.get("preview")
+	if plan is Dictionary and plan.get("status") == "ready":
+		transmit("confirm", {"token": plan.token})
 
 
 func change_view() -> void:
@@ -222,11 +231,12 @@ func present_view() -> void:
 	if nav.mode != mode:
 		nav.dragging = false
 	nav.mode = mode
-	nav.state = state
+	nav.state = stream.hud
+	nav.positions = stream.positions
 	scene_view.visible = mode == 0
 	view_label.text = "◈  " + MODES[mode]
-	if mode == 0 and not state.is_empty():
-		flight.update_world(state)
+	if mode == 0 and not stream.hud.is_empty():
+		flight.update_world(stream.hud, stream.positions)
 	elif mode == 0:
 		redraw_flight()
 	else:
@@ -263,65 +273,70 @@ func _process(_delta: float) -> void:
 		return
 	var received := tcp.get_data(available)
 	if received[0] != OK:
+		tcp.disconnect_from_host()
 		return
 	receive_bytes(received[1])
 
 
 func receive_bytes(bytes: PackedByteArray) -> void:
-	var scanned := buffer.size()
-	buffer.append_array(bytes)
-	var start := 0
-	var cut := buffer.find(10, scanned)
-	var state_changed := false
-	var error_changed := false
-	while cut >= 0:
-		var line_bytes := buffer.slice(start, cut)
-		if line_bytes != last_snapshot:
-			var packet = JSON.parse_string(line_bytes.get_string_from_utf8())
-			if packet is Dictionary:
-				if packet.has("error"):
-					error_text = packet.error
-					error_changed = true
-				elif packet.has("bodies"):
-					if packet.session != state.get("session", ""):
-						mode = 0
-						error_text = ""
-						flight.fleet.configure(packet.get("ship_visuals", {}))
-					elif packet.outcome == "contact" and state.get("outcome") != "contact" and mode == 0:
-						mode = 2
-					state = packet
-					last_snapshot = line_bytes
-					state_changed = true
-		start = cut + 1
-		cut = buffer.find(10, start)
-	if start > 0:
-		buffer = buffer.slice(start)
-	if state_changed:
+	stream.consume(bytes)
+	if _geometry_dirty:
 		present_view()
-	if state_changed or error_changed:
+		_geometry_dirty = false
+	if _hud_dirty:
 		refresh()
+		_hud_dirty = false
+	if not stream.failure.is_empty():
+		tcp.disconnect_from_host()
+		mission.text = "仿真数据错误：%s。请从 Operator 重新启动。" % stream.failure
+		set_process(false)
+
+
+func _published(geometry_changed: bool, visuals: Variant) -> void:
+	var hud := stream.hud
+	var new_session: bool = hud.session != _session
+	if new_session:
+		mode = 0
+		error_text = ""
+		_geometry_dirty = true
+	elif hud.outcome == "contact" and _outcome != "contact" and mode == 0:
+		mode = 2
+		_geometry_dirty = true
+	if new_session or visuals is Dictionary:
+		flight.fleet.configure(visuals if visuals is Dictionary else {})
+	nav.state = hud
+	_session = hud.session
+	_outcome = hud.outcome
+	_geometry_dirty = _geometry_dirty or geometry_changed
+	_hud_dirty = true
+
+
+func _server_error(message: String) -> void:
+	error_text = message
+	_hud_dirty = true
 
 
 func refresh() -> void:
-	var plan = state.get("preview")
+	var hud := stream.hud
+	var plan = hud.get("preview")
 	confirm_button.disabled = not (plan is Dictionary and plan.get("status") == "ready")
 	cancel_button.disabled = not plan is Dictionary
-	if state.is_empty():
+	if hud.is_empty():
 		return
-	var seconds := float(state.time_s)
+	var seconds := float(hud.time_s)
 	clock_label.text = "T + %02d:%04.1f" % [int(seconds / 60), fmod(seconds, 60)]
-	range_label.text = "%.1f m" % state.distance if state.distance != null else "—"
-	range_title.visible = state.distance != null
+	range_label.text = "%.1f m" % hud.distance if hud.distance != null else "—"
+	range_title.visible = hud.distance != null
 	range_label.visible = range_title.visible
 	planning.visible = range_title.visible
-	var fuel_text := "推进剂     %.3f kg" % state.fuel if state.fuel != null else "隼已移除"
-	if state.get("remaining_delta_v_m_s") != null:
-		fuel_text += "   ·   Δv %.1f m/s" % state.remaining_delta_v_m_s
+	var fuel_text := "推进剂     %.3f kg" % hud.fuel if hud.fuel != null else "隼已移除"
+	if hud.get("remaining_delta_v_m_s") != null:
+		fuel_text += "   ·   Δv %.1f m/s" % hud.remaining_delta_v_m_s
 	fuel_label.text = fuel_text
-	fleet_label.text = "在轨飞船     %d 艘" % int(state.fleet_count)
-	pause_button.text = "开始飞行   ␣" if state.paused else "暂停飞行   ␣"
-	speed_button.text = "%d×   倍速" % int(state.speed)
-	match state.outcome:
+	fleet_label.text = "在轨飞船     %d 艘" % int(hud.fleet_count)
+	pause_button.text = "开始飞行   ␣" if hud.paused else "暂停飞行   ␣"
+	speed_button.text = "%d×   倍速" % int(hud.speed)
+	match hud.outcome:
 		"approach": mission.text = "月轨交会在即。提前改变轨道，避开迎近的雨燕。"
 		"clear": mission.text = "交会完成。隼已安全飞越雨燕。"
 		"contact": mission.text = "交会结束。碰撞双方已移除，其余飞船继续飞行。"
@@ -335,10 +350,10 @@ func refresh() -> void:
 				preview_text = "%s法向 %.1f m/s  ·  预计净空 %.1f m" % [direction, plan.delta, plan.clearance]
 	preview_label.text = preview_text
 	var event_text := ""
-	if state.last_burn is Dictionary:
-		event_text = "上次点火   %.1f m/s  ·  T+%.1f s" % [state.last_burn.delta, state.last_burn.time_s]
-	if state.outcome == "contact":
-		for event in state.events:
+	if hud.last_burn is Dictionary:
+		event_text = "上次点火   %.1f m/s  ·  T+%.1f s" % [hud.last_burn.delta, hud.last_burn.time_s]
+	if hud.outcome == "contact":
+		for event in hud.events:
 			if event.kind == "contact":
 				event_text = "碰撞  ·  T+%.2f s\n%s  ×  %s" % [event.time_s, event.bodies[0], event.bodies[1]]
 	event_label.text = error_text if error_text != "" else event_text
