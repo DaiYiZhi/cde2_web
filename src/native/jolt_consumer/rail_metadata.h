@@ -1,6 +1,7 @@
 #pragma once
 #include "rail_interpolation.h"
 #include <cctype>
+#include <charconv>
 #include <cstdint>
 #include <cstdlib>
 #include <limits>
@@ -55,7 +56,21 @@ class JsonParser {
             unsigned char c=s[p++];
             if(c=='"') return out;
             if(c<32) bad();
-            if(c!='\\') {out.push_back(char(c)); continue;}
+            if(c!='\\') {
+                const size_t begin=p-1;
+                if(c>=0x80) {
+                    if(c<0xc2 || c>0xf4) bad();
+                    const size_t tail=c<0xe0?1:c<0xf0?2:3;
+                    if(tail>s.size()-p) bad();
+                    const auto first=static_cast<unsigned char>(s[p]);
+                    if((c==0xe0 && first<0xa0) || (c==0xed && first>=0xa0) ||
+                       (c==0xf0 && first<0x90) || (c==0xf4 && first>=0x90)) bad();
+                    for(size_t i=0;i<tail;++i)
+                        if((static_cast<unsigned char>(s[p++]) & 0xc0)!=0x80) bad();
+                }
+                out.append(s,begin,p-begin);
+                continue;
+            }
             if(p==s.size()) bad();
             c=s[p++];
             if(c=='"'||c=='\\'||c=='/') out.push_back(char(c));
@@ -116,8 +131,8 @@ class JsonParser {
         out.kind='d';
         const auto token=s.substr(begin,p-begin);
         out.integer=token.find_first_of(".eE")==std::string::npos;
-        out.number=std::strtod(token.c_str(),nullptr);
-        if(!std::isfinite(out.number)) bad();
+        const auto parsed=std::from_chars(token.data(),token.data()+token.size(),out.number);
+        if(parsed.ec!=std::errc{} || parsed.ptr!=token.data()+token.size() || !std::isfinite(out.number)) bad();
         return out;
     }
 public:

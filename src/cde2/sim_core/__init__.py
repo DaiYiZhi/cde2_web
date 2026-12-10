@@ -1,0 +1,37 @@
+"""Thin Python bindings and Web compatibility bridge for the C++ sim_core engine."""
+
+from .bindings import (
+    GravitySourceDesc,
+    MassiveBody,
+    MassiveState,
+    PredictionResult,
+    ProximityHit,
+    RailGravitySource,
+    SalvoArcQuery,
+    SalvoEncounter,
+    SimConfig,
+    SimEvent,
+    SimCoreWorld,
+    SpawnDesc,
+    StepStats,
+    load_sim_core,
+)
+from .web_bridge import WebDisplayBridge
+
+__all__ = [
+    "GravitySourceDesc",
+    "MassiveBody",
+    "MassiveState",
+    "PredictionResult",
+    "ProximityHit",
+    "RailGravitySource",
+    "SalvoArcQuery",
+    "SalvoEncounter",
+    "SimConfig",
+    "SimEvent",
+    "SimCoreWorld",
+    "SpawnDesc",
+    "StepStats",
+    "WebDisplayBridge",
+    "load_sim_core",
+]
