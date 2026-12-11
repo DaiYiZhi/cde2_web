@@ -84,6 +84,20 @@ typedef struct {
     int32_t status;              /* per request; output valid only on CDE2_SIM_OK */
 } Cde2PredictionRequest;
 
+typedef struct {
+    uint64_t entity_id;
+    double min_horizon_s, max_horizon_s, max_turns;
+    double max_angle_rad, rel_chord_tol; /* zero selects the mode's default */
+    uint32_t sampling_mode, coast;      /* 0: polyline, 1: Hermite nodes */
+    double* out_times_s;
+    double* out_states;                 /* [capacity][6] in SI */
+    double* out_fuel_kg;                /* optional [capacity] */
+    size_t capacity, out_count;
+    double out_swept_rad;
+    uint32_t truncated;
+    int32_t status;
+} Cde2AdaptivePredictionRequest;
+
 typedef struct { double t, value; } Cde2ThrustKey;
 typedef struct { double t, x, y, z; } Cde2DirectionKey;
 typedef struct {
@@ -248,6 +262,11 @@ CDE2_SIM_API int32_t cde2_sim_query_radius(Cde2SimWorld* world, double x, double
     double radius_m, uint64_t* out_ids, size_t capacity, size_t* out_count);
 /* Requests must own disjoint output buffers. A failed item does not cancel its siblings. */
 CDE2_SIM_API int32_t cde2_sim_predict_batch(Cde2SimWorld* world, Cde2PredictionRequest* requests, size_t count);
+CDE2_SIM_API int32_t cde2_sim_predict_adaptive_batch(Cde2SimWorld* world,
+    Cde2AdaptivePredictionRequest* requests, size_t count);
+CDE2_SIM_API int32_t cde2_sim_sample_gravity_body_adaptive(const Cde2SimWorld* world, uint32_t body_index,
+    double t_start_s, double t_end_s, double max_angle_rad, double rel_chord_tol, uint32_t sampling_mode,
+    double* out_times_s, double* out_states, size_t capacity, size_t* out_count);
 /* Preview covers the plan end, using request's entity and caller-owned sample buffers.
  * Confirming the returned single-use token schedules the immutable plan for effective_time_s. */
 /// A null token requests a read-only trajectory without replacing a confirmable preview.

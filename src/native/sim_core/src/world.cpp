@@ -1,5 +1,6 @@
 #include "cde2_sim/world.h"
 #include "orbit_step.h"
+#include "adaptive_trail.h"
 
 #include <algorithm>
 #include <chrono>
@@ -331,6 +332,44 @@ void SimWorld::predict_batch(PredictionRequest* requests, size_t count) {
             req.status = integrator_.propagate_single_trajectory(
                 snap, kind, cslot, *gravity_, controllers_, targets, time_s_,
                 req.sample_times_s, req.sample_count, req.out_states_xyz_vxyz, req.out_fuel_kg);
+        }
+    });
+}
+
+void SimWorld::predict_adaptive_batch(Cde2AdaptivePredictionRequest* requests, size_t count) {
+    auto cfg = config_;
+    cfg.max_substeps_per_tick = std::max(cfg.max_substeps_per_tick, 20000u);
+    const TargetSnapshotView snapshot{&entities_, time_s_, true};
+    auto predict = [&](Cde2AdaptivePredictionRequest& r) {
+        if (!valid_trail_request(r, time_s_)) return SimError::InvalidArgument;
+        const auto slot = entities_.dense_slot(EntityId::from_raw(r.entity_id));
+        if (slot == EntityTable::kInvalidSlot) return SimError::NotFound;
+        auto in = orbit_input(entities_, controllers_, slot);
+        if (r.coast) { in.external = nullptr; in.active = in.pending = nullptr; }
+        const double end = time_s_ + r.max_horizon_s;
+        AdaptiveTrail trail(r, *gravity_, {time_s_,in.state});
+        SimError err;
+        if (!r.coast && !in.pending &&
+            entities_.controller_kind[slot] == static_cast<uint8_t>(ControllerKind::ClosedLoopGuidance)) {
+            const auto controller = entities_.controller_slot[slot];
+            if (controllers_.closed_loops()[controller].law != GuidanceLaw::BrakeToTarget)
+                return SimError::Unsupported;
+            err = propagate_feedback_trail(cfg, *gravity_, controllers_, snapshot, in, controller, time_s_, end, trail);
+        } else {
+            OrbitResult out;
+            err = propagate_orbit(cfg, *gravity_, in, time_s_, end, out, {}, &trail);
+        }
+        if (err == SimError::Ok) trail.finish();
+        return err;
+    };
+    pool_.parallel_for(count, 1, [&](uint32_t, size_t first, size_t last) {
+        for (size_t i = first; i < last; ++i) {
+            auto& r = requests[i];
+            r.out_count = 0; r.out_swept_rad = 0; r.truncated = 0;
+            try { r.status = static_cast<int32_t>(predict(r)); }
+            catch (SimError err) { r.status = static_cast<int32_t>(err); }
+            catch (const std::bad_alloc&) { r.status = CDE2_SIM_OUT_OF_MEMORY; }
+            if (r.status) { r.out_count = 0; r.out_swept_rad = 0; r.truncated = 0; }
         }
     });
 }

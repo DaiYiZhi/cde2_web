@@ -17,6 +17,33 @@ def make_world():
     return SimCoreWorld(SimConfig(worker_threads=4, initial_capacity=128))
 
 
+def test_adaptive_batch_bounds_and_reference_coverage():
+    with make_world() as world:
+        source = GravitySourceDesc((0, 0, 0), 0, orbit_radius_m=200., angular_rate_rad_s=.01)
+        world.set_analytic_gravity([source, GravitySourceDesc((7, 2, 3), 0)])
+        ship = world.spawn(SpawnDesc((0, 5, 0), (3, 0, 0), fuel_mass_kg=1., max_thrust_n=2))
+        target = world.spawn(SpawnDesc((2, 9, 3), (0, 1, 0)))
+        world.set_closed_loop_guidance(ship, target, guidance_law=4)
+        world.apply_pending_commands()
+        result, missing = world.predict_adaptive_batch([ship, 0], max_horizon_s=10)
+        assert result.status == 0 and not result.truncated and missing.status == 2
+        assert result.times_s[0] == 0 and result.times_s[-1] == 10 and result.swept_rad == 0
+        assert result.fuel_kg[-1] < 1 and world.time_s == 0
+        regular, = world.predict_batch([ship], result.times_s)
+        np.testing.assert_allclose(result.states, regular.states, rtol=1e-7, atol=1e-6)
+        assert not missing.states.size and not missing.times_s.size
+        for kwargs in ({"max_horizon_s": float("nan")}, {"max_turns": -1}, {"min_horizon_s": 9000},
+                       {"max_angle_rad": float("inf")}, {"sampling_mode": 3}):
+            invalid, = world.predict_adaptive_batch([ship], **kwargs)
+            assert invalid.status == 1 and not invalid.times_s.size
+        t, states = world.sample_gravity_body_adaptive(1, 0, 3000)
+        assert t.tolist() == [0, 3000]
+        np.testing.assert_equal(states[:, :3], [[7, 2, 3]]*2)
+        t, states = world.sample_gravity_body_adaptive(0, 0, 400*math.pi, max_points=9)
+        assert len(t) == 9 and t[-1] == 400*math.pi and np.all(np.diff(t) > 0)
+        np.testing.assert_allclose(states, world.sample_gravity_body(0, t))
+
+
 def test_ias15_windows_and_isolated_previews():
     massive = rebound.Simulation()
     massive.integrator = "ias15"

@@ -336,7 +336,10 @@ watch(() => stream.tableFrame, (frame) => {
   if (runtime.seekInput) runtime.refreshSeekPreview();
 });
 
-watch(() => stream.catalog, () => workspace.pruneCatalogState());
+watch(() => stream.catalog, () => {
+  workspace.pruneCatalogState();
+  if (stream.tableFrame.streamInfo.sim_core_protocol) workspace.sendFutureSettings();
+});
 watch(() => stream.viewerFrame, (frame) => runtime.updateSeekPreviewFromFrame(frame));
 watch(() => stream.eventSerial, () => {
   const packet = stream.lastEvent;

@@ -2,6 +2,7 @@
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager
 import json
+import struct
 import os
 from pathlib import Path
 import signal
@@ -47,6 +48,45 @@ def child(module, *args, env=None):
 
 def request(name, **fields):
     return {"type": "command", "command": name, "command_id": uuid4().hex, **fields}
+
+
+def test_adaptive_future_frame_selection_and_independent_times():
+    with SimCoreWorld(SimConfig(worker_threads=2)) as world:
+        mu = 3.986004418e14
+        earth = GravitySourceDesc((0, 0, 0), mu, velocity_m_s=(0, 4000, 0))
+        world.set_analytic_gravity([earth])
+        ids = [body_id(world.spawn(SpawnDesc((r, 0, 0), (0, 4000 + (mu*(1+e)/r)**.5, 0))))
+               for r, e in [(6.6e6, 0), (7e6, .4)]]
+        session = SimCoreSession(WebDisplayBridge(world, gravity_sources=[("Earth", earth)], position_scale=.001),
+                                 RuntimeTimingState())
+        try:
+            session.snapshot()
+            def decode(horizon=86400, **settings):
+                result = session.handle(request("future_settings", future_horizon=horizon, future_samples=512,
+                    future_priority_body_ids=ids, reference_body_id="Earth", **settings))
+                assert result["ok"], result
+                frame = session.future_frame()
+                magic, size, offset = struct.unpack_from("<8sII", frame)
+                assert magic == b"CDE2FT1\0" and offset % 8 == 0
+                header = json.loads(frame[16:16+size])
+                data = np.frombuffer(frame, dtype="<f8", offset=offset).reshape(-1, 4)
+                return header, {t["id"]: data[t["offset"]:t["offset"]+t["count"]] for t in header["trails"]}
+            header, tracks = decode(future_turns=1)
+            assert header["sampling_kind"] == "sim-core-adaptive-v1" and set(tracks) == {"Earth", *ids}
+            a, b = (tracks[bid] for bid in ids)
+            assert len(a) != len(b) and 5000 < a[-1, 0] < 5500 < b[-1, 0] < 86400
+            assert np.ptp(np.diff(b[:, 0])) > 1
+            assert tracks["Earth"][-1, 0] == b[-1, 0] and tracks["Earth"][-1, 2] == pytest.approx(4*b[-1, 0])
+            assert a[0, 1] == 6600
+            _, fixed = decode(future_mode="adaptive_horizon")
+            assert fixed["Earth"][-1, 0] == max(fixed[bid][-1, 0] for bid in ids)
+            assert all(len(fixed[bid]) == 512 or fixed[bid][-1, 0] == 86400 for bid in ids)
+            _, short = decode(horizon=6500, future_mode="adaptive_horizon")
+            assert all(row[-1, 0] == 6500 for row in short.values())
+            _, uniform = decode(future_mode="uniform")
+            assert all(np.array_equal(row[:, 0], np.linspace(0, 86400, 512)) for row in uniform.values())
+        finally:
+            session.close()
 
 
 def test_lod_snapshot_and_confirmed_boundary():

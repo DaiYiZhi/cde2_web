@@ -68,6 +68,17 @@ class CPredictionRequest(ct.Structure):
     ]
 
 
+class CAdaptivePredictionRequest(ct.Structure):
+    _fields_ = [
+        ("entity_id", ct.c_uint64), ("min_horizon_s", ct.c_double), ("max_horizon_s", ct.c_double),
+        ("max_turns", ct.c_double), ("max_angle_rad", ct.c_double), ("rel_chord_tol", ct.c_double),
+        ("sampling_mode", ct.c_uint32), ("coast", ct.c_uint32), ("out_times_s", _DoublePtr),
+        ("out_states", _DoublePtr), ("out_fuel_kg", _DoublePtr), ("capacity", ct.c_size_t),
+        ("out_count", ct.c_size_t), ("out_swept_rad", ct.c_double), ("truncated", ct.c_uint32),
+        ("status", ct.c_int32),
+    ]
+
+
 class CSimConfig(ct.Structure):
     _fields_ = [
         ("struct_size", ct.c_uint32),
@@ -280,6 +291,13 @@ class PredictionResult:
 
 
 @dataclass(frozen=True, slots=True)
+class AdaptivePredictionResult(PredictionResult):
+    times_s: np.ndarray
+    swept_rad: float
+    truncated: bool
+
+
+@dataclass(frozen=True, slots=True)
 class StepStats:
     active_entities: int
     total_substeps: int
@@ -355,6 +373,9 @@ def load_sim_core(path: str | Path | None = None) -> ct.CDLL:
         "query_radius": [ct.c_void_p, ct.c_double, ct.c_double, ct.c_double, ct.c_double,
                          ct.POINTER(ct.c_uint64), ct.c_size_t, count_out],
         "predict_batch": [ct.c_void_p, ct.POINTER(CPredictionRequest), ct.c_size_t],
+        "predict_adaptive_batch": [ct.c_void_p, ct.POINTER(CAdaptivePredictionRequest), ct.c_size_t],
+        "sample_gravity_body_adaptive": [ct.c_void_p, ct.c_uint32, ct.c_double, ct.c_double, ct.c_double,
+                                         ct.c_double, ct.c_uint32, _DoublePtr, _DoublePtr, ct.c_size_t, count_out],
         "preview_plan": [ct.c_void_p, ct.POINTER(CManeuverPlan), ct.c_double,
                          ct.POINTER(CPredictionRequest), ct.POINTER(ct.c_uint64)],
         "commit_plan": [*entity, ct.c_uint64],
@@ -531,6 +552,18 @@ class SimCoreWorld:
                    times.size, rows.ctypes.data_as(_DoublePtr), rows.size)
         return rows
 
+    def sample_gravity_body_adaptive(self, index: int, t_start_s: float, t_end_s: float, *,
+                                     max_angle_rad: float = .03, rel_chord_tol: float = 1e-4,
+                                     sampling_mode: int = 0, max_points: int = 512) -> tuple[np.ndarray, np.ndarray]:
+        if max_points < 2:
+            raise ValueError("max_points must be at least two")
+        times, states = np.empty(max_points), np.empty((max_points, 6))
+        count = ct.c_size_t()
+        self._call(self._lib.cde2_sim_sample_gravity_body_adaptive, _unsigned(index, 32), t_start_s, t_end_s,
+                   max_angle_rad, rel_chord_tol, _unsigned(sampling_mode, 32), times.ctypes.data_as(_DoublePtr),
+                   states.ctypes.data_as(_DoublePtr), max_points, ct.byref(count))
+        return times[:count.value], states[:count.value]
+
     def set_flags(self, entity_id: int, flags: int) -> None:
         self._call(self._lib.cde2_sim_set_flags, _unsigned(entity_id, 64), _unsigned(flags, 32))
 
@@ -589,6 +622,25 @@ class SimCoreWorld:
         self._call(self._lib.cde2_sim_predict_batch, requests, len(requests))
         return [PredictionResult(r.entity_id, r.status, states[i, :0] if r.status else states[i],
                                  fuel[i, :0] if r.status else fuel[i]) for i, r in enumerate(requests)]
+
+    def predict_adaptive_batch(self, entity_ids: Sequence[int], *, min_horizon_s: float = 0.,
+                               max_horizon_s: float = 3600., max_turns: float = 1.25, max_angle_rad: float = 0.,
+                               rel_chord_tol: float = 0., sampling_mode: int = 0, max_points: int = 512,
+                               coast: bool = False) -> list[AdaptivePredictionResult]:
+        if max_points < 2:
+            raise ValueError("max_points must be at least two")
+        shape = (len(entity_ids), max_points)
+        times, states, fuel = np.empty(shape), np.empty((*shape, 6)), np.empty(shape)
+        requests = (CAdaptivePredictionRequest * len(entity_ids))()
+        for i, eid in enumerate(entity_ids):
+            requests[i] = CAdaptivePredictionRequest(
+                _unsigned(eid, 64), min_horizon_s, max_horizon_s, max_turns, max_angle_rad, rel_chord_tol,
+                _unsigned(sampling_mode, 32), _unsigned(coast, 32), times[i].ctypes.data_as(_DoublePtr),
+                states[i].ctypes.data_as(_DoublePtr), fuel[i].ctypes.data_as(_DoublePtr), max_points)
+        self._call(self._lib.cde2_sim_predict_adaptive_batch, requests, len(requests))
+        return [AdaptivePredictionResult(r.entity_id, r.status, states[i, :r.out_count], fuel[i, :r.out_count],
+                                         times[i, :r.out_count], r.out_swept_rad, bool(r.truncated))
+                for i, r in enumerate(requests)]
 
     def preview_plan(self, entity_id: int, plan: CompiledPlan, sample_times_s: Sequence[float], *,
                      effective_time_s: float | None = None, confirmable: bool = True) -> PlanPreview:

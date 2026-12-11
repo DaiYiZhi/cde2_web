@@ -8,6 +8,7 @@
 
 #include "cde2_sim/world.h"
 #include "orbit_plan.h"
+#include "adaptive_trail.h"
 
 struct Cde2SimWorld {
     cde2::sim::SimWorld impl;
@@ -319,6 +320,31 @@ int32_t cde2_sim_predict_batch(Cde2SimWorld* world, Cde2PredictionRequest* reque
         world->impl.predict_batch(work.data(), work.size());
         for (size_t i = 0; i < work.size(); ++i) requests[indices[i]].status = static_cast<int32_t>(work[i].status);
         return SimError::Ok;
+    });
+}
+
+int32_t cde2_sim_predict_adaptive_batch(Cde2SimWorld* world, Cde2AdaptivePredictionRequest* requests, size_t count) {
+    if (!world || (count && !requests)) return CDE2_SIM_INVALID_ARGUMENT;
+    return checked([&] {
+        world->impl.predict_adaptive_batch(requests, count);
+        return SimError::Ok;
+    });
+}
+
+int32_t cde2_sim_sample_gravity_body_adaptive(const Cde2SimWorld* world, uint32_t body, double start, double end,
+    double angle, double tolerance, uint32_t mode, double* times, double* states, size_t capacity, size_t* count) {
+    if (!world || !count) return CDE2_SIM_INVALID_ARGUMENT;
+    *count = 0;
+    Cde2AdaptivePredictionRequest r{};
+    r.max_horizon_s = end-start; r.max_angle_rad = angle; r.rel_chord_tol = tolerance; r.sampling_mode = mode;
+    r.out_times_s = times; r.out_states = states; r.capacity = capacity;
+    if (!valid_trail_request(r,start)) return CDE2_SIM_INVALID_ARGUMENT;
+    return checked([&] {
+        try {
+            const auto err = sample_body_trail(*world->impl.gravity_field(), body, start, end, r);
+            if (err == SimError::Ok) *count = r.out_count;
+            return err;
+        } catch (SimError err) { return err; }
     });
 }
 

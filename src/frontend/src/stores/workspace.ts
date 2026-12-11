@@ -189,6 +189,8 @@ export const useWorkspaceStore = defineStore("workspace", () => {
     localStorage.setItem("cde2.historyFarInterval", String(trajectoryDefault.value.historyFarInterval));
     localStorage.setItem("cde2.futureHorizon", String(trajectoryDefault.value.futureHorizon));
     localStorage.setItem("cde2.futureSamples", String(trajectoryDefault.value.futureSamples));
+    localStorage.setItem("cde2.futureMode", trajectoryDefault.value.futureMode ?? "turns");
+    localStorage.setItem("cde2.futureTurns", String(trajectoryDefault.value.futureTurns ?? 1.25));
     localStorage.setItem("cde2.futureRefresh", String(futureRefresh.value));
   }
 
@@ -207,6 +209,8 @@ export const useWorkspaceStore = defineStore("workspace", () => {
       historyFarInterval: Math.max(0, finiteNumber(localStorage.getItem("cde2.historyFarInterval"), DEFAULT_TRAJECTORY.historyFarInterval)),
       futureHorizon: Math.max(0, finiteNumber(localStorage.getItem("cde2.futureHorizon"), DEFAULT_TRAJECTORY.futureHorizon)),
       futureSamples: clamp(Math.round(finiteNumber(localStorage.getItem("cde2.futureSamples"), DEFAULT_TRAJECTORY.futureSamples)), 2, FUTURE_SAMPLES_MAX),
+      futureMode: localStorage.getItem("cde2.futureMode") === "horizon" ? "horizon" : "turns",
+      futureTurns: clamp(finiteNumber(localStorage.getItem("cde2.futureTurns"), 1.25), 0, 20),
     };
     trajectoryDraft.value = cloneTrajectory(trajectoryDefault.value);
     futureRefresh.value = Math.max(0, finiteNumber(localStorage.getItem("cde2.futureRefresh"), 3_600));
@@ -266,6 +270,7 @@ export const useWorkspaceStore = defineStore("workspace", () => {
 
   function setReference(idx: BodyIndex | null): void {
     referenceBodyIdx.value = idx;
+    if (stream.tableFrame.streamInfo.sim_core_protocol) sendFutureSettings();
     broadcastSettings();
   }
 
@@ -356,6 +361,7 @@ export const useWorkspaceStore = defineStore("workspace", () => {
     if (isViewerWindow) return;
     const request = effectiveFutureRequest();
     const priority = futurePriorityIndices();
+    const reference = stream.catalog.find(b => sameBodyIndex(b.idx, referenceBodyIdx.value));
     const bodyCount = Math.max(1, stream.catalog.length);
     const priorityCount = priority.length;
     const requestedPoints = priorityCount > 0
@@ -371,8 +377,12 @@ export const useWorkspaceStore = defineStore("workspace", () => {
       future_every: request.horizon > 0 ? Math.max(FUTURE_REFRESH_MIN, futureRefresh.value || 3_600) : 0,
       future_max_points: maxPoints,
       future_priority_indices: priority,
-      ...(stream.tableFrame.streamInfo.sim_core_protocol ? { future_priority_body_ids:
-        stream.catalog.filter(b => priority.includes(Number(b.idx))).map(b => b.bodyId || b.id) } : {}),
+      ...(stream.tableFrame.streamInfo.sim_core_protocol ? {
+        future_mode: trajectoryDefault.value.futureMode === "horizon" ? "adaptive_horizon" : "adaptive_turns",
+        future_turns: trajectoryDefault.value.futureTurns ?? 1.25,
+        reference_body_id: reference?.bodyId || reference?.id,
+        future_priority_body_ids: stream.catalog.filter(b => priority.includes(Number(b.idx))).map(b => b.bodyId || b.id),
+      } : {}),
     };
     stream.sendCommand(command);
   }

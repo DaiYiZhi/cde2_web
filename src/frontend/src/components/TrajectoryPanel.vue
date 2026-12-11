@@ -6,6 +6,14 @@
     </div>
     <div class="panel-scroll trajectory-form">
       <div class="form-section-title">Future</div>
+      <template v-if="stream.tableFrame.streamInfo.sim_core_protocol">
+        <label class="field"><span>Length (all trails)</span>
+          <select v-model="futureMode"><option value="turns">Orbit turns</option><option value="horizon">Fixed duration</option></select>
+        </label>
+        <label v-if="futureMode === 'turns'" class="field"><span>Turns</span>
+          <NumericInput v-model="futureTurns" min="0" max="20" step="any" />
+        </label>
+      </template>
       <label class="field wide-field"><span>Horizon {{ workspace.timeUnit }}</span><NumericInput v-model="futureHorizonDisplay" min="0" step="any" /></label>
       <label class="field"><span>Samples</span><NumericInput v-model="draft.futureSamples" min="2" max="8192" step="1" /></label>
       <label class="field"><span>Refresh {{ workspace.timeUnit }}</span><NumericInput v-model="futureRefreshDisplay" min="0" step="any" /></label>
@@ -47,6 +55,14 @@ import type { TrajectorySettings } from "../types/dashboard";
 const stream = useStreamStore();
 const workspace = useWorkspaceStore();
 const { trajectoryDraft: draft } = storeToRefs(workspace);
+const futureMode = computed({
+  get: () => draft.value.futureMode ?? "turns",
+  set: (value: "horizon" | "turns") => { draft.value.futureMode = value; },
+});
+const futureTurns = computed({
+  get: () => draft.value.futureTurns ?? 1.25,
+  set: (value: number) => { draft.value.futureTurns = clamp(value, 0, 20); },
+});
 const tableRefreshHz = computed({
   get: () => workspace.tableRefreshHz,
   set: (value: number) => { workspace.tableRefreshHz = clamp(Number(value) || 4, 0.2, 60); },
@@ -80,7 +96,13 @@ function normalizedDraft(): TrajectorySettings {
 
 function apply(): void {
   const settings = normalizedDraft();
-  if (selectedIndices.value.length) workspace.setTrajectoryOverrides(selectedIndices.value, settings);
+  if (selectedIndices.value.length) {
+    if (stream.tableFrame.streamInfo.sim_core_protocol) {
+      workspace.trajectoryDefault.futureMode = futureMode.value;
+      workspace.trajectoryDefault.futureTurns = futureTurns.value;
+    }
+    workspace.setTrajectoryOverrides(selectedIndices.value, settings);
+  }
   else workspace.setTrajectoryDefault(settings);
   workspace.persist();
   workspace.broadcastSettings(true);
@@ -91,6 +113,8 @@ function loadSelected(): void {
   const idx = selectedIndices.value[0];
   if (idx == null) return;
   Object.assign(draft.value, workspace.trajectoryOverrides[String(idx)] || workspace.trajectoryDefault);
+  draft.value.futureMode = workspace.trajectoryDefault.futureMode;
+  draft.value.futureTurns = workspace.trajectoryDefault.futureTurns;
 }
 
 function resetSelected(): void {

@@ -35,6 +35,7 @@ add_library(sim_core_objects OBJECT
     src/integrator.cpp
     src/orbit_plan.cpp
     src/orbit_step.cpp
+    src/adaptive_trail.cpp
     src/spatial_tree.cpp
     src/spatial_query.cpp
     src/world.cpp
@@ -54,8 +55,9 @@ if(CDE2_SIM_BUILD_TESTS)
     add_executable(cde2_sim_core_bench tests/sim_core_bench.cpp)
     add_executable(test_sim_core tests/test_sim_core.cpp)
     add_executable(test_orbit tests/test_orbit.cpp)
+    add_executable(test_adaptive_predict tests/test_adaptive_predict.cpp)
     add_executable(test_collision tests/test_collision.cpp)
-    foreach(target IN ITEMS cde2_sim_core_bench test_sim_core test_orbit test_collision)
+    foreach(target IN ITEMS cde2_sim_core_bench test_sim_core test_orbit test_collision test_adaptive_predict)
         target_link_libraries(${target} PRIVATE sim_core_objects sim_core_options)
     endforeach()
     if(CDE2_SIM_SANITIZER STREQUAL "thread" AND CMAKE_CXX_COMPILER_ID STREQUAL "GNU" AND
@@ -71,6 +73,7 @@ if(CDE2_SIM_BUILD_TESTS)
     foreach(suite IN ITEMS dop853 maneuver guidance)
         add_test(NAME sim_core.${suite} COMMAND ${test_launcher} $<TARGET_FILE:test_orbit> ${suite})
     endforeach()
+    add_test(NAME sim_core.adaptive_predict COMMAND ${test_launcher} $<TARGET_FILE:test_adaptive_predict>)
     foreach(suite IN ITEMS intervals planet randomized streams volumes)
         add_test(NAME sim_core.collision.${suite} COMMAND ${test_launcher} $<TARGET_FILE:test_collision> ${suite})
     endforeach()

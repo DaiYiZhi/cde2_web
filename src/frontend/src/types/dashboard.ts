@@ -197,6 +197,8 @@ export interface TrajectorySettings {
   historyFarInterval: number;
   futureHorizon: number;
   futureSamples: number;
+  futureMode?: "horizon" | "turns";
+  futureTurns?: number;
 }
 
 export interface WorkerConfig {

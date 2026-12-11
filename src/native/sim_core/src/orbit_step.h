@@ -4,8 +4,9 @@
 
 namespace cde2::sim {
 
+class AdaptiveTrail;
 SimError propagate_orbit(const SimConfig&, const GravityField&, const OrbitInput&, double t0, double end,
-                         OrbitResult&, OrbitSamples samples = {});
+                         OrbitResult&, OrbitSamples samples = {}, AdaptiveTrail* trail = nullptr);
 
 struct OrbitUpdates {
     std::vector<double> p[3], v[3], g[3], thrust[3], fuel, dt;

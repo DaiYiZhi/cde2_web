@@ -169,6 +169,7 @@ function sanitizeTrajectorySettings(settings: any, fallback: any = config.defaul
     historyFarInterval: Math.max(0, num(source.historyFarInterval, fallback.historyFarInterval)),
     futureHorizon: Math.max(0, num(source.futureHorizon, fallback.futureHorizon)),
     futureSamples: Math.max(2, Math.floor(num(source.futureSamples, fallback.futureSamples))),
+    futureMode: source.futureMode ?? fallback.futureMode,
   };
 }
 
@@ -926,7 +927,11 @@ function projectedForecast(idx: number | string, current: AnyRecord | null, view
   const length = futureTrailLength(trail);
   if (!trail || !length || settings.futureHorizon <= 0) return { lines: [], extent: 0 };
   const timed = futurePointTime(trail, 0) != null;
-  const start = num(state.simTime), end = start + settings.futureHorizon;
+  const start = num(state.simTime);
+  const trailEnd = futurePointTime(trail, length-1);
+  if (trail.adaptive && trailEnd < start) return { lines: [], extent: 0 };
+  const turns = config.defaultTrajectory.futureMode ?? (trail.turns ? "turns" : "horizon");
+  const end = trail.adaptive && turns === "turns" ? trailEnd : start + settings.futureHorizon;
   const { first, last } = timed ? futureWindow(trail, length, start, end) : { first: 0, last: length - 1 };
   const anchor = timed && current ? { ...current, t: start } : null;
   const cutoff = start + Math.max(1, Math.abs(start)) * 1.0e-9;
@@ -947,7 +952,7 @@ function projectedForecast(idx: number | string, current: AnyRecord | null, view
     return { lines: [previous.line], extent };
   }
 
-  let windowPoints = sampleWindow(trail, first, last, settings.futureSamples);
+  let windowPoints = sampleWindow(trail, first, last, trail.adaptive ? last-first+1 : settings.futureSamples);
   const events = timed ? (trail.events || []).filter((event: any) => event.time_s >= start && event.time_s <= end) : [];
   if (events.length) {
     const eventTimes = new Set(events.map((event: any) => event.time_s));
@@ -1097,6 +1102,8 @@ function applyFutureTrailsBinary(buffer: any) {
       id: id || bodyName(idx),
       kind: trail.kind || "prediction",
       offset: Math.max(0, Math.floor(num(trail.offset))),
+      adaptive: trail.kind !== "uniform" && String(header.sampling_kind ?? "").startsWith("sim-core-adaptive"),
+      turns: header.future_mode === "adaptive_turns",
       count: Math.max(0, Math.floor(num(trail.count))),
       data,
       events,
@@ -1798,6 +1805,8 @@ function exportFutureTrailMap() {
       id: trail?.id || bodyName(key),
       kind: trail?.kind || "prediction",
       points,
+      adaptive: trail.adaptive,
+      turns: trail.turns,
       events: trail?.events,
     };
   }
@@ -1882,6 +1891,8 @@ function importFutureTrails(source: any) {
       id: trail?.id || bodyName(key),
       kind: trail?.kind || "prediction",
       points: Array.isArray(trail?.points) ? trail.points.map((point: any) => ({ ...point })) : [],
+      adaptive: trail.adaptive,
+      turns: trail.turns,
       events: trail?.events || [],
     });
   }

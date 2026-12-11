@@ -1,7 +1,9 @@
 #include "orbit_step.h"
+#include "adaptive_trail.h"
 #include "rk_tableau.h"
 
 #include <array>
+#include <numeric>
 #include <type_traits>
 #include <utility>
 
@@ -103,15 +105,15 @@ OrbitResult result(const Stages<N>& s, size_t i, double fuel, double dt) {
 
 // Only accepted steps with interior observation times pay for the three extra stages.
 template<class Eval>
-SimError dense_samples(Stages<1>& s, Eval& eval, const OrbitResult& accepted, const BurnInterval& burn,
-                       double t0, double end, OrbitSamples& samples) {
-    auto err = stages<rk::Dop853, 13, 15>(s, 1, t0, end, eval);
+SimError dense_coefficients(Stages<1>& s, Eval& eval, TrailStep& step) {
+    auto err = stages<rk::Dop853, 13, 15>(s, 1, step.a.t, step.b.t, eval);
     if (err != SimError::Ok) return err;
-    const double h = end - t0;
-    const auto& p = accepted.state.p;
-    const auto& v = accepted.state.v;
+    const double h = step.b.t - step.a.t;
+    const auto& p = step.b.state.p;
+    const auto& v = step.b.state.v;
     const double final[] = {p.x, p.y, p.z, v.x, v.y, v.z};
-    double f[7][components];
+    auto& f = step.f;
+    step.dop853 = true;
     for (int d = 0; d < components; ++d) {
         const double delta = final[d] - s.base[d][0];
         f[0][d] = delta;
@@ -123,21 +125,13 @@ SimError dense_samples(Stages<1>& s, Eval& eval, const OrbitResult& accepted, co
             f[j + 3][d] = h * sum;
         }
     }
-    while (samples.cursor < samples.count && samples.times[samples.cursor] < end) {
-        const double t = samples.times[samples.cursor], x = (t - t0) / h;
-        double y[components]{};
-        for (int d = 0; d < components; ++d) {
-            for (int j = 6; j >= 0; --j) y[d] = (y[d] + f[j][d]) * (j % 2 ? 1 - x : x);
-            y[d] += s.base[d][0];
-        }
-        samples.write({{y[0], y[1], y[2]}, {y[3], y[4], y[5]}, burn.fuel(t)});
-    }
     return SimError::Ok;
 }
 
 template<class Method>
 SimError propagate(const SimConfig& cfg, const GravityField& field, const OrbitInput& in, double t, double end,
-                   OrbitResult& out, OrbitSamples& samples, WorkerScratch* ws, OrbitEvents* events) {
+                   OrbitResult& out, OrbitSamples& samples, WorkerScratch* ws, OrbitEvents* events,
+                   AdaptiveTrail* trail = nullptr) {
     Stages<1> s;
     GravitySourcesSoA src;
     const OrbitPlan* plan = in.active;
@@ -153,6 +147,7 @@ SimError propagate(const SimConfig& cfg, const GravityField& field, const OrbitI
         if (arrived || switched) {
             auto err = apply_plan_impulse(plan, in, t, out.state, field, events);
             if (err != SimError::Ok) return err;
+            if (trail) trail->boundary({t, out.state});
             if (events && plan && t == plan->end())
                 events->push({.time_s=t, .kind=EventKind::PlanCompleted, .entity_a=in.id});
         }
@@ -171,7 +166,12 @@ SimError propagate(const SimConfig& cfg, const GravityField& field, const OrbitI
             if constexpr (std::is_same_v<Method, rk::Dopri54>)
                 if (samples.cursor < samples.count) stop = std::min(stop, samples.times[samples.cursor]);
             const double at = std::min(stop, t + hint);
-            if (!(at > t) || ++attempts > cfg.max_substeps_per_tick) return SimError::StepUnderflow;
+            if (!(at > t)) return SimError::StepUnderflow;
+            if (++attempts > cfg.max_substeps_per_tick) {
+                if (!trail) return SimError::StepUnderflow;
+                trail->finish(true);
+                return SimError::Ok;
+            }
             s.load(0, out.state);
             auto eval = [&](int stage, double time) {
                 if (ws) ++ws->force_evaluations;
@@ -190,19 +190,36 @@ SimError propagate(const SimConfig& cfg, const GravityField& field, const OrbitI
                 if (ws) ++ws->rejected_substeps;
                 continue;
             }
-            out = result(s, 0, burn.fuel(at), hint);
-            if constexpr (std::is_same_v<Method, rk::Dop853>)
-                if (samples.cursor < samples.count && samples.times[samples.cursor] < at) {
-                    err = dense_samples(s, eval, out, burn, t, at, samples);
+            const auto accepted = result(s, 0, burn.fuel(at), hint);
+            const bool interior = samples.cursor < samples.count && samples.times[samples.cursor] < at;
+            if (trail || interior) {
+                TrailStep step{{t, out.state}, {at, accepted.state}};
+                step.mid_fuel = burn.fuel(std::midpoint(t,at));
+                if constexpr (std::is_same_v<Method, rk::Dop853>) {
+                    err = dense_coefficients(s, eval, step);
                     if (err != SimError::Ok) return err;
+                } else {
+                    step.acc0 = {s.k[0][3][0], s.k[0][4][0], s.k[0][5][0]};
+                    step.acc1 = accepted.gravity + accepted.thrust;
                 }
+                if (trail) trail->step(step);
+                while (samples.cursor < samples.count && samples.times[samples.cursor] < at) {
+                    const double time = samples.times[samples.cursor];
+                    auto state = step.at(time);
+                    state.fuel = burn.fuel(time);
+                    samples.write(state);
+                }
+            }
+            out = accepted;
             t = at;
             if (ws) ++ws->total_substeps;
             if (t == burn.end && burn.depletes && events)
                 events->push({.time_s=t, .kind=EventKind::FuelDepleted, .entity_a=in.id,
                               .position_m=out.state.p, .rel_velocity_m_s=out.state.v});
+            if (trail && trail->done()) return SimError::Ok;
             err = boundary(t == burn.end);
             if (err != SimError::Ok) return err;
+            if (trail && trail->done()) return SimError::Ok;
         }
     }
     // Report right-limit thrust after an impulse, cutoff or revision exactly at tick end.
@@ -321,7 +338,7 @@ void OrbitSamples::write(const OrbitState& state) {
 }
 
 SimError propagate_orbit(const SimConfig& cfg, const GravityField& field, const OrbitInput& in,
-                         double t0, double end, OrbitResult& out, OrbitSamples samples) {
+                         double t0, double end, OrbitResult& out, OrbitSamples samples, AdaptiveTrail* trail) {
     double previous = t0;
     for (size_t i = 0; i < samples.count; ++i) {
         if (!std::isfinite(samples.times[i]) || samples.times[i] < previous) return SimError::InvalidArgument;
@@ -329,8 +346,8 @@ SimError propagate_orbit(const SimConfig& cfg, const GravityField& field, const 
     }
     if (end < previous || !field.covers(t0, end)) return SimError::OutOfRange;
     if (cfg.integrator == IntegratorKind::Dop853)
-        return propagate<rk::Dop853>(cfg, field, in, t0, end, out, samples, nullptr, nullptr);
-    return propagate<rk::Dopri54>(cfg, field, in, t0, end, out, samples, nullptr, nullptr);
+        return propagate<rk::Dop853>(cfg, field, in, t0, end, out, samples, nullptr, nullptr, trail);
+    return propagate<rk::Dopri54>(cfg, field, in, t0, end, out, samples, nullptr, nullptr, trail);
 }
 
 void OrbitUpdates::resize(size_t n) {

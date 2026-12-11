@@ -1,10 +1,12 @@
 #include "cde2_sim/integrator.h"
 #include "orbit_step.h"
+#include "adaptive_trail.h"
 
 #include <algorithm>
 #include <array>
 #include <cmath>
 #include <limits>
+#include <numeric>
 
 namespace cde2::sim {
 
@@ -67,11 +69,7 @@ inline Vec3d single_gravity_accel(const GravitySourcesSoA& src, const Vec3d& pos
     return {gx, gy, gz};
 }
 
-struct State7 {
-    Vec3d p{};
-    Vec3d v{};
-    double fuel = 0.0;
-};
+using State7 = OrbitState;
 
 struct Deriv7 {
     Vec3d dp{};
@@ -133,7 +131,8 @@ SimError integrate_entity_adaptive(
     double& grav_cache_t,
     Vec3d& out_grav,
     Vec3d& out_thrust,
-    WorkerScratch* scratch) noexcept {
+    WorkerScratch* scratch,
+    AdaptiveTrail* trail = nullptr) {
     auto sample_grav_at = [&](double t) noexcept -> bool {
         if (t == grav_cache_t) return true;
         if (!gravity.sample_sources(t, grav_cache)) return false;
@@ -164,6 +163,10 @@ SimError integrate_entity_adaptive(
 
     while (t < t_end) {
         if (steps >= cfg.max_substeps_per_tick) {
+            if (trail) {
+                trail->finish(true);
+                return SimError::Ok;
+            }
             if (scratch) {
                 scratch->events.push_back(SimEvent{
                     .time_s = t,
@@ -248,8 +251,17 @@ SimError integrate_entity_adaptive(
 
         if (err_n <= 1.0 || step_h <= cfg.min_dt_s) {
             const bool depleted = (state.fuel > 0.0 && y_next.fuel <= 0.0);
+            const double at = (step_h == remaining) ? event_limit : (t + step_h);
+            if (trail) {
+                if (!(at > t)) return SimError::StepUnderflow;
+                const double mid_fuel = std::midpoint(state.fuel, y_next.fuel) +
+                    step_h * (k1.dfuel-k7.dfuel)/8;
+                trail->step({{t,state}, {at,y_next}, k1.dv, k7.dv, mid_fuel});
+                if (trail->done()) return SimError::Ok;
+                if (depleted || at == event_limit) trail->boundary({at,y_next});
+            }
             state = y_next;
-            t = (step_h == remaining) ? event_limit : (t + step_h);
+            t = at;
             out_grav = k7.grav;
             out_thrust = k7.thrust;
             if (scratch) {
@@ -288,6 +300,19 @@ SimError integrate_entity_adaptive(
 }
 
 } // namespace
+
+SimError propagate_feedback_trail(const SimConfig& cfg, const GravityField& field, const ControllerStore& controllers,
+    const TargetSnapshotView& snapshot, const OrbitInput& in, uint32_t slot, double start, double end,
+    AdaptiveTrail& trail) {
+    if (!field.covers(start,end)) return SimError::OutOfRange;
+    auto state = in.state;
+    double dt = in.dt, cached_time = std::numeric_limits<double>::quiet_NaN();
+    GravitySourcesSoA sources;
+    Vec3d gravity, thrust;
+    return integrate_entity_adaptive(in.id, state, dt, in.dry, in.max_thrust, in.isp,
+        static_cast<uint8_t>(ControllerKind::ClosedLoopGuidance), slot, field, controllers, snapshot, cfg,
+        start, end, sources, cached_time, gravity, thrust, nullptr, &trail);
+}
 
 ParallelIntegrator::ParallelIntegrator(const SimConfig& config) : config_(config) {}
 ParallelIntegrator::~ParallelIntegrator() = default;

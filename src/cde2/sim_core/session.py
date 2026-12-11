@@ -7,13 +7,14 @@ import math
 import sqlite3
 import time
 from collections import OrderedDict
+from dataclasses import dataclass
 from uuid import uuid4
 
 import numpy as np
 
 from cde2.maneuvers.model import identifier, number, orbital_basis, parse_plan, vec
 from cde2.maneuvers.storage import PlanStore
-from cde2.runtime.future_wire import packet_from_prediction
+from cde2.runtime.future_wire import encode_future_trails_arrays, packet_from_prediction
 from cde2.runtime.paths import runtime_paths
 from .maneuver_compiler import compile_plan
 
@@ -26,6 +27,18 @@ def _integer(value, name, low, high):
     if type(value) is not int or not low <= value <= high:
         raise ValueError(f"{name} must be an integer in [{low}, {high}]")
     return value
+
+
+@dataclass(frozen=True)
+class FutureSettings:
+    horizon: float
+    samples: int
+    every: float
+    selected: list[str]
+    mode: str
+    turns: float
+    minimum: float
+    angle_deg: float | None
 
 
 class SimCoreSession:
@@ -114,14 +127,47 @@ class SimCoreSession:
     def future_frame(self):
         if self.future_settings is None or self.catalog is None or self.world.time_s < self.next_future:
             return None
-        horizon, samples, every, selected = self.future_settings
-        self.next_future = self.world.time_s + every
+        settings = self.future_settings
+        horizon, samples = settings.horizon, settings.samples
+        start = self.world.time_s
+        self.next_future = start + settings.every
         current = {b["body_id"]: b["source_index"] for b in self.catalog["bodies"]}
-        ids = [bid for bid in selected if bid in current]
-        times = np.linspace(self.world.time_s, self.world.time_s + horizon, samples)
-        tracks = {}
+        ids = [bid for bid in settings.selected if bid in current]
         dynamic = [bid for bid in ids if bid not in self.refs]
-        predictions = self.world.predict_batch([self._entity(bid)[0] for bid in dynamic], times)
+        entities = [int(bid[4:], 16) for bid in dynamic]
+        if settings.mode != "uniform":
+            predictions = self.world.predict_adaptive_batch(entities, min_horizon_s=settings.minimum,
+                max_horizon_s=horizon, max_turns=settings.turns if settings.mode == "adaptive_turns" else 0,
+                max_angle_rad=math.radians(settings.angle_deg or 3.5), max_points=samples)
+            tracks = {bid: (p.times_s, p.states, "native") for bid, p in zip(dynamic, predictions) if not p.status}
+            # Preserve the existing display grid for controllers outside the orbital display path.
+            legacy = [(bid, eid) for bid, eid, p in zip(dynamic, entities, predictions) if p.status == 8]
+            if legacy:
+                grid = np.linspace(start, start + horizon, samples)
+                predictions = self.world.predict_batch([eid for _, eid in legacy], grid)
+                tracks.update({bid: (grid, p.states, "uniform") for (bid, _), p in zip(legacy, predictions)
+                               if not p.status})
+            end = max((times[-1] for times, _, _ in tracks.values()), default=start + horizon)
+            for bid in ids:
+                if bid in self.refs:
+                    times, states = self.world.sample_gravity_body_adaptive(self.refs[bid], start, end,
+                                                                           max_points=samples)
+                    tracks[bid] = times, states, "native"
+
+            def arrays():
+                for bid, (times, states, kind) in tracks.items():
+                    values = np.empty((len(times), 4), dtype="<f8")
+                    values[:, 0] = times
+                    np.multiply(states[:, :3], self.bridge.position_scale, out=values[:, 1:])
+                    yield {"idx": current[bid], "id": bid, "kind": kind, "values": values}
+
+            return encode_future_trails_arrays(schema=self.catalog["schema"], source="sim_core", time_value=start,
+                t0=start, horizon=end-start, dt=0., trail_arrays=arrays(),
+                metadata={"sampling_kind": "sim-core-adaptive-v1", "future_mode": settings.mode})
+
+        times = np.linspace(start, start + horizon, samples)
+        tracks = {}
+        predictions = self.world.predict_batch(entities, times)
         for bid, p in zip(dynamic, predictions):
             if not p.status:
                 tracks[bid] = p.states
@@ -258,9 +304,25 @@ class SimCoreSession:
             if not isinstance(ids, list) or not all(isinstance(bid, str) for bid in ids):
                 raise ValueError("Expected display body IDs")
             selected = list(dict.fromkeys(ids))[:32]
-            budget = _integer(cmd.get("future_max_points", 4096), "future_max_points", 0, 1000000)
-            samples = min(samples, 1024, min(budget, 4096) // max(1, len(selected)))
-            self.future_settings = (min(horizon, 604800), samples, max(every, 1), selected) if (
+            reference = cmd.get("reference_body_id")
+            if isinstance(reference, str) and reference in self.refs and reference not in selected:
+                selected.append(reference)
+            mode = cmd.get("future_mode", "adaptive_turns")
+            if mode not in ("adaptive_turns", "adaptive_horizon", "uniform"):
+                raise ValueError("Unknown future_mode")
+            turns = number(cmd.get("future_turns", 1.25), "future_turns", minimum=0)
+            minimum = number(cmd.get("future_min_horizon", 0), "future_min_horizon", minimum=0)
+            horizon = min(horizon, 604800)
+            if turns > 20 or minimum > horizon:
+                raise ValueError("Future turns or minimum horizon exceeds its limit")
+            angle = None
+            if "future_max_angle_deg" in cmd:
+                angle = number(cmd["future_max_angle_deg"], "future_max_angle_deg", minimum=.5)
+                if angle > 45:
+                    raise ValueError("future_max_angle_deg exceeds 45 degrees")
+            budget = _integer(cmd.get("future_max_points", 16384), "future_max_points", 0, 1000000)
+            samples = min(samples, min(budget, 16384) // max(1, len(selected)))
+            self.future_settings = FutureSettings(horizon, samples, max(every, 1), selected, mode, turns, minimum, angle) if (
                 horizon and selected and samples >= 2) else None
             self.next_future = 0.
             return {}

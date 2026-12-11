@@ -53,6 +53,7 @@ class StreamCommandChannel:
             "selected_segment_id", "work_budget_ms",
             "progress_protocol", "state_protocol", "target_request_id",
             "future_horizon",
+            "future_mode", "future_turns", "future_min_horizon", "future_max_angle_deg",
             "future_samples",
             "future_every",
             "future_max_points",

@@ -140,6 +140,24 @@ function xs(result: Sample, idx = 0, part = 0) {
   return line(result, idx, part).filter((_, index) => index % 3 === 0);
 }
 const f32 = (values: number[]) => Array.from(new Float32Array(values));
+test("adaptive FT1 keeps its independent knots and aligns a moving reference", async ({page}) => {
+  await openWorker(page);
+  const bodies = [{idx: 0, id: "earth"}, {idx: 1, id: "ship"}];
+  const knots = [0, .125, .25, 1, 3, 5, 8];
+  const result = await sample(page, [
+    ingest({type: "init", G: 1, bodies}),
+    configure({...defaultConfig, referenceBodyIdx: 0, defaultTrajectory: {futureSamples: 2, futureHorizon: 1}}),
+    ingest({type:"state", t:0, bodies: bodies.map((b,i) => ({...b,x:100+i,y:0,z:0}))}),
+    {type:"test_binary_future", packet:{t0:0, horizon:8, sampling_kind:"sim-core-adaptive-v1",
+      future_mode:"adaptive_turns", trails:[
+        {...bodies[0],points:[[0,100,0,0],[8,116,0,0]]},
+        {...bodies[1],points:knots.map(t => [t,101+3*t,0,0])},
+      ]}},
+  ]);
+  expect(xs(result,1)).toEqual(knots.map(t => 1+t));
+  const restored = await sample(page, [{type:"import_state",snapshot:result.snapshot}]);
+  expect(xs(restored,1)).toEqual(xs(result,1));
+});
 const defaultConfig = {
   viewExtentOverride: 8,
   viewerIntervalMs: 60_000,

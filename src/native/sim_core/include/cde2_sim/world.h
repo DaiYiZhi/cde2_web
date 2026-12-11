@@ -6,6 +6,7 @@
 #include <unordered_map>
 #include <vector>
 
+#include "cde2_sim/abi.h"
 #include "cde2_sim/commands.h"
 #include "cde2_sim/controller.h"
 #include "cde2_sim/entity_table.h"
@@ -70,6 +71,7 @@ public:
     /// Run `count` independent trajectory predictions / maneuver previews in parallel
     /// across the owned ThreadPool against the immutable GravityField (no pickle, no spawn!).
     void predict_batch(PredictionRequest* requests, size_t count);
+    void predict_adaptive_batch(Cde2AdaptivePredictionRequest* requests, size_t count);
     SimError preview_plan(PredictionRequest&, std::shared_ptr<const OrbitPlan>, uint64_t* token);
     SimError commit_plan(EntityId, uint64_t token);
 
