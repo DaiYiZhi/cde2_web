@@ -3,6 +3,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <unordered_map>
 #include <vector>
 
 #include "cde2_sim/commands.h"
@@ -69,6 +70,8 @@ public:
     /// Run `count` independent trajectory predictions / maneuver previews in parallel
     /// across the owned ThreadPool against the immutable GravityField (no pickle, no spawn!).
     void predict_batch(PredictionRequest* requests, size_t count);
+    SimError preview_plan(PredictionRequest&, std::shared_ptr<const OrbitPlan>, uint64_t& token);
+    SimError commit_plan(EntityId, uint64_t token);
 
     /// Run probabilistic salvo queries against the latest swept SpatialIndex in parallel.
     void query_salvos(
@@ -95,6 +98,15 @@ public:
     const StepStats& last_stats() const noexcept { return last_stats_; }
 
 private:
+    struct PlanPreview {
+        uint64_t token;
+        uint32_t revision;
+        std::shared_ptr<const OrbitPlan> plan;
+    };
+    bool has_queued_command(EntityId) const;
+    std::unordered_map<uint64_t, PlanPreview> previews_;
+    uint64_t preview_sequence_ = 0;
+    size_t scheduled_entities_ = 0;
     void replace_controller(uint32_t dense, ControllerKind kind, uint32_t slot) noexcept;
     bool has_swept_interval_ = false;
     SimConfig config_;
@@ -105,6 +117,7 @@ private:
     SpatialIndex spatial_;
     CommandBuffer commands_;
     EventStream events_;
+    EventStream step_events_;
     size_t completed_event_count_ = 0;
     std::shared_ptr<const GravityField> gravity_;
 

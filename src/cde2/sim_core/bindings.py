@@ -17,6 +17,7 @@ from typing import Sequence
 
 import numpy as np
 
+from .maneuver_compiler import CManeuverPlan, CompiledPlan, PlanPreview
 
 _Vec3 = ct.c_double * 3
 _DoublePtr = ct.POINTER(ct.c_double)
@@ -337,6 +338,9 @@ def load_sim_core(path: str | Path | None = None) -> ct.CDLL:
         "get_events": [ct.c_void_p, ct.POINTER(CSimEvent), ct.c_size_t, count_out],
         "query_proximity": [ct.c_void_p, ct.c_double, ct.POINTER(CProximityHit), ct.c_size_t, count_out],
         "predict_batch": [ct.c_void_p, ct.POINTER(CPredictionRequest), ct.c_size_t],
+        "preview_plan": [ct.c_void_p, ct.POINTER(CManeuverPlan), ct.c_double,
+                         ct.POINTER(CPredictionRequest), ct.POINTER(ct.c_uint64)],
+        "commit_plan": [*entity, ct.c_uint64],
     }
     for name, args in signatures.items():
         function = getattr(lib, "cde2_sim_" + name)
@@ -540,6 +544,29 @@ class SimCoreWorld:
         self._call(self._lib.cde2_sim_predict_batch, requests, len(requests))
         return [PredictionResult(r.entity_id, r.status, states[i, :0] if r.status else states[i],
                                  fuel[i, :0] if r.status else fuel[i]) for i, r in enumerate(requests)]
+
+    def preview_plan(self, entity_id: int, plan: CompiledPlan, sample_times_s: Sequence[float], *,
+                     effective_time_s: float | None = None) -> PlanPreview:
+        """Preview from the live state through the candidate's end without arming it."""
+        epoch = self.time_s if effective_time_s is None else float(effective_time_s)
+        plan.plan.validate_times(epoch)
+        times = np.asarray(sample_times_s, dtype=np.float64)
+        if times.ndim != 1 or times.size == 0:
+            raise ValueError("sample_times_s must be a nonempty one-dimensional array")
+        times = np.ascontiguousarray(times)
+        states = np.empty((times.size, 6), dtype=np.float64)
+        fuel = np.empty(times.size, dtype=np.float64)
+        request = CPredictionRequest(_unsigned(entity_id, 64), times.ctypes.data_as(_DoublePtr), times.size,
+            states.ctypes.data_as(_DoublePtr), states.size, fuel.ctypes.data_as(_DoublePtr), fuel.size, 0, 0)
+        token = ct.c_uint64()
+        self._call(self._lib.cde2_sim_preview_plan, ct.byref(plan.buffers), epoch, ct.byref(request), ct.byref(token))
+        return PlanPreview(entity_id, epoch, states, fuel, self, token.value)
+
+    def commit_plan(self, preview: PlanPreview) -> None:
+        """Explicitly confirm the latest successful preview for this entity in this world."""
+        if preview._owner is not self:
+            raise ValueError("The plan preview belongs to a different world")
+        self._call(self._lib.cde2_sim_commit_plan, preview.entity_id, preview._token)
 
     def spawn(self, desc: SpawnDesc) -> int:
         c_desc = CSpawnDesc(

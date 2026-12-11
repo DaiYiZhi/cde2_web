@@ -1,4 +1,5 @@
 #include "cde2_sim/integrator.h"
+#include "orbit_step.h"
 
 #include <algorithm>
 #include <array>
@@ -145,7 +146,7 @@ SimError integrate_entity_adaptive(
         const Vec3d g = single_gravity_accel(grav_cache, y.p);
         const ThrustEval th = controllers.evaluate(
             ctrl_kind, ctrl_slot, t, y.p, y.v, dry_mass_kg, y.fuel,
-            max_thrust_n, isp_s, &gravity, targets);
+            max_thrust_n, isp_s, &gravity, targets, &grav_cache, &g);
         out.dp = y.v;
         out.dv = g + th.accel_m_s2;
         out.dfuel = th.active ? -th.mass_flow_kg_s : 0.0;
@@ -289,8 +290,35 @@ SimError integrate_entity_adaptive(
 } // namespace
 
 ParallelIntegrator::ParallelIntegrator(const SimConfig& config) : config_(config) {}
+ParallelIntegrator::~ParallelIntegrator() = default;
 
-SimError ParallelIntegrator::advance(
+SimError ParallelIntegrator::advance(EntityTable& entities, const GravityField& gravity,
+    const ControllerStore& controllers, ThreadPool& pool, double start, double end,
+    EventStream& events, StepStats& stats, bool may_have_plans) {
+    stats.active_entities = entities.count();
+    if (!entities.count() || end <= start) return SimError::Ok;
+    size_t selected = 0;
+    const size_t previous_events = events.size();
+    if (may_have_plans || config_.integrator == IntegratorKind::Dop853) {
+        if (!orbit_batch_) orbit_batch_ = std::make_unique<OrbitBatch>();
+        auto err = orbit_batch_->advance(config_, gravity, controllers, pool, entities,
+                                         start, end, events, stats, selected);
+        if (err != SimError::Ok) return err;
+    }
+    if (selected < entities.count()) {
+        auto err = advance_dopri54(entities, gravity, controllers, pool, start, end, events, stats,
+                                   selected ? orbit_batch_->selected() : nullptr,
+                                   selected ? &orbit_batch_->updates() : nullptr);
+        if (err != SimError::Ok) {
+            events.discard_after(previous_events);
+            return err;
+        }
+    }
+    if (selected) orbit_batch_->publish(entities);
+    return SimError::Ok;
+}
+
+SimError ParallelIntegrator::advance_dopri54(
     EntityTable& entities,
     const GravityField& gravity,
     const ControllerStore& controllers,
@@ -298,7 +326,7 @@ SimError ParallelIntegrator::advance(
     double t_start,
     double t_end,
     EventStream& events_out,
-    StepStats& stats_out) {
+    StepStats& stats_out, const uint8_t* excluded, OrbitUpdates* staged) {
     const size_t n = entities.count();
     stats_out.active_entities = n;
     if (n == 0 || t_end <= t_start) return SimError::Ok;
@@ -329,6 +357,19 @@ SimError ParallelIntegrator::advance(
         }
     }
 
+    auto accept_state = [&](size_t i, const State7& state, Vec3d g, Vec3d thrust, double dt) {
+        if (staged) {
+            staged->store(i, {{state.p, state.v, state.fuel}, dt, g, thrust});
+            return;
+        }
+        entities.x[i] = state.p.x; entities.y[i] = state.p.y; entities.z[i] = state.p.z;
+        entities.vx[i] = state.v.x; entities.vy[i] = state.v.y; entities.vz[i] = state.v.z;
+        entities.fuel_mass_kg[i] = state.fuel; entities.dt_s[i] = dt;
+        entities.gx[i] = g.x; entities.gy[i] = g.y; entities.gz[i] = g.z;
+        entities.tx[i] = thrust.x; entities.ty[i] = thrust.y; entities.tz[i] = thrust.z;
+        entities.ax[i] = g.x + thrust.x; entities.ay[i] = g.y + thrust.y; entities.az[i] = g.z + thrust.z;
+    };
+
     pool.parallel_for(n, chunk, [&](uint32_t worker_idx, size_t range_begin, size_t range_end) {
         auto& ws = scratch_[worker_idx];
         for (size_t begin = range_begin; begin < range_end; begin += kChunkMax) {
@@ -347,11 +388,13 @@ SimError ParallelIntegrator::advance(
         alignas(kCacheLineBytes) double t6x[kChunkMax], t6y[kChunkMax], t6z[kChunkMax];
 
         bool needs_fallback[kChunkMax]{};
+        double dt_hint[kChunkMax];
         bool any_fast = false;
 
         for (size_t i = 0; i < len; ++i) {
             const size_t idx = begin + i;
-            if ((entities.flags[idx] & kFlagActive) == 0) {
+            dt_hint[i] = entities.dt_s[idx];
+            if ((entities.flags[idx] & kFlagActive) == 0 || (excluded && excluded[idx])) {
                 needs_fallback[i] = false;
                 continue;
             }
@@ -373,11 +416,19 @@ SimError ParallelIntegrator::advance(
                 compute_gravity_soa(stage_grav[grav_idx], sx, sy, sz, gx, gy, gz, len);
                 for (size_t i = 0; i < len; ++i) {
                     const size_t idx = begin + i;
+                    if ((entities.flags[idx] & kFlagActive) == 0 || (excluded && excluded[idx])) {
+                        kpx[s_idx][i] = kpy[s_idx][i] = kpz[s_idx][i] = 0.0;
+                        kvx[s_idx][i] = kvy[s_idx][i] = kvz[s_idx][i] = 0.0;
+                        kfl[s_idx][i] = 0.0;
+                        continue;
+                    }
+                    const Vec3d self_g{gx[i], gy[i], gz[i]};
                     const ThrustEval th = controllers.evaluate(
                         entities.controller_kind[idx], entities.controller_slot[idx],
                         t_val, {sx[i], sy[i], sz[i]}, {svx[i], svy[i], svz[i]},
                         entities.dry_mass_kg[idx], sfuel[i],
-                        entities.max_thrust_n[idx], entities.isp_s[idx], &gravity, targets);
+                        entities.max_thrust_n[idx], entities.isp_s[idx], &gravity, targets,
+                        &stage_grav[grav_idx], &self_g);
                     kpx[s_idx][i] = svx[i];
                     kpy[s_idx][i] = svy[i];
                     kpz[s_idx][i] = svz[i];
@@ -493,7 +544,7 @@ SimError ParallelIntegrator::advance(
             // Per-entity acceptance check
             for (size_t i = 0; i < len; ++i) {
                 const size_t idx = begin + i;
-                if (needs_fallback[i] || (entities.flags[idx] & kFlagActive) == 0) continue;
+                if (needs_fallback[i] || (entities.flags[idx] & kFlagActive) == 0 || (excluded && excluded[idx])) continue;
                 const State7 y0{{entities.x[idx], entities.y[idx], entities.z[idx]},
                                 {entities.vx[idx], entities.vy[idx], entities.vz[idx]},
                                 entities.fuel_mass_kg[idx]};
@@ -515,26 +566,11 @@ SimError ParallelIntegrator::advance(
                 const double err_n = error_norm(y0, y1, err, config_.abs_tol, config_.rel_tol);
                 if (err_n <= 1.0) {
                     const bool depleted = (y0.fuel > 0.0 && y1.fuel <= 0.0);
-                    entities.x[idx] = y1.p.x;
-                    entities.y[idx] = y1.p.y;
-                    entities.z[idx] = y1.p.z;
-                    entities.vx[idx] = y1.v.x;
-                    entities.vy[idx] = y1.v.y;
-                    entities.vz[idx] = y1.v.z;
-                    entities.fuel_mass_kg[idx] = y1.fuel;
-                    entities.gx[idx] = g6x[i];
-                    entities.gy[idx] = g6y[i];
-                    entities.gz[idx] = g6z[i];
-                    entities.tx[idx] = t6x[i];
-                    entities.ty[idx] = t6y[i];
-                    entities.tz[idx] = t6z[i];
-                    entities.ax[idx] = g6x[i] + t6x[i];
-                    entities.ay[idx] = g6y[i] + t6y[i];
-                    entities.az[idx] = g6z[i] + t6z[i];
                     const double factor = err_n > 0.0
                         ? std::clamp(0.9 * std::pow(err_n, -0.2), 0.2, 5.0)
                         : 5.0;
-                    entities.dt_s[idx] = std::clamp(tick_h * factor, config_.min_dt_s, config_.max_dt_s);
+                    accept_state(idx, y1, {g6x[i], g6y[i], g6z[i]}, {t6x[i], t6y[i], t6z[i]},
+                                 std::clamp(tick_h * factor, config_.min_dt_s, config_.max_dt_s));
                     ++ws.total_substeps;
                     if (depleted) {
                         ws.events.push_back(SimEvent{
@@ -547,7 +583,7 @@ SimError ParallelIntegrator::advance(
                     }
                 } else {
                     const double factor = std::clamp(0.9 * std::pow(err_n, -0.25), 0.1, 0.5);
-                    entities.dt_s[idx] = std::max(config_.min_dt_s, tick_h * factor);
+                    dt_hint[i] = std::max(config_.min_dt_s, tick_h * factor);
                     needs_fallback[i] = true;
                     ++ws.rejected_substeps;
                 }
@@ -567,7 +603,7 @@ SimError ParallelIntegrator::advance(
             };
             Vec3d g_end{}, th_end{};
             const SimError err = integrate_entity_adaptive(
-                entities.dense_entity[idx], st, entities.dt_s[idx],
+                entities.dense_entity[idx], st, dt_hint[i],
                 entities.dry_mass_kg[idx], entities.max_thrust_n[idx], entities.isp_s[idx],
                 entities.controller_kind[idx], entities.controller_slot[idx],
                 gravity, controllers, targets, config_, t_start, t_end,
@@ -576,22 +612,7 @@ SimError ParallelIntegrator::advance(
                 ws.first_error = err;
                 ws.failed_entity = entities.dense_entity[idx];
             } else if (err == SimError::Ok) {
-                entities.x[idx] = st.p.x;
-                entities.y[idx] = st.p.y;
-                entities.z[idx] = st.p.z;
-                entities.vx[idx] = st.v.x;
-                entities.vy[idx] = st.v.y;
-                entities.vz[idx] = st.v.z;
-                entities.fuel_mass_kg[idx] = st.fuel;
-                entities.gx[idx] = g_end.x;
-                entities.gy[idx] = g_end.y;
-                entities.gz[idx] = g_end.z;
-                entities.tx[idx] = th_end.x;
-                entities.ty[idx] = th_end.y;
-                entities.tz[idx] = th_end.z;
-                entities.ax[idx] = g_end.x + th_end.x;
-                entities.ay[idx] = g_end.y + th_end.y;
-                entities.az[idx] = g_end.z + th_end.z;
+                accept_state(idx, st, g_end, th_end, dt_hint[i]);
             }
         }
         }
@@ -630,6 +651,21 @@ SimError ParallelIntegrator::propagate_single_trajectory(
         previous = sample_times_s[i];
     }
     if (!gravity.covers(t_start, previous)) return SimError::OutOfRange;
+
+    const auto kind = static_cast<ControllerKind>(controller_kind);
+    if (kind == ControllerKind::OpenLoopPlan ||
+        (config_.integrator == IntegratorKind::Dop853 && kind != ControllerKind::ClosedLoopGuidance)) {
+        const auto& external = controllers.external_thrusts();
+        if (kind == ControllerKind::ExternalThrust && controller_slot >= external.size()) return SimError::NotFound;
+        OrbitInput input{{initial_state.position_m, initial_state.velocity_m_s, initial_state.fuel_mass_kg},
+            initial_state.dry_mass_kg, initial_state.max_thrust_n, initial_state.isp_s,
+            std::min(config_.max_dt_s, 1.), kInvalidEntity,
+            kind == ControllerKind::ExternalThrust ? &external[controller_slot] : nullptr,
+            kind == ControllerKind::OpenLoopPlan ? controllers.plan_at(controller_slot) : nullptr, nullptr, true};
+        OrbitResult out;
+        return propagate_orbit(config_, gravity, input, t_start, previous, out,
+                               {sample_times_s, sample_count, 0, out_states_xyz_vxyz, out_fuel_kg});
+    }
 
     State7 st{initial_state.position_m, initial_state.velocity_m_s, initial_state.fuel_mass_kg};
     double dt_hint = std::min(config_.max_dt_s, 1.0);

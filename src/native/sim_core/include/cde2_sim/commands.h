@@ -85,6 +85,7 @@ class EventStream {
 public:
     void clear() noexcept { events_.clear(); }
     void discard_prefix(size_t count) { events_.erase(events_.begin(), events_.begin() + count); }
+    void discard_after(size_t count) { events_.erase(events_.begin() + count, events_.end()); }
     void reserve(size_t n) { events_.reserve(n); }
     void push(const SimEvent& ev) { events_.push_back(ev); }
     void append(const std::vector<SimEvent>& batch) {

@@ -13,6 +13,8 @@
 
 namespace cde2::sim {
 
+class OrbitBatch;
+struct OrbitUpdates;
 /// Cache-line-aligned per-worker scratch & stats so worker threads NEVER share cache lines.
 struct alignas(kCacheLineBytes) WorkerScratch {
     GravitySourcesSoA sources{};
@@ -45,6 +47,7 @@ struct alignas(kCacheLineBytes) WorkerScratch {
 class ParallelIntegrator {
 public:
     explicit ParallelIntegrator(const SimConfig& config);
+    ~ParallelIntegrator();
 
     /// Advance all active entities in `entities` from `t_start` to `t_end` in parallel.
     /// Writes updated SoA states in place, aggregates thread-local events into `events_out`,
@@ -57,7 +60,8 @@ public:
         double t_start,
         double t_end,
         EventStream& events_out,
-        StepStats& stats_out);
+        StepStats& stats_out,
+        bool may_have_plans = true);
 
     /// Single-entity isolated propagation used by concurrent multi-craft trajectory
     /// preview / Lambert intercept solvers (thread-safe, zero shared mutable state).
@@ -75,7 +79,11 @@ public:
         double* out_fuel_kg = nullptr) const;
 
 private:
+    SimError advance_dopri54(EntityTable&, const GravityField&, const ControllerStore&, ThreadPool&,
+                             double start, double end, EventStream&, StepStats&, const uint8_t* excluded,
+                             OrbitUpdates* staged);
     SimConfig config_;
+    std::unique_ptr<OrbitBatch> orbit_batch_;
     std::vector<WorkerScratch> scratch_;
 };
 

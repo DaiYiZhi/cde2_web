@@ -196,9 +196,11 @@ void test_c_abi_smoke() {
     std::printf("[test] C ABI smoke OK\n");
 }
 
-void benchmark_10k_maneuvering(uint32_t threads, size_t entity_count, size_t grav_sources, bool mixed) {
+void benchmark_10k_maneuvering(uint32_t threads, size_t entity_count, size_t grav_sources, bool mixed,
+                               bool orbital = false, IntegratorKind method = IntegratorKind::Dopri54) {
     SimConfig cfg{};
     cfg.worker_threads = threads;
+    cfg.integrator = method;
     cfg.chunk_size = 64;
     cfg.initial_capacity = static_cast<uint32_t>(entity_count + 64);
     SimWorld world(cfg);
@@ -237,6 +239,15 @@ void benchmark_10k_maneuvering(uint32_t threads, size_t entity_count, size_t gra
         d.isp_s = 400.0;
         d.faction_id = (i < 200) ? 2u : 1u;
         const EntityId id = world.spawn_entity(d);
+        if (orbital) {
+            if (i < 200) targets.push_back(id);
+            if (i >= entity_count * 2 / 5) {
+                SimCommand burn{.kind=CommandKind::SetExternalThrust, .target=id};
+                burn.external_thrust = {{-std::sin(angle), std::cos(angle), 0.1}, 0.5, 3600.0};
+                world.enqueue_command(burn);
+            }
+            continue;
+        }
         if (i < 200) {
             targets.push_back(id);
             if (mixed) continue;
@@ -313,6 +324,14 @@ void benchmark_10k_maneuvering(uint32_t threads, size_t entity_count, size_t gra
 } // namespace
 
 int main(int argc, char** argv) {
+    if (argc == 2 && std::string_view(argv[1]) == "--orbital") {
+        for (auto method : {IntegratorKind::Dopri54, IntegratorKind::Dop853}) {
+            std::printf("[bench] 60%% prescribed thrust / 40%% coast, %s\n",
+                        method == IntegratorKind::Dop853 ? "DOP853" : "DOPRI54");
+            benchmark_10k_maneuvering(16, 10000, 32, true, true, method);
+        }
+        return 0;
+    }
     const bool mixed = argc == 2 && std::string_view(argv[1]) == "--mixed-coast";
     if (argc != 1 && !mixed) return 2;
     std::printf("[bench] workload=%s\n", mixed ? "60% maneuvering / 40% coast" : "original controllers");

@@ -109,18 +109,14 @@ struct Segment {
         return normalize(result) ? 0 : 6;
     }
 };
-class Plan {
+class PlanGeometry {
 public:
-    static constexpr double g0=9.80665;
-    double fuel,dry;
     std::vector<Segment> segments;
-    std::vector<double> starts,after,before,events;
-    Plan(const FCSegment* input,size_t count,const FCThrustKey* thrust,size_t nt,
-         const FCDirectionKey* direction,size_t nd,double fuel_kg,double dry_kg) : fuel(fuel_kg),dry(dry_kg) {
-        if (!input || !count || count>128 || !std::isfinite(fuel) || fuel<0 ||
-            !std::isfinite(dry) || dry<=0 || (nt && !thrust) || (nd && !direction))
+    std::vector<double> starts,events;
+    PlanGeometry(const FCSegment* input,size_t count,const FCThrustKey* thrust,size_t nt,
+                 const FCDirectionKey* direction,size_t nd) {
+        if (!input || !count || count>128 || (nt && !thrust) || (nd && !direction))
             throw std::invalid_argument("invalid plan buffers");
-        double mass=dry+fuel;
         for (size_t i=0;i<count;++i) {
             auto d=input[i];
             if (!std::isfinite(d.start) || d.start<0 || !std::isfinite(d.duration) || d.duration<0 ||
@@ -165,11 +161,7 @@ public:
                 throw std::invalid_argument("uncovered thrust curve");
             if (d.mode==2 && (s.direction.front().t!=0 || s.direction.back().t!=d.duration))
                 throw std::invalid_argument("uncovered direction curve");
-            starts.push_back(d.start); before.push_back(mass);
-            if (!d.kind) mass*=std::exp(-d.dv/(d.isp*g0));
-            else mass-=total/(d.isp*g0);
-            if (!std::isfinite(mass) || mass<dry-1e-9) throw std::invalid_argument("insufficient fuel");
-            after.push_back(mass);
+            starts.push_back(d.start);
             events.push_back(d.start); events.push_back(d.start+d.duration);
             segments.push_back(std::move(s));
         }
@@ -184,6 +176,33 @@ public:
                            [epoch](double time,double start) { return time<epoch+start; });
         return static_cast<int>(it-starts.begin())-1;
     }
+    double next(double now,double start,double target) const noexcept {
+        // Compare event epochs in absolute time, including at large epochs.
+        auto it=std::upper_bound(events.begin(),events.end(),now,
+            [start](double value,double event) { return value<start+event; });
+        return it==events.end() ? target : std::min(target,start+*it);
+    }
+};
+
+class Plan : public PlanGeometry {
+public:
+    static constexpr double g0=9.80665;
+    double fuel,dry;
+    std::vector<double> after,before;
+    Plan(const FCSegment* input,size_t count,const FCThrustKey* thrust,size_t nt,
+         const FCDirectionKey* direction,size_t nd,double fuel_kg,double dry_kg)
+        : PlanGeometry(input,count,thrust,nt,direction,nd),fuel(fuel_kg),dry(dry_kg) {
+        if (!std::isfinite(fuel) || fuel<0 || !std::isfinite(dry) || dry<=0)
+            throw std::invalid_argument("invalid plan masses");
+        double mass=dry+fuel;
+        for (const auto& s : segments) {
+            before.push_back(mass);
+            if (!s.data.kind) mass*=std::exp(-s.data.dv/(s.data.isp*g0));
+            else mass-=s.integral.back()/(s.data.isp*g0);
+            if (!std::isfinite(mass) || mass<dry-1e-9) throw std::invalid_argument("insufficient fuel");
+            after.push_back(mass);
+        }
+    }
     double remaining(double now,double epoch,bool left=false) const noexcept {
         int i=index(now,epoch,left);
         if (i<0) return fuel;
@@ -192,12 +211,5 @@ public:
         if (s.data.kind && now<s.end_at(epoch))
             m=before[i]-s.impulse(s.elapsed_at(now,epoch))/(s.data.isp*g0);
         return fuel-std::min(fuel,std::max(0.,dry+fuel-m));
-    }
-    double next(double now,double start,double target) const noexcept {
-        // Compare absolute times: now-start can lose the ULP separating a
-        // future boundary from the accepted state at a large epoch.
-        auto it=std::upper_bound(events.begin(),events.end(),now,
-            [start](double value,double event) { return value<start+event; });
-        return it==events.end() ? target : std::min(target,start+*it);
     }
 };

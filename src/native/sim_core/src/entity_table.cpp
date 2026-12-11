@@ -47,6 +47,8 @@ void EntityTable::reserve(size_t cap) {
     dt_s.reserve(cap);
     controller_kind.reserve(cap);
     controller_slot.reserve(cap);
+    pending_plan.reserve(cap);
+    plan_at_start.reserve(cap);
 
     prev_x.reserve(cap);
     prev_y.reserve(cap);
@@ -128,6 +130,8 @@ EntityId EntityTable::spawn(const EntitySpawnDesc& desc, double /*current_time_s
     dt_s.push_back(initial_dt_s > 0.0 ? initial_dt_s : 0.125);
     controller_kind.push_back(0u);
     controller_slot.push_back(0u);
+    pending_plan.push_back(kInvalidSlot);
+    plan_at_start.push_back(0);
 
     prev_x.push_back(desc.position_m.x);
     prev_y.push_back(desc.position_m.y);
@@ -184,6 +188,8 @@ bool EntityTable::despawn(EntityId id) {
         move_back(dt_s);
         move_back(controller_kind);
         move_back(controller_slot);
+        move_back(pending_plan);
+        move_back(plan_at_start);
         move_back(prev_x);
         move_back(prev_y);
         move_back(prev_z);
@@ -228,6 +234,8 @@ bool EntityTable::despawn(EntityId id) {
     pop(dt_s);
     pop(controller_kind);
     pop(controller_slot);
+    pop(pending_plan);
+    pop(plan_at_start);
     pop(prev_x);
     pop(prev_y);
     pop(prev_z);

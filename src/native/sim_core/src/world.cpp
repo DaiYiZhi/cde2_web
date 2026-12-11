@@ -1,4 +1,5 @@
 #include "cde2_sim/world.h"
+#include "orbit_step.h"
 
 #include <algorithm>
 #include <chrono>
@@ -33,6 +34,7 @@ SimWorld::SimWorld(const SimConfig& config)
 }
 
 void SimWorld::set_gravity_field(std::shared_ptr<const GravityField> field) {
+    previews_.clear();
     if (field) {
         gravity_ = std::move(field);
     } else {
@@ -61,6 +63,10 @@ bool SimWorld::despawn_entity(EntityId id) {
     const Vec3d v{entities_.vx[slot], entities_.vy[slot], entities_.vz[slot]};
     const auto kind = static_cast<ControllerKind>(entities_.controller_kind[slot]);
     const auto controller = entities_.controller_slot[slot];
+    const uint32_t pending = entities_.pending_plan[slot];
+    if (kind == ControllerKind::OpenLoopPlan || pending != EntityTable::kInvalidSlot) --scheduled_entities_;
+    if (pending != EntityTable::kInvalidSlot) controllers_.release(ControllerKind::OpenLoopPlan, pending);
+    previews_.erase(id.raw());
     const bool ok = entities_.despawn(id);
     if (ok) {
         controllers_.release(kind, controller);
@@ -77,17 +83,33 @@ bool SimWorld::despawn_entity(EntityId id) {
 }
 
 void SimWorld::replace_controller(uint32_t dense, ControllerKind kind, uint32_t slot) noexcept {
-    controllers_.release(static_cast<ControllerKind>(entities_.controller_kind[dense]), entities_.controller_slot[dense]);
+    const auto old = static_cast<ControllerKind>(entities_.controller_kind[dense]);
+    auto& pending = entities_.pending_plan[dense];
+    if (old == ControllerKind::OpenLoopPlan || pending != EntityTable::kInvalidSlot) --scheduled_entities_;
+    if (pending != EntityTable::kInvalidSlot) controllers_.release(ControllerKind::OpenLoopPlan, pending);
+    pending = EntityTable::kInvalidSlot;
+    controllers_.release(old, entities_.controller_slot[dense]);
     entities_.controller_kind[dense] = static_cast<uint8_t>(kind);
     entities_.controller_slot[dense] = slot;
+    entities_.plan_at_start[dense] = kind == ControllerKind::OpenLoopPlan;
+    if (kind == ControllerKind::OpenLoopPlan) ++scheduled_entities_;
     ++entities_.revision[dense];
 }
 
 bool SimWorld::set_open_loop_plan(EntityId id, double epoch_s, std::span<const OpenLoopSegment> segments) {
     const auto dense = entities_.dense_slot(id);
     if (dense == EntityTable::kInvalidSlot || segments.size() > UINT32_MAX || !std::isfinite(epoch_s)) return false;
-    const auto slot = controllers_.set_open_loop_plan(epoch_s, segments.data(), static_cast<uint32_t>(segments.size()));
-    replace_controller(dense, ControllerKind::OpenLoopPlan, slot);
+    try {
+        auto compiled = OrbitPlan::compile(segments, epoch_s);
+        if (!compiled) {
+            replace_controller(dense, ControllerKind::Coast, 0);
+            return true;
+        }
+        const auto slot = controllers_.install_plan(std::move(compiled));
+        replace_controller(dense, ControllerKind::OpenLoopPlan, slot);
+    } catch (const std::invalid_argument&) {
+        return false;
+    }
     return true;
 }
 
@@ -170,7 +192,11 @@ void SimWorld::apply_pending_commands() {
             }
             case CommandKind::SetFlags:
                 entities_.flags[slot] = cmd.u32_value;
-                ++entities_.revision[slot];
+                if ((cmd.u32_value & (kFlagManeuverable | kFlagActive)) != (kFlagManeuverable | kFlagActive) &&
+                    (entities_.pending_plan[slot] != EntityTable::kInvalidSlot ||
+                     entities_.controller_kind[slot] == static_cast<uint8_t>(ControllerKind::OpenLoopPlan)))
+                    replace_controller(slot, ControllerKind::Coast, 0);
+                else ++entities_.revision[slot];
                 break;
             default:
                 break;
@@ -189,8 +215,7 @@ SimError SimWorld::step(double dt_s, StepStats* stats_out) {
     const uint64_t t0_ns = steady_now_ns();
 
     // Direct lifecycle changes after the last tick belong to the upcoming boundary.
-    events_.discard_prefix(completed_event_count_);
-    completed_event_count_ = 0;
+    step_events_.clear();
     has_swept_interval_ = false;
 
     // Stage 1: Deterministic command application at tick boundary.
@@ -209,14 +234,29 @@ SimError SimWorld::step(double dt_s, StepStats* stats_out) {
     stats.gravity_prep_ns = steady_now_ns() - grav_begin;
 
     // Stage 3: Parallel multi-rate adaptive propagation across all workers.
-    const SimError err = integrator_.advance(
-        entities_, *gravity_, controllers_, pool_, time_s_, t_next, events_, stats);
+    const auto err = integrator_.advance(entities_, *gravity_, controllers_, pool_, time_s_, t_next,
+                                         step_events_, stats, scheduled_entities_ != 0);
     if (err != SimError::Ok) return err;
+    if (scheduled_entities_) {
+        for (size_t i = 0; i < entities_.count(); ++i) {
+            entities_.plan_at_start[i] = 0;
+            auto& pending = entities_.pending_plan[i];
+            const auto* next = controllers_.plan_at(pending);
+            if (!next || next->epoch > t_next) continue;
+            controllers_.release(static_cast<ControllerKind>(entities_.controller_kind[i]), entities_.controller_slot[i]);
+            entities_.controller_kind[i] = static_cast<uint8_t>(ControllerKind::OpenLoopPlan);
+            entities_.controller_slot[i] = pending;
+            pending = EntityTable::kInvalidSlot;
+            ++entities_.revision[i];
+        }
+    }
 
     time_s_ = t_next;
     ++tick_index_;
 
     // Stage 4: Deterministic event ordering.
+    events_.discard_prefix(completed_event_count_);
+    events_.append(step_events_.items());
     events_.sort_deterministic();
     completed_event_count_ = events_.size();
 
@@ -243,6 +283,27 @@ void SimWorld::predict_batch(PredictionRequest* requests, size_t count) {
                 req.status = SimError::NotFound;
                 continue;
             }
+            if (uses_orbit_solver(entities_, slot, config_.integrator) ||
+                (req.use_override_controller && config_.integrator == IntegratorKind::Dop853 &&
+                 req.override_controller_kind == static_cast<uint8_t>(ControllerKind::Coast))) {
+                auto input = orbit_input(entities_, controllers_, slot);
+                if (req.use_override_controller) {
+                    if (req.override_controller_kind != static_cast<uint8_t>(ControllerKind::Coast)) {
+                        req.status = SimError::Unsupported;
+                        continue;
+                    }
+                    input.external = nullptr; input.active = input.pending = nullptr;
+                }
+                if (req.sample_count && (!req.sample_times_s || !req.out_states_xyz_vxyz)) {
+                    req.status = SimError::InvalidArgument;
+                    continue;
+                }
+                OrbitResult out;
+                double end = req.sample_count ? req.sample_times_s[req.sample_count - 1] : time_s_;
+                req.status = propagate_orbit(config_, *gravity_, input, time_s_, end, out,
+                    {req.sample_times_s, req.sample_count, 0, req.out_states_xyz_vxyz, req.out_fuel_kg});
+                continue;
+            }
             EntitySpawnDesc snap{};
             snap.position_m = {entities_.x[slot], entities_.y[slot], entities_.z[slot]};
             snap.velocity_m_s = {entities_.vx[slot], entities_.vy[slot], entities_.vz[slot]};
@@ -261,6 +322,49 @@ void SimWorld::predict_batch(PredictionRequest* requests, size_t count) {
                 req.sample_times_s, req.sample_count, req.out_states_xyz_vxyz, req.out_fuel_kg);
         }
     });
+}
+
+bool SimWorld::has_queued_command(EntityId id) const {
+    return std::any_of(commands_.items().begin(), commands_.items().end(),
+                       [id](const SimCommand& cmd) { return cmd.target == id; });
+}
+
+SimError SimWorld::preview_plan(PredictionRequest& req, std::shared_ptr<const OrbitPlan> plan, uint64_t& token) {
+    const auto i = entities_.dense_slot(req.entity);
+    if (i == EntityTable::kInvalidSlot) return SimError::NotFound;
+    if (!plan || plan->epoch < time_s_ || entities_.pending_plan[i] != EntityTable::kInvalidSlot ||
+        has_queued_command(req.entity) ||
+        !(entities_.flags[i] & kFlagManeuverable) || !(entities_.flags[i] & kFlagActive) ||
+        !req.sample_count || !req.sample_times_s || !req.out_states_xyz_vxyz) return SimError::InvalidArgument;
+    if (plan->epoch > time_s_ && entities_.controller_kind[i] == static_cast<uint8_t>(ControllerKind::ClosedLoopGuidance))
+        return SimError::Unsupported;
+    double end = req.sample_times_s[req.sample_count - 1];
+    if (end < plan->end()) return SimError::OutOfRange;
+    auto input = orbit_input(entities_, controllers_, i);
+    input.pending = plan.get();
+    input.check_candidate_budget = true;
+    OrbitResult out;
+    auto err = propagate_orbit(config_, *gravity_, input, time_s_, end, out,
+        {req.sample_times_s, req.sample_count, 0, req.out_states_xyz_vxyz, req.out_fuel_kg});
+    if (err != SimError::Ok) return err;
+    if (preview_sequence_ == UINT64_MAX) return SimError::OutOfRange;
+    token = ++preview_sequence_;
+    previews_.insert_or_assign(req.entity.raw(), PlanPreview{token, entities_.revision[i], std::move(plan)});
+    return SimError::Ok;
+}
+
+SimError SimWorld::commit_plan(EntityId id, uint64_t token) {
+    const auto i = entities_.dense_slot(id);
+    if (i == EntityTable::kInvalidSlot) return SimError::NotFound;
+    const auto it = previews_.find(id.raw());
+    if (it == previews_.end() || it->second.token != token || it->second.revision != entities_.revision[i] ||
+        it->second.plan->epoch < time_s_ || has_queued_command(id)) return SimError::InvalidArgument;
+    auto& pending = entities_.pending_plan[i];
+    if (pending != EntityTable::kInvalidSlot) return SimError::InvalidArgument;
+    pending = controllers_.install_plan(it->second.plan);
+    if (entities_.controller_kind[i] != static_cast<uint8_t>(ControllerKind::OpenLoopPlan)) ++scheduled_entities_;
+    previews_.erase(it);
+    return SimError::Ok;
 }
 
 void SimWorld::query_salvos(

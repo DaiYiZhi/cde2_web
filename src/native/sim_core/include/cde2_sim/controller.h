@@ -9,6 +9,7 @@
 namespace cde2::sim {
 
 class EntityTable;
+class OrbitPlan;
 
 /// Controller type tag stored per entity (uint8_t in EntityTable::controller_kind).
 /// Evaluated in homogeneous POD batches — NEVER per-entity virtual calls in hot loops.
@@ -56,13 +57,6 @@ struct OpenLoopSegment {
     Vec3d direction{1.0, 0.0, 0.0};
 };
 
-struct OpenLoopPlanInstance {
-    double epoch_s = 0.0;
-    uint32_t segment_offset = 0;
-    uint32_t segment_count = 0;
-    uint32_t applied_impulse_mask = 0; // Bitmask / index for impulses already fired
-};
-
 /// Result of evaluating one entity's propulsion/controller at `(t, pos, vel, dry_m, fuel_m)`.
 struct ThrustEval {
     Vec3d accel_m_s2{};
@@ -90,8 +84,9 @@ public:
     uint32_t set_closed_loop(const ClosedLoopGuidanceParams& params);
     uint32_t set_open_loop_plan(double epoch_s, const OpenLoopSegment* segments, uint32_t count);
     /// Capacities of the external, guidance, plan and segment stores (in elements).
-    std::array<size_t, 4> capacities() const noexcept {
-        return {external_.capacity(), guidance_.capacity(), plans_.capacity(), plan_segments_.capacity()};
+    std::array<size_t, 4> capacities() const noexcept;
+    const OrbitPlan* plan_at(uint32_t slot) const noexcept {
+        return slot < plans_.size() ? plans_[slot].get() : nullptr;
     }
 
     /// Thread-safe, strictly read-only thrust evaluation called inside integrator stages.
@@ -106,7 +101,9 @@ public:
         double max_thrust_n,
         double isp_s,
         const GravityField* gravity,
-        const TargetSnapshotView& targets) const noexcept;
+        const TargetSnapshotView& targets,
+        const GravitySourcesSoA* gravity_sources = nullptr,
+        const Vec3d* self_gravity_m_s2 = nullptr) const noexcept;
 
     /// Next deterministic discontinuity time in `(t_now, t_limit]` for an entity's controller
     /// (e.g. open-loop segment start/end or external thrust cutoff). Returns `t_limit` if none.
@@ -117,13 +114,12 @@ public:
 
 private:
     friend class SimWorld;
+    uint32_t install_plan(std::shared_ptr<const OrbitPlan> plan);
     void release(ControllerKind kind, uint32_t slot) noexcept;
     std::vector<ExternalThrustParams> external_;
     std::vector<ClosedLoopGuidanceParams> guidance_;
-    std::vector<OpenLoopPlanInstance> plans_;
-    std::vector<OpenLoopSegment> plan_segments_;
+    std::vector<std::shared_ptr<const OrbitPlan>> plans_;
     std::vector<uint32_t> free_external_, free_guidance_, free_plans_;
-    size_t dead_segments_ = 0;
 };
 
 } // namespace cde2::sim

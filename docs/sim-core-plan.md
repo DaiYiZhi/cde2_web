@@ -204,6 +204,46 @@ env PYTHONPATH=src CDE2_SIM_CORE="$out/release/libcde2_sim_core.so" python -m py
 - `test_sim_core_vs_rebound.py` 与全部 C++ 单测通过。
 - DOP853 10,000 实体 × 32 引力源在 16 线程下 step P50 <= 3.5 ms；DOPRI54 保持 <= 1.7 ms。
 
+#### Phase 2 轨道接口与复验（2026-12-11）
+
+`SimConfig(integrator_kind=1)` 为滑行、给定外推力和开环计划启用 DOP853。64 实体批次共享 12 个引力场时刻，单体误差超限时独立缩步。预览在有内部采样点的已接受步上计算七阶稠密输出，脉冲、曲线关键帧、燃料耗尽和修订生效时刻均落在实际步边界。默认值 `0` 使用 DOPRI54。闭环制导（ProNav / APN / ZEM 轨道拦截 / BrakeToTarget 相对引力梯度补偿）沿用高吞吐 DOPRI54 路径，并已补充 `sim_core.guidance` 单元测试。
+
+Python 宿主用 `compile_plan(document, reference_bodies)` 解析 Web v1 计划。映射值是当前引力场的天体索引，Rail 使用文件内索引。飞船的 `max_thrust_n` 是物理推力上限。以下调用假设宿主已创建 `world`、注册参考天体并取得飞船句柄。
+
+```python
+from cde2.sim_core import compile_plan
+
+plan = compile_plan(document, {"earth": earth_index})
+epoch = world.time_s + 10.0
+preview = world.preview_plan(ship_id, plan, [epoch, epoch + plan.plan.duration_s],
+                             effective_time_s=epoch)
+# 宿主展示 preview.states 和 preview.fuel_kg，收到用户确认后调用
+world.commit_plan(preview)
+```
+
+新计划须有足够燃料并完成预览。预览令牌绑定世界、实体及其修订，成功提交一次即失效。实体在生效边界继承旧燃烧的左侧燃料余额，执行新计划在该时刻的脉冲。提交后调整油量导致实跑提前耗尽时，内核精确关机并发出一次 `FuelDepleted`。对带 RTN/VNB 的计划，参考体和飞船的瞬时状态共同决定局部轴。Python/原生 ABI 已可用，Dashboard 正式接线列在 Phase 4。
+
+地月双体采用相同质量参数和重心圆轨道初态。独立的 vendored REBOUND IAS15 同时推进地球、月球和零引力质量飞船，用独立推力回调执行示例的 RTN 脉冲和变质量梯形燃烧。下表取实跑的三维误差范数，轨道周期取初始参考半径的 Kepler 周期。
+
+| 仿真时刻 | 位置差 | 速度差 | 燃料差 |
+|---|---:|---:|---:|
+| 3,600 s | 3.205 × 10⁻⁸ m | 2.687 × 10⁻¹¹ m/s | 0 kg |
+| 5,828.517 s | 5.685 × 10⁻⁸ m | 6.088 × 10⁻¹¹ m/s | 0 kg |
+
+受管 WSL、GCC 14.4.0、CMake Release、`-march=native` 下，同一输入运行三轮，每轮预热一个 tick 后测 20 个 tick。下表是三轮 step P50 的中位数，均为 10,000 实体、32 引力源、16 线程的内核时间。
+
+| 场景 | DOPRI54 | DOP853 |
+|---|---:|---:|
+| 60% 给定推力、40% 滑行（`--orbital`） | 1.415 ms | 2.474 ms |
+| Phase 1 原混合场景（`--mixed-coast`），新旧二进制交替运行 | 改动前 1.542 ms，改动后 1.536 ms | — |
+
+复验沿用 Phase 1 的受管 WSL / CMake 命令。Release、ASan+UBSan、TSan 各通过 8 组 CTest。两组 Python 实库测试合计通过 12 项，其中 8 项 Phase 2 测试也分别在两种 sanitizer 的原生库上通过。覆盖密集预览/实跑、修订与脉冲同刻、混合积分失败后原地重试，以及连续 100 次预览、提交和执行。将以下两行放在 Phase 1 复验脚本的编译循环之后运行。
+
+```bash
+env PYTHONPATH=src CDE2_SIM_CORE="$out/release/libcde2_sim_core.so" python -m pytest -qs tests/test_sim_core_vs_rebound.py tests/sim_core/test_bindings.py
+"$out/release/cde2_sim_core_bench" --orbital
+```
+
 ---
 
 ### Phase 3：高吞吐连续碰撞计算（并行 LBVH 宽相 + FP64 防穿模窄相）

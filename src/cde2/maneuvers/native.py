@@ -15,19 +15,7 @@ import weakref
 import rebound
 
 
-class ThrustKey(ct.Structure):
-    _fields_ = [("t", ct.c_double), ("value", ct.c_double)]
-
-
-class DirectionKey(ct.Structure):
-    _fields_ = [(name, ct.c_double) for name in ("t", "x", "y", "z")]
-
-
-class SegmentInput(ct.Structure):
-    _fields_ = ([(name, ct.c_double) for name in ("start", "duration", "isp", "dv")]
-        + [(name, ct.c_uint32) for name in ("kind", "mode", "frame")]
-        + [("reference", ct.c_int32), ("vector", ct.c_double*3), ("point", ct.c_double*3)]
-        + [(name, ct.c_uint32) for name in ("thrust_offset", "thrust_count", "direction_offset", "direction_count")])
+from .plan_buffers import DirectionKey, SegmentInput, ThrustKey, plan_buffers
 
 
 class BurnInput(ct.Structure):
@@ -200,20 +188,10 @@ class NativePlan:
         self.plan, self.fuel, self.dry = plan, fuel, dry
         self.references = references
         self.lib = library()
-        thrust, directions, segments = [], [], []
         self.segment_indices = {s.id: i for i, s in enumerate(plan.segments)}
-        for s in plan.segments:
-            d = s.direction
-            segments.append(SegmentInput(s.start_s, s.duration_s, s.isp_s, s.delta_v_m_s,
-                int(s.kind == "burn"), {"vector": 0, "frame": 0, "target": 1, "curve": 2}[d.mode],
-                {"inertial": 0, "RTN": 1, "VNB": 2}[d.frame], references.get(d.reference_body_id, -1),
-                (ct.c_double*3)(*d.vector), (ct.c_double*3)(*d.point_m), len(thrust), len(s.thrust_curve),
-                len(directions), len(d.keys)))
-            thrust.extend(ThrustKey(t, value) for t, value in s.thrust_curve)
-            directions.extend(DirectionKey(t, *vector) for t, vector in d.keys)
+        segments, thrust, directions = plan_buffers(plan, references)
         self.handle = ct.c_void_p()
-        NativeContext.check(self.lib.cde2_fc_plan_create((SegmentInput*len(segments))(*segments), len(segments),
-            (ThrustKey*len(thrust))(*thrust), len(thrust), (DirectionKey*len(directions))(*directions), len(directions),
+        NativeContext.check(self.lib.cde2_fc_plan_create(segments, len(segments), thrust, len(thrust), directions, len(directions),
             fuel, dry, ct.byref(self.handle)))
         self._finalizer = weakref.finalize(self, self.lib.cde2_fc_plan_free, self.handle)
         self._due_buffer = (ct.c_int32*len(segments))()

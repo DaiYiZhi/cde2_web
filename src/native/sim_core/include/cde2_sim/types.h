@@ -70,8 +70,8 @@ enum class SimError : int32_t {
 };
 
 enum class IntegratorKind : uint32_t {
-    Dopri54 = 0,   ///< Dormand-Prince 5(4) adaptive with 4th-order dense output (implemented in skeleton).
-    Dop853 = 1,    ///< Hairer-Norsett-Wanner 8(5,3) adaptive with 7th-order dense output (Phase 2).
+    Dopri54 = 0,   ///< Dormand-Prince 5(4), high-throughput propagation.
+    Dop853 = 1,    ///< Orbital propagation with a seventh-order continuous extension.
     Symplectic4 = 2, ///< Fast fixed-step Yoshida-4 for unguided debris/ballistic clouds (optional).
 };
 

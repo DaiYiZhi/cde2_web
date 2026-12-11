@@ -86,6 +86,8 @@ public:
     std::vector<double> dt_s;           ///< Per-entity adaptive step estimate (never globally collapsed!)
     std::vector<uint8_t> controller_kind;
     std::vector<uint32_t> controller_slot; ///< Index inside ControllerStore pool for that kind.
+    std::vector<uint32_t> pending_plan;    ///< Preallocated pool slot for a confirmed future revision.
+    std::vector<uint8_t> plan_at_start;   ///< Initial events due for a directly installed native plan.
 
     // --- Read-only start-of-tick snapshot for lock-free closed-loop guidance & swept queries ---
     std::vector<double> prev_x, prev_y, prev_z;

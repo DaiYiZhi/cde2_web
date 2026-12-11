@@ -17,8 +17,12 @@ from .bindings import (
     load_sim_core,
 )
 from .web_bridge import WebDisplayBridge
+from .maneuver_compiler import CompiledPlan, PlanPreview, compile_plan
 
 __all__ = [
+    "CompiledPlan",
+    "PlanPreview",
+    "compile_plan",
     "GravitySourceDesc",
     "MassiveBody",
     "MassiveState",

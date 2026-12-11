@@ -80,12 +80,30 @@ typedef struct {
     int32_t status;              /* per request; output valid only on CDE2_SIM_OK */
 } Cde2PredictionRequest;
 
+typedef struct { double t, value; } Cde2ThrustKey;
+typedef struct { double t, x, y, z; } Cde2DirectionKey;
+typedef struct {
+    double start, duration, isp, dv;
+    uint32_t kind, mode, frame; /* kind: 0 impulse, 1 burn. mode: vector, point, curve. frame: inertial, RTN, VNB */
+    int32_t reference;          /* gravity field body index */
+    double vector[3], point[3];
+    uint32_t thrust_offset, thrust_count, direction_offset, direction_count;
+} Cde2PlanSegment;
+typedef struct {
+    const Cde2PlanSegment* segments;
+    size_t segment_count;
+    const Cde2ThrustKey* thrust;
+    size_t thrust_count;
+    const Cde2DirectionKey* directions;
+    size_t direction_count;
+} Cde2ManeuverPlan;
+
 typedef struct {
     uint32_t struct_size;
     uint32_t worker_threads;      /* 0 = auto all hardware threads */
     uint32_t chunk_size;          /* default 64 */
     uint32_t initial_capacity;    /* default 16384 */
-    uint32_t integrator_kind;     /* 0 = DOPRI54, 1 = DOP853, 2 = Symplectic4 */
+    uint32_t integrator_kind;     /* 0 = DOPRI54, 1 = DOP853 for orbital controllers */
     double abs_tol;
     double rel_tol;
     double min_dt_s;
@@ -215,6 +233,11 @@ CDE2_SIM_API int32_t cde2_sim_query_proximity(Cde2SimWorld* world, double extra_
     Cde2ProximityHit* out, size_t capacity, size_t* out_count);
 /* Requests must own disjoint output buffers. A failed item does not cancel its siblings. */
 CDE2_SIM_API int32_t cde2_sim_predict_batch(Cde2SimWorld* world, Cde2PredictionRequest* requests, size_t count);
+/* Preview covers the plan end, using request's entity and caller-owned sample buffers.
+ * Confirming the returned single-use token schedules the immutable plan for effective_time_s. */
+CDE2_SIM_API int32_t cde2_sim_preview_plan(Cde2SimWorld* world, const Cde2ManeuverPlan* plan,
+    double effective_time_s, Cde2PredictionRequest* request, uint64_t* token);
+CDE2_SIM_API int32_t cde2_sim_commit_plan(Cde2SimWorld* world, uint64_t entity_id, uint64_t token);
 CDE2_SIM_API int32_t cde2_sim_despawn(Cde2SimWorld* world, uint64_t entity_id);
 
 CDE2_SIM_API int32_t cde2_sim_set_external_thrust(

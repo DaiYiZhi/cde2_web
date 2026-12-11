@@ -7,6 +7,7 @@
 #include <vector>
 
 #include "cde2_sim/world.h"
+#include "orbit_plan.h"
 
 struct Cde2SimWorld {
     cde2::sim::SimWorld impl;
@@ -41,6 +42,16 @@ DynamicMassiveGravityField::State massive_state(const Cde2MassiveState& state) {
     const auto vec = [](const double (&a)[3]) { return Vec3d{a[0], a[1], a[2]}; };
     return {vec(state.position_m), vec(state.velocity_m_s), vec(state.acceleration_m_s2)};
 }
+
+SimError prediction_request(const Cde2PredictionRequest& r, PredictionRequest& output) {
+    if (r.coast > 1 || (r.sample_count && (!r.sample_times_s || !r.out_states))) return SimError::InvalidArgument;
+    if (r.sample_count > r.state_capacity_doubles / 6 || (r.out_fuel_kg && r.sample_count > r.fuel_capacity))
+        return SimError::OutOfRange;
+    output = {.entity = EntityId::from_raw(r.entity_id), .use_override_controller = r.coast != 0,
+              .sample_times_s = r.sample_times_s, .sample_count = r.sample_count,
+              .out_states_xyz_vxyz = r.out_states, .out_fuel_kg = r.out_fuel_kg};
+    return SimError::Ok;
+}
 } // namespace
 
 extern "C" {
@@ -53,7 +64,7 @@ Cde2SimWorld* cde2_sim_create(const Cde2SimConfig* config) {
     try {
         cde2::sim::SimConfig cfg{};
         if (config) {
-            if (config->struct_size != sizeof(Cde2SimConfig)) return nullptr;
+            if (config->struct_size != sizeof(Cde2SimConfig) || config->integrator_kind > 1) return nullptr;
             cfg.worker_threads = config->worker_threads;
             if (config->chunk_size > 0) cfg.chunk_size = config->chunk_size;
             if (config->initial_capacity > 0) cfg.initial_capacity = config->initial_capacity;
@@ -66,6 +77,8 @@ Cde2SimWorld* cde2_sim_create(const Cde2SimConfig* config) {
                 cfg.max_substeps_per_tick = config->max_substeps_per_tick;
             }
         }
+        if (cfg.min_dt_s > cfg.max_dt_s || !std::isfinite(cfg.abs_tol + cfg.rel_tol + cfg.max_dt_s))
+            return nullptr;
         return new (std::nothrow) Cde2SimWorld(cfg);
     } catch (...) {
         return nullptr;
@@ -228,15 +241,10 @@ int32_t cde2_sim_predict_batch(Cde2SimWorld* world, Cde2PredictionRequest* reque
         indices.reserve(count);
         for (size_t i = 0; i < count; ++i) {
             auto& r = requests[i];
-            if (r.coast > 1 || (r.sample_count && (!r.sample_times_s || !r.out_states))) {
-                r.status = CDE2_SIM_INVALID_ARGUMENT;
-            } else if (r.sample_count > r.state_capacity_doubles / 6 ||
-                       (r.out_fuel_kg && r.sample_count > r.fuel_capacity)) {
-                r.status = CDE2_SIM_OUT_OF_RANGE;
-            } else {
-                work.push_back({.entity = EntityId::from_raw(r.entity_id), .use_override_controller = r.coast != 0,
-                                .sample_times_s = r.sample_times_s, .sample_count = r.sample_count,
-                                .out_states_xyz_vxyz = r.out_states, .out_fuel_kg = r.out_fuel_kg});
+            PredictionRequest request;
+            r.status = static_cast<int32_t>(prediction_request(r, request));
+            if (!r.status) {
+                work.push_back(request);
                 indices.push_back(i);
             }
         }
@@ -244,6 +252,24 @@ int32_t cde2_sim_predict_batch(Cde2SimWorld* world, Cde2PredictionRequest* reque
         for (size_t i = 0; i < work.size(); ++i) requests[indices[i]].status = static_cast<int32_t>(work[i].status);
         return SimError::Ok;
     });
+}
+
+int32_t cde2_sim_preview_plan(Cde2SimWorld* world, const Cde2ManeuverPlan* plan, double effective,
+                              Cde2PredictionRequest* request, uint64_t* token) {
+    if (!world || !plan || !request || !token || request->coast) return CDE2_SIM_INVALID_ARGUMENT;
+    *token = 0;
+    request->status = checked([&] {
+        PredictionRequest r;
+        auto err = prediction_request(*request, r);
+        if (err != SimError::Ok) return err;
+        return world->impl.preview_plan(r, OrbitPlan::compile(*plan, effective), *token);
+    });
+    return request->status;
+}
+
+int32_t cde2_sim_commit_plan(Cde2SimWorld* world, uint64_t id, uint64_t token) {
+    if (!world) return CDE2_SIM_INVALID_ARGUMENT;
+    return checked([&] { return world->impl.commit_plan(EntityId::from_raw(id), token); });
 }
 
 int32_t cde2_sim_despawn(Cde2SimWorld* world, uint64_t entity_id) {

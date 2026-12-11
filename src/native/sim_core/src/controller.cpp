@@ -5,6 +5,7 @@
 #include <stdexcept>
 
 #include "cde2_sim/entity_table.h"
+#include "orbit_plan.h"
 
 namespace cde2::sim {
 
@@ -55,11 +56,9 @@ void ControllerStore::clear() {
     external_.clear();
     guidance_.clear();
     plans_.clear();
-    plan_segments_.clear();
     free_external_.clear();
     free_guidance_.clear();
     free_plans_.clear();
-    dead_segments_ = 0;
 }
 
 uint32_t ControllerStore::set_external_thrust(const ExternalThrustParams& params) {
@@ -82,31 +81,19 @@ uint32_t ControllerStore::set_closed_loop(const ClosedLoopGuidanceParams& params
     return acquire(guidance_, free_guidance_, clean);
 }
 
-uint32_t ControllerStore::set_open_loop_plan(
-    double epoch_s, const OpenLoopSegment* segments, uint32_t count) {
+uint32_t ControllerStore::set_open_loop_plan(double epoch, const OpenLoopSegment* segments, uint32_t count) {
     if (count && !segments) throw std::invalid_argument("Missing plan segments");
-    const size_t live = plan_segments_.size() - dead_segments_;
-    if (count > UINT32_MAX - live) throw std::length_error("Plan segment pool exhausted");
-    if (dead_segments_ && (count > plan_segments_.capacity() - plan_segments_.size() ||
-                           count > UINT32_MAX - plan_segments_.size())) {
-        std::vector<OpenLoopSegment> packed;
-        packed.reserve(std::max(plan_segments_.capacity(), live + count));
-        for (auto& plan : plans_) {
-            if (plan.segment_count == 0) continue;
-            const auto first = plan_segments_.begin() + plan.segment_offset;
-            plan.segment_offset = static_cast<uint32_t>(packed.size());
-            packed.insert(packed.end(), first, first + plan.segment_count);
-        }
-        plan_segments_.swap(packed);
-        dead_segments_ = 0;
-    }
-    const size_t needed = plan_segments_.size() + count;
-    if (needed > plan_segments_.capacity())
-        plan_segments_.reserve(std::max(needed, 2 * plan_segments_.size()));
-    const auto slot = acquire(plans_, free_plans_, OpenLoopPlanInstance{
-        epoch_s, static_cast<uint32_t>(plan_segments_.size()), count, 0});
-    if (count) plan_segments_.insert(plan_segments_.end(), segments, segments + count);
-    return slot;
+    return install_plan(OrbitPlan::compile({segments, count}, epoch));
+}
+
+uint32_t ControllerStore::install_plan(std::shared_ptr<const OrbitPlan> plan) {
+    return acquire(plans_, free_plans_, plan);
+}
+
+std::array<size_t, 4> ControllerStore::capacities() const noexcept {
+    size_t segments = 0;
+    for (const auto& plan : plans_) if (plan) segments += plan->segments.capacity();
+    return {external_.capacity(), guidance_.capacity(), plans_.capacity(), segments};
 }
 
 void ControllerStore::release(ControllerKind kind, uint32_t slot) noexcept {
@@ -119,13 +106,8 @@ void ControllerStore::release(ControllerKind kind, uint32_t slot) noexcept {
         break;
     case ControllerKind::OpenLoopPlan:
         if (slot >= plans_.size()) break;
-        dead_segments_ += plans_[slot].segment_count;
-        plans_[slot] = {};
+        plans_[slot].reset();
         free_plans_.push_back(slot);
-        if (dead_segments_ == plan_segments_.size()) {
-            plan_segments_.clear();
-            dead_segments_ = 0;
-        }
         break;
     case ControllerKind::Coast: break;
     }
@@ -142,7 +124,9 @@ ThrustEval ControllerStore::evaluate(
     double max_thrust_n,
     double isp_s,
     const GravityField* gravity,
-    const TargetSnapshotView& targets) const noexcept {
+    const TargetSnapshotView& targets,
+    const GravitySourcesSoA* gravity_sources,
+    const Vec3d* self_gravity_m_s2) const noexcept {
     ThrustEval out{};
     const auto kind = static_cast<ControllerKind>(kind_raw);
     if (kind == ControllerKind::Coast || fuel_mass_kg <= 0.0 || max_thrust_n <= 0.0 || isp_s <= 0.0) {
@@ -180,78 +164,86 @@ ThrustEval ControllerStore::evaluate(
 
         const Vec3d r_hat = r * (1.0 / dist);
         const Vec3d v_rel = t_vel - vel_m_s;
+        const double max_a = (max_thrust_n * g.max_throttle) / total_mass;
+
+        auto sample_grav_pair = [&](Vec3d& g_self, Vec3d& g_target) noexcept -> bool {
+            GravitySourcesSoA local_src{};
+            const GravitySourcesSoA* src = gravity_sources;
+            if (!src) {
+                if (!gravity || !gravity->sample_sources(t, local_src)) return false;
+                src = &local_src;
+            }
+            auto eval_pt = [&](const Vec3d& p) noexcept -> Vec3d {
+                double gx = 0.0, gy = 0.0, gz = 0.0;
+                compute_gravity_soa(*src, &p.x, &p.y, &p.z, &gx, &gy, &gz, 1);
+                return {gx, gy, gz};
+            };
+            g_self = self_gravity_m_s2 ? *self_gravity_m_s2 : eval_pt(pos_m);
+            g_target = eval_pt(t_pos);
+            return g_self.is_finite() && g_target.is_finite();
+        };
 
         Vec3d cmd_dir = r_hat;
+        double applied_a = max_a;
         if (g.law == GuidanceLaw::ProportionalNav || g.law == GuidanceLaw::AugmentedProNav) {
             // 3D True Proportional Navigation: a_lat = N * V_c * (omega_los x r_hat)
             // Combined with axial closing bias so orbital interceptors accelerate toward target.
             const double closing_speed = -v_rel.dot(r_hat);
             const Vec3d omega_los = r.cross(v_rel) * (1.0 / dist_sq);
             const Vec3d a_pn = omega_los.cross(r_hat) * (g.nav_gain * std::max(closing_speed, 100.0));
-            const double max_a = (max_thrust_n * g.max_throttle) / total_mass;
             Vec3d desired = a_pn + r_hat * (0.35 * max_a);
             if (g.law == GuidanceLaw::AugmentedProNav) {
                 desired = desired + t_acc * (0.5 * g.nav_gain);
             }
             const double dn = desired.norm();
             if (dn > 1e-12) cmd_dir = desired * (1.0 / dn);
+        } else if (g.law == GuidanceLaw::ZeroEffortMiss) {
+            // Optimal orbital ZEM guidance: ZEM = r + v_rel * t_go + 0.5 * a_rel * t_go^2,
+            // where a_rel includes differential N-body gravity (g_target - g_self) and target thrust.
+            // Use ballistic t_go = d / V_c once closing briskly (zero radial bias => exact lateral nulling),
+            // and fall back to brachistochrone t_go when starting slow or receding.
+            Vec3d g_self{}, g_target{};
+            Vec3d a_rel = t_acc;
+            if (sample_grav_pair(g_self, g_target)) {
+                a_rel = (t_acc.norm_sq() > 0.0) ? (t_acc - g_self) : (g_target - g_self);
+            }
+            const double closing = -v_rel.dot(r_hat);
+            const double safe_a = std::max(max_a, 1e-6);
+            const double v_switch = std::sqrt(0.25 * safe_a * dist);
+            const double t_go = (closing >= v_switch)
+                ? std::max(0.1, dist / closing)
+                : std::max(0.1, (-closing + std::sqrt(std::max(0.0, closing * closing + safe_a * dist))) / (0.5 * safe_a));
+            const Vec3d zem = r + v_rel * t_go + a_rel * (0.5 * t_go * t_go);
+            const Vec3d a_cmd = zem * (g.nav_gain / (t_go * t_go));
+            const double a_mag = a_cmd.norm();
+            if (a_mag <= 1e-12 || !std::isfinite(a_mag)) return out;
+            cmd_dir = a_cmd * (1.0 / a_mag);
+            applied_a = std::min(a_mag, max_a);
         } else if (g.law == GuidanceLaw::BrakeToTarget) {
+            // Relative-velocity nulling with orbital gravity-gradient compensation (g_target - g_self).
+            Vec3d g_self{}, g_target{}, g_diff{};
+            if (sample_grav_pair(g_self, g_target)) {
+                g_diff = g_target - g_self;
+            }
             const double vn = v_rel.norm();
-            if (vn > 1e-6) cmd_dir = v_rel * (1.0 / vn);
+            const double tau = std::max(vn / std::max(max_a, 1e-6), 1.0);
+            const Vec3d a_cmd = v_rel * (1.0 / tau) + g_diff;
+            const double a_mag = a_cmd.norm();
+            if (a_mag <= 1e-12 || !std::isfinite(a_mag)) return out;
+            cmd_dir = a_cmd * (1.0 / a_mag);
+            applied_a = std::min(a_mag, max_a);
         }
 
-        const double thrust = max_thrust_n * g.max_throttle;
-        out.accel_m_s2 = cmd_dir * (thrust / total_mass);
+        const double thrust = applied_a * total_mass;
+        out.accel_m_s2 = cmd_dir * applied_a;
         out.mass_flow_kg_s = thrust / (isp_s * kStandardGravity);
-        out.active = true;
+        out.active = thrust > 0.0;
         return out;
     }
 
     if (kind == ControllerKind::OpenLoopPlan) {
-        if (slot >= plans_.size()) return out;
-        const auto& plan = plans_[slot];
-        const double rel_t = t - plan.epoch_s;
-        if (rel_t < 0.0) return out;
-        for (uint32_t i = 0; i < plan.segment_count; ++i) {
-            const auto& seg = plan_segments_[plan.segment_offset + i];
-            if (seg.is_impulse) continue;
-            if (rel_t >= seg.start_s && rel_t < seg.start_s + seg.duration_s) {
-                Vec3d dir = seg.direction;
-                if (seg.frame_mode != 0 && gravity) {
-                    Vec3d ref_p{}, ref_v{};
-                    if (gravity->sample_body(t, seg.reference_body, ref_p, ref_v)) {
-                        const Vec3d dr = pos_m - ref_p;
-                        const Vec3d dv = vel_m_s - ref_v;
-                        const double rn = dr.norm();
-                        const Vec3d h = dr.cross(dv);
-                        const double hn = h.norm();
-                        if (rn > 1e-12 && hn > 1e-12) {
-                            const Vec3d r_hat = dr * (1.0 / rn);
-                            const Vec3d n_hat = h * (1.0 / hn);
-                            if (seg.frame_mode == 1) { // RTN
-                                const Vec3d t_hat = n_hat.cross(r_hat);
-                                dir = r_hat * seg.direction.x + t_hat * seg.direction.y + n_hat * seg.direction.z;
-                            } else { // VNB
-                                const double vn = dv.norm();
-                                if (vn > 1e-12) {
-                                    const Vec3d v_hat = dv * (1.0 / vn);
-                                    const Vec3d b_hat = v_hat.cross(n_hat);
-                                    dir = v_hat * seg.direction.x + n_hat * seg.direction.y + b_hat * seg.direction.z;
-                                }
-                            }
-                        }
-                    }
-                }
-                const double dn = dir.norm();
-                if (dn <= 1e-14) return out;
-                const double thrust = std::min(seg.thrust_n, max_thrust_n > 0.0 ? max_thrust_n : seg.thrust_n);
-                const double seg_isp = seg.isp_s > 0.0 ? seg.isp_s : isp_s;
-                out.accel_m_s2 = dir * (thrust / (dn * total_mass));
-                out.mass_flow_kg_s = thrust / (seg_isp * kStandardGravity);
-                out.active = true;
-                return out;
-            }
-        }
+        const auto* plan = plan_at(slot);
+        if (plan) return plan->evaluate(t, pos_m, vel_m_s, dry_mass_kg, fuel_mass_kg, max_thrust_n, gravity);
     }
 
     return out;
@@ -263,17 +255,8 @@ double ControllerStore::next_event_time(
     if (kind == ControllerKind::ExternalThrust && slot < external_.size()) {
         const double end_t = external_[slot].end_time_s;
         if (end_t > t_now && end_t < t_limit) return end_t;
-    } else if (kind == ControllerKind::OpenLoopPlan && slot < plans_.size()) {
-        const auto& plan = plans_[slot];
-        double best = t_limit;
-        for (uint32_t i = 0; i < plan.segment_count; ++i) {
-            const auto& seg = plan_segments_[plan.segment_offset + i];
-            const double t0 = plan.epoch_s + seg.start_s;
-            const double t1 = t0 + seg.duration_s;
-            if (t0 > t_now && t0 < best) best = t0;
-            if (t1 > t_now && t1 < best) best = t1;
-        }
-        return best;
+    } else if (kind == ControllerKind::OpenLoopPlan) {
+        if (const auto* plan = plan_at(slot)) return plan->next(t_now, plan->epoch, t_limit);
     }
     return t_limit;
 }
