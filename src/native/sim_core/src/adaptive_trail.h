@@ -26,15 +26,18 @@ bool valid_trail_request(const Cde2AdaptivePredictionRequest& r, double start);
 
 class AdaptiveTrail {
 public:
+    using DenseOutput = std::function<SimError(TrailStep&)>;
     AdaptiveTrail(Cde2AdaptivePredictionRequest&, const GravityField&, TrailNode start);
-    void step(const TrailStep&);
+    void step(const TrailStep&, const DenseOutput& dense = {});
     void boundary(TrailNode right);
     void finish(bool truncated = false);
     bool done() const { return stopped_; }
+    bool ended_at(double t) const { return !r_.truncated && last_.t == t; }
 
 private:
     int primary(const TrailNode&) const;
-    void sweep(TrailNode a, TrailNode b, int source, unsigned depth = 0);
+    void sweep(TrailNode a, TrailNode b, int source, const DenseOutput&, unsigned depth = 0);
+    void refine(const DenseOutput&);
     void accept(TrailNode a, TrailNode b, int source, double angle);
     void emit(TrailNode node, double swept, bool right = false);
     TrailNode sample(double t) const;
@@ -43,7 +46,7 @@ private:
     const GravityField& field_;
     std::deque<TrailStep> steps_;
     TrailNode anchor_, last_;
-    double min_end_, end_, goal_, angle_, tol_, swept_ = 0, anchor_angle_ = 0;
+    double min_end_, goal_, angle_, tol_, swept_ = 0, anchor_angle_ = 0;
     bool stopped_ = false;
 };
 

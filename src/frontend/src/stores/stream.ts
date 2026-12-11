@@ -245,6 +245,10 @@ export const useStreamStore = defineStore("stream", () => {
     postWorker({ type: "set_render_origin", origin });
   }
 
+  function setTessellationScale(unitsPerPx: number): void {
+    postWorker({ type: "set_tessellation_scale", unitsPerPx });
+  }
+
   function setManeuverPreview(packet: UnknownRecord | null): void {
     postWorker({ type: "set_maneuver_preview", packet });
   }
@@ -318,6 +322,7 @@ export const useStreamStore = defineStore("stream", () => {
     sendCommand,
     configure,
     setRenderOrigin,
+    setTessellationScale,
     setSeekPreview,
     setManeuverPreview,
     clearHistory,

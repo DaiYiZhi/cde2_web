@@ -67,17 +67,20 @@ def test_adaptive_future_frame_selection_and_independent_times():
                 assert result["ok"], result
                 frame = session.future_frame()
                 magic, size, offset = struct.unpack_from("<8sII", frame)
-                assert magic == b"CDE2FT1\0" and offset % 8 == 0
+                uniform = settings.get("future_mode") == "uniform"
+                assert magic == (b"CDE2FT1\0" if uniform else b"CDE2FT2\0") and offset % 8 == 0
                 header = json.loads(frame[16:16+size])
-                data = np.frombuffer(frame, dtype="<f8", offset=offset).reshape(-1, 4)
+                data = np.frombuffer(frame, dtype="<f8", offset=offset).reshape(-1, 4 if uniform else 7)
                 return header, {t["id"]: data[t["offset"]:t["offset"]+t["count"]] for t in header["trails"]}
             header, tracks = decode(future_turns=1)
-            assert header["sampling_kind"] == "sim-core-adaptive-v1" and set(tracks) == {"Earth", *ids}
+            assert header["sampling_kind"] == "sim-core-adaptive-hermite-v2" and set(tracks) == {"Earth", *ids}
             a, b = (tracks[bid] for bid in ids)
             assert len(a) != len(b) and 5000 < a[-1, 0] < 5500 < b[-1, 0] < 86400
             assert np.ptp(np.diff(b[:, 0])) > 1
             assert tracks["Earth"][-1, 0] == b[-1, 0] and tracks["Earth"][-1, 2] == pytest.approx(4*b[-1, 0])
             assert a[0, 1] == 6600
+            assert a[0, 5] == pytest.approx(4 + (mu/6.6e6)**.5 * .001)
+            np.testing.assert_equal(tracks["Earth"][:, 5], 4)
             _, fixed = decode(future_mode="adaptive_horizon")
             assert fixed["Earth"][-1, 0] == max(fixed[bid][-1, 0] for bid in ids)
             assert all(len(fixed[bid]) == 512 or fixed[bid][-1, 0] == 86400 for bid in ids)
@@ -85,6 +88,17 @@ def test_adaptive_future_frame_selection_and_independent_times():
             assert all(row[-1, 0] == 6500 for row in short.values())
             _, uniform = decode(future_mode="uniform")
             assert all(np.array_equal(row[:, 0], np.linspace(0, 86400, 512)) for row in uniform.values())
+            fleet = ids + [body_id(world.spawn(SpawnDesc((7e6+i, 0, 0), (0, 8500, 0)))) for i in range(30)]
+            session.snapshot()
+            assert session.handle(request("future_settings", future_horizon=10, future_samples=128,
+                future_priority_body_ids=["Earth", *fleet], reference_body_id="Earth"))["ok"]
+            frame = session.future_frame()
+            size = struct.unpack_from("<I",frame,8)[0]
+            assert {trail["id"] for trail in json.loads(frame[16:16+size])["trails"]} == {"Earth", *fleet}
+            assert session.handle(request("future_settings",future_horizon=0))["ok"]
+            cleared = session.future_frame()
+            size = struct.unpack_from("<I",cleared,8)[0]
+            assert json.loads(cleared[16:16+size])["trails"] == [] and session.future_frame() is None
         finally:
             session.close()
 
@@ -248,14 +262,32 @@ def test_slow_consumer_reconnect_and_concurrent_commands():
         assert not Path(f"/proc/{process.pid}/task/{process.pid}/children").read_text().strip()
 
 
-def test_production_browser_10000_by_512():
+def test_production_browser_10000_by_512(tmp_path):
     tcp, web, control = port(), port(), port()
     env = dict(os.environ)
     env.setdefault("CDE2_STATIC_ROOT", str(Path(env["CDE2_SIM_CORE"]).parents[1] / "frontend"))
+    # Exercise the production Worker with the actual native curve at a known
+    # scale. One unzoomed semi-major axis spans 32 CSS pixels in the test camera.
+    ecc, rp, mu = .92, 6.8e6, 3.986004418e14
+    fixture = tmp_path / "eccentric.ft2"
+    with SimCoreWorld(SimConfig(worker_threads=1)) as world:
+        earth = GravitySourceDesc((0, 0, 0), mu)
+        world.set_analytic_gravity([earth])
+        ship = world.spawn(SpawnDesc((rp, 0, 0), (0, (mu*(1+ecc)/rp)**.5, 0)))
+        session = SimCoreSession(WebDisplayBridge(world, gravity_sources=[("earth", earth)],
+                                 position_scale=(1-ecc)/rp), RuntimeTimingState())
+        try:
+            session.snapshot()
+            settings = session.handle(request("future_settings", future_horizon=300000, future_turns=1,
+                future_priority_body_ids=[body_id(ship)], reference_body_id="earth"))
+            assert settings["ok"]
+            fixture.write_bytes(session.future_frame())
+        finally:
+            session.close()
     with child("cde2.dashboard", "--listen", f"127.0.0.1:{tcp}", "--port", web,
                "--control-target", f"127.0.0.1:{control}", env=env), child(
             "cde2.streams.sim_core_streamer", "--port", tcp, "--control-port", control):
-        subprocess.run(["node", str(Path(__file__).with_name("browser.mjs")), f"http://127.0.0.1:{web}"],
+        subprocess.run(["node", str(Path(__file__).with_name("browser.mjs")), f"http://127.0.0.1:{web}", str(fixture)],
                        check=True, timeout=90)
 
 

@@ -23,6 +23,7 @@
       :maneuver-port="interaction.port"
       @maneuver-error="interaction.localError = $event"
       @camera-change="workspace.setCameraState"
+      @tessellation-scale="workspace.tessellationUnitsPerPx = $event"
     />
     <div class="scene-viewport" data-testid="scene-viewport" :style="viewportStyle">
       <nav v-liquid-glass="{ chrome: true, elastic: 1, interactive: true }" class="scene-dock glass-chrome" data-scene-occluder aria-label="Orbit view controls">

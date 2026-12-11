@@ -219,6 +219,7 @@ export type WorkerRequest =
   | { type: "viewer_frame_ack"; sequence: number }
   | { type: "set_maneuver_preview"; packet: UnknownRecord | null }
   | { type: "set_render_origin"; origin: [number, number, number] }
+  | { type: "set_tessellation_scale"; unitsPerPx: number }
   | { type: "configure"; config: WorkerConfig }
   | { type: "ingest"; text: string }
   | { type: "ingest_binary"; buffer: ArrayBuffer }

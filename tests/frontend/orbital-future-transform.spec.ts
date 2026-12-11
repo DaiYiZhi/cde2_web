@@ -81,10 +81,11 @@ async function openWorker(page: Page, patches = false) {
         return;
       }
       const packet = message.packet;
+      const width = message.hermite ? 7 : 4;
       const values: number[] = [];
       const trails = packet.trails.map((trail: any) => {
         const { points, ...metadata } = trail;
-        const offset = values.length / 4;
+        const offset = values.length / width;
         for (const point of points) values.push(...point);
         return { ...metadata, offset, count: points.length };
       });
@@ -92,7 +93,7 @@ async function openWorker(page: Page, patches = false) {
       const offset = Math.ceil((16 + header.length) / 8) * 8;
       const buffer = new ArrayBuffer(offset + values.length * 8);
       const bytes = new Uint8Array(buffer);
-      bytes.set(new TextEncoder().encode("CDE2FT1\0"));
+      bytes.set(new TextEncoder().encode(message.hermite ? "CDE2FT2\0" : "CDE2FT1\0"));
       const view = new DataView(buffer);
       view.setUint32(8, header.length, true);
       view.setUint32(12, offset, true);
@@ -164,6 +165,90 @@ const defaultConfig = {
   tableIntervalMs: 60_000,
   defaultTrajectory: { futureHorizon: 10, futureSamples: 64 },
 };
+
+test("FT2 reference interpolation and impulse tangents survive independent grids", async ({page}) => {
+  await openWorker(page);
+  const bodies = [{idx:0,id:"earth"}, {idx:1,id:"ship"}];
+  const linear = (t: number, p: number, v: number) => [t,p,0,0,v,0,0];
+  const packet = (tracks: number[][][]) => ({type:"test_binary_future",hermite:true,packet:{t0:0,
+    sampling_kind:"sim-core-adaptive-hermite-v2",trails:tracks.map((points,i) => ({...bodies[i],points}))}});
+  const track = [linear(0,10,1),linear(1,11,1),linear(1,11,-2),linear(2,9,-2)];
+  const start = await sample(page,[ingest({type:"init",bodies}),configure({...defaultConfig,referenceBodyIdx:0}),
+    packet([[linear(0,8,0),linear(2,8,0)],track])]);
+  expect(xs(start,1)).toEqual([2,3,1]);
+  expect(start.frame.futureSegments.filter(s=>s.idx===1)).toHaveLength(1);
+  const jump = track.map(row=>[...row]);
+  jump[2]![1] = 21; jump[3]![1] = 19;
+  const split = await sample(page,[packet([[linear(0,8,0),linear(2,8,0)],jump])]);
+  expect(xs(split,1)).toEqual([2,3]);
+  expect(xs(split,1,1)).toEqual([13,11]);
+  const crossing = await sample(page,[packet([track,[linear(0,20,0),linear(2,20,0)]])]);
+  expect(xs(crossing,1)).toEqual([10,9,11]);
+
+  const h = 2*Math.PI/32;
+  const circle = Array.from({length:33},(_,i)=>[i*h,Math.cos(i*h),Math.sin(i*h),0,-Math.sin(i*h),Math.cos(i*h),0]);
+  await sample(page,[packet([circle,[linear(0,0,0),linear(2*Math.PI,0,0)]])]);
+  let maxError = 0;
+  for (let i=0;i<32;i++) {
+    const t = (i+.5)*h;
+    const frame = (await sample(page,[{type:"set_seek_preview",targetTime:t}])).frame;
+    const j = frame.previewBodyIdx.indexOf(1)*3;
+    expect(j).toBeGreaterThanOrEqual(0);
+    maxError = Math.max(maxError,Math.hypot(frame.previewBodyPositions[j]!+Math.cos(t),
+      frame.previewBodyPositions[j+2]!-Math.sin(t)));
+  }
+  const linearError = 1-Math.cos(h/2);
+  console.log("FT2 reference midpoint", {linearError,maxError,improvement:linearError/maxError});
+  expect(maxError*1000).toBeLessThan(linearError);
+});
+
+test("FT2 screen-space flattening resolves S curves and zoomed eccentric periapsis", async ({page}) => {
+  await openWorker(page);
+  const body = {idx:0,id:"ship"};
+  const packet = (points: number[][]) => ({type:"test_binary_future",hermite:true,packet:{
+    t0:0,sampling_kind:"sim-core-adaptive-hermite-v2",trails:[{...body,points}]}});
+  const tolerance = (zoom: number) => 2**Math.floor(Math.log2(1/(32*zoom)));
+  const zoomCamera = (zoom: number) => ({type:"set_tessellation_scale",unitsPerPx:tolerance(zoom)});
+  const s = await sample(page,[ingest({type:"init",bodies:[body]}),configure(defaultConfig),zoomCamera(1),
+    packet([[0,0,0,0,1,6,0],[1,1,0,0,1,6,0]])]);
+  expect(line(s,0).length).toBeGreaterThan(9);
+  expect(Math.max(...line(s,0))).toBeGreaterThan(.5);
+  expect(Math.min(...line(s,0))).toBeLessThan(-.5);
+
+  // Nonuniform physical times and exact Kepler velocities on a whole ellipse.
+  const ecc = .92, minor = Math.sqrt(1-ecc*ecc);
+  const oracle = (E: number) => [Math.cos(E)-ecc,minor*Math.sin(E)];
+  const points = Array.from({length:65},(_,i) => {
+    const E = i*2*Math.PI/64, [x,y] = oracle(E), dt = 1-ecc*Math.cos(E);
+    return [E-ecc*Math.sin(E),x!,y!,0,-Math.sin(E)/dt,minor*Math.cos(E)/dt,0];
+  });
+  const raw = packet(points);
+  const counts: number[] = [];
+  for (const zoom of [1,1000]) {
+    const data = await sample(page,[zoomCamera(zoom),raw]);
+    const p = line(data,0);
+    let errorPx = 0, near = 0;
+    for (let j=0;j<p.length;j+=3) if (p[j]! > .065) near++;
+    // Direct distance from independent analytical positions to the rendered
+    // polyline, including both sides of periapsis and the remote apoapsis.
+    for (let i=0;i<8192;i++) {
+      const E = (i+.5)*2*Math.PI/8192, [x,y] = oracle(E);
+      let best = Infinity;
+      for (let j=3;j<p.length;j+=3) {
+        const ax=p[j-3]!, ay=-p[j-1]!, dx=p[j]!-ax, dy=-p[j+2]!-ay;
+        const u=Math.max(0,Math.min(1,((x!-ax)*dx+(y!-ay)*dy)/(dx*dx+dy*dy || 1)));
+        best=Math.min(best,(x!-ax-u*dx)**2+(y!-ay-u*dy)**2);
+      }
+      errorPx=Math.max(errorPx,Math.sqrt(best)*32*zoom);
+    }
+    console.log("FT2 ellipse", {zoom,vertices:p.length/3,near,errorPx});
+    counts.push(near);
+    if (zoom===1) expect(p.length/3).toBeLessThan(200);
+    expect(p.length/3).toBeLessThanOrEqual(4096);
+    expect(errorPx).toBeLessThan(.75);
+  }
+  expect(counts[1]!).toBeGreaterThan(counts[0]!);
+});
 
 test.afterEach(async ({ page }) => {
   await page.evaluate(() => (window as any).__futureTransformProbe?.close());

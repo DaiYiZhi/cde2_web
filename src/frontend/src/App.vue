@@ -350,11 +350,15 @@ watch(() => stream.eventSerial, () => {
   runtime.handleEvent(packet);
 });
 watch(() => stream.connectionEpoch, () => workspace.sendFutureSettings());
+watch(() => workspace.trajectorySelection, () => {
+  if (stream.tableFrame.streamInfo.sim_core_protocol) workspace.sendFutureSettings();
+});
 watch(
   () => workspace.workerConfig(null),
   (config) => stream.configure(config),
   { deep: true, immediate: true },
 );
+watch(() => workspace.tessellationUnitsPerPx, value => stream.setTessellationScale(value), { immediate: true });
 watch(
   [() => workspace.cameraState?.target[0] ?? 0, () => workspace.cameraState?.target[1] ?? 0,
    () => workspace.cameraState?.target[2] ?? 0],

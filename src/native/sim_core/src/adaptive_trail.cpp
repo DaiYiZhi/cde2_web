@@ -30,7 +30,9 @@ double interval_error(const OrbitState& a, const OrbitState& m, const OrbitState
                       double h, bool polar, bool hermite, double angle, double tol) {
     Vec3d deviation = (m.p - a.p) - (b.p - a.p) * .5;
     if (hermite) deviation = deviation - (a.v - b.v) * (h / 8);
-    const double scale = std::max({1., a.p.norm(), m.p.norm(), b.p.norm()});
+    // For a cubic bound the local error at periapsis, including segments
+    // whose outer endpoint is already appreciably farther from the primary.
+    const double scale = hermite ? std::max(1., m.p.norm()) : std::max({1., a.p.norm(), m.p.norm(), b.p.norm()});
     return std::max({turn(a.v, b.v) / angle, polar ? turn(a.p, b.p) / angle : 0.,
                      deviation.norm() / (tol * scale)});
 }
@@ -80,7 +82,7 @@ OrbitState TrailStep::at(double t) const {
 
 AdaptiveTrail::AdaptiveTrail(Cde2AdaptivePredictionRequest& r, const GravityField& field, TrailNode start)
     : r_(r), field_(field), anchor_(start), last_(start), min_end_(start.t + r.min_horizon_s),
-      end_(start.t + r.max_horizon_s), goal_(2*std::numbers::pi*r.max_turns),
+      goal_(2*std::numbers::pi*r.max_turns),
       angle_(angle_limit(r)), tol_(error_limit(r)) {
     emit(start, 0);
 }
@@ -152,12 +154,21 @@ void AdaptiveTrail::accept(TrailNode a, TrailNode b, int source, double delta) {
     if (b.t >= min_end_ && goal_ > 0 && swept_ >= goal_) finish();
 }
 
-void AdaptiveTrail::sweep(TrailNode a, TrailNode b, int source, unsigned depth) {
+void AdaptiveTrail::refine(const DenseOutput& dense) {
+    auto& current = steps_.back();
+    if (!current.dop853 && dense) {
+        const auto err = dense(current);
+        if (err != SimError::Ok) throw err;
+    }
+}
+
+void AdaptiveTrail::sweep(TrailNode a, TrailNode b, int source, const DenseOutput& dense, unsigned depth) {
     if (stopped_ || a.t == b.t) return;
     if (a.t < min_end_ && min_end_ < b.t) {
+        refine(dense);
         auto middle = sample(min_end_);
-        sweep(a, middle, source, depth);
-        sweep(middle, b, source, depth);
+        sweep(a, middle, source, dense, depth);
+        sweep(middle, b, source, dense, depth);
         return;
     }
     const auto ra = relative(field_, a, source), rb = relative(field_, b, source);
@@ -165,12 +176,15 @@ void AdaptiveTrail::sweep(TrailNode a, TrailNode b, int source, unsigned depth) 
     const auto rm = relative(field_, m, source);
     if (depth < 8 && b.t-a.t > 1e-9*std::max(1., std::abs(a.t)) &&
         interval_error(ra, rm, rb, b.t-a.t, source >= 0, r_.sampling_mode, angle_, tol_) > 1) {
-        sweep(a, m, source, depth+1);
-        sweep(m, b, source, depth+1);
+        refine(dense);
+        m = sample(m.t);
+        sweep(a, m, source, dense, depth+1);
+        sweep(m, b, source, dense, depth+1);
         return;
     }
     double delta = source < 0 ? 0 : turn(ra.p, rb.p);
     if (a.t >= min_end_ && goal_ > swept_ && swept_ + delta >= goal_) {
+        refine(dense);
         double lo = a.t, hi = b.t;
         for (double t = std::midpoint(lo,hi); lo < t && t < hi; t = std::midpoint(lo,hi)) {
             if (swept_ + turn(ra.p, relative(field_, sample(t), source).p) < goal_) lo = t;
@@ -182,28 +196,31 @@ void AdaptiveTrail::sweep(TrailNode a, TrailNode b, int source, unsigned depth) 
     accept(a, b, source, delta);
 }
 
-void AdaptiveTrail::step(const TrailStep& step) {
+void AdaptiveTrail::step(const TrailStep& step, const DenseOutput& dense) {
     steps_.push_back(step);
-    const auto mid = sample(std::midpoint(step.a.t, step.b.t));
     int source = primary(step.a);
     TrailNode a = step.a;
     // Check both halves so an encounter may enter and leave a sphere of
     // influence in one RK step. Localize each change with the accepted orbit.
-    for (const auto& probe : {mid, step.b}) {
-        const int next = primary(probe);
+    for (const double probe : {std::midpoint(step.a.t, step.b.t), step.b.t}) {
+        int next = primary(sample(probe));
         if (next == source) continue;
-        double lo = a.t, hi = probe.t;
-        for (double t = std::midpoint(lo,hi); lo < t && t < hi; t = std::midpoint(lo,hi)) {
-            if (primary(sample(t)) == source) lo = t; else hi = t;
+        refine(dense);
+        next = primary(sample(probe));
+        while (source != next) {
+            double lo = a.t, hi = probe;
+            for (double t = std::midpoint(lo,hi); lo < t && t < hi; t = std::midpoint(lo,hi)) {
+                if (primary(sample(t)) == source) lo = t; else hi = t;
+            }
+            auto cut = sample(hi);
+            sweep(a, cut, source, dense);
+            if (stopped_) return;
+            boundary(cut);
+            a = cut;
+            source = primary(cut);
         }
-        auto cut = sample(hi);
-        sweep(a, cut, source);
-        if (stopped_) return;
-        boundary(cut);
-        a = cut;
-        source = next;
     }
-    sweep(a, step.b, source);
+    sweep(a, step.b, source, dense);
     const double oldest = std::midpoint(anchor_.t, last_.t);
     while (steps_.size() > 1 && steps_.front().b.t < oldest) steps_.pop_front();
 }
@@ -237,6 +254,8 @@ SimError sample_body_trail(const GravityField& field, uint32_t body, double star
         const auto m = node(std::midpoint(a.t,b.t));
         auto ra = relative(field,a,parent), rm = relative(field,m,parent), rb = relative(field,b,parent);
         double err = interval_error(ra, rm, rb, b.t-a.t, true, r.sampling_mode, angle, tol);
+        if (parent >= 0)
+            err = std::max(err,interval_error(a.state,m.state,b.state,b.t-a.t,false,r.sampling_mode,angle,tol));
         // Instantaneous angular rate distinguishes complete revolutions whose
         // endpoints and midpoint happen to coincide.
         const auto rate = [](const OrbitState& s) { return s.p.cross(s.v).norm()/std::max(1.,s.p.norm_sq()); };

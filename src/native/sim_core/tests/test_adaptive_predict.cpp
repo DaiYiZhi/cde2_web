@@ -38,7 +38,7 @@ Vec3d ellipse(double a, double e, double mean) {
     return {a*(std::cos(E)-e), a*std::sqrt(1-e*e)*std::sin(E), 0};
 }
 
-void orbit(double e, IntegratorKind method, bool moving = false) {
+void orbit(double e, IntegratorKind method, bool moving = false, bool hermite = false) {
     SimWorld w({.worker_threads=1, .initial_capacity=2, .integrator=method, .rel_tol=1e-11});
     AnalyticGravityField::Body earth{.mu_m3_s2=mu};
     if (moving) { earth.pos_m = {1e10,0,0}; earth.vel_m_s = {0, 30000, 0}; }
@@ -48,11 +48,23 @@ void orbit(double e, IntegratorKind method, bool moving = false) {
     Track track;
     const double period = e < 1 ? tau*std::sqrt(a*a*a/mu) : 0;
     auto r = track.request(id, e > 1 ? 7200 : std::max(86400.,period*1.05));
+    r.sampling_mode = hermite;
     if (e > 1) r.max_turns = 1.25;
     w.predict_adaptive_batch(&r,1);
     CHECK(r.status == 0 && !r.truncated && r.out_count >= 2);
     const double end = track.times[r.out_count-1];
-    if (e > 1) { CHECK(end == 7200 && r.out_swept_rad < tau); return; }
+    if (e > 1) {
+        CHECK(end == 7200 && r.out_swept_rad < tau);
+        const double axis = -a;
+        for (size_t i=1; i<r.out_count; ++i) {
+            const double mean = .5*(track.times[i-1]+track.times[i])*std::sqrt(mu/(axis*axis*axis));
+            double F = std::asinh(mean/e);
+            for (int k=0; k<10; ++k) F -= (e*std::sinh(F)-F-mean)/(e*std::cosh(F)-1);
+            const Vec3d expected{axis*(e-std::cosh(F)),axis*std::sqrt(e*e-1)*std::sinh(F),0};
+            CHECK(((track.vector(i-1)+track.vector(i))*.5-expected).norm() <= 6e-4*expected.norm());
+        }
+        return;
+    }
     CHECK(std::abs(end/period-1) < .01 && std::abs(r.out_swept_rad-tau) < 1e-9);
     size_t near = 0, far = 0;
     double near_dt = 0, far_dt = 0, worst = 0, worst_angle = 0;
@@ -65,14 +77,20 @@ void orbit(double e, IntegratorKind method, bool moving = false) {
         worst_angle = std::max({worst_angle,std::atan2(p0.cross(p1).norm(),p0.dot(p1)),
             std::atan2(v0.cross(v1).norm(),v0.dot(v1))});
         const auto exact = ellipse(a,e,tau*(t0+t1)*.5/period);
-        worst = std::max(worst, ((p0+p1)*.5-exact).norm()/exact.norm());
+        const Vec3d middle = (p0+p1)*.5 + (hermite ? (v0-v1)*(dt/8) : Vec3d{});
+        worst = std::max(worst, (middle-exact).norm()/exact.norm());
         const double anomaly = std::abs(std::atan2(exact.y,exact.x));
         if (anomaly < tau/12) { ++near; near_dt += dt; }
         if (anomaly > 5*tau/12) { ++far; far_dt += dt; }
     }
     const double density = near*far_dt/(far*near_dt);
-    std::printf("e=%.2f method=%u moving=%d count=%zu end_s=%.6f angle=%.8f chord/R=%.9g near/far=%.3f\n",
-        e, unsigned(method), moving, r.out_count, end, worst_angle, worst, density);
+    std::printf("e=%.2f method=%u moving=%d hermite=%d count=%zu end_s=%.6f angle=%.8f midpoint/R=%.9g near/far=%.3f\n",
+        e, unsigned(method), moving, hermite, r.out_count, end, worst_angle, worst, density);
+    if (hermite) {
+        CHECK(worst <= 1e-4 && worst_angle <= .451);
+        CHECK(r.out_count >= 16 && r.out_count <= 64);
+        return;
+    }
     CHECK(worst <= 6e-4 && worst_angle <= .065);
     if (e == 0) CHECK(r.out_count >= 80 && r.out_count <= 180);
     else CHECK(r.out_count <= 220 && density > 50);
@@ -140,6 +158,42 @@ void determinism() {
         }
     }
 }
+
+void abi_and_budgets() {
+    Cde2SimConfig config{};
+    config.struct_size = sizeof(config); config.initial_capacity = 2; config.worker_threads = 2;
+    config.max_dt_s = .01;
+    auto* world = cde2_sim_create(&config);
+    CHECK(world && cde2_sim_abi_version() == 1);
+    Cde2SpawnDesc ship{};
+    ship.flags = kFlagActive | kFlagManeuverable;
+    ship.dry_mass_kg = 100; ship.fuel_mass_kg = 1; ship.max_thrust_n = 20; ship.isp_s = 5;
+    const auto id = EntityId::from_raw(cde2_sim_spawn(world,&ship));
+    Track track;
+    auto valid = track.request(id,1000);
+    valid.out_fuel_kg = nullptr;
+    auto invalid = valid;
+    invalid.out_times_s = nullptr;
+    std::array requests{valid,invalid};
+    CHECK(cde2_sim_predict_adaptive_batch(nullptr,nullptr,0) == CDE2_SIM_INVALID_ARGUMENT);
+    CHECK(cde2_sim_predict_adaptive_batch(world,nullptr,1) == CDE2_SIM_INVALID_ARGUMENT);
+    CHECK(cde2_sim_predict_adaptive_batch(world,requests.data(),requests.size()) == CDE2_SIM_INVALID_ARGUMENT);
+    CHECK(requests[1].status == CDE2_SIM_INVALID_ARGUMENT && !requests[1].out_count);
+    CHECK(!requests[0].status && requests[0].truncated && requests[0].out_count == 2);
+    CHECK(track.times[1] > 190 && track.times[1] <= 201);
+    invalid = valid; invalid.capacity = 1;
+    CHECK(cde2_sim_predict_adaptive_batch(world,&invalid,1) == CDE2_SIM_INVALID_ARGUMENT);
+    const double end = 10;
+    CHECK(!cde2_sim_set_external_thrust(world,id.raw(),1,0,0,1,end));
+    CHECK(!cde2_sim_apply_pending_commands(world));
+    auto burn = track.request(id,end);
+    burn.sampling_mode = 1;
+    CHECK(!cde2_sim_predict_adaptive_batch(world,&burn,1) && !burn.status && !burn.truncated);
+    auto first_empty = std::find(track.fuel.begin(),track.fuel.begin()+burn.out_count,0.);
+    CHECK(first_empty != track.fuel.begin()+burn.out_count);
+    CHECK(std::abs(track.times[first_empty-track.fuel.begin()] - ship.isp_s*kStandardGravity/20) < 1e-10);
+    cde2_sim_destroy(world);
+}
 } // namespace
 
 int main() {
@@ -147,6 +201,10 @@ int main() {
     orbit(.92,IntegratorKind::Dop853);
     orbit(1.5,IntegratorKind::Dop853);
     orbit(0,IntegratorKind::Dop853,true);
+    orbit(0,IntegratorKind::Dop853,false,true);
+    orbit(.92,IntegratorKind::Dop853,false,true);
+    orbit(.95,IntegratorKind::Dop853,false,true);
     boundaries();
+    abi_and_budgets();
     determinism();
 }

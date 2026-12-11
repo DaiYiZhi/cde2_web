@@ -14,7 +14,7 @@ import numpy as np
 
 from cde2.maneuvers.model import identifier, number, orbital_basis, parse_plan, vec
 from cde2.maneuvers.storage import PlanStore
-from cde2.runtime.future_wire import encode_future_trails_arrays, packet_from_prediction
+from cde2.runtime.future_wire import encode_future_trails_hermite_arrays, packet_from_prediction
 from cde2.runtime.paths import runtime_paths
 from .maneuver_compiler import compile_plan
 
@@ -65,6 +65,7 @@ class SimCoreSession:
         self.catalog = None
         self.dirty_display = True
         self.future_settings = None
+        self.clear_future = False
         self.next_future = 0.
 
     def close(self):
@@ -125,8 +126,15 @@ class SimCoreSession:
                 "event_sequence": self.sequence, "events": [json.loads(row[0]) for row in rows]}
 
     def future_frame(self):
-        if self.future_settings is None or self.catalog is None or self.world.time_s < self.next_future:
+        if self.catalog is None or self.world.time_s < self.next_future:
             return None
+        if self.future_settings is None:
+            if not self.clear_future:
+                return None
+            self.clear_future = False
+            start = self.world.time_s
+            return encode_future_trails_hermite_arrays(schema=self.catalog["schema"], source="sim_core",
+                time_value=start, t0=start, horizon=0., dt=0., trail_arrays=())
         settings = self.future_settings
         horizon, samples = settings.horizon, settings.samples
         start = self.world.time_s
@@ -138,7 +146,8 @@ class SimCoreSession:
         if settings.mode != "uniform":
             predictions = self.world.predict_adaptive_batch(entities, min_horizon_s=settings.minimum,
                 max_horizon_s=horizon, max_turns=settings.turns if settings.mode == "adaptive_turns" else 0,
-                max_angle_rad=math.radians(settings.angle_deg or 3.5), max_points=samples)
+                max_angle_rad=math.radians(settings.angle_deg) if settings.angle_deg is not None else 0.,
+                rel_chord_tol=1e-5, sampling_mode=1, max_points=samples)
             tracks = {bid: (p.times_s, p.states, "native") for bid, p in zip(dynamic, predictions) if not p.status}
             # Preserve the existing display grid for controllers outside the orbital display path.
             legacy = [(bid, eid) for bid, eid, p in zip(dynamic, entities, predictions) if p.status == 8]
@@ -151,19 +160,19 @@ class SimCoreSession:
             for bid in ids:
                 if bid in self.refs:
                     times, states = self.world.sample_gravity_body_adaptive(self.refs[bid], start, end,
-                                                                           max_points=samples)
+                                                                           sampling_mode=1, max_points=samples)
                     tracks[bid] = times, states, "native"
 
             def arrays():
                 for bid, (times, states, kind) in tracks.items():
-                    values = np.empty((len(times), 4), dtype="<f8")
+                    values = np.empty((len(times), 7), dtype="<f8")
                     values[:, 0] = times
-                    np.multiply(states[:, :3], self.bridge.position_scale, out=values[:, 1:])
+                    np.multiply(states, self.bridge.position_scale, out=values[:, 1:])
                     yield {"idx": current[bid], "id": bid, "kind": kind, "values": values}
 
-            return encode_future_trails_arrays(schema=self.catalog["schema"], source="sim_core", time_value=start,
+            return encode_future_trails_hermite_arrays(schema=self.catalog["schema"], source="sim_core", time_value=start,
                 t0=start, horizon=end-start, dt=0., trail_arrays=arrays(),
-                metadata={"sampling_kind": "sim-core-adaptive-v1", "future_mode": settings.mode})
+                metadata={"sampling_kind": "sim-core-adaptive-hermite-v2", "future_mode": settings.mode})
 
         times = np.linspace(start, start + horizon, samples)
         tracks = {}
@@ -303,10 +312,12 @@ class SimCoreSession:
             ids = cmd.get("future_priority_body_ids", [])
             if not isinstance(ids, list) or not all(isinstance(bid, str) for bid in ids):
                 raise ValueError("Expected display body IDs")
-            selected = list(dict.fromkeys(ids))[:32]
+            selected = list(dict.fromkeys(ids))
             reference = cmd.get("reference_body_id")
-            if isinstance(reference, str) and reference in self.refs and reference not in selected:
-                selected.append(reference)
+            if isinstance(reference, str) and reference in self.refs:
+                selected = [bid for bid in selected if bid != reference][:32] + [reference]
+            else:
+                selected = selected[:32]
             mode = cmd.get("future_mode", "adaptive_turns")
             if mode not in ("adaptive_turns", "adaptive_horizon", "uniform"):
                 raise ValueError("Unknown future_mode")
@@ -321,9 +332,14 @@ class SimCoreSession:
                 if angle > 45:
                     raise ValueError("future_max_angle_deg exceeds 45 degrees")
             budget = _integer(cmd.get("future_max_points", 16384), "future_max_points", 0, 1000000)
-            samples = min(samples, min(budget, 16384) // max(1, len(selected)))
-            self.future_settings = FutureSettings(horizon, samples, max(every, 1), selected, mode, turns, minimum, angle) if (
-                horizon and selected and samples >= 2) else None
+            # Unioning a craft's knots with an independently moving reference
+            # must leave room within the Viewer's 4096 vertices per trail.
+            samples = min(samples, 1024 if mode == "uniform" else 2048,
+                          min(budget, 16384) // max(1, len(selected)))
+            enabled = horizon and selected and samples >= 2
+            self.clear_future = not enabled and (self.clear_future or self.future_settings is not None)
+            self.future_settings = FutureSettings(horizon, samples, max(every, 1), selected,
+                mode, turns, minimum, angle) if enabled else None
             self.next_future = 0.
             return {}
         if name == "sim_core.focus":
@@ -400,6 +416,7 @@ class SimCoreSession:
         else:
             raise ValueError(f"Unsupported sim_core command {name}")
         self.world.apply_pending_commands()
+        self.next_future = 0.
         self.previews.pop(eid, None)
         if name not in ("maneuver.commit", "maneuver.update") and eid in self.plans:
             self.plans[eid]["status"] = "aborted"

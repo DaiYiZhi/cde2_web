@@ -10,7 +10,7 @@ import time
 from pathlib import Path
 from typing import Any, Callable
 
-from cde2.runtime.future_wire import FUTURE_MAGIC, binary_payload_length
+from cde2.runtime.future_wire import FUTURE_MAGIC, FUTURE_MAGIC_V2, binary_payload_length
 from cde2.runtime import state_frame
 
 
@@ -372,7 +372,7 @@ def _read_jsonl_socket(sock: socket.socket, broadcast: Callable[[dict | bytes], 
                     if time.monotonic() >= deadline:
                         flush()
                 else:
-                    if frame_credit and not payload.startswith(FUTURE_MAGIC):
+                    if frame_credit and not payload.startswith((FUTURE_MAGIC, FUTURE_MAGIC_V2)):
                         raise ValueError("Unknown sim_core binary frame")
                     flush()
                     broadcast(payload)

@@ -62,6 +62,7 @@ const emit = defineEmits<{
   (event: "maneuver-error", error: string): void;
   (event: "ready"): void;
   (event: "camera-change", state: CameraState): void;
+  (event: "tessellation-scale", sceneUnitsPerPx: number): void;
 }>();
 
 const root = ref<HTMLDivElement | null>(null);
@@ -97,6 +98,15 @@ let rootHeight = 1;
 // Canvas pixels framed at zoom 1 (VIEW_HALF_HEIGHT world units above and below its center).
 let frameArea: SceneRect = { x: 0, y: 0, width: 1, height: 1 };
 let unitsPerPixel = 1;
+let lastTessellationScale = 0;
+function updateTessellationScale(): void {
+  if (!camera) return;
+  const bucket = 2 ** Math.floor(Math.log2(unitsPerPixel / camera.zoom));
+  if (bucket > 0 && bucket !== lastTessellationScale) {
+    lastTessellationScale = bucket;
+    emit("tessellation-scale", bucket);
+  }
+}
 let gridMaterial: THREE.LineBasicMaterial | null = null;
 let firstAxisMaterial: THREE.LineBasicMaterial | null = null;
 let secondAxisMaterial: THREE.LineBasicMaterial | null = null;
@@ -559,6 +569,7 @@ function applyCameraState(next: CameraState | null): void {
     if (next.target.length >= 3) controls.target.fromArray(next.target);
     if (next.up.length >= 3) camera.up.fromArray(next.up);
     if (Number.isFinite(next.zoom) && next.zoom > 0) camera.zoom = next.zoom;
+    updateTessellationScale();
     camera.updateProjectionMatrix();
     controls.update();
     scheduleGridRedraw();
@@ -625,6 +636,7 @@ function resize(): void {
   // offset (not an asymmetric frustum) moves its center onto the framing
   // area, so zoom and OrbitControls stay centered there at every zoom level.
   unitsPerPixel = VIEW_HALF_HEIGHT * 2 / frameArea.height;
+  updateTessellationScale();
   camera.left = -width / 2 * unitsPerPixel;
   camera.right = width / 2 * unitsPerPixel;
   camera.top = height / 2 * unitsPerPixel;
@@ -747,6 +759,7 @@ onMounted(async () => {
   controls.enablePan = true;
   controls.zoomSpeed = 1.1;
   controls.addEventListener("change", () => {
+    updateTessellationScale();
     scheduleGridRedraw();
     updateHud();
     requestRender();

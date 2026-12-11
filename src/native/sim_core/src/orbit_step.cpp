@@ -195,14 +195,18 @@ SimError propagate(const SimConfig& cfg, const GravityField& field, const OrbitI
             if (trail || interior) {
                 TrailStep step{{t, out.state}, {at, accepted.state}};
                 step.mid_fuel = burn.fuel(std::midpoint(t,at));
+                step.acc0 = {s.k[0][3][0], s.k[0][4][0], s.k[0][5][0]};
+                step.acc1 = accepted.gravity + accepted.thrust;
                 if constexpr (std::is_same_v<Method, rk::Dop853>) {
-                    err = dense_coefficients(s, eval, step);
-                    if (err != SimError::Ok) return err;
-                } else {
-                    step.acc0 = {s.k[0][3][0], s.k[0][4][0], s.k[0][5][0]};
-                    step.acc1 = accepted.gravity + accepted.thrust;
-                }
-                if (trail) trail->step(step);
+                    auto dense = [&](TrailStep& observed) { return dense_coefficients(s, eval, observed); };
+                    if (interior) {
+                        err = dense(step);
+                        if (err != SimError::Ok) return err;
+                    }
+                    // Endpoint geometry can merge small steps using the FSAL
+                    // quintic. An actual interior cut requests stages 13–15 once.
+                    if (trail) trail->step(step,dense);
+                } else if (trail) trail->step(step);
                 while (samples.cursor < samples.count && samples.times[samples.cursor] < at) {
                     const double time = samples.times[samples.cursor];
                     auto state = step.at(time);
@@ -216,7 +220,7 @@ SimError propagate(const SimConfig& cfg, const GravityField& field, const OrbitI
             if (t == burn.end && burn.depletes && events)
                 events->push({.time_s=t, .kind=EventKind::FuelDepleted, .entity_a=in.id,
                               .position_m=out.state.p, .rel_velocity_m_s=out.state.v});
-            if (trail && trail->done()) return SimError::Ok;
+            if (trail && trail->done() && !trail->ended_at(t)) return SimError::Ok;
             err = boundary(t == burn.end);
             if (err != SimError::Ok) return err;
             if (trail && trail->done()) return SimError::Ok;

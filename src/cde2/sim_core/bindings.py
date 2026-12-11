@@ -637,7 +637,9 @@ class SimCoreWorld:
                 _unsigned(eid, 64), min_horizon_s, max_horizon_s, max_turns, max_angle_rad, rel_chord_tol,
                 _unsigned(sampling_mode, 32), _unsigned(coast, 32), times[i].ctypes.data_as(_DoublePtr),
                 states[i].ctypes.data_as(_DoublePtr), fuel[i].ctypes.data_as(_DoublePtr), max_points)
-        self._call(self._lib.cde2_sim_predict_adaptive_batch, requests, len(requests))
+        code = self._lib.cde2_sim_predict_adaptive_batch(self._handle, requests, len(requests))
+        if code and not (code == 1 and any(r.status == 1 for r in requests)):
+            raise RuntimeError(f"cde2_sim_predict_adaptive_batch failed (code {code})")
         return [AdaptivePredictionResult(r.entity_id, r.status, states[i, :r.out_count], fuel[i, :r.out_count],
                                          times[i, :r.out_count], r.out_swept_rad, bool(r.truncated))
                 for i, r in enumerate(requests)]

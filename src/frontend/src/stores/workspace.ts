@@ -118,6 +118,7 @@ export const useWorkspaceStore = defineStore("workspace", () => {
   // null until the user first enters window mode; then derived from the tiles.
   const windowLayout = ref<WindowRect[] | null>(null);
   const cameraState = shallowRef<CameraState | null>(null);
+  const tessellationUnitsPerPx = ref(1/32);
   const visualPreview = ref<BodyVisualPreview | null>(null);
   const isViewerWindow = new URLSearchParams(window.location.search).get("viewer") === "1";
 
@@ -265,6 +266,7 @@ export const useWorkspaceStore = defineStore("workspace", () => {
   function setFocus(idx: BodyIndex | null): void {
     focusBodyIdx.value = idx;
     sendDisplayInterest();
+    if (stream.tableFrame.streamInfo.sim_core_protocol) sendFutureSettings();
     broadcastSettings();
   }
 
@@ -346,6 +348,7 @@ export const useWorkspaceStore = defineStore("workspace", () => {
   function futurePriorityIndices(): number[] {
     const indices = new Set<number>();
     const add = (value: unknown): void => {
+      if (value == null && stream.tableFrame.streamInfo.sim_core_protocol) return;
       const idx = Number(value);
       if (Number.isFinite(idx)) indices.add(idx);
     };
@@ -709,6 +712,7 @@ export const useWorkspaceStore = defineStore("workspace", () => {
     snapSize,
     windowLayout,
     cameraState,
+    tessellationUnitsPerPx,
     visualPreview,
     isViewerWindow,
     selectedTimeSeconds,

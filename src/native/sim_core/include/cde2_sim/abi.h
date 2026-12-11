@@ -262,6 +262,8 @@ CDE2_SIM_API int32_t cde2_sim_query_radius(Cde2SimWorld* world, double x, double
     double radius_m, uint64_t* out_ids, size_t capacity, size_t* out_count);
 /* Requests must own disjoint output buffers. A failed item does not cancel its siblings. */
 CDE2_SIM_API int32_t cde2_sim_predict_batch(Cde2SimWorld* world, Cde2PredictionRequest* requests, size_t count);
+/* Each row has its own status. An invalid argument also sets the batch return
+ * code; other valid rows still complete. Capacity/step limits return a usable prefix. */
 CDE2_SIM_API int32_t cde2_sim_predict_adaptive_batch(Cde2SimWorld* world,
     Cde2AdaptivePredictionRequest* requests, size_t count);
 CDE2_SIM_API int32_t cde2_sim_sample_gravity_body_adaptive(const Cde2SimWorld* world, uint32_t body_index,

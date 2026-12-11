@@ -9,6 +9,7 @@ from typing import Any, Iterable
 
 BINARY_HEADER_MAGIC = b"CDE2BIN1"
 FUTURE_MAGIC = b"CDE2FT1\x00"
+FUTURE_MAGIC_V2 = b"CDE2FT2\x00"
 HEADER_PREFIX = struct.Struct("<8sII")
 
 
@@ -130,6 +131,19 @@ def encode_future_trails_arrays(
     trail_arrays: Iterable[dict[str, Any]],
     metadata: dict[str, Any] | None = None,
 ) -> bytes:
+    return _encode_arrays(trail_arrays, 4, FUTURE_MAGIC, schema=schema, source=source, time_value=time_value,
+                          t0=t0, horizon=horizon, dt=dt, metadata=metadata)
+
+
+def encode_future_trails_hermite_arrays(*, schema: str, source: str, time_value: float, t0: float,
+                                        horizon: float, dt: float, trail_arrays: Iterable[dict[str, Any]],
+                                        metadata: dict[str, Any] | None = None) -> bytes:
+    """Each little-endian row holds time, position and its derivative with respect to seconds."""
+    return _encode_arrays(trail_arrays, 7, FUTURE_MAGIC_V2, schema=schema, source=source, time_value=time_value,
+                          t0=t0, horizon=horizon, dt=dt, metadata=metadata)
+
+
+def _encode_arrays(trail_arrays, width, magic, **header):
     import numpy as np
     data = bytearray()
     trails = []
@@ -140,7 +154,9 @@ def encode_future_trails_arrays(
         if not isinstance(values, (np.ndarray, array, list, tuple, memoryview)):
             values = np.fromiter(values, dtype="<f8")
         values = np.ascontiguousarray(values, dtype="<f8").reshape(-1)
-        offset = len(data) // 32
+        if values.size % width:
+            raise ValueError("Incomplete future trail node")
+        offset = len(data) // (8 * width)
         # A producer may reuse the same writable array for its next trail.
         data.extend(memoryview(values).cast("B"))
         trails.append(
@@ -149,21 +165,20 @@ def encode_future_trails_arrays(
                 "id": trail.get("id", ""),
                 "kind": trail.get("kind", "prediction"),
                 "offset": offset,
-                "count": values.size // 4,
+                "count": values.size // width,
             }
         )
-    return _pack_tracks(trails, data, schema=schema, source=source, time_value=time_value,
-                        t0=t0, horizon=horizon, dt=dt, metadata=metadata)
+    return _pack_tracks(trails, data, magic=magic, **header)
 
 
-def _pack_tracks(trails, data, *, schema, source, time_value, t0, horizon, dt, metadata):
+def _pack_tracks(trails, data, *, schema, source, time_value, t0, horizon, dt, metadata, magic=FUTURE_MAGIC):
     header = {"type": "future_trails", "schema": schema, "t": time_value, "t0": t0, "horizon": horizon,
               "dt": dt, "source": source, "trails": trails, **(metadata or {})}
     header_bytes = json.dumps(header, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
     data_offset = HEADER_PREFIX.size + len(header_bytes)
     padding = (-data_offset) % 8
     data_offset += padding
-    return b"".join((HEADER_PREFIX.pack(FUTURE_MAGIC, len(header_bytes), data_offset),
+    return b"".join((HEADER_PREFIX.pack(magic, len(header_bytes), data_offset),
                      header_bytes, bytes(padding), memoryview(data).cast("B")))
 
 

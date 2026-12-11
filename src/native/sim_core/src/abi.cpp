@@ -327,6 +327,8 @@ int32_t cde2_sim_predict_adaptive_batch(Cde2SimWorld* world, Cde2AdaptivePredict
     if (!world || (count && !requests)) return CDE2_SIM_INVALID_ARGUMENT;
     return checked([&] {
         world->impl.predict_adaptive_batch(requests, count);
+        for (size_t i = 0; i < count; ++i)
+            if (requests[i].status == CDE2_SIM_INVALID_ARGUMENT) return SimError::InvalidArgument;
         return SimError::Ok;
     });
 }

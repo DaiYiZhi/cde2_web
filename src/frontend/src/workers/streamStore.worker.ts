@@ -1,4 +1,5 @@
 import { toSceneAxes } from "../domain/viewCoordinates";
+import { flattenHermite, hermiteAt, type TrailKnot } from "../domain/hermiteTrail";
 import { TrailPatchWriter } from "../domain/viewerTrailDelivery";
 import type { TrailSegment } from "../types/dashboard";
 import { sealTrajectoryEvents } from "../domain/trajectoryChunks";
@@ -31,6 +32,7 @@ interface WorkerState {
 }
 
 interface WorkerConfig extends AnyRecord {
+  tessellationUnitsPerPx: number;
   nextHistoryCompactT: number;
   defaultTrajectory: AnyRecord;
   bodyTrajectory: Record<string, AnyRecord>;
@@ -139,6 +141,7 @@ const config: WorkerConfig = {
   seekPreviewTargetTime: null,
   tableIntervalMs: 250,
   viewerIntervalMs: 50,
+  tessellationUnitsPerPx: 1/32,
 };
 
 let viewerTimer: ReturnType<typeof setTimeout> | null = null;
@@ -154,6 +157,7 @@ let lastTablePostAt = 0;
 let lastTableCatalogVersion = -1;
 let trailWriters: TrailPatchWriter[] | null = null;
 const FUTURE_MAGIC = "CDE2FT1\u0000";
+const HERMITE_MAGIC = "CDE2FT2\u0000";
 const FUTURE_PREFIX_BYTES = 16;
 const decoder = new TextDecoder();
 
@@ -267,19 +271,20 @@ function futurePointAt(trail: any, index: any) {
   if (trail.data instanceof Float64Array) {
     const count = futureTrailLength(trail);
     if (index < 0 || index >= count) return null;
-    const offset = ((Number(trail.offset) || 0) + index) * 4;
+    const offset = ((Number(trail.offset) || 0) + index) * (trail.width ?? 4);
     return {
       t: trail.data[offset],
       x: trail.data[offset + 1],
       y: trail.data[offset + 2],
       z: trail.data[offset + 3],
+      ...(trail.width === 7 ? { vx: trail.data[offset+4], vy: trail.data[offset+5], vz: trail.data[offset+6] } : {}),
     };
   }
   return Array.isArray(trail.points) ? trail.points[index] || null : null;
 }
 
 function futurePointTime(trail: any, index: any) {
-  if (trail.data instanceof Float64Array) return trail.data[(trail.offset + index) * 4] ?? null;
+  if (trail.data instanceof Float64Array) return trail.data[(trail.offset + index) * (trail.width ?? 4)] ?? null;
   return trail.points?.[index]?.t ?? null;
 }
 
@@ -800,9 +805,18 @@ function futurePointForBodyAt(idx: any, time: any) {
   return futurePointForTrailAt(futureTrailForBody(idx), time);
 }
 
-function futurePointForTrailAt(trail: any, time: any): AnyRecord | null {
+function futurePointForTrailAt(trail: any, time: any, leftLimit = false): AnyRecord | null {
   const length = futureTrailLength(trail);
   if (length <= 0 || time == null) return null;
+  if (trail.width === 7 && trail.kind !== "uniform") {
+    // Exact-time seeks select the outgoing tangent. A segment ending at an
+    // impulse asks for the incoming tangent instead.
+    const index = leftLimit ? futureLowerBound(trail,time) : futureUpperBound(trail,time);
+    if (leftLimit && index < length && futurePointTime(trail,index) === time) return futurePointAt(trail,index);
+    if (index && futurePointTime(trail,index-1) === time) return futurePointAt(trail,index-1);
+    if (!index || index === length) return null;
+    return hermiteAt(futurePointAt(trail,index-1), futurePointAt(trail,index), time);
+  }
   let lo = 0;
   let hi = length - 1;
   while (lo <= hi) {
@@ -829,26 +843,35 @@ function createFutureFrameTransform() {
   // reference-sized grid plus a live anchor, rather than all bodies' queries.
   const referenceCacheLimit = futureTrailLength(referenceTrail) + 1;
 
-  function toReference(point: any) {
-    let reference = null;
+  function referenceAt(time: number, leftLimit = false) {
+    let reference: AnyRecord | null = null;
     if (hasReference) {
       // Exact keys only: interpolation tolerance stays in the original lookup.
       // Cache misses too, but apply the current-frame fallback without rounding.
-      let predicted = references.get(point.t);
+      let predicted = leftLimit ? undefined : references.get(time);
       if (predicted === undefined) {
-        predicted = futurePointForTrailAt(referenceTrail, point.t);
-        if (references.size < referenceCacheLimit) references.set(point.t, predicted);
+        predicted = futurePointForTrailAt(referenceTrail, time, leftLimit);
+        if (!leftLimit && references.size < referenceCacheLimit) references.set(time, predicted);
       }
       reference = predicted || currentReference;
       if (!predicted) fallbackCount++;
     }
-    return subtractPoint(point, reference);
+    return reference;
+  }
+  function toReference(point: any) {
+    return subtractPoint(point, referenceAt(point.t));
+  }
+  function toKnot(point: TrailKnot, leftLimit = false): TrailKnot {
+    const ref = referenceAt(point.t,leftLimit);
+    const position = subtractPoint(subtractPoint(point,ref),focus);
+    return {x:position.x,y:position.y,z:position.z,t:point.t,
+      vx:point.vx-num(ref?.vx), vy:point.vy-num(ref?.vy), vz:point.vz-num(ref?.vz)};
   }
 
   return {
     focus, referenceTrail, currentReference,
     get fallbackCount() { return fallbackCount; },
-    toReference,
+    toReference, toKnot,
     // Keep both FP64 subtractions in this order, before Float32 output storage.
     toView: (point: any) => subtractPoint(toReference(point), focus),
   };
@@ -917,8 +940,118 @@ interface CachedForecast {
   tailExtent: number; line: Float32Array;
 }
 const forecastLines = new WeakMap<object, CachedForecast>();
+interface HermiteGeometry {
+  parts: Array<{points: Float32Array; times: Float64Array}>;
+  extent: number;
+}
+const hermiteForecasts = new WeakMap<object, {
+  start: number; end: number; scale: number; pixels: number; fallback: boolean;
+  focus: AnyRecord; reference: AnyRecord | null; referenceTrail: AnyRecord | null; referenceIdx: any;
+  origin: typeof renderOrigin; geometry: HermiteGeometry; line: ForecastLine;
+}>();
 function samePosition(a: AnyRecord | null, b: AnyRecord | null) {
   return a?.x === b?.x && a?.y === b?.y && a?.z === b?.z;
+}
+
+function hermiteGeometry(trail: AnyRecord, view: FutureTransform, scale: number, pixels: number): HermiteGeometry {
+  const knots: TrailKnot[] = [];
+  const reference = view.referenceTrail;
+  let refIndex = reference ? futureUpperBound(reference,futurePointTime(trail,0)) : 0;
+  const refCount = futureTrailLength(reference);
+  const count = futureTrailLength(trail);
+  for (let i=0; i+1<count; i++) {
+    const a: TrailKnot = futurePointAt(trail,i), b: TrailKnot = futurePointAt(trail,i+1);
+    if (b.t <= a.t) continue;
+    const at = (t: number) => t === a.t ? a : t === b.t ? b : hermiteAt(a,b,t);
+    const add = (t: number, left: boolean) => {
+      const knot = view.toKnot(at(t),left);
+      const prev = knots.at(-1);
+      if (prev && prev.t === t && samePosition(prev,knot) && prev.vx === knot.vx &&
+          prev.vy === knot.vy && prev.vz === knot.vz) return;
+      knots.push(knot);
+    };
+    add(a.t,false);
+    // The difference of two cubics is cubic only between knots of both grids.
+    while (refIndex < refCount && futurePointTime(reference,refIndex) < b.t) {
+      const t = futurePointTime(reference,refIndex++);
+      if (t <= a.t) continue;
+      add(t,true);
+      add(t,false);
+    }
+    add(b.t,true);
+  }
+  const parts: HermiteGeometry["parts"] = [];
+  let values: number[] = [], times: number[] = [], vertices = 0, extent = 0;
+  const flush = () => {
+    if (times.length >= 2) parts.push({points:new Float32Array(values), times:new Float64Array(times)});
+    values = [];
+    times = [];
+  };
+  const append = ([x,y,z]: [number,number,number], time: number) => {
+    extent = Math.max(extent,Math.abs(x),Math.abs(y),Math.abs(z));
+    values.push(x*scale-renderOrigin[0],z*scale-renderOrigin[1],-y*scale-renderOrigin[2]);
+    times.push(time);
+    vertices++;
+  };
+  if (knots.length) append([knots[0]!.x,knots[0]!.y,knots[0]!.z],knots[0]!.t);
+  // Reserve one vertex per remaining control point so a close-up never drops
+  // the periapsis, a later impulse or the far end of the trajectory.
+  const maxVertices = 4096;
+  for (let i=1; i<knots.length && vertices<maxVertices; i++) {
+    const a = knots[i-1]!, b = knots[i]!;
+    if (a.t === b.t) {
+      if (!samePosition(a,b)) { flush(); append([b.x,b.y,b.z],b.t); }
+      continue;
+    }
+    flattenHermite(a,b,.5*pixels/scale,maxVertices-vertices-(knots.length-i-1),append);
+  }
+  flush();
+  return {parts,extent};
+}
+
+function projectedHermite(trail: AnyRecord, view: FutureTransform, start: number, end: number, scale: number): ForecastLine {
+  start = Math.max(start,futurePointTime(trail,0));
+  end = Math.min(end,futurePointTime(trail,futureTrailLength(trail)-1));
+  if (end <= start) return {lines:[],extent:0};
+  const pixels = config.tessellationUnitsPerPx;
+  let cache = hermiteForecasts.get(trail);
+  if (!cache || cache.scale !== scale || cache.pixels !== pixels || cache.origin !== renderOrigin ||
+      !samePosition(cache.focus,view.focus) || cache.referenceIdx !== config.referenceBodyIdx ||
+      cache.referenceTrail !== view.referenceTrail || (cache.fallback && !samePosition(cache.reference,view.currentReference))) {
+    const misses = view.fallbackCount;
+    const geometry = hermiteGeometry(trail,view,scale,pixels);
+    cache = {scale,pixels,geometry,origin:renderOrigin,focus:view.focus,referenceIdx:config.referenceBodyIdx,
+      reference:view.currentReference,referenceTrail:view.referenceTrail,fallback:misses !== view.fallbackCount,
+      start:NaN,end:NaN,line:{lines:[],extent:0}};
+    hermiteForecasts.set(trail,cache);
+  }
+  if (cache.start === start && cache.end === end) return cache.line;
+  const lines: Float32Array[] = [];
+  // Only the first/last displayed vertices depend on the advancing clock.
+  // Reuse the Bézier subdivision and retain full, unclipped parts by reference.
+  for (const {points,times} of cache.geometry.parts) {
+    const lo = Math.max(start,times[0]!), hi = Math.min(end,times[times.length-1]!);
+    if (hi <= lo) continue;
+    if (lo === times[0] && hi === times[times.length-1]) { lines.push(points); continue; }
+    let first = 0, last = times.length-1;
+    while (times[first]! <= lo) first++;
+    while (times[last]! >= hi) last--;
+    const coordinates = new Float32Array((2+last-first+1)*3);
+    const endpoint = (t: number, index: number, offset: number, left: boolean) => {
+      if (times[index] === t) coordinates.set(points.subarray(index*3,index*3+3),offset);
+      else {
+        const knot = futurePointForTrailAt(trail,t,left) as TrailKnot;
+        writeVec(coordinates,offset,view.toKnot(knot,left),scale,renderOrigin);
+      }
+    };
+    endpoint(lo,first-1,0,false);
+    coordinates.set(points.subarray(first*3,(last+1)*3),3);
+    endpoint(hi,last+1,coordinates.length-3,true);
+    lines.push(coordinates);
+  }
+  cache.start = start;
+  cache.end = end;
+  return cache.line = {lines,extent:cache.geometry.extent};
 }
 
 function projectedForecast(idx: number | string, current: AnyRecord | null, view: FutureTransform, scale: number): ForecastLine {
@@ -932,6 +1065,7 @@ function projectedForecast(idx: number | string, current: AnyRecord | null, view
   if (trail.adaptive && trailEnd < start) return { lines: [], extent: 0 };
   const turns = config.defaultTrajectory.futureMode ?? (trail.turns ? "turns" : "horizon");
   const end = trail.adaptive && turns === "turns" ? trailEnd : start + settings.futureHorizon;
+  if (trail.width === 7 && trail.kind !== "uniform") return projectedHermite(trail,view,start,end,scale);
   const { first, last } = timed ? futureWindow(trail, length, start, end) : { first: 0, last: length - 1 };
   const anchor = timed && current ? { ...current, t: start } : null;
   const cutoff = start + Math.max(1, Math.abs(start)) * 1.0e-9;
@@ -1037,7 +1171,7 @@ function buildSeekPreviewEntries() {
     if (!point) continue;
     entries.push({
       meta,
-      point: { ...point, t: targetTime },
+      point: { ...point, t: targetTime } as AnyRecord,
       currentBody: state.bodyState.get(String(meta.idx)) || null,
     });
   }
@@ -1071,7 +1205,8 @@ function decodeFutureTrailsBinary(buffer: any) {
   const bytes = buffer instanceof ArrayBuffer ? new Uint8Array(buffer) : new Uint8Array(buffer.buffer, buffer.byteOffset || 0, buffer.byteLength);
   if (bytes.byteLength < FUTURE_PREFIX_BYTES) return null;
   const magic = decoder.decode(bytes.subarray(0, 8));
-  if (magic !== FUTURE_MAGIC) return null;
+  if (magic !== FUTURE_MAGIC && magic !== HERMITE_MAGIC) return null;
+  const width = magic === HERMITE_MAGIC ? 7 : 4;
   const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
   const headerLen = view.getUint32(8, true);
   const dataOffset = view.getUint32(12, true);
@@ -1079,16 +1214,19 @@ function decodeFutureTrailsBinary(buffer: any) {
   const headerText = decoder.decode(bytes.subarray(FUTURE_PREFIX_BYTES, FUTURE_PREFIX_BYTES + headerLen));
   const header = JSON.parse(headerText);
   if ((bytes.byteOffset + dataOffset) % 8 !== 0) return null;
-  const valueCount = Math.floor((bytes.byteLength - dataOffset) / 8);
+  if ((bytes.byteLength-dataOffset) % (width*8) !== 0 || !Array.isArray(header.trails)) return null;
+  const valueCount = (bytes.byteLength-dataOffset) / 8;
+  if (header.trails.some((t: any) => !Number.isSafeInteger(t.offset) || !Number.isSafeInteger(t.count) ||
+      t.offset < 0 || t.count < 0 || t.offset+t.count > valueCount/width)) return null;
   const data = new Float64Array(bytes.buffer, bytes.byteOffset + dataOffset, valueCount);
-  return { header, data };
+  return { header, data, width };
 }
 
 function applyFutureTrailsBinary(buffer: any) {
   const decoded = decodeFutureTrailsBinary(buffer);
   if (!decoded) return false;
-  const { header, data } = decoded;
-  const events = sealTrajectoryEvents(header.trajectory_events, (header.trails || []).map((t: any) => t.id), data.length/4);
+  const { header, data, width } = decoded;
+  const events = sealTrajectoryEvents(header.trajectory_events, header.trails.map((t: any) => t.id), data.length/width);
   state.futureTrails.clear();
   for (const trail of header.trails || []) {
     let idx = Number(trail.idx != null ? trail.idx : (trail.source_index != null ? trail.source_index : trail.sourceIndex));
@@ -1103,6 +1241,7 @@ function applyFutureTrailsBinary(buffer: any) {
       kind: trail.kind || "prediction",
       offset: Math.max(0, Math.floor(num(trail.offset))),
       adaptive: trail.kind !== "uniform" && String(header.sampling_kind ?? "").startsWith("sim-core-adaptive"),
+      width,
       turns: header.future_mode === "adaptive_turns",
       count: Math.max(0, Math.floor(num(trail.count))),
       data,
@@ -1717,7 +1856,9 @@ function buildViewerFrame(): {frame: AnyRecord; transfers: ArrayBuffer[]} {
     previewBodyRadii[i] = currentRadius(currentBody, meta, scale);
     writeVec(previewBodyPositions, i * 3, toFutureViewPoint(point), scale, renderOrigin);
     writeVec(previewBodyRelativePositions, i * 3, futureTransform.toReference(point), scale);
-    const motion = futureMotionVectorForBodyAt(meta.idx, point.t, futureTransform.toView) || relativeVelocityForBody(currentBody || {});
+    const tangent = point.vx == null ? null : futureTransform.toKnot(point as TrailKnot);
+    const motion = tangent ? velocity3D(tangent)
+      : futureMotionVectorForBodyAt(meta.idx, point.t, futureTransform.toView) || relativeVelocityForBody(currentBody || {});
     writeVec(previewBodyVelocities, i * 3, motion, scale);
   }
   if (previewCount > 0) {
@@ -1806,6 +1947,7 @@ function exportFutureTrailMap() {
       kind: trail?.kind || "prediction",
       points,
       adaptive: trail.adaptive,
+      width: trail.width,
       turns: trail.turns,
       events: trail?.events,
     };
@@ -1892,6 +2034,7 @@ function importFutureTrails(source: any) {
       kind: trail?.kind || "prediction",
       points: Array.isArray(trail?.points) ? trail.points.map((point: any) => ({ ...point })) : [],
       adaptive: trail.adaptive,
+      width: trail.width,
       turns: trail.turns,
       events: trail?.events || [],
     });
@@ -2105,6 +2248,13 @@ self.onmessage = (event) => {
     postViewer(true);
   }
   else if (message.type === "request_table") postTable(true);
+  else if (message.type === "set_tessellation_scale") {
+    const value = message.unitsPerPx;
+    if (Number.isFinite(value) && value > 0 && value !== config.tessellationUnitsPerPx) {
+      config.tessellationUnitsPerPx = value;
+      if ([...state.futureTrails.values()].some(trail => trail.width === 7)) scheduleViewer(!displayClock);
+    }
+  }
   else if (message.type === "set_render_origin") {
     const origin = message.origin;
     if (Array.isArray(origin) && origin.length === 3 && origin.every(Number.isFinite) &&
