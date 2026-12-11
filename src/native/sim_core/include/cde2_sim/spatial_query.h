@@ -2,6 +2,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <vector>
 
 #include "cde2_sim/entity_table.h"
@@ -50,8 +51,11 @@ struct ProximityHit {
     double t_contact_s = 0.0;
     double fraction = 0.0;
     double min_distance_m = 0.0;
-    Vec3d contact_pos_m{};
-    Vec3d rel_vel_m_s{};
+    Vec3d contact_pos_m{}; ///< Point on B's surface in world coordinates at entry.
+    Vec3d rel_vel_m_s{};   ///< A minus B, using the endpoint velocities interpolated at entry.
+    double exit_fraction = 0.0;
+    Vec3d normal{}; ///< Unit vector from B (or the planet) towards A at first contact.
+    static bool earlier(const ProximityHit& a, const ProximityHit& b) noexcept;
 };
 
 /// Analytic FP64 linear swept closest-approach between two moving points over u in [0, 1].
@@ -60,6 +64,7 @@ struct SweptCpaResult {
     double fraction = 0.0;       ///< u in [0, 1] minimizing |p(u)|.
     double min_dist_sq = 0.0;    ///< Squared center-to-center distance at u.
     double entry_fraction = -1.0;///< First entry u in [0, 1] where |p(u)| <= combined_radius, or -1 if miss.
+    double exit_fraction = -1.0;
 };
 
 SweptCpaResult swept_sphere_cpa_fp64(
@@ -67,14 +72,66 @@ SweptCpaResult swept_sphere_cpa_fp64(
     const Vec3d& rel_end_m,
     double combined_radius_m) noexcept;
 
+struct SweptSphere {
+    Vec3d start_m, end_m;
+    Vec3d start_velocity_m_s, end_velocity_m_s;
+    double radius_m;
+};
+
+/// Linear center sweeps. Writes the contact geometry on a hit and leaves the caller's IDs intact.
+bool swept_sphere_cpa_fp64(const SweptSphere& a, const SweptSphere& b, double margin_m,
+                           double t_start, double t_end, ProximityHit& hit) noexcept;
+
+/// Pure-math geometric overlap between a moving target sphere and a linearly expanding
+/// ballistic volume (Sphere or oriented Capsule) over normalized tick parameter u in [0, 1].
+/// Reserved for decoupled Phase 5+ probabilistic salvo/sensor systems (zero combat state here).
+struct SweptVolumeOverlap {
+    bool hit = false;
+    double entry_fraction = -1.0;      ///< First overlap u in [0, 1], or -1 if miss.
+    double exit_fraction = -1.0;       ///< Last overlap u in [0, 1], or -1 if miss.
+    double cpa_fraction = 0.0;         ///< u in [entry, exit] minimizing distance to center/spine.
+    double path_length_m = 0.0;        ///< Relative path length traversed inside the volume this tick.
+    double min_radial_offset_m = 0.0;  ///< Closest distance from target center to volume center/spine.
+    double axial_offset_m = 0.0;       ///< Signed offset along capsule axis at cpa_fraction (0 for Sphere).
+    double volume_radius_m = 0.0;      ///< Expanding volume radius at cpa_fraction.
+    double volume_half_length_m = 0.0; ///< Expanding capsule half-length at cpa_fraction (0 for Sphere).
+    double volume_m3 = 0.0;            ///< Exact geometric volume (m^3) at cpa_fraction.
+};
+
+/// Exact FP64 overlap of relative target sweep [rel_start_m, rel_end_m] (target - volume center)
+/// against a sphere whose radius varies linearly from `volume_r0_m` to `volume_r1_m`.
+SweptVolumeOverlap swept_expanding_sphere_overlap_fp64(
+    const Vec3d& rel_start_m,
+    const Vec3d& rel_end_m,
+    double volume_r0_m,
+    double volume_r1_m,
+    double target_radius_m) noexcept;
+
+/// Exact FP64 overlap of relative target sweep [rel_start_m, rel_end_m] (target - volume center)
+/// against a capsule along `axis` whose radius varies [r0, r1] and spine half-length varies [h0, h1].
+SweptVolumeOverlap swept_expanding_capsule_overlap_fp64(
+    const Vec3d& rel_start_m,
+    const Vec3d& rel_end_m,
+    const Vec3d& axis,
+    double volume_r0_m,
+    double volume_r1_m,
+    double volume_h0_m,
+    double volume_h1_m,
+    double target_radius_m) noexcept;
+
+struct ProximityScratch {
+    std::vector<std::vector<ProximityHit>> hits;
+    void reset(uint32_t workers);
+    void append_to(std::vector<ProximityHit>& out) const;
+};
+
+class SpatialTree;
 /// In-process parallel spatial index over active entities' swept bounds `[prev_pos, pos]`.
-/// Replaces out-of-process JoltConsumer pipe RPCs for combat spatial & probabilistic queries.
-///
-/// Phase 1 skeleton builds sorted swept AABB slabs; Phase 3 upgrades broadphase to
-/// parallel velocity-clustered LBVH / multi-level spatial grid so opposing 10 km/s fleets
-/// never degrade to O(N^2).
+/// Independent readers may supply their own scratch for reuse across queries.
 class SpatialIndex {
 public:
+    SpatialIndex();
+    ~SpatialIndex();
     struct SweptBox {
         double lo_x, lo_y, lo_z;
         double hi_x, hi_y, hi_z;
@@ -94,14 +151,14 @@ public:
         ThreadPool& pool,
         std::vector<SalvoEncounter>& out) const;
 
-    /// Query physical entity-vs-entity proximity contacts (e.g., missiles/warheads/ships) in parallel.
+    /// Query physical entity-vs-entity proximity contacts in parallel.
     void query_entity_contacts(
         const EntityTable& entities,
         double extra_proximity_margin_m,
         double t_start,
         double t_end,
         ThreadPool& pool,
-        std::vector<ProximityHit>& out) const;
+        std::vector<ProximityHit>& out, ProximityScratch* scratch = nullptr) const;
 
     /// Query entity-vs-planetary-surface impacts against current gravity sources in parallel.
     void query_planet_impacts(
@@ -111,14 +168,15 @@ public:
         double t_start,
         double t_end,
         ThreadPool& pool,
-        std::vector<ProximityHit>& out) const;
+        std::vector<ProximityHit>& out, ProximityScratch* scratch = nullptr) const;
 
-    size_t indexed_count() const noexcept { return boxes_.size(); }
+    /// Active entities whose current bounding spheres intersect this closed sphere, in ID order.
+    void query_radius(const EntityTable& entities, Vec3d center_m, double radius_m,
+                      std::vector<EntityId>& out) const;
+    size_t indexed_count() const noexcept;
 
 private:
-    std::vector<SweptBox> boxes_;
-    std::vector<uint32_t> sorted_order_;
-    uint32_t sweep_axis_ = 0;
+    std::unique_ptr<SpatialTree> tree_;
 };
 
 } // namespace cde2::sim

@@ -37,12 +37,13 @@ native shadow 同步；随后在同一个已准备的 shadow 中完成：
 3. 构建隔离的 production frontend；
 4. 以选定配置构建 `src/native/jolt_consumer/` 与 vendored Jolt，独立配置/构建其
    `flight_core/` C++ 数值库，避免继承 Jolt 的浮点优化选项；
-5. 对 frontend、Jolt、flight core、toolchain 与 runtime inputs 计算 SHA-256；
+5. 独立使用 CMake/Ninja 编译 `src/native/sim_core/` 共享库与 CTest 可执行文件。对 frontend、Jolt、flight core、sim_core、toolchain 与 runtime inputs 计算 SHA-256；
 6. 把 first-party runtime、frontend、Jolt、examples、resources 以及按顺序
    安装的 vendored REBOUND/REBOUNDx 及 flight core 组装为只读 WSL payload；
 7. 安装 Windows launcher/selection records，并写 WSL 与 Windows manifests。
 
 组装 Python 层时，两次本地 pip 构建均使用 Linux 锁文件中的 setuptools 和 wheel。
+安装器把 sim_core 放在 `python/cde2/sim_core/libcde2_sim_core.so`，从暂存的 payload 加载并验证 C ABI v1。
 REBOUNDx 从本次暂存的 REBOUND 读取头文件，两步都可以离线运行。
 
 `build` 不执行测试、不 bootstrap 缺失依赖、不修改 tracked source，也不生成
@@ -233,6 +234,7 @@ orchestrator manifest、WSL build manifest、immutable installation、Windows la
 - Python unit/integration/contract/protocol tests；
 - Vue/TypeScript strict check；
 - Playwright Operator/Dashboard tests；
+- 与当前构建版本匹配的 sim_core CTest、Python ABI、慢读/重连/并发控制，以及生产 Dashboard 的 10,000 航天器、512 行 Chromium 实时渲染验收；
 - 真实 Release `JoltConsumer` TCP e2e；
 - 原生机动 REBOUND/Rail 真实 TCP 预览、确认、执行和运行中修改；
 - 地球轨道一小时预览/执行误差 < 0.1 m、< 1e-4 m/s，解析燃料核算；

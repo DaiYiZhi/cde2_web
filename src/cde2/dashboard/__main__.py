@@ -234,6 +234,13 @@ def main():
         command_name = packet.get("command")
         if command_name == "runtime_timing":
             packet = {**packet, "output_scope": "display"}
+        endpoint = command_channel.sim_core_control
+        if endpoint is not None and endpoint in control_targets:
+            # Only dial an operator-configured peer. A timed-out mutation may
+            # already have executed: recovery uses the same command ID.
+            response = send_control_command(*endpoint, packet, timeout=2.)
+            server.broadcast(response)
+            return bool(response.get("ok"))
         if command_name in {"runtime_timing", "runtime_seek"} and control_targets:
             accepted = False
             last_error = None
@@ -266,6 +273,7 @@ def main():
     elif args.listen:
         host, _, port = args.listen.partition(":")
         tcp_server(host, int(port), broadcast, command_channel)
+        return  # A listening feed returns only when the operator interrupts it.
 
     # Keep server alive after replay/TCP ends
     print("[dashboard] server running (Ctrl+C to quit)")

@@ -63,14 +63,14 @@ public:
     ///   1. Apply pending CommandBuffer deterministically
     ///   2. Snapshot previous states & prepare GravityField sources
     ///   3. Parallel multi-rate adaptive propagation across ThreadPool
-    ///   4. Sort & finalize deterministic EventStream
-    ///   5. Rebuild SpatialIndex for salvo & proximity queries
+    ///   4. Rebuild the swept spatial index and collect planetary contacts
+    ///   5. Sort and publish the completed tick's events
     SimError step(double dt_s, StepStats* stats_out = nullptr);
 
     /// Run `count` independent trajectory predictions / maneuver previews in parallel
     /// across the owned ThreadPool against the immutable GravityField (no pickle, no spawn!).
     void predict_batch(PredictionRequest* requests, size_t count);
-    SimError preview_plan(PredictionRequest&, std::shared_ptr<const OrbitPlan>, uint64_t& token);
+    SimError preview_plan(PredictionRequest&, std::shared_ptr<const OrbitPlan>, uint64_t* token);
     SimError commit_plan(EntityId, uint64_t token);
 
     /// Run probabilistic salvo queries against the latest swept SpatialIndex in parallel.
@@ -83,6 +83,7 @@ public:
     void query_proximity_contacts(
         double extra_margin_m,
         std::vector<ProximityHit>& out);
+    void query_radius(Vec3d center_m, double radius_m, std::vector<EntityId>& out) const;
 
     double time_s() const noexcept { return time_s_; }
     double last_tick_start_s() const noexcept { return last_tick_start_s_; }
@@ -115,6 +116,8 @@ private:
     ControllerStore controllers_;
     ParallelIntegrator integrator_;
     SpatialIndex spatial_;
+    ProximityScratch proximity_scratch_;
+    std::vector<ProximityHit> planet_hits_;
     CommandBuffer commands_;
     EventStream events_;
     EventStream step_events_;

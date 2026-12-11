@@ -37,6 +37,7 @@ RUNTIME_INCLUDED_PREFIXES = (
     "src/cde2/",
     "src/frontend/",
     "src/native/jolt_consumer/",
+    "src/native/sim_core/",
     "third_party/jolt/",
     "third_party/rebound/",
     "third_party/reboundx/",

@@ -90,6 +90,7 @@ export interface ManeuverReference {
   before_segment_id: string;
 }
 export interface CraftManeuverState {
+  entity_revision?: number;
   body_id: string;
   dry_mass_kg: number;
   fuel_mass_kg: number;

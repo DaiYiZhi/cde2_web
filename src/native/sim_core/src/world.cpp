@@ -247,24 +247,35 @@ SimError SimWorld::step(double dt_s, StepStats* stats_out) {
             entities_.controller_kind[i] = static_cast<uint8_t>(ControllerKind::OpenLoopPlan);
             entities_.controller_slot[i] = pending;
             pending = EntityTable::kInvalidSlot;
-            ++entities_.revision[i];
         }
     }
 
     time_s_ = t_next;
     ++tick_index_;
 
-    // Stage 4: Deterministic event ordering.
+    // Stage 4: Build once and publish surface contacts even when no observer issues a query.
+    const uint64_t sp_begin = steady_now_ns();
+    spatial_.rebuild(entities_, pool_);
+    stats.spatial_build_ns = steady_now_ns() - sp_begin;
+    planet_hits_.clear();
+    spatial_.query_planet_impacts(entities_, cached_sources_start_, cached_sources_end_,
+                                  last_tick_start_s_, time_s_, pool_, planet_hits_, &proximity_scratch_);
+    for (const auto& h : planet_hits_) {
+        step_events_.push(SimEvent{
+            .time_s = h.t_contact_s, .kind = EventKind::ProximityContact,
+            .aux_id = static_cast<uint32_t>(h.planet_index), .entity_a = h.entity_a,
+            .position_m = h.contact_pos_m, .rel_velocity_m_s = h.rel_vel_m_s,
+            .scalar_a = h.min_distance_m, .scalar_b = h.exit_fraction, .normal = h.normal,
+        });
+    }
+
+    // Stage 5: Finalize the frame before exposing it to readers.
     events_.discard_prefix(completed_event_count_);
     events_.append(step_events_.items());
     events_.sort_deterministic();
     completed_event_count_ = events_.size();
 
-    // Stage 5: Rebuild spatial broadphase index over [prev_pos, pos].
-    const uint64_t sp_begin = steady_now_ns();
-    spatial_.rebuild(entities_, pool_);
     has_swept_interval_ = true;
-    stats.spatial_build_ns = steady_now_ns() - sp_begin;
 
     stats.step_wall_ns = steady_now_ns() - t0_ns;
     last_stats_ = stats;
@@ -329,7 +340,7 @@ bool SimWorld::has_queued_command(EntityId id) const {
                        [id](const SimCommand& cmd) { return cmd.target == id; });
 }
 
-SimError SimWorld::preview_plan(PredictionRequest& req, std::shared_ptr<const OrbitPlan> plan, uint64_t& token) {
+SimError SimWorld::preview_plan(PredictionRequest& req, std::shared_ptr<const OrbitPlan> plan, uint64_t* token) {
     const auto i = entities_.dense_slot(req.entity);
     if (i == EntityTable::kInvalidSlot) return SimError::NotFound;
     if (!plan || plan->epoch < time_s_ || entities_.pending_plan[i] != EntityTable::kInvalidSlot ||
@@ -346,10 +357,10 @@ SimError SimWorld::preview_plan(PredictionRequest& req, std::shared_ptr<const Or
     OrbitResult out;
     auto err = propagate_orbit(config_, *gravity_, input, time_s_, end, out,
         {req.sample_times_s, req.sample_count, 0, req.out_states_xyz_vxyz, req.out_fuel_kg});
-    if (err != SimError::Ok) return err;
+    if (err != SimError::Ok || !token) return err;
     if (preview_sequence_ == UINT64_MAX) return SimError::OutOfRange;
-    token = ++preview_sequence_;
-    previews_.insert_or_assign(req.entity.raw(), PlanPreview{token, entities_.revision[i], std::move(plan)});
+    *token = ++preview_sequence_;
+    previews_.insert_or_assign(req.entity.raw(), PlanPreview{*token, entities_.revision[i], std::move(plan)});
     return SimError::Ok;
 }
 
@@ -362,6 +373,7 @@ SimError SimWorld::commit_plan(EntityId id, uint64_t token) {
     auto& pending = entities_.pending_plan[i];
     if (pending != EntityTable::kInvalidSlot) return SimError::InvalidArgument;
     pending = controllers_.install_plan(it->second.plan);
+    ++entities_.revision[i];  // The accepted schedule is visible at the command boundary.
     if (entities_.controller_kind[i] != static_cast<uint8_t>(ControllerKind::OpenLoopPlan)) ++scheduled_entities_;
     previews_.erase(it);
     return SimError::Ok;
@@ -382,16 +394,18 @@ void SimWorld::query_proximity_contacts(
         out.clear();
         return;
     }
-    spatial_.query_entity_contacts(entities_, extra_margin_m, last_tick_start_s_, time_s_, pool_, out);
-    spatial_.query_planet_impacts(
-        entities_, cached_sources_start_, cached_sources_end_,
-        last_tick_start_s_, time_s_, pool_, out);
-    std::sort(out.begin(), out.end(), [](const ProximityHit& a, const ProximityHit& b) {
-        if (a.t_contact_s != b.t_contact_s) return a.t_contact_s < b.t_contact_s;
-        if (a.entity_a != b.entity_a) return a.entity_a < b.entity_a;
-        if (a.entity_b != b.entity_b) return a.entity_b < b.entity_b;
-        return a.planet_index < b.planet_index;
-    });
+    spatial_.query_entity_contacts(entities_, extra_margin_m, last_tick_start_s_, time_s_, pool_, out,
+                                   &proximity_scratch_);
+    if (!planet_hits_.empty()) {
+        const size_t pairs = out.size();
+        out.insert(out.end(), planet_hits_.begin(), planet_hits_.end());
+        std::inplace_merge(out.begin(), out.begin()+pairs, out.end(), ProximityHit::earlier);
+    }
+}
+
+void SimWorld::query_radius(Vec3d center, double radius, std::vector<EntityId>& out) const {
+    if (has_swept_interval_) spatial_.query_radius(entities_, center, radius, out);
+    else out.clear();
 }
 
 } // namespace cde2::sim

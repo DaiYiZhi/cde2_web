@@ -48,6 +48,7 @@ let liveLayout: LiveStateLayout | null = null;
 let kinematicLayout: LiveStateLayout | null = null;
 let diagnosticsPending = false;
 let appliedLayout: LiveStateLayout | null = null;
+let selectedTrails = new Set<string>();
 const DISPLAY_PARENT_IDS: Record<string, string[]> = {
   mercury: ["sun"],
   venus: ["sun"],
@@ -1271,7 +1272,20 @@ function rebuildBodiesFromMeta() {
   state.bodies = Array.from(state.bodyMeta.values()).sort((a, b) => num(a.idx) - num(b.idx));
 }
 
+let eventCursor = 0;
+let nextReplayAt = 0;
+
+function recoverEvents(sequence: number) {
+  if (!state.streamInfo.sim_core_protocol || !Number.isSafeInteger(sequence) || sequence <= eventCursor
+    || performance.now() < nextReplayAt) return;
+  nextReplayAt = performance.now() + 1000;
+  self.postMessage({ type: "event", event: { type: "sim_core_replay", after_sequence: eventCursor,
+    stream_instance_id: state.streamInfo.stream_instance_id } });
+}
+
 function applyInit(packet: any) {
+  if (packet.stream_instance_id !== state.streamInfo.stream_instance_id) eventCursor = 0;
+  nextReplayAt = 0;
   if (packet.stream_instance_id !== state.streamInfo.stream_instance_id) state.energyHistory = [];
   liveLayout = appliedLayout = null;
   diagnosticsPending = false;
@@ -1280,6 +1294,9 @@ function applyInit(packet: any) {
     bodies: (packet.bodies || []).map((b: AnyRecord) => ({ ...b, display_name: b.id, id: b.body_id || b.id })),
   } : null;
   state.streamInfo = {
+    sim_core_protocol: packet.sim_core_protocol,
+    total_sim_entities: packet.total_sim_entities,
+    displayed_entities: packet.displayed_entities,
     stream_instance_id: packet.stream_instance_id,
     context_revision: packet.context_revision,
     maneuver_capabilities: packet.maneuver_capabilities,
@@ -1289,6 +1306,7 @@ function applyInit(packet: any) {
     radius_scale: packet.radius_scale,
     time_basis: packet.time_basis && typeof packet.time_basis === "object" ? { ...packet.time_basis } : undefined,
   };
+  recoverEvents(packet.event_sequence);
   state.G = num(packet.G, state.G);
   const previousFocus = config.focusBodyIdx;
   const previousReference = config.referenceBodyIdx;
@@ -1314,6 +1332,11 @@ function applyInit(packet: any) {
 }
 
 function applyState(packet: any, layout: LiveStateLayout | null = null) {
+  if (state.streamInfo.sim_core_protocol) {
+    state.streamInfo.total_sim_entities = packet.total_sim_entities;
+    state.streamInfo.displayed_entities = packet.displayed_entities;
+    recoverEvents(packet.event_sequence);
+  }
   const updateCatalog = !layout || (!layout.kinematic && layout !== appliedLayout);
   diagnosticsPending = !!layout?.kinematic;
   const events = sealTrajectoryEvents(packet.trajectory_events,
@@ -1405,7 +1428,13 @@ function applyManeuverPacket(packet: any) {
 
 function handleBinaryPacket(buffer: any) {
   try {
-    if (buffer instanceof ArrayBuffer && isKinematicState(buffer)) applyState(decodeLiveState(buffer, kinematicLayout), kinematicLayout);
+    if (buffer instanceof ArrayBuffer && isKinematicState(buffer)) {
+      const packet = decodeLiveState(buffer, kinematicLayout);
+      applyState(packet, kinematicLayout);
+      if (state.streamInfo.sim_core_protocol) self.postMessage({ type: "event", event: {
+        type: "kinematic_received", frame_sequence: packet.frame_sequence,
+        stream_instance_id: state.streamInfo.stream_instance_id } });
+    }
     else if (buffer instanceof ArrayBuffer && isLiveState(buffer)) applyState(decodeLiveState(buffer, liveLayout), liveLayout);
     else if (!applyFutureTrailsBinary(buffer)) throw new Error("Unsupported binary stream packet");
   } catch (error: any) {
@@ -1451,6 +1480,17 @@ function applyRuntimeSeek(packet: any) {
 function handlePacket(packet: any) {
   if (!packet || typeof packet !== "object") return;
   if (packet.type === "init") applyInit(packet);
+  else if (packet.type === "sim_core_events" && packet.stream_instance_id === state.streamInfo.stream_instance_id) {
+    if (!Array.isArray(packet.events) || !Number.isSafeInteger(packet.first_sequence)) return;
+    for (const [i, event] of packet.events.entries()) {
+      const seq = packet.first_sequence + i;
+      if (seq !== eventCursor + 1) continue;
+      eventCursor = seq;
+      self.postMessage({ type: "event", event: { ...event, type: "sim_core_event", sequence: seq } });
+    }
+    if (packet.first_sequence <= eventCursor + 1) nextReplayAt = 0;
+    recoverEvents(packet.event_sequence);
+  }
   else if (packet.type === "body_visuals") {
     let changed = false;
     for (const row of packet.bodies || []) {
@@ -1629,11 +1669,13 @@ function buildViewerFrame(): {frame: AnyRecord; transfers: ArrayBuffer[]} {
       writeVec(bodyVelocities, i * 3, motion, scale);
     }
 
-    if (trail.length >= 2 && config.referenceBodyIdx == null && config.focusBodyIdx == null) {
+    const showTrail = !state.streamInfo.sim_core_protocol || meta.tags?.fleet_representative
+      || selectedTrails.has(key) || key in config.bodyTrajectory || sameBodyIndex(meta.idx, config.focusBodyIdx);
+    if (showTrail && trail.length >= 2 && config.referenceBodyIdx == null && config.focusBodyIdx == null) {
       const history = inertialHistorySegments(trail, scale);
       if (!fixedExtent) fitExtent = Math.max(fitExtent, history.extent);
       history.segments.forEach((points, part) => historySegments.push({ idx: meta.idx, group, part, points }));
-    } else if (trail.length >= 2) {
+    } else if (showTrail && trail.length >= 2) {
       let first = 0, part = 0;
       for (let end = 1; end <= trail.length; end++) {
         if (end < trail.length && !startsHistorySegment(trail, end)) continue;
@@ -1996,6 +2038,7 @@ function clearHistory() {
 }
 
 function configure(next: any) {
+  if (Array.isArray(next?.selectedTrails)) selectedTrails = new Set(next.selectedTrails);
   if (next?.defaultTrajectory) config.defaultTrajectory = sanitizeTrajectorySettings(next.defaultTrajectory, config.defaultTrajectory);
   if (next?.bodyTrajectory && typeof next.bodyTrajectory === "object") {
     const nextBody: Record<string, AnyRecord> = {};

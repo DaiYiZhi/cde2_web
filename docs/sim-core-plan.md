@@ -192,7 +192,7 @@ env PYTHONPATH=src CDE2_SIM_CORE="$out/release/libcde2_sim_core.so" python -m py
    - 顺带补齐 `ClosedLoopGuidance` 中的 `ZeroEffortMiss`（ZEM 最优轨道拦截）与 `BrakeToTarget` 相对引力补偿项。
 
 3. **Python 编译桥与 REBOUND IAS15 精度对标测试**
-   - 文件：`src/cde2/sim_core/maneuver_compiler.py`（新建）、`tests/test_sim_core_vs_rebound.py`（新建）
+   - 文件：`src/cde2/sim_core/maneuver_compiler.py`（新建）、`tests/sim_core/test_sim_core_vs_rebound.py`（新建）
    - 将 `examples/maneuvers/earth_transfer.json` 等计划编译为 `sim_core` C ABI 结构体。
    - **REBOUND IAS15 Oracle 交叉验证**：同一初值 + Earth/Moon 多体引力 + 有限推力曲线（RTN + 变质量）+ 脉冲组合，跑 3600 s 与 1 完整轨道周期，**强制精度红线**：
      - 1 小时轨道位置差 **`< 0.1 m`**
@@ -240,7 +240,7 @@ world.commit_plan(preview)
 复验沿用 Phase 1 的受管 WSL / CMake 命令。Release、ASan+UBSan、TSan 各通过 8 组 CTest。两组 Python 实库测试合计通过 12 项，其中 8 项 Phase 2 测试也分别在两种 sanitizer 的原生库上通过。覆盖密集预览/实跑、修订与脉冲同刻、混合积分失败后原地重试，以及连续 100 次预览、提交和执行。将以下两行放在 Phase 1 复验脚本的编译循环之后运行。
 
 ```bash
-env PYTHONPATH=src CDE2_SIM_CORE="$out/release/libcde2_sim_core.so" python -m pytest -qs tests/test_sim_core_vs_rebound.py tests/sim_core/test_bindings.py
+env PYTHONPATH=src CDE2_SIM_CORE="$out/release/libcde2_sim_core.so" python -m pytest -qs tests/sim_core/test_sim_core_vs_rebound.py tests/sim_core/test_bindings.py
 "$out/release/cde2_sim_core_bench" --orbital
 ```
 
@@ -283,6 +283,31 @@ env PYTHONPATH=src CDE2_SIM_CORE="$out/release/libcde2_sim_core.so" python -m py
 - 16 线程 10,000 实体 `SpatialIndex::rebuild()` 耗时从 `0.601 ms` 降至 **`<= 0.20 ms`**，整帧 step P50 **`<= 1.15 ms`**。
 - 极端对抗压测：5,000 vs 5,000 目标以 10 km/s 相对速度对冲，全对碰撞检测 16 线程总耗时 **`<= 2.0 ms`**，且与暴力 Oracle 100% 一致。
 - ASan+UBSan 与 TSan 零错误通过。
+
+#### Phase 3 通用碰撞接口与复验（2026-12-11）
+
+`SimCoreWorld.query_proximity()` 对最近一个已完成 tick 的两端位置做直线扫掠。`fraction` 和 `exit_fraction` 是进入、离开时刻在该 tick 中的比例。初始重叠从 0 开始，到帧末仍重叠则以 1 结束，相切可产生零长区间。接触点在实体 B 或行星的表面，单位法线从 B 指向 A，相对速度为两者在进入时刻的端点速度插值之差。实体对按句柄排定 A、B。行星表面接触随 tick 写入 `get_events()`，携带天体索引、接触点、法线和相对速度。重复查询只读已完成的帧。`query_radius(center_m, radius_m)` 按句柄顺序返回帧末与查询球相交的活跃实体，包含仅供显示的实体。原有 C ABI v1 记录长度保持兼容，新字段通过独立入口导出。
+
+首次建树使用以 dense slot 消除平局的 64 位 Morton 键、并行 8-bit LSD 基数排序和并行二叉基数树。每个叶子容纳最多 16 个相邻键。连续帧仍逐体计算实际扫掠 AABB。全部落在已有叶子界内时可复用树，越界时自底向上更新，移动过远或活跃集合变化时重新排序建树。长扫掠用线段与扩张节点 AABB 的 slab 测试剪枝。窄相始终使用当帧的端点和半径。[Karras 2012 的并行建树算法](https://research.nvidia.com/publication/2012-06_maximizing-parallelism-construction-bvhs-octrees-and-k-d-trees)
+
+在受管 WSL、GCC 14.4.0、CMake Release、`-march=native` 下交替运行基线提交 `1dd6e86dd719` 与本次改动的二进制三轮。每轮预热 1 tick 后采样 20 tick。表中为三轮 P50 的中位数，单位为 ms，均为 10,000 实体、32 引力源、16 线程。
+
+| 负载 | 改动前空间更新 | 本次空间更新 | 改动前整步 | 本次整步 |
+|---|---:|---:|---:|---:|
+| 原混合场景 `--mixed-coast`，DOPRI54 | 0.642 | 0.169 | 1.490 | 1.120 |
+| 给定推力 / 滑行 `--orbital`，DOPRI54 | 0.570 | 0.144 | 1.331 | 1.003 |
+| 同一给定推力 / 滑行场景，DOP853 | 0.610 | 0.129 | 2.012 | 1.568 |
+
+两组各 5,000 个无推力物体以 10 km/s 相对速度斜向交叉。独立扩展精度算法遍历 49,995,000 对，与索引查询得到相同的 1,250 次接触和进入、离开区间。三轮中位数为查询 P50 **1.273 ms**，含当帧空间更新的 P50 **1.381 ms**、P95 **1.655 ms**。另计首次分配并全量建树 **2.768 ms**。2,000 实体的四帧随机场景分别产生 284、319、288、288 对接触，逐对校验无漏报、误报，1 与 16 线程的有序结果逐字段按位一致。另有距地表 10 m 的掠过、移动行星表面接触、零半径、1,025 个相同 Morton 码及单帧移动 20 km 的穿越用例。
+
+Release、ASan+UBSan、TSan 三种配置各通过 13 组原生 CTest 和 13 项 Python 实库测试，两种 sanitizer 均无告警。Python 宿主的 ASan 运行关闭进程退出时的泄漏扫描，独立原生 CTest 使用默认泄漏检查。复验沿用 Phase 1 的受管 WSL 构建循环。以下命令在同一诊断脚本中运行，输出原生碰撞专项结果及 Python 接口与轨道回归结果。
+
+```bash
+ctest --test-dir "$out/release" -V -R 'sim_core[.]collision'
+env PYTHONPATH=src CDE2_SIM_CORE="$out/release/libcde2_sim_core.so" python -m pytest -q tests/sim_core/test_bindings.py tests/sim_core/test_sim_core_vs_rebound.py
+```
+
+本次实现覆盖固定半径运动球、空间范围查询，以及供 Phase 5+ 弹幕几何体复用的纯数学 FP64 解析求交原语（`swept_expanding_sphere_overlap_fp64` 与 `swept_expanding_capsule_overlap_fp64`，含精确进出区间与体内穿越路径长，已加入 `sim_core.collision.volumes` 验收并通过多帧路径可加性与 20,000 点采样 Oracle 校验）；`query_salvos` 同步切到 LBVH 遍历。轨道曲率明显的长步长仍按端点连线检测。
 
 ---
 
@@ -341,6 +366,24 @@ Phase 4 的通信改造遵循**“进程内直连计算 + 跨进程纯二进制�
 - 10,000 实体在 `sim_core` 全速运行下，Web Dashboard 保持稳定流畅帧率，慢消费者/断连完全不阻塞仿真线程。
 - 进程间二进制协议在粘包、截断、断连、重连、高并发指令下零崩溃、零内存泄漏、零僵尸进程。
 - Windows `.\cde2.ps1 doctor / build -Config Release / test -Config Release` 全部通过且旧测试零退化。
+
+#### 4.3 实现与复验入口
+
+Operator 的「实时数据链」可选择 `sim_core 轨道星座`。默认场景包含 10,000 个动力学航天器，显示名册最多 512 行（地球及 511 艘航天器）。生产端、Dashboard 网关和浏览器通过帧序号确认消费进度，每一级都可覆盖待发状态。控制命令在仿真边界取得回执，重要事件按序号从本次运行的临时日志恢复。轨道视图保留全部入选实体，默认绘制编队代表、焦点及手选航天器的历史轨迹。
+
+完整 Release 门禁运行与该版本匹配的 sim_core CTest 和 Python 绑定测试。`tests/sim_core/test_streamer.py` 覆盖真实 TCP 停读、断开期间执行、重连、事件补读、并发修订冲突、截断和 WebSocket 帧确认。浏览器验收使用生产 Dashboard，分别记录二进制收帧、仿真 tick、动画帧间隔和 Three.js 绘制提交，并通过编辑器暂停、预览及确认机动。[通信约定](runtime-protocol.md#sim_core-orbital-constellation) · [构建与测试](build-test.md)
+
+#### 4.4 Release 实测（2026-12-11）
+
+安装版本 `eeab4828f0669ef0b0ebdd25c17ebfc9b75e24f25b30551b08547fd1cbcf2f32` 通过 Windows 公共 build、doctor 和完整 test。Playwright 95 项、sim_core CTest 14 项、第一方 Python 测试 755 项、真实 Jolt TCP 检查 11 项通过。
+
+| 场景 | 观测结果 |
+|---|---|
+| 10,000 艘航天器、512 个显示体，16 个内核 worker，全速推进，生产 Dashboard，1100 × 720 无头 Chromium 软件渲染 | 4.02 秒内推进 3,127 个 tick，收到 118 个二进制状态帧，名册重发 0 次。浏览器动画回调 35.6 帧/秒，帧间隔 P50/P95 为 33.3/33.4 ms，Three.js 实际绘制提交 29.6 帧/秒。随后在页面完成聚焦、暂停、预览和确认。 |
+| 同一万实体规模，4 个内核 worker，真实 TCP 消费端停读 | 正常读取 711.9 tick/s，停读 2.032 秒期间 708.0 tick/s。接收端恢复后取得暂停时的最新 tick 3036。 |
+| 安装版进程连续重连 128 次，每次并发重试同一条控制命令 8 次 | 1,024 次回执均为同一实体修订。第 32/64/96/128 次采样的 RSS 分别为 52,896/52,900/52,936/52,908 KiB，文件描述符数为 9/7/10/8，四次采样均无子进程。 |
+
+安装版 Operator 的实时工作流使用隔离配置成功启动并交付 512 行二进制实况。公共 `start -NoBrowser` 完成演示就绪检查，真实 Windows 前台控制台收到 Ctrl+C 后以 0 退出。在首次调用 `stop` 前，Windows 与 WSL 的 7777、7778、7780、8787、8788 端口均已释放。连续两次公共 `stop` 均报告已停止。
 
 ---
 

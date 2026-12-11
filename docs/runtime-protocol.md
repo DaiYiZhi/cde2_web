@@ -153,6 +153,16 @@ For each accepted step the game bulk-reads REBOUND positions and sends the Jolt 
 
 ### Dashboard delivery under load
 
+#### sim_core orbital constellation
+
+In Operator, choose **运行实时可视化 → 实时数据链 → 轨道来源 → sim_core 轨道星座** and start the realtime workflow. If the complete demo is running, use **停止演示组件** first. The default constellation has 10,000 maneuverable spacecraft orbiting Earth. The 512-row display limit includes Earth. The Physics step setting controls the integration interval in simulation seconds. The display clock initially publishes at 30 Hz. The component's Realtime option enables wall-clock pacing.
+
+The streamer owns one native world. It packs a bounded roster into FP64 `CDE2KIN1` and sends a `create_bodies` on a roster change or a new TCP connection. Body IDs include their generation. The selection prioritizes the focus and flagship, then spacecraft in the camera interest sphere, then formation representatives. The frame header includes `tick`, `frame_sequence`, `total_sim_entities`, `displayed_entities` and the last event sequence. The Dashboard negotiates `cde2.kinematics.v1` and acknowledges each complete snapshot with `kinematic_received`. One frame can be outstanding and one newer frame can await delivery. The owner keeps stepping while a client is stalled or disconnected.
+
+The catalog advertises `sim_core_protocol=cde2.sim-core.v1` and a per-run `stream_instance_id`. Dashboard commands use the reverse TCP channel. The independent loopback control socket accepts the same newline-delimited requests with a 1 MiB limit, 32 outstanding clients and a two-second deadline. Each command carries `type=command`, a `command_id` and the stream instance. Editor `request_id` is also accepted. Entity mutations carry a generation-qualified `entity_id` and `expected_revision`. The owner applies them at a boundary and replies with the command ID, entity ID, revision and success or error. A repeated mutation with identical contents returns its recorded reply. Reusing an ID with different contents fails. The WebSocket's immediate `command_ack` acknowledges dispatch. The owner sends `sim_core_ack`, `maneuver_result` or `runtime_timing` after processing.
+
+The editor uses `maneuver.preview` and an explicit `maneuver.commit` or `maneuver.update`. Reference and interactive queries preserve the confirmable preview. Pause, prediction, orbital coast, timed thrust and relative-velocity matching use the same owner. `sim_core.predict` accepts up to 32 entity IDs and 4,096 result rows. The Dashboard requests forecast tracks for its selected bodies. Ordered `sim_core_events` carry contact, impulse, completion and fuel-depletion records. The browser resumes with `sim_core.events` and its last applied sequence. The producer keeps receipts and events in a process-private temporary database for the duration of the run. Operator's complete REBOUND/Jolt demo continues to use its own contact authority.
+
 A legacy JSON subscriber to the compact kinematics stream uses a catalog prepared on first use and rebuilt after catalog or appearance changes. In the native backend the display library consumes the FP64 rows, computes orbit and gravity together, and writes the dynamic JSON fields. Modern subscribers receive the existing binary payload.
 
 Each browser has one WebSocket sender and a bounded outbox, including the

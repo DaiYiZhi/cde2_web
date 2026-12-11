@@ -91,6 +91,8 @@ class _Client:
     maneuver_deltas: bool = False
     compact_states: bool = False
     kinematics: bool = False
+    frame_credit: bool = False
+    awaiting_frame: int | None = None
     layout_revision: int = 0
 
 
@@ -150,6 +152,7 @@ class DashboardServer:
         self._visual_edits: dict[int, dict] = {}
         self._last_state: str | PackedState | KinematicFrame | None = None
         self._kinematic_bodies = []
+        self._sim_instance = None
         self._legacy_encoder = None
         self._gravity = 0.
         self._last_state_kind = "state"
@@ -183,6 +186,11 @@ class DashboardServer:
                 frame = _Message.create(data.payload, "state")
                 legacy = None
                 for client in self._client_state.values():
+                    if self._sim_instance and client.frame_credit:
+                        if client.awaiting_frame is None:
+                            client.awaiting_frame = data.header["frame_sequence"]
+                            self._enqueue(client, frame)
+                        continue
                     if not client.kinematics and legacy is None:
                         legacy = _Message.create(self._legacy_state(data), "state")
                     self._enqueue(client, frame if client.kinematics else legacy)
@@ -198,6 +206,10 @@ class DashboardServer:
         payload = data if binary else _json_text(data)
         message = _Message.create(payload, "trajectory_event" if not binary and data.get("trajectory_events") else kind)
         with self._lock:
+            if kind == "init" or kind == "stream_delivery" and not data.get("connected"):
+                self._sim_instance = data.get("stream_instance_id") if data.get("sim_core_protocol") else None
+                for client in self._client_state.values():
+                    client.awaiting_frame = None
             if kind == "init":
                 self._kinematic_bodies = [{**b, "display_name": b.get("id"), "id": b.get("body_id", b.get("id"))}
                                           for b in data.get("bodies", [])]
@@ -385,7 +397,20 @@ class DashboardServer:
                 if client is not None:
                     client.compact_states = True
                     client.kinematics = packet.get("kinematic_format") == KINEMATIC_FORMAT
+                    client.frame_credit = client.kinematics and packet.get("frame_credit") == 1
                     client.layout_revision = 0
+            return
+        if packet.get("type") == "kinematic_received":
+            with self._lock:
+                client = self._client_state.get(ws)
+                if (client and client.frame_credit and client.awaiting_frame is not None and
+                        self._sim_instance == packet.get("stream_instance_id") and
+                        client.awaiting_frame == packet.get("frame_sequence")):
+                    received, client.awaiting_frame = client.awaiting_frame, None
+                    latest = self._last_state
+                    if isinstance(latest, KinematicFrame) and latest.header["frame_sequence"] != received:
+                        client.awaiting_frame = latest.header["frame_sequence"]
+                        self._enqueue(client, _Message.create(latest.payload, "state"))
             return
         if packet.get("type") != "command":
             return

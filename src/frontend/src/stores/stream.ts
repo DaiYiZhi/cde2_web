@@ -100,6 +100,15 @@ export const useStreamStore = defineStore("stream", () => {
       return;
     }
     if (value.type === "event") {
+      if (value.event.type === "kinematic_received") {
+        if (socket?.readyState === WebSocket.OPEN) socket.send(JSON.stringify(value.event));
+        return;
+      }
+      if (value.event.type === "sim_core_replay") {
+        sendCommand({ type: "command", target: "streamer", command: "sim_core.events", command_id: crypto.randomUUID(),
+          stream_instance_id: value.event.stream_instance_id, after_sequence: value.event.after_sequence });
+        return;
+      }
       lastEvent.value = markRaw(value.event);
       eventSerial.value += 1;
       return;
@@ -181,7 +190,8 @@ export const useStreamStore = defineStore("stream", () => {
       next.binaryType = "arraybuffer";
       next.onopen = () => {
         if (generation !== socketGeneration) return;
-        next.send(JSON.stringify({ type: "display_subscribe", state_format: LIVE_STATE_FORMAT, kinematic_format: KINEMATIC_FORMAT }));
+        next.send(JSON.stringify({ type: "display_subscribe", state_format: LIVE_STATE_FORMAT,
+          kinematic_format: KINEMATIC_FORMAT, frame_credit: 1 }));
         status.value = "connected";
         lastError.value = "";
         connectionEpoch.value += 1;
@@ -212,7 +222,10 @@ export const useStreamStore = defineStore("stream", () => {
       return { ok: false, command: command.command, error: "websocket is not connected" };
     }
     try {
-      socket.send(JSON.stringify(command));
+      const info = tableFrame.value.streamInfo;
+      socket.send(JSON.stringify(info.sim_core_protocol
+        ? { command_id: command.request_id || crypto.randomUUID(), stream_instance_id: info.stream_instance_id, ...command }
+        : command));
       return { ok: true, command: command.command };
     } catch (error: unknown) {
       return { ok: false, command: command.command, error: error instanceof Error ? error.message : String(error) };

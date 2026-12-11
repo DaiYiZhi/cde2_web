@@ -19,6 +19,7 @@ import {
   parseUtcGregorianMillis,
 } from "../domain/dashboard";
 import { useStreamStore } from "./stream";
+import { fromSceneAxes } from "../domain/viewCoordinates";
 import type {
   BodyIndex,
   BodyVisualPreview,
@@ -259,6 +260,7 @@ export const useWorkspaceStore = defineStore("workspace", () => {
 
   function setFocus(idx: BodyIndex | null): void {
     focusBodyIdx.value = idx;
+    sendDisplayInterest();
     broadcastSettings();
   }
 
@@ -313,6 +315,7 @@ export const useWorkspaceStore = defineStore("workspace", () => {
     return {
       defaultTrajectory: cloneTrajectory(trajectoryDefault.value),
       bodyTrajectory: Object.fromEntries(Object.entries(trajectoryOverrides.value).map(([idx, settings]) => [idx, cloneTrajectory(settings)])),
+      selectedTrails: Object.keys(trajectorySelection.value).filter(idx => trajectorySelection.value[idx]),
       focusBodyIdx: focusBodyIdx.value,
       referenceBodyIdx: referenceBodyIdx.value,
       displayFrameOverrides: plainClone(displayFrameOverrides.value),
@@ -368,6 +371,8 @@ export const useWorkspaceStore = defineStore("workspace", () => {
       future_every: request.horizon > 0 ? Math.max(FUTURE_REFRESH_MIN, futureRefresh.value || 3_600) : 0,
       future_max_points: maxPoints,
       future_priority_indices: priority,
+      ...(stream.tableFrame.streamInfo.sim_core_protocol ? { future_priority_body_ids:
+        stream.catalog.filter(b => priority.includes(Number(b.idx))).map(b => b.bodyId || b.id) } : {}),
     };
     stream.sendCommand(command);
   }
@@ -438,7 +443,22 @@ export const useWorkspaceStore = defineStore("workspace", () => {
   function setCameraState(next: CameraState | null, shouldBroadcast = true): void {
     if (next && !isCameraState(next)) return;
     cameraState.value = next ? markRaw({ position: [...next.position], target: [...next.target], zoom: next.zoom, up: [...next.up] }) : null;
+    sendDisplayInterest();
     if (shouldBroadcast) broadcastCamera();
+  }
+
+  function sendDisplayInterest(): void {
+    const info = stream.tableFrame.streamInfo, frame = stream.viewerFrame;
+    if (isViewerWindow || !info.sim_core_protocol || !frame || !stream.isConnected) return;
+    const focus = stream.catalog.find(b => sameBodyIndex(b.idx, focusBodyIdx.value));
+    const reference = stream.tableFrame.bodyState[String(referenceBodyIdx.value)];
+    const camera = cameraState.value;
+    const target = fromSceneAxes([camera?.target[0] ?? 0, camera?.target[1] ?? 0, camera?.target[2] ?? 0]);
+    const meters = 1 / Number(info.position_scale || 1);
+    const origin = focus ? [0, 0, 0] : [reference?.x ?? 0, reference?.y ?? 0, reference?.z ?? 0];
+    const center = target.map((v, i) => (v / frame.scale + Number(origin[i])) * meters);
+    stream.sendCommand({ type: "command", command: "sim_core.focus", target: "streamer", body_id: focus?.bodyId,
+      follow_focus: !!focus, center_m: center, radius_m: frame.fitExtent * meters / (camera?.zoom || 1) });
   }
 
   function sharedSettings(): UnknownRecord {

@@ -127,7 +127,11 @@ const absoluteTimeLabel = computed(() => {
   return absolute ? `${absolute} UTCG` : "Relative time · no absolute epoch";
 });
 
-const bodyInfoLabel = computed(() => `${stream.catalog.length} bodies | G=${formatNumber(stream.tableFrame.G, 4)} | ${workspace.distanceUnit}/${workspace.timeUnit}`);
+const bodyInfoLabel = computed(() => {
+  const info = stream.tableFrame.streamInfo;
+  if (info.sim_core_protocol) return `${info.displayed_entities} displayed · ${info.total_sim_entities} spacecraft`;
+  return `${stream.catalog.length} bodies | G=${formatNumber(stream.tableFrame.G, 4)} | ${workspace.distanceUnit}/${workspace.timeUnit}`;
+});
 const runtimeTimingLabel = computed(() => {
   const timing = stream.tableFrame.runtimeTiming;
   return `${timing.paused ? "paused" : "run"} ${formatNumber(timing.time_scale, 4)}x @ ${formatNumber(timing.output_fps, 3)} fps`;

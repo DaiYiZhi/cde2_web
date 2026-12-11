@@ -140,6 +140,8 @@ export const useManeuversStore = defineStore("maneuvers", () => {
   function send(command: string, fields: UnknownRecord = {}): void {
     const requestId = crypto.randomUUID();
     const result = stream.sendCommand({ type: "command", target: "streamer", command, request_id: requestId,
+      ...(command === "maneuver.abort" && stream.tableFrame.streamInfo.sim_core_protocol
+        ? { expected_revision: currentCraft.value?.entity_revision } : {}),
       stream_instance_id: instanceId.value, body_id: draft.value.body_id, progress_protocol: predictionProtocol,
       ...(command === "maneuver.status" ? { state_protocol: stateProtocol } : {}), ...fields });
     if (!result.ok) { error.value = result.error || "发送失败"; return; }
@@ -360,6 +362,7 @@ export const useManeuversStore = defineStore("maneuvers", () => {
   function bindTarget(bodyId: string): void {
     draft.value.body_id = bodyId;
     draft.value.scene_frame = capabilities.value.scene_frame;
+    if (stream.tableFrame.streamInfo.sim_core_protocol) send("maneuver.status");
   }
   function useFocus(): void {
     const body = targets.value.find((b) => sameBodyIndex(b.idx, workspace.focusBodyIdx));

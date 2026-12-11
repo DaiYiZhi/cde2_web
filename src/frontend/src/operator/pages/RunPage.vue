@@ -1,7 +1,7 @@
 <template>
   <div class="op-page" data-testid="operator-run-page">
     <div class="op-page__intro">
-      <div><p class="op-eyebrow">PRIMARY WORKFLOW</p><h1>运行实时可视化</h1><p>先启动 Dashboard，确认数据端口就绪，再接入 REBOUND 或 rail streamer。</p></div>
+      <div><p class="op-eyebrow">PRIMARY WORKFLOW</p><h1>运行实时可视化</h1><p>启动 Dashboard 并接入所选轨道数据源。</p></div>
       <span class="op-revision">配置 r{{ config.revision }}</span>
     </div>
 
@@ -35,11 +35,15 @@
       </template>
     </SectionCard>
 
-    <SectionCard title="实时数据链" description="保留原有 Dashboard + JSONL Streamer 工作流，可选择 REBOUND 或 data/rails 下的标准 Rail 输入。">
+    <SectionCard title="实时数据链" description="选择 REBOUND、星历 Rail 或 sim_core 轨道星座。">
       <div class="op-form-grid">
-        <TextField v-model="draft.streamer.source" label="轨道来源" path="streamer.source" :options="[{ value: 'rebound', label: 'REBOUND 动态积分' }, { value: 'rails', label: 'CDE2TRK1 标准 Rail' }]" />
+        <TextField v-model="draft.streamer.source" label="轨道来源" path="streamer.source" :options="[{ value: 'rebound', label: 'REBOUND 动态积分' }, { value: 'rails', label: 'CDE2TRK1 标准 Rail' }, { value: 'sim_core', label: 'sim_core 轨道星座' }]" />
         <PathField v-if="draft.streamer.source === 'rebound'" v-model="draft.streamer.inputPath" label="REBOUND input" path="streamer.inputPath" :filters="[{ name: 'REBOUND input', patterns: ['*.bin'] }]" />
-        <PathField v-else v-model="draft.streamer.railsPath" label="标准 Rail 输入（data/rails）" path="streamer.railsPath" :filters="[{ name: 'CDE2 rails', patterns: ['*.trk'] }]" />
+        <PathField v-else-if="draft.streamer.source === 'rails'" v-model="draft.streamer.railsPath" label="标准 Rail 输入（data/rails）" path="streamer.railsPath" :filters="[{ name: 'CDE2 rails', patterns: ['*.trk'] }]" />
+        <template v-else>
+          <TextField v-model="draft.streamer.simEntities" label="仿真航天器数量" path="streamer.simEntities" numeric />
+          <TextField v-model="draft.streamer.displayLimit" label="显示名册上限（含地球）" path="streamer.displayLimit" numeric />
+        </template>
         <TextField v-model="draft.dashboard.listenHost" label="Dashboard 数据监听地址" path="dashboard.listenHost" />
         <TextField v-model="draft.dashboard.listenPort" label="Dashboard 数据端口" path="dashboard.listenPort" numeric />
       </div>
@@ -65,7 +69,7 @@
       </button>
       <div v-if="ui.advanced.run" class="op-advanced__body op-form-grid op-form-grid--three">
         <TextField v-model="draft.streamer.tEnd" label="End time (s)" path="streamer.tEnd" numeric />
-        <TextField v-model="draft.streamer.dtOut" label="Output interval (s)" path="streamer.dtOut" numeric />
+        <TextField v-model="draft.streamer.dtOut" :label="draft.streamer.source === 'sim_core' ? 'Physics step (s)' : 'Output interval (s)'" path="streamer.dtOut" numeric />
         <TextField v-model="draft.dashboard.webPort" label="Dashboard Web port" path="dashboard.webPort" numeric />
         <TextField v-model="draft.streamer.controlHost" label="Control host" path="streamer.controlHost" />
         <TextField v-model="draft.streamer.controlPort" label="Control port" path="streamer.controlPort" numeric />

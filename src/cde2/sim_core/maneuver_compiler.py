@@ -44,6 +44,14 @@ def compile_plan(document: dict | Plan, reference_bodies: Mapping[str, int]) -> 
 
 
 @dataclass(frozen=True)
+class PlanConfirmation:
+    entity_id: int
+    effective_time_s: float
+    _owner: object
+    _token: int
+
+
+@dataclass(frozen=True)
 class PlanPreview:
     entity_id: int
     effective_time_s: float
@@ -51,3 +59,6 @@ class PlanPreview:
     fuel_kg: np.ndarray
     _owner: object
     _token: int
+
+    def confirmation(self) -> PlanConfirmation:
+        return PlanConfirmation(self.entity_id, self.effective_time_s, self._owner, self._token)

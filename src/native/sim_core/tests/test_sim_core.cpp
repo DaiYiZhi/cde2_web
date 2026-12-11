@@ -306,11 +306,13 @@ void abi() {
     CHECK(cde2_sim_step(world, 2, nullptr) == 0);
     CHECK(cde2_sim_view_soa(world, &view) == 0 && view.revisions[0] == 6 && view.fuel_mass_kg[0] == 5);
     size_t count;
-    CHECK(cde2_sim_get_events(world, nullptr, 0, &count) == 0 && count == 3);
-    Cde2SimEvent events[3]{};
-    CHECK(cde2_sim_get_events(world, events, 1, &count) == 0 && count == 3 && events[1].kind == 0);
-    CHECK(cde2_sim_get_events(world, events, 3, &count) == 0);
+    CHECK(cde2_sim_get_events(world, nullptr, 0, &count) == 0 && count == 5);
+    Cde2SimEvent events[5]{};
+    CHECK(cde2_sim_get_events(world, events, 1, &count) == 0 && count == 5 && events[1].kind == 0);
+    CHECK(cde2_sim_get_events(world, events, 5, &count) == 0);
     CHECK(events[1].kind == static_cast<uint16_t>(EventKind::ImpulseApplied) && events[1].entity_a == first);
+    CHECK(events[3].kind == CDE2_EVENT_PROXIMITY_CONTACT && events[3].entity_a == second);
+    CHECK(events[4].kind == CDE2_EVENT_PROXIMITY_CONTACT && events[4].entity_a == first);
     CHECK(cde2_sim_get_events(world, nullptr, 1, &count) == CDE2_SIM_INVALID_ARGUMENT);
     CHECK(cde2_sim_query_proximity(world, 0, nullptr, 0, &count) == 0 && count == 3);
     Cde2ProximityHit hits[3]{};

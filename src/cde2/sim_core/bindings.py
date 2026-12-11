@@ -17,7 +17,7 @@ from typing import Sequence
 
 import numpy as np
 
-from .maneuver_compiler import CManeuverPlan, CompiledPlan, PlanPreview
+from .maneuver_compiler import CManeuverPlan, CompiledPlan, PlanConfirmation, PlanPreview
 
 _Vec3 = ct.c_double * 3
 _DoublePtr = ct.POINTER(ct.c_double)
@@ -50,6 +50,14 @@ class CProximityHit(ct.Structure):
         ("t_contact_s", ct.c_double), ("fraction", ct.c_double), ("min_distance_m", ct.c_double),
         ("contact_pos_m", _Vec3), ("rel_vel_m_s", _Vec3),
     ]
+
+
+class CContactDetail(CProximityHit):
+    _fields_ = [("exit_fraction", ct.c_double), ("normal", _Vec3)]
+
+
+class CEventDetail(CSimEvent):
+    _fields_ = [("normal", _Vec3)]
 
 
 class CPredictionRequest(ct.Structure):
@@ -246,6 +254,7 @@ class SimEvent:
     rel_velocity_m_s: Vector3
     scalar_a: float
     scalar_b: float
+    normal: Vector3 = (0.0, 0.0, 0.0)
 
 
 @dataclass(frozen=True, slots=True)
@@ -258,6 +267,8 @@ class ProximityHit:
     min_distance_m: float
     contact_pos_m: Vector3
     rel_vel_m_s: Vector3
+    exit_fraction: float = 0.0
+    normal: Vector3 = (0.0, 0.0, 0.0)
 
 
 @dataclass(frozen=True, slots=True)
@@ -334,9 +345,15 @@ def load_sim_core(path: str | Path | None = None) -> ct.CDLL:
         "set_mass": [*entity, ct.c_double, ct.c_double],
         "set_propulsion_limits": [*entity, ct.c_double, ct.c_double],
         "set_coast": entity,
+        "apply_pending_commands": [ct.c_void_p],
+        "sample_gravity_body": [ct.c_void_p, ct.c_uint32, _DoublePtr, ct.c_size_t, _DoublePtr, ct.c_size_t],
         "set_flags": [*entity, ct.c_uint32],
         "get_events": [ct.c_void_p, ct.POINTER(CSimEvent), ct.c_size_t, count_out],
         "query_proximity": [ct.c_void_p, ct.c_double, ct.POINTER(CProximityHit), ct.c_size_t, count_out],
+        "get_event_details": [ct.c_void_p, ct.POINTER(CEventDetail), ct.c_size_t, count_out],
+        "query_contact_details": [ct.c_void_p, ct.c_double, ct.POINTER(CContactDetail), ct.c_size_t, count_out],
+        "query_radius": [ct.c_void_p, ct.c_double, ct.c_double, ct.c_double, ct.c_double,
+                         ct.POINTER(ct.c_uint64), ct.c_size_t, count_out],
         "predict_batch": [ct.c_void_p, ct.POINTER(CPredictionRequest), ct.c_size_t],
         "preview_plan": [ct.c_void_p, ct.POINTER(CManeuverPlan), ct.c_double,
                          ct.POINTER(CPredictionRequest), ct.POINTER(ct.c_uint64)],
@@ -362,6 +379,8 @@ def load_sim_core(path: str | Path | None = None) -> ct.CDLL:
     lib.cde2_sim_step.argtypes = [ct.c_void_p, ct.c_double, ct.POINTER(CStepStats)]
     lib.cde2_sim_time.restype = ct.c_double
     lib.cde2_sim_time.argtypes = [ct.c_void_p]
+    lib.cde2_sim_spatial_ready.argtypes = [ct.c_void_p]
+    lib.cde2_sim_spatial_ready.restype = ct.c_int32
     lib.cde2_sim_worker_threads.restype = ct.c_uint32
     lib.cde2_sim_worker_threads.argtypes = [ct.c_void_p]
     lib.cde2_sim_view_soa.restype = ct.c_int32
@@ -500,6 +519,18 @@ class SimCoreWorld:
     def set_coast(self, entity_id: int) -> None:
         self._call(self._lib.cde2_sim_set_coast, _unsigned(entity_id, 64))
 
+    def apply_pending_commands(self) -> None:
+        self._call(self._lib.cde2_sim_apply_pending_commands)
+
+    def sample_gravity_body(self, index: int, times_s: Sequence[float]) -> np.ndarray:
+        times = np.ascontiguousarray(times_s, dtype=np.float64)
+        if times.ndim != 1:
+            raise ValueError("times_s must be one-dimensional")
+        rows = np.empty((len(times), 6), dtype=np.float64)
+        self._call(self._lib.cde2_sim_sample_gravity_body, _unsigned(index, 32), times.ctypes.data_as(_DoublePtr),
+                   times.size, rows.ctypes.data_as(_DoublePtr), rows.size)
+        return rows
+
     def set_flags(self, entity_id: int, flags: int) -> None:
         self._call(self._lib.cde2_sim_set_flags, _unsigned(entity_id, 64), _unsigned(flags, 32))
 
@@ -516,14 +547,28 @@ class SimCoreWorld:
     def get_events(self) -> list[SimEvent]:
         """Return deterministic events from the last completed tick, including its boundary changes."""
         return [SimEvent(e.time_s, e.kind, e.flags, e.aux_id, e.entity_a, e.entity_b,
-                         tuple(e.position_m), tuple(e.rel_velocity_m_s), e.scalar_a, e.scalar_b)
-                for e in self._records(self._lib.cde2_sim_get_events, CSimEvent)]
+                         tuple(e.position_m), tuple(e.rel_velocity_m_s), e.scalar_a, e.scalar_b, tuple(e.normal))
+                for e in self._records(self._lib.cde2_sim_get_event_details, CEventDetail)]
 
     def query_proximity(self, extra_margin_m: float = 0.0) -> list[ProximityHit]:
         """Query the last tick's sweeps before the next spawn/despawn. Margin applies to entity pairs."""
         return [ProximityHit(h.entity_a, h.entity_b, h.planet_index, h.t_contact_s, h.fraction, h.min_distance_m,
-                             tuple(h.contact_pos_m), tuple(h.rel_vel_m_s))
-                for h in self._records(self._lib.cde2_sim_query_proximity, CProximityHit, extra_margin_m)]
+                             tuple(h.contact_pos_m), tuple(h.rel_vel_m_s), h.exit_fraction, tuple(h.normal))
+                for h in self._records(self._lib.cde2_sim_query_contact_details, CContactDetail, extra_margin_m)]
+
+    def query_radius(self, center_m: Vector3, radius_m: float, *, limit: int | None = None) -> list[int]:
+        """Return active entity IDs whose end-of-tick spheres touch or overlap the query sphere."""
+        x, y, z = center_m
+        if limit is not None:
+            rows = (ct.c_uint64 * limit)()
+            total = ct.c_size_t()
+            self._call(self._lib.cde2_sim_query_radius, x, y, z, radius_m, rows, limit, ct.byref(total))
+            return rows[:min(total.value, limit)]
+        return self._records(self._lib.cde2_sim_query_radius, ct.c_uint64, x, y, z, radius_m)
+
+    @property
+    def spatial_ready(self) -> bool:
+        return bool(self._lib.cde2_sim_spatial_ready(self._handle))
 
     def predict_batch(self, entity_ids: Sequence[int], sample_times_s: Sequence[float], *,
                       coast: bool = False) -> list[PredictionResult]:
@@ -546,7 +591,7 @@ class SimCoreWorld:
                                  fuel[i, :0] if r.status else fuel[i]) for i, r in enumerate(requests)]
 
     def preview_plan(self, entity_id: int, plan: CompiledPlan, sample_times_s: Sequence[float], *,
-                     effective_time_s: float | None = None) -> PlanPreview:
+                     effective_time_s: float | None = None, confirmable: bool = True) -> PlanPreview:
         """Preview from the live state through the candidate's end without arming it."""
         epoch = self.time_s if effective_time_s is None else float(effective_time_s)
         plan.plan.validate_times(epoch)
@@ -559,10 +604,11 @@ class SimCoreWorld:
         request = CPredictionRequest(_unsigned(entity_id, 64), times.ctypes.data_as(_DoublePtr), times.size,
             states.ctypes.data_as(_DoublePtr), states.size, fuel.ctypes.data_as(_DoublePtr), fuel.size, 0, 0)
         token = ct.c_uint64()
-        self._call(self._lib.cde2_sim_preview_plan, ct.byref(plan.buffers), epoch, ct.byref(request), ct.byref(token))
+        self._call(self._lib.cde2_sim_preview_plan, ct.byref(plan.buffers), epoch, ct.byref(request),
+                   ct.byref(token) if confirmable else None)
         return PlanPreview(entity_id, epoch, states, fuel, self, token.value)
 
-    def commit_plan(self, preview: PlanPreview) -> None:
+    def commit_plan(self, preview: PlanPreview | PlanConfirmation) -> None:
         """Explicitly confirm the latest successful preview for this entity in this world."""
         if preview._owner is not self:
             raise ValueError("The plan preview belongs to a different world")

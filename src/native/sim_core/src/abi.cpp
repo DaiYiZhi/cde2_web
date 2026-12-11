@@ -11,6 +11,8 @@
 
 struct Cde2SimWorld {
     cde2::sim::SimWorld impl;
+    std::vector<cde2::sim::ProximityHit> contacts;
+    std::vector<cde2::sim::EntityId> in_radius;
     explicit Cde2SimWorld(const cde2::sim::SimConfig& cfg) : impl(cfg) {}
 };
 
@@ -51,6 +53,51 @@ SimError prediction_request(const Cde2PredictionRequest& r, PredictionRequest& o
               .sample_times_s = r.sample_times_s, .sample_count = r.sample_count,
               .out_states_xyz_vxyz = r.out_states, .out_fuel_kg = r.out_fuel_kg};
     return SimError::Ok;
+}
+
+void copy_row(const SimEvent& e, Cde2SimEvent& out) {
+    out = {e.time_s, static_cast<uint16_t>(e.kind), e.flags, e.aux_id, e.entity_a.raw(), e.entity_b.raw(),
+           {e.position_m.x, e.position_m.y, e.position_m.z},
+           {e.rel_velocity_m_s.x, e.rel_velocity_m_s.y, e.rel_velocity_m_s.z}, e.scalar_a, e.scalar_b};
+}
+
+void copy_row(const ProximityHit& h, Cde2ProximityHit& out) {
+    out = {h.entity_a.raw(), h.entity_b.raw(), h.planet_index, h.t_contact_s, h.fraction, h.min_distance_m,
+           {h.contact_pos_m.x, h.contact_pos_m.y, h.contact_pos_m.z},
+           {h.rel_vel_m_s.x, h.rel_vel_m_s.y, h.rel_vel_m_s.z}};
+}
+
+void copy_row(const SimEvent& e, Cde2EventDetail& out) {
+    copy_row(e, out.event);
+    out.normal[0] = e.normal.x; out.normal[1] = e.normal.y; out.normal[2] = e.normal.z;
+}
+
+void copy_row(const ProximityHit& h, Cde2ContactDetail& out) {
+    copy_row(h, out.hit);
+    out.exit_fraction = h.exit_fraction;
+    out.normal[0] = h.normal.x; out.normal[1] = h.normal.y; out.normal[2] = h.normal.z;
+}
+
+template<class Row>
+int32_t event_rows(const Cde2SimWorld* world, Row* out, size_t capacity, size_t* count) {
+    if (!world || !count || (capacity && !out)) return CDE2_SIM_INVALID_ARGUMENT;
+    *count = world->impl.completed_event_count();
+    for (size_t i = 0; i < std::min(capacity, *count); ++i) copy_row(world->impl.events().items()[i], out[i]);
+    return CDE2_SIM_OK;
+}
+
+template<class Row>
+int32_t contact_rows(Cde2SimWorld* world, double margin, Row* out, size_t capacity, size_t* count) {
+    if (!world || !count || (capacity && !out) || !std::isfinite(margin) || margin < 0)
+        return CDE2_SIM_INVALID_ARGUMENT;
+    *count = 0;
+    if (!world->impl.has_swept_interval()) return CDE2_SIM_OUT_OF_RANGE;
+    return checked([&] {
+        world->impl.query_proximity_contacts(margin, world->contacts);
+        *count = world->contacts.size();
+        for (size_t i = 0; i < std::min(capacity, *count); ++i) copy_row(world->contacts[i], out[i]);
+        return SimError::Ok;
+    });
 }
 } // namespace
 
@@ -195,39 +242,60 @@ int32_t cde2_sim_set_coast(Cde2SimWorld* world, uint64_t id) {
     return enqueue(world, id, {.kind = CommandKind::SetCoast});
 }
 
+int32_t cde2_sim_apply_pending_commands(Cde2SimWorld* world) {
+    if (!world) return CDE2_SIM_INVALID_ARGUMENT;
+    return checked([&] {
+        world->impl.apply_pending_commands();
+        return SimError::Ok;
+    });
+}
+
+int32_t cde2_sim_sample_gravity_body(const Cde2SimWorld* world, uint32_t body, const double* times,
+                                     size_t count, double* rows, size_t capacity) {
+    if (!world || (count && (!times || !rows)) || count > capacity / 6) return CDE2_SIM_INVALID_ARGUMENT;
+    for (size_t i = 0; i < count; ++i) {
+        Vec3d p{}, v{};
+        if (!std::isfinite(times[i]) || !world->impl.gravity_field()->sample_body(times[i], body, p, v))
+            return CDE2_SIM_OUT_OF_RANGE;
+        const double values[]{p.x, p.y, p.z, v.x, v.y, v.z};
+        std::copy_n(values, 6, rows + i * 6);
+    }
+    return CDE2_SIM_OK;
+}
+
 int32_t cde2_sim_set_flags(Cde2SimWorld* world, uint64_t id, uint32_t flags) {
     return enqueue(world, id, {.kind = CommandKind::SetFlags, .u32_value = flags});
 }
 
 int32_t cde2_sim_get_events(const Cde2SimWorld* world, Cde2SimEvent* out, size_t capacity, size_t* out_count) {
-    if (!world || !out_count || (capacity && !out)) return CDE2_SIM_INVALID_ARGUMENT;
-    *out_count = world->impl.completed_event_count();
-    const auto& events = world->impl.events().items();
-    for (size_t i = 0; i < std::min(capacity, *out_count); ++i) {
-        const auto& e = events[i];
-        out[i] = {e.time_s, static_cast<uint16_t>(e.kind), e.flags, e.aux_id, e.entity_a.raw(), e.entity_b.raw(),
-                  {e.position_m.x, e.position_m.y, e.position_m.z},
-                  {e.rel_velocity_m_s.x, e.rel_velocity_m_s.y, e.rel_velocity_m_s.z}, e.scalar_a, e.scalar_b};
-    }
-    return CDE2_SIM_OK;
+    return event_rows(world, out, capacity, out_count);
+}
+
+int32_t cde2_sim_get_event_details(const Cde2SimWorld* world, Cde2EventDetail* out, size_t capacity, size_t* count) {
+    return event_rows(world, out, capacity, count);
 }
 
 int32_t cde2_sim_query_proximity(Cde2SimWorld* world, double margin, Cde2ProximityHit* out,
                                  size_t capacity, size_t* out_count) {
-    if (!world || !out_count || (capacity && !out) || !std::isfinite(margin) || margin < 0)
+    return contact_rows(world, margin, out, capacity, out_count);
+}
+
+int32_t cde2_sim_query_contact_details(Cde2SimWorld* world, double margin, Cde2ContactDetail* out,
+                                       size_t capacity, size_t* count) {
+    return contact_rows(world, margin, out, capacity, count);
+}
+
+int32_t cde2_sim_query_radius(Cde2SimWorld* world, double x, double y, double z, double radius,
+                              uint64_t* out, size_t capacity, size_t* out_count) {
+    const Vec3d center{x,y,z};
+    if (!world || !out_count || (capacity && !out) || !center.is_finite() || !std::isfinite(radius) || radius < 0)
         return CDE2_SIM_INVALID_ARGUMENT;
     *out_count = 0;
     if (!world->impl.has_swept_interval()) return CDE2_SIM_OUT_OF_RANGE;
     return checked([&] {
-        std::vector<ProximityHit> hits;
-        world->impl.query_proximity_contacts(margin, hits);
-        *out_count = hits.size();
-        for (size_t i = 0; i < std::min(capacity, hits.size()); ++i) {
-            const auto& h = hits[i];
-            out[i] = {h.entity_a.raw(), h.entity_b.raw(), h.planet_index, h.t_contact_s, h.fraction, h.min_distance_m,
-                      {h.contact_pos_m.x, h.contact_pos_m.y, h.contact_pos_m.z},
-                      {h.rel_vel_m_s.x, h.rel_vel_m_s.y, h.rel_vel_m_s.z}};
-        }
+        world->impl.query_radius(center, radius, world->in_radius);
+        *out_count = world->in_radius.size();
+        for (size_t i = 0; i < std::min(capacity, *out_count); ++i) out[i] = world->in_radius[i].raw();
         return SimError::Ok;
     });
 }
@@ -256,13 +324,13 @@ int32_t cde2_sim_predict_batch(Cde2SimWorld* world, Cde2PredictionRequest* reque
 
 int32_t cde2_sim_preview_plan(Cde2SimWorld* world, const Cde2ManeuverPlan* plan, double effective,
                               Cde2PredictionRequest* request, uint64_t* token) {
-    if (!world || !plan || !request || !token || request->coast) return CDE2_SIM_INVALID_ARGUMENT;
-    *token = 0;
+    if (!world || !plan || !request || request->coast) return CDE2_SIM_INVALID_ARGUMENT;
+    if (token) *token = 0;
     request->status = checked([&] {
         PredictionRequest r;
         auto err = prediction_request(*request, r);
         if (err != SimError::Ok) return err;
-        return world->impl.preview_plan(r, OrbitPlan::compile(*plan, effective), *token);
+        return world->impl.preview_plan(r, OrbitPlan::compile(*plan, effective), token);
     });
     return request->status;
 }
@@ -343,6 +411,10 @@ int32_t cde2_sim_step(Cde2SimWorld* world, double dt_s, Cde2StepStats* stats_out
 
 double cde2_sim_time(const Cde2SimWorld* world) {
     return world ? world->impl.time_s() : 0.0;
+}
+
+int32_t cde2_sim_spatial_ready(const Cde2SimWorld* world) {
+    return world && world->impl.has_swept_interval();
 }
 
 uint32_t cde2_sim_worker_threads(const Cde2SimWorld* world) {

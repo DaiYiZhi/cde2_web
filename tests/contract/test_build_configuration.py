@@ -652,6 +652,7 @@ def test_build_manifest_rejects_stale_tampered_and_escaping_artifacts() -> None:
                 "frontend": dev._directory_artifact(frontend, runtime_root),
                 "jolt": dev._artifact_file(jolt, runtime_root),
                 "flight": dev._artifact_file(jolt, runtime_root),
+                "simCore": dev._artifact_file(jolt, runtime_root),
             },
         }
         manifest.write_text(json.dumps(payload), encoding="utf-8")
@@ -755,13 +756,14 @@ def test_quick_and_full_tests_require_current_native_artifact_and_full_runs_nati
             dev.run_python_test = lambda runtime, path, config, jolt=None: events.append(("python", path.as_posix()))
             suites = [root / "tests" / "unit" / "test_one.py", root / "tests" / "integration" / "test_two.py"]
             dev._first_party_pytest_files = lambda runtime: suites
-            dev.run_checked = lambda command, *, root, label, env=None: events.append(("pytest", str(command[-1])))
+            dev.run_checked = lambda command, *, root, label, env=None: events.append((label if label == "sim_core CTest" else "pytest", str(command[-1])))
             dev.command_test(root, source, "Release", full=False, quick=True)
             check(events[0] == ("check", str(consumer)), "quick tests require the manifest-selected Jolt artifact")
             check(all(name != "frontend" for name, _ in events), "quick tests omit Playwright")
             events.clear()
             dev.command_test(root, source, "Release", full=True)
             check(any(name == "frontend" for name, _ in events), "full tests execute Playwright")
+            check(("sim_core CTest", "--no-tests=error") in events, "full tests require the built sim_core suites")
             check(sum(name == "pytest" for name, _ in events) == len(suites), "full tests execute every first-party suite in isolation")
             check(any(name == "python" and value.endswith("tests/native/test_e2e_tcp.py") for name, value in events), "full tests run real Jolt TCP e2e as a no-skip process")
             dev._manifest_jolt_artifact = lambda runtime, path: (_ for _ in ()).throw(dev.DevError("missing Jolt"))

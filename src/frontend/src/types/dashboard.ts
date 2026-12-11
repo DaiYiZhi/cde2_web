@@ -200,6 +200,7 @@ export interface TrajectorySettings {
 }
 
 export interface WorkerConfig {
+  selectedTrails?: string[];
   defaultTrajectory: TrajectorySettings;
   bodyTrajectory: Record<string, TrajectorySettings>;
   focusBodyIdx: BodyIndex | null;

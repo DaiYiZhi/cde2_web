@@ -68,6 +68,10 @@ typedef struct {
     double t_contact_s, fraction, min_distance_m, contact_pos_m[3], rel_vel_m_s[3];
 } Cde2ProximityHit;
 
+/* Extensions have their own entry points so v1 callers retain their original array stride. */
+typedef struct { Cde2ProximityHit hit; double exit_fraction, normal[3]; } Cde2ContactDetail;
+typedef struct { Cde2SimEvent event; double normal[3]; } Cde2EventDetail;
+
 typedef struct {
     uint64_t entity_id;
     const double* sample_times_s; /* absolute simulation seconds, nondecreasing */
@@ -222,6 +226,10 @@ CDE2_SIM_API int32_t cde2_sim_set_mass(Cde2SimWorld* world, uint64_t entity_id, 
 CDE2_SIM_API int32_t cde2_sim_set_propulsion_limits(Cde2SimWorld* world, uint64_t entity_id,
     double max_thrust_n, double isp_s);
 CDE2_SIM_API int32_t cde2_sim_set_coast(Cde2SimWorld* world, uint64_t entity_id);
+/// Apply queued commands at an owner-thread boundary, including while paused.
+CDE2_SIM_API int32_t cde2_sim_apply_pending_commands(Cde2SimWorld* world);
+CDE2_SIM_API int32_t cde2_sim_sample_gravity_body(const Cde2SimWorld* world, uint32_t body_index,
+    const double* times, size_t count, double* rows, size_t capacity_doubles);
 CDE2_SIM_API int32_t cde2_sim_set_flags(Cde2SimWorld* world, uint64_t entity_id, uint32_t flags);
 
 /* Both queries return the total count and copy at most capacity records. NULL/0 counts only.
@@ -231,10 +239,18 @@ CDE2_SIM_API int32_t cde2_sim_get_events(const Cde2SimWorld* world, Cde2SimEvent
     size_t capacity, size_t* out_count);
 CDE2_SIM_API int32_t cde2_sim_query_proximity(Cde2SimWorld* world, double extra_margin_m,
     Cde2ProximityHit* out, size_t capacity, size_t* out_count);
+CDE2_SIM_API int32_t cde2_sim_query_contact_details(Cde2SimWorld* world, double extra_margin_m,
+    Cde2ContactDetail* out, size_t capacity, size_t* out_count);
+CDE2_SIM_API int32_t cde2_sim_get_event_details(const Cde2SimWorld* world, Cde2EventDetail* out,
+    size_t capacity, size_t* out_count);
+/* Closed sphere at tick end, including active display-only entities. IDs are in ascending order. */
+CDE2_SIM_API int32_t cde2_sim_query_radius(Cde2SimWorld* world, double x, double y, double z,
+    double radius_m, uint64_t* out_ids, size_t capacity, size_t* out_count);
 /* Requests must own disjoint output buffers. A failed item does not cancel its siblings. */
 CDE2_SIM_API int32_t cde2_sim_predict_batch(Cde2SimWorld* world, Cde2PredictionRequest* requests, size_t count);
 /* Preview covers the plan end, using request's entity and caller-owned sample buffers.
  * Confirming the returned single-use token schedules the immutable plan for effective_time_s. */
+/// A null token requests a read-only trajectory without replacing a confirmable preview.
 CDE2_SIM_API int32_t cde2_sim_preview_plan(Cde2SimWorld* world, const Cde2ManeuverPlan* plan,
     double effective_time_s, Cde2PredictionRequest* request, uint64_t* token);
 CDE2_SIM_API int32_t cde2_sim_commit_plan(Cde2SimWorld* world, uint64_t entity_id, uint64_t token);
@@ -262,6 +278,7 @@ CDE2_SIM_API int32_t cde2_sim_step(
     Cde2StepStats* stats_out);
 
 CDE2_SIM_API double cde2_sim_time(const Cde2SimWorld* world);
+CDE2_SIM_API int32_t cde2_sim_spatial_ready(const Cde2SimWorld* world);
 CDE2_SIM_API uint32_t cde2_sim_worker_threads(const Cde2SimWorld* world);
 
 /// Borrow zero-copy read-only SoA pointers for fast NumPy / Web CDE2KIN1 export.

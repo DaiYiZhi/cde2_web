@@ -89,6 +89,8 @@ let cameraEmitTimer: number | null = null;
 let lastAppliedFrame: ViewerFrame | null = null;
 let applyCount = 0;
 let renderRequested = true;
+let softwareRasterizer = false;
+let denseSoftwareScene = false;
 let renderCount = 0;
 let rootWidth = 1;
 let rootHeight = 1;
@@ -576,6 +578,11 @@ function applyFrame(frame: ViewerFrame | null, force = false): void {
     root.value.dataset.applyCount = String(applyCount);
   }
   fitExtent = Math.max(1, Number(frame.fitExtent) || 1);
+  const dense = softwareRasterizer && frame.bodyIdx.length >= 256;
+  if (dense !== denseSoftwareScene) {
+    denseSoftwareScene = dense;
+    resize();
+  }
   frameScale = Math.max(1.0e-30, Number(frame.scale) || 1);
   contentGroup.position.fromArray(frame.renderOrigin ?? [0, 0, 0]);
   orbitColors.clear();
@@ -605,7 +612,8 @@ function resize(): void {
   const height = Math.max(1, rect.height);
   rootWidth = width;
   rootHeight = height;
-  const pixelRatio = Math.min(window.devicePixelRatio || 1, 2);
+  // Scale the software backing buffer only. Picking and camera coordinates use CSS pixels.
+  const pixelRatio = denseSoftwareScene ? 0.6 : Math.min(window.devicePixelRatio || 1, 2);
   if (renderer.getPixelRatio() !== pixelRatio) renderer.setPixelRatio(pixelRatio);
   renderer.setSize(width, height, false);
   const unobstructed = unobstructedArea(width, height);
@@ -730,7 +738,8 @@ onMounted(async () => {
   camera.up.set(0, 1, 0);
   renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true, powerPreference: "high-performance" });
   renderer.setClearColor(0x000000, 0);
-  setSoftwareRenderer(isSoftwareRenderer(renderer));
+  softwareRasterizer = isSoftwareRenderer(renderer);
+  setSoftwareRenderer(softwareRasterizer);
   root.value.appendChild(renderer.domElement);
   controls = new OrbitControls(camera, renderer.domElement);
   controls.enableDamping = true;

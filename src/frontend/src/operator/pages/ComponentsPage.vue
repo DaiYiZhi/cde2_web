@@ -29,11 +29,15 @@
       </template>
     </SectionCard>
 
-    <SectionCard title="Trajectory Streamer" description="REBOUND 动态积分，或读取 data/rails 下的标准 ephemeris Rail，输出 JSONL。">
+    <SectionCard title="Trajectory Streamer" description="选择轨道数据源和 Dashboard 输出。">
       <div class="op-form-grid">
-        <TextField v-model="draft.streamer.source" label="Source" path="streamer.source" :options="[{ value: 'rebound', label: 'REBOUND input' }, { value: 'rails', label: 'CDE2TRK1 标准 Rail' }]" />
+        <TextField v-model="draft.streamer.source" label="Source" path="streamer.source" :options="[{ value: 'rebound', label: 'REBOUND input' }, { value: 'rails', label: 'CDE2TRK1 标准 Rail' }, { value: 'sim_core', label: 'sim_core 轨道星座' }]" />
         <PathField v-if="draft.streamer.source === 'rebound'" v-model="draft.streamer.inputPath" label="REBOUND input" path="streamer.inputPath" :filters="[{ name: 'REBOUND input', patterns: ['*.bin', '*.json'] }]" />
-        <PathField v-else v-model="draft.streamer.railsPath" label="标准 Rail 输入（data/rails）" path="streamer.railsPath" :filters="[{ name: 'CDE2 rails', patterns: ['*.trk'] }]" />
+        <PathField v-else-if="draft.streamer.source === 'rails'" v-model="draft.streamer.railsPath" label="标准 Rail 输入（data/rails）" path="streamer.railsPath" :filters="[{ name: 'CDE2 rails', patterns: ['*.trk'] }]" />
+        <template v-else>
+          <TextField v-model="draft.streamer.simEntities" label="仿真航天器数量" path="streamer.simEntities" numeric />
+          <TextField v-model="draft.streamer.displayLimit" label="显示名册上限（含地球）" path="streamer.displayLimit" numeric />
+        </template>
       </div>
 
       <h3 class="op-form-heading">时间与缩放</h3>
@@ -42,12 +46,14 @@
         <TextField v-if="draft.streamer.source === 'rebound'" v-model="draft.streamer.integrator" label="Integrator" path="streamer.integrator" optional />
         <TextField v-if="draft.streamer.source === 'rebound'" v-model="draft.streamer.dt" label="Integrator dt" path="streamer.dt" optional numeric />
         <TextField v-model="draft.streamer.tEnd" label="End time (s)" path="streamer.tEnd" numeric />
-        <TextField v-model="draft.streamer.dtOut" label="Output interval (s)" path="streamer.dtOut" numeric />
+        <TextField v-model="draft.streamer.dtOut" :label="draft.streamer.source === 'sim_core' ? 'Physics step (s)' : 'Output interval (s)'" path="streamer.dtOut" numeric />
         <TextField v-model="draft.streamer.timeScale" label="Time scale" path="streamer.timeScale" numeric />
         <TextField v-model="draft.streamer.positionScale" label="Position scale" path="streamer.positionScale" numeric />
-        <TextField v-model="draft.streamer.radiusScale" label="Radius scale" path="streamer.radiusScale" numeric />
-        <TextField v-model="draft.streamer.defaultRadius" label="Default radius" path="streamer.defaultRadius" numeric />
-        <TextField v-model="draft.streamer.objectLayer" label="Object layer" path="streamer.objectLayer" />
+        <template v-if="draft.streamer.source !== 'sim_core'">
+          <TextField v-model="draft.streamer.radiusScale" label="Radius scale" path="streamer.radiusScale" numeric />
+          <TextField v-model="draft.streamer.defaultRadius" label="Default radius" path="streamer.defaultRadius" numeric />
+          <TextField v-model="draft.streamer.objectLayer" label="Object layer" path="streamer.objectLayer" />
+        </template>
         <TextField v-if="draft.streamer.source === 'rails'" v-model="draft.streamer.dynamicBackend" label="Dynamic backend" path="streamer.dynamicBackend" :options="['rebound', 'rk4', 'constant']" />
         <TextField v-model="draft.streamer.epochUtcGregorian" label="Epoch UTCGregorian" path="streamer.epochUtcGregorian" optional />
         <label v-if="draft.streamer.source === 'rebound'" class="op-toggle"><input v-model="draft.streamer.includeStatic" type="checkbox"><span><strong>Include static source</strong></span></label>
@@ -56,7 +62,7 @@
 
       <h3 class="op-form-heading">输出</h3>
       <div class="op-form-grid op-form-grid--three">
-        <TextField v-model="draft.streamer.mode" label="Output mode" path="streamer.mode" :options="['stdout', 'file', 'tcp', 'udp']" />
+        <TextField v-model="draft.streamer.mode" label="Output mode" path="streamer.mode" :options="draft.streamer.source === 'sim_core' ? ['tcp'] : ['stdout', 'file', 'tcp', 'udp']" />
         <PathField v-if="draft.streamer.mode === 'file'" v-model="draft.streamer.outputPath" label="JSONL output" path="streamer.outputPath" kind="save" default-extension=".jsonl" />
         <template v-if="draft.streamer.mode === 'tcp' || draft.streamer.mode === 'udp'">
           <TextField v-model="draft.streamer.host" label="Output host" path="streamer.host" />
@@ -66,7 +72,7 @@
         <TextField v-model="draft.streamer.controlPort" label="Control port" path="streamer.controlPort" numeric />
       </div>
 
-      <section class="op-advanced op-advanced--nested">
+      <section v-if="draft.streamer.source !== 'sim_core'" class="op-advanced op-advanced--nested">
         <button type="button" class="op-advanced__toggle" :aria-expanded="Boolean(ui.advanced.future)" @click="ui.toggleAdvanced('future')"><span><strong>Future trail prediction</strong><small>原生轨道预测时长与采样上限</small></span><b>{{ ui.advanced.future ? "−" : "+" }}</b></button>
         <div v-if="ui.advanced.future" class="op-advanced__body op-form-grid op-form-grid--three">
           <TextField v-model="draft.streamer.inputUnits" label="Input units" path="streamer.inputUnits" :options="['auto', 'cm', 'm', 'km']" />

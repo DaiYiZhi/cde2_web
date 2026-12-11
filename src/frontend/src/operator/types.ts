@@ -42,7 +42,9 @@ export interface StreamFutureConfig {
 }
 
 export interface StreamerConfig {
-  source: "rebound" | "rails";
+  source: "rebound" | "rails" | "sim_core";
+  simEntities: string;
+  displayLimit: string;
   inputPath: string;
   inputUnits: "auto" | "cm" | "m" | "km";
   railsPath: string;
@@ -268,6 +270,7 @@ export const EMPTY_CONFIG: OperatorConfig = {
   },
   streamer: {
     source: "rebound", inputUnits: "auto", inputPath: "examples/inputs/many_body_100.bin", railsPath: "data/rails/solar_system_de440.trk",
+    simEntities: "10000", displayLimit: "512",
     snapshot: "-1", integrator: "", dt: "", epochUtcGregorian: "", tEnd: "3600", dtOut: "0.1",
     future: { horizon: "3600", samples: "720", every: "60", maxPoints: "24000", workers: "1", backend: "native" },
     dynamicBackend: "rebound", positionScale: "1.0", radiusScale: "1.0", defaultRadius: "0.02",

@@ -662,7 +662,11 @@ test("the fleet table scrolls through every body and preserves selections across
 test("a viewer frame is applied once and tablet drawers suspend Orbit controls", async ({ page }, testInfo) => {
   await page.setViewportSize({ width: 1440, height: 900 });
   const mock = await seedDashboard(page);
-  await expect.poll(() => viewerApplyCount(page)).toBeGreaterThan(0);
+  // init and the seeded state have separate viewer frames. Count from the
+  // applied state, even if the initial catalog rendered first under load.
+  const seeded = await exportWorkerSnapshot(page);
+  expect(seeded.simTime).toBe(12.5);
+  await expect(page.getByTestId("three-viewer")).toHaveAttribute("data-frame-version", String(seeded.version));
   const before = await viewerApplyCount(page);
   mock.send(statePacket(13.5, { x: -9.99e9, ax: 0.00999 }));
   await expect.poll(() => viewerApplyCount(page)).toBe(before + 1);

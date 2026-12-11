@@ -306,6 +306,7 @@ def built_runtime(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setattr(dev, "build_frontend", frontend)
     monkeypatch.setattr(dev, "build_jolt", lambda *_args: binary)
     monkeypatch.setattr(dev, "build_flight_core", lambda *_args: binary)
+    monkeypatch.setattr(dev, "build_sim_core", lambda *_args: binary)
 
     def assemble(**kwargs: object) -> Path:
         installation = Path(kwargs["destination_root"]) / str(kwargs["configuration"]) / str(kwargs["runtime_digest"])

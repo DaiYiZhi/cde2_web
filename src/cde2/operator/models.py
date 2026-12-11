@@ -96,6 +96,8 @@ class FutureConfig:
 @dataclass(frozen=True, slots=True)
 class StreamerConfig:
     source: str = "rebound"
+    sim_entities: int = 10000
+    display_limit: int = 512
     input_units: str = "auto"
     input_path: str = "examples/inputs/many_body_100.bin"
     rails_path: str = "data/rails/solar_system_de440.trk"
@@ -193,6 +195,8 @@ class OperatorConfig:
             },
             "streamer": {
                 "source": self.streamer.source,
+                "simEntities": str(self.streamer.sim_entities),
+                "displayLimit": str(self.streamer.display_limit),
                 "inputPath": self.streamer.input_path,
                 "inputUnits": self.streamer.input_units,
                 "railsPath": self.streamer.rails_path,
@@ -445,7 +449,9 @@ def parse_config(value: Any, root: Path) -> tuple[OperatorConfig, tuple[Validati
             control_targets=r.texts(dashboard, "controlTargets", defaults.dashboard.control_targets, "dashboard.controlTargets"),
         ),
         streamer=StreamerConfig(
-            source=r.choice(streamer, "source", defaults.streamer.source, "streamer.source", ("rebound", "rails")),
+            source=r.choice(streamer, "source", defaults.streamer.source, "streamer.source", ("rebound", "rails", "sim_core")),
+            sim_entities=r.integer(streamer, "simEntities", defaults.streamer.sim_entities, "streamer.simEntities", minimum=1),
+            display_limit=r.integer(streamer, "displayLimit", defaults.streamer.display_limit, "streamer.displayLimit", minimum=2, maximum=1024),
             input_units=r.choice(streamer, "inputUnits", defaults.streamer.input_units, "streamer.inputUnits", ("auto", "cm", "m", "km")),
             input_path=r.text(streamer, "inputPath", defaults.streamer.input_path, "streamer.inputPath"),
             rails_path=r.text(streamer, "railsPath", defaults.streamer.rails_path, "streamer.railsPath"),
@@ -539,6 +545,10 @@ def parse_config(value: Any, root: Path) -> tuple[OperatorConfig, tuple[Validati
         r.issue("streamer.inputPath", "required", "streamer.inputPath is required for REBOUND")
     if cfg.streamer.source == "rails" and not cfg.streamer.rails_path:
         r.issue("streamer.railsPath", "required", "streamer.railsPath is required for rails")
+    if cfg.streamer.source == "sim_core" and cfg.streamer.mode != "tcp":
+        r.issue("streamer.mode", "choice", "sim_core requires TCP display delivery")
+    if cfg.streamer.source == "sim_core" and cfg.streamer.position_scale <= 0:
+        r.issue("streamer.positionScale", "range", "sim_core position scale must be positive")
     if cfg.streamer.mode == "file" and not cfg.streamer.output_path:
         r.issue("streamer.outputPath", "required", "streamer.outputPath is required in file mode")
     if cfg.streamer.mode in ("tcp", "udp") and not cfg.streamer.host:

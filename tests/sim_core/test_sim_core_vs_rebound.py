@@ -14,7 +14,7 @@ G0 = 9.80665
 EARTH, MOON, SEPARATION = 3.986004418e14, 4.9048695e12, 384400000.
 RADIUS = 7.e6
 PERIOD = 2 * math.pi * math.sqrt(RADIUS**3 / EARTH)
-EXAMPLE = Path(__file__).resolve().parents[1] / "examples/maneuvers/earth_transfer.json"
+EXAMPLE = Path(__file__).resolve().parents[2] / "examples/maneuvers/earth_transfer.json"
 X_DIRECTION = {"mode": "vector", "vector": [1, 0, 0]}
 
 
@@ -135,12 +135,15 @@ def test_future_revision_and_one_shot_impulses(method):
         new = plan(impulse(0, 2), burn(0, 2, 50, 50))
         edit = live.preview_plan(ship, new, [1, 4, 5, 5, 7], effective_time_s=5.)
         np.testing.assert_array_equal(edit.states[2], edit.states[3])
+        np.testing.assert_array_equal(live.view_soa()["revisions"], revisions)
         live.commit_plan(edit)
+        # Accepting a future revision bumps the entity revision immediately at the command boundary.
+        np.testing.assert_array_equal(live.view_soa()["revisions"], revisions + [1, 0])
         future = live.predict_batch([ship], [4, 5, 7])[0]
         assert future.status == 0
         np.testing.assert_allclose(future.states, edit.states[[1, 2, 4]], rtol=0, atol=1e-11)
         live.step(3.)
-        np.testing.assert_array_equal(live.view_soa()["revisions"], revisions)
+        np.testing.assert_array_equal(live.view_soa()["revisions"], revisions + [1, 0])
         live.step(1.)
         assert [(e.time_s, e.scalar_a) for e in live.get_events() if e.kind == 4] == [(5., 2.)]
         np.testing.assert_array_equal(live.view_soa()["revisions"], revisions + [1, 0])

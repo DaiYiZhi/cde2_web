@@ -10,7 +10,7 @@ import time
 from pathlib import Path
 from typing import Any, Callable
 
-from cde2.runtime.future_wire import binary_payload_length
+from cde2.runtime.future_wire import FUTURE_MAGIC, binary_payload_length
 from cde2.runtime import state_frame
 
 
@@ -23,15 +23,18 @@ class StreamCommandChannel:
     def __init__(self) -> None:
         self._lock = threading.Lock()
         self._sock: socket.socket | None = None
+        self.sim_core_control: tuple[str, int] | None = None
 
     def attach(self, sock: socket.socket) -> None:
         with self._lock:
             self._sock = sock
+            self.sim_core_control = None
 
     def detach(self, sock: socket.socket) -> None:
         with self._lock:
             if self._sock is sock:
                 self._sock = None
+                self.sim_core_control = None
 
     def send(self, command: dict[str, Any]) -> bool:
         if command.get("target") not in (None, "streamer", "runtime"):
@@ -41,6 +44,8 @@ class StreamCommandChannel:
             return False
         packet = {"type": "command", "command": name}
         allowed_fields = (
+            "command_id", "entity_id", "expected_revision", "center_m", "radius_m", "throttle",
+            "after_sequence", "entity_ids", "target_entity_id", "follow_focus",
             "request_id", "stream_instance_id", "plan", "plan_id", "preview_token",
             "effective_time_s", "replace_active", "horizon_s",
             "reference_body_id", "view_reference_body_id", "before_segment_id",
@@ -96,6 +101,9 @@ class StreamCommandChannel:
     def subscribe_kinematics(self) -> bool:
         return self._send({"type": "display_subscribe", "kinematic_format": state_frame.FORMAT})
 
+    def received_kinematics(self, sequence: int) -> bool:
+        return self._send({"type": "kinematic_received", "frame_sequence": sequence})
+
     def _send(self, packet) -> bool:
         payload = (json.dumps(packet, separators=(",", ":")) + "\n").encode("utf-8")
         with self._lock:
@@ -150,7 +158,8 @@ def convert_create_bodies(packet: dict) -> dict:
         init["radius_scale"] = packet.get("radius_scale")
     if isinstance(packet.get("time_basis"), dict):
         init["time_basis"] = packet["time_basis"]
-    for key in ("stream_instance_id", "context_revision", "maneuver_capabilities", "metadata_revision", "event_sequence"):
+    for key in ("stream_instance_id", "context_revision", "maneuver_capabilities", "metadata_revision",
+                "event_sequence", "sim_core_protocol", "total_sim_entities", "displayed_entities"):
         if key in packet:
             init[key] = packet[key]
     return init
@@ -241,7 +250,7 @@ def dispatch_packet(packet: dict, broadcast: Callable[[dict], None]) -> bool:
         broadcast(convert_future_trails(packet))
     elif ptype in {"maneuver_result", "maneuver_state", "maneuver_state_delta", "maneuver_event"}:
         broadcast(packet)
-    elif ptype in {"runtime_timing", "runtime_seek", "body_visuals"}:
+    elif ptype in {"runtime_timing", "runtime_seek", "body_visuals", "sim_core_ack", "sim_core_events"}:
         broadcast(packet)
     elif ptype == "end":
         broadcast({"type": "end", "t": packet.get("time", 0.0)})
@@ -297,6 +306,7 @@ def _read_jsonl_socket(sock: socket.socket, broadcast: Callable[[dict | bytes], 
     body_count = 0
     announced = False
     display = False
+    frame_credit = False
     pending: dict[str, dict] = {}
     deadline = 0.0
 
@@ -350,6 +360,10 @@ def _read_jsonl_socket(sock: socket.socket, broadcast: Callable[[dict | bytes], 
                     if not display:
                         raise ValueError("Kinematic frame needs a display baseline")
                     frame = state_frame.KinematicFrame.read(payload, metadata_revision, body_count)
+                    if frame_credit and (type(frame.header.get("frame_sequence")) is not int or frame.header["frame_sequence"] < 1):
+                        raise ValueError("Invalid sim_core frame sequence")
+                    if frame_credit and command_channel is not None:
+                        command_channel.received_kinematics(frame.header["frame_sequence"])
                     if not pending:
                         deadline = time.monotonic() + _DISPLAY_DRAIN_SECONDS
                     pending.pop("snapshot", None)
@@ -357,6 +371,8 @@ def _read_jsonl_socket(sock: socket.socket, broadcast: Callable[[dict | bytes], 
                     if time.monotonic() >= deadline:
                         flush()
                 else:
+                    if frame_credit and not payload.startswith(FUTURE_MAGIC):
+                        raise ValueError("Unknown sim_core binary frame")
                     flush()
                     broadcast(payload)
                 continue
@@ -385,6 +401,12 @@ def _read_jsonl_socket(sock: socket.socket, broadcast: Callable[[dict | bytes], 
                 metadata_revision = packet.get("metadata_revision")
                 body_count = len(packet.get("bodies", []))
                 display = metadata_revision is not None and packet.get("tcp_delivery") == "display"
+                frame_credit = packet.get("sim_core_protocol") == "cde2.sim-core.v1"
+                if command_channel is not None:
+                    endpoint = packet.get("control_endpoint")
+                    command_channel.sim_core_control = (tuple(endpoint) if frame_credit and isinstance(endpoint, list)
+                        and len(endpoint) == 2 and endpoint[0] in ("localhost", "127.0.0.1", "::1")
+                        and type(endpoint[1]) is int else None)
                 if display and command_channel and packet.get("kinematic_format") == state_frame.FORMAT:
                     command_channel.subscribe_kinematics()
             dispatch_packet(packet, broadcast)

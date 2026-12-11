@@ -1266,8 +1266,10 @@ class OperatorController:
 
     def _preflight_streamer(self, config: OperatorConfig) -> None:
         c = config.streamer
-        self._require_file(c.input_path if c.source == "rebound" else c.rails_path,
-                           "streamer.inputPath" if c.source == "rebound" else "streamer.railsPath")
+        if c.source == "rebound":
+            self._require_file(c.input_path, "streamer.inputPath")
+        elif c.source == "rails":
+            self._require_file(c.rails_path, "streamer.railsPath")
         current = self.supervisor.record("streamer")
         active = current.active_config.streamer if current and current.state in ACTIVE_STATES else None
         same_control = bool(

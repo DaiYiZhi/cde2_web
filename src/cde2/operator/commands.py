@@ -95,6 +95,19 @@ class CommandFactory:
 
     def streamer(self, config: OperatorConfig) -> CommandSpec:
         c, f = config.streamer, config.streamer.future
+        if c.source == "sim_core":
+            argv = [str(self.python), "-m", "cde2.streams.sim_core_streamer",
+                    "--entities", str(c.sim_entities), "--display-limit", str(c.display_limit),
+                    "--dt", _number(c.dt_out), "--t-end", _number(c.t_end),
+                    "--position-scale", _number(c.position_scale), "--time-scale", _number(c.time_scale),
+                    "--output-fps", _number(config.runtime.output_fps),
+                    "--host", c.host, "--port", str(c.port), "--control-host", c.control_host,
+                    "--control-port", str(c.control_port)]
+            if c.realtime:
+                argv.append("--realtime")
+            if c.epoch_utcgregorian:
+                argv += ["--epoch-utcgregorian", c.epoch_utcgregorian]
+            return self._spec("streamer", argv)
         if c.source == "rails":
             argv = [str(self.python), "-m", "cde2.streams.rails"]
             if c.rails_path:
@@ -329,7 +342,7 @@ class CommandFactory:
         targets: list[str] = []
         if streamer.control_port > 0:
             targets.append(f"{streamer.control_host}:{streamer.control_port}")
-        if config.jolt.control_port > 0:
+        if config.jolt.control_port > 0 and streamer.source != "sim_core":
             targets.append(f"127.0.0.1:{config.jolt.control_port}")
         connect_host = dashboard.listen_host if dashboard.listen_host in ("127.0.0.1", "localhost", "::1") else "127.0.0.1"
         return dataclasses.replace(

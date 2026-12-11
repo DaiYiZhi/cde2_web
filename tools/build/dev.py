@@ -1124,6 +1124,20 @@ def build_flight_core(root: Path, config: str) -> Path:
     return result
 
 
+def sim_core_build_dir(root: Path, config: str, version: str) -> Path:
+    return root / "temp/build/linux/sim-core" / config / version
+
+
+def build_sim_core(root: Path, config: str, version: str) -> Path:
+    directory = sim_core_build_dir(root, config, version)
+    cmake = _tool("cmake")
+    run_checked([cmake, "-S", str(root / "src/native/sim_core"), "-B", str(directory),
+                 "-G", "Ninja", f"-DCMAKE_BUILD_TYPE={config}", "-DCDE2_SIM_BUILD_TESTS=ON"],
+                root=root, label="configure sim_core")
+    run_checked([cmake, "--build", str(directory), "--parallel"], root=root, label="build sim_core")
+    return directory / "libcde2_sim_core.so"
+
+
 def _dev_env(root: Path, config: str, *, jolt: Path | None = None) -> dict[str, str]:
     env = os.environ.copy()
     pycache = root / "temp" / "pycache"
@@ -1134,6 +1148,7 @@ def _dev_env(root: Path, config: str, *, jolt: Path | None = None) -> dict[str, 
         env["CDE2_JOLT_CONSUMER"] = str(consumer.resolve())
         env["CDE2_JOLT_EXECUTABLE"] = str(consumer.resolve())
         env["CDE2_FLIGHT_CORE"] = str(consumer.parent.parent / "flight" / "libcde2_flight_core.so")
+        env["CDE2_SIM_CORE"] = str(consumer.parent.parent / "sim-core" / "libcde2_sim_core.so")
     else:
         env.pop("CDE2_JOLT_CONSUMER", None)
         env.pop("CDE2_JOLT_EXECUTABLE", None)
@@ -1327,6 +1342,7 @@ def command_build(
     frontend_artifact = artifact_root / "frontend"
     jolt_artifact = artifact_root / "jolt" / "JoltConsumer"
     flight_artifact = artifact_root / "flight" / "libcde2_flight_core.so"
+    sim_artifact = artifact_root / "sim-core" / "libcde2_sim_core.so"
 
     # Build owns compilation and strict static analysis, but deliberately does
     # not own dependency bootstrap or the test suite.  Keep these probes in the
@@ -1341,6 +1357,9 @@ def command_build(
     canonical_flight = build_flight_core(root, config)
     flight_artifact.parent.mkdir(parents=True, exist_ok=True)
     shutil.copy2(canonical_flight, flight_artifact)
+    canonical_sim = build_sim_core(root, config, artifact_version)
+    sim_artifact.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(canonical_sim, sim_artifact)
 
     try:
         from tools.runtime.install_payload import assemble, verify_manifest
@@ -1351,6 +1370,7 @@ def command_build(
             frontend=frontend_artifact,
             jolt=jolt_artifact,
             flight_core=flight_artifact,
+            sim_core=sim_artifact,
             runtime_digest=runtime_digest,
             source_digest=source_digest,
             runtime_input_digest=runtime_input_digest,
@@ -1394,6 +1414,7 @@ def command_build(
             "frontend": _directory_artifact(frontend_artifact, root),
             "jolt": _artifact_file(jolt_artifact, root),
             "flight": _artifact_file(flight_artifact, root),
+            "simCore": _artifact_file(sim_artifact, root),
         },
         "verification": {"status": "not-run"},
     }
@@ -1509,12 +1530,13 @@ def verify_build(
             raise DevError(f"frontend artifact hash/path does not match build manifest: {frontend_path}")
         if not jolt_path.is_file() or _artifact_file(jolt_path, root) != jolt:
             raise DevError(f"Jolt artifact hash/path does not match build manifest: {jolt_path}")
-        flight = artifacts.get("flight")
-        if not isinstance(flight, dict):
-            raise DevError(f"build manifest C++ flight entry is invalid: {manifest_path}")
-        flight_path = _manifest_artifact_path(root, flight.get("path"), "flight")
-        if not flight_path.is_file() or _artifact_file(flight_path, root) != flight:
-            raise DevError(f"C++ flight artifact hash/path does not match build manifest: {flight_path}")
+        for key in ("flight", "simCore"):
+            record = artifacts.get(key)
+            if not isinstance(record, dict):
+                raise DevError(f"build manifest {key} entry is invalid: {manifest_path}")
+            path = _manifest_artifact_path(root, record.get("path"), key)
+            if not path.is_file() or _artifact_file(path, root) != record:
+                raise DevError(f"{key} artifact hash/path does not match build manifest: {path}")
 
     installation_value = runtime.get("installation")
     if installation_value != f"{config}/{runtime_digest}":
@@ -1606,7 +1628,7 @@ def _discovered_tests(root: Path) -> list[Path]:
 
 def _first_party_pytest_files(root: Path) -> list[Path]:
     paths: list[Path] = []
-    for category in ("unit", "contract", "integration", "native"):
+    for category in ("unit", "contract", "integration", "native", "sim_core"):
         directory = root / "tests" / category
         if directory.is_dir():
             paths.extend(directory.glob("test_*.py"))
@@ -1671,6 +1693,8 @@ def command_test(
     if full:
         if not consumer.is_file():
             raise DevError(f"full tests require JoltConsumer; run build first ({consumer})")
+        run_checked([_tool("ctest"), "--test-dir", str(sim_core_build_dir(root, config, manifest_path.parent.name)),
+                     "-C", config, "--output-on-failure", "--no-tests=error"], root=root, label="sim_core CTest")
         # Collect only first-party root tests. Recursing from the repository
         # root would accidentally execute the vendored projects' own upstream
         # suites, whose optional dependencies and collection conventions are
@@ -1679,7 +1703,7 @@ def command_test(
         # invalidate exception/dataclass identities in later files.
         for path in _first_party_pytest_files(root):
             run_checked(
-                [sys.executable, "-m", "pytest", "-q", str(path)],
+                [sys.executable, "-m", "pytest", "-q", *(["-rP"] if path.parent.name == "sim_core" else []), str(path)],
                 root=root,
                 label=f"first-party Python tests: {path.name}",
                 env=_dev_env(root, config, jolt=consumer),
@@ -2167,6 +2191,7 @@ def doctor(root: Path, profile: str = "wsl") -> int:
         "src/frontend/package-lock.json",
         "third_party/jolt/Build",
         "src/native/jolt_consumer/JoltConsumer.cmake",
+        "src/native/sim_core/CMakeLists.txt",
     ):
         path = root / relative
         result(path.exists(), relative, "present", f"missing: {path}")

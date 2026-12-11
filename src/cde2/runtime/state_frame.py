@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import math
 import struct
 from dataclasses import dataclass
 
@@ -40,7 +41,10 @@ class KinematicFrame:
                 offset != ((PREFIX.size + length + 7) & ~7) or len(payload) != offset + size * 48):
             raise ValueError("Kinematic frame does not match its topology")
         header = json.loads(payload[PREFIX.size:PREFIX.size + length])
-        if (not isinstance(header, dict) or header.get("type") != "state" or "t" not in header
+        if (not isinstance(header, dict) or header.get("type") != "state"
+                or type(header.get("t")) not in (int, float) or not math.isfinite(header["t"])
+                or type(header.get("authoritative_time_s", 0)) not in (int, float)
+                or not math.isfinite(header.get("authoritative_time_s", 0))
                 or header.get("trajectory_events") or header.get("sample_kind") == 2):
             raise ValueError("Invalid kinematic header")
         rows = np.frombuffer(payload, "<f8", offset=offset).reshape(size, 6)

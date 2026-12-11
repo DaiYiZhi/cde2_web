@@ -67,6 +67,7 @@ struct SimEvent {
     Vec3d rel_velocity_m_s{};   ///< Relative impact/closing velocity vector
     double scalar_a = 0.0;      ///< Miss distance / contact distance / delta_v
     double scalar_b = 0.0;      ///< Cone radius at CPA / penetration / remaining fuel
+    Vec3d normal{};             ///< Outward surface normal for a planetary ProximityContact.
 };
 
 class CommandBuffer {

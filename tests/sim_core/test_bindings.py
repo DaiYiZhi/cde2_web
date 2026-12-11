@@ -135,3 +135,32 @@ def test_boundary_commands_events_and_batch():
         with pytest.raises(RuntimeError):
             world.set_coast(ship)
         assert world.predict_batch([ship, ids[0]], [0.5])[1].status == 0
+
+
+def test_surface_event_contact_intervals_and_end_of_tick_radius():
+    with make_world() as world:
+        world.set_analytic_gravity([GravitySourceDesc((0, 0, 0), 0, 5, (2, 0, 0))])
+        moving = world.spawn(SpawnDesc((-20, 0, 0), (42, 0, 0), bounding_radius_m=1))
+        marker = world.spawn(SpawnDesc((2, 0, 0), (0, 0, 0), bounding_radius_m=1, flags=1))
+        with pytest.raises(RuntimeError):
+            world.query_radius((0, 0, 0), 1)
+        world.step(1)
+        event, = [e for e in world.get_events() if e.kind == 6]
+        hit, = world.query_proximity()
+        assert event.time_s == hit.t_contact_s == pytest.approx(0.35)
+        assert event.normal == hit.normal == (-1, 0, 0)
+        assert event.aux_id == hit.planet_index == 0 and event.entity_a == moving
+        assert hit.exit_fraction == pytest.approx(0.65)
+        assert hit.contact_pos_m == pytest.approx((-4.3, 0, 0))
+        assert hit.rel_vel_m_s == pytest.approx((40, 0, 0))
+        assert world.query_radius((0, 0, 0), 1) == [marker]
+        assert world.query_radius((0, 0, 0), 25) == [moving, marker]
+        for bad in (-1, math.nan, math.inf):
+            with pytest.raises(RuntimeError):
+                world.query_radius((0, 0, 0), bad)
+        assert world.despawn(marker)
+        with pytest.raises(RuntimeError):
+            world.query_radius((0, 0, 0), 25)
+        world.step(1)
+        assert world.query_radius((0, 0, 0), 25) == []
+        assert all(e.kind != 6 for e in world.get_events())
